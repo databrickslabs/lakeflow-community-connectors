@@ -1,6 +1,7 @@
 import json
 import math
 import time
+import warnings
 from datetime import datetime, timezone
 from typing import Dict, Iterator, List, Tuple
 
@@ -18,6 +19,9 @@ from pyspark.sql.types import (
 from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sources.hubspot.hubspot_associations import (
     HubspotAssociations,
+)
+from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
+    HubspotHttpClient,
 )
 
 HUBSPOT_SCHEMA_ROUTES = (
@@ -143,6 +147,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             "associations": [],
             "supports_deletes": False,  # Custom objects don't support archived queries by default
         }
+        self._http = HubspotHttpClient(self.auth_header)
         self._associations = HubspotAssociations(
             self.base_url,
             self._post_association_read,
@@ -153,15 +158,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         self, kind: str, url: str, body: dict, min_interval: float
     ) -> dict:
         """POST to HubSpot's idempotent association batch-read endpoint."""
-        del kind, min_interval
-        response = requests.post(
-            url, headers=self.auth_header, json=body, timeout=60
+        response = self._http.post(
+            url, body, operation=f"{kind} POST", kind=kind, min_interval=min_interval
         )
         if response.status_code not in (200, 207):
             raise RuntimeError(
                 f"HubSpot association POST failed (status={response.status_code})"
             )
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            raise RuntimeError("Malformed HubSpot association POST JSON") from None
         if not isinstance(data, dict):
             raise RuntimeError("Malformed HubSpot association response")
         return data
@@ -170,16 +177,12 @@ class HubspotLakeflowConnect(LakeflowConnect):
         self, kind: str, url: str, params: dict, min_interval: float
     ) -> dict:
         """GET one association page without exposing response bodies in errors."""
-        del kind, min_interval
-        try:
-            response = requests.get(
-                url,
-                headers=self.auth_header,
-                params=params,
-                timeout=60,
-            )
-        except requests.RequestException:
-            raise RuntimeError("HubSpot association GET request failed") from None
+        response = self._http.get(
+            url, operation="association GET", params=params,
+            kind=kind, min_interval=min_interval,
+        )
+        if response.status_code == 404:
+            return None
         if response.status_code != 200:
             raise RuntimeError(
                 f"HubSpot association GET failed (status={response.status_code})"
@@ -210,7 +213,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
         ]
 
         # Add dynamic discovery of custom objects
-        standard_tables.extend(self._discover_custom_objects())
+        try:
+            standard_tables.extend(self._discover_custom_objects())
+        except RuntimeError as exc:
+            warnings.warn(
+                f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         return standard_tables
 

@@ -14,6 +14,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Optional,
     Sequence,
     Tuple,
 )
@@ -52,6 +53,7 @@ from urllib.parse import quote
 import base64
 import math
 import requests
+import warnings
 
 
 def register_lakeflow_source(spark):
@@ -746,7 +748,10 @@ def register_lakeflow_source(spark):
                     # Error context has no universal parent-ID key. Do not commit
                     # results from an errored batch without reliable attribution.
                     has_errors = bool(errors) or error_count > 0
-                    empty = self._empty_association_parents(data)
+                    empty = (
+                        self._empty_association_parents(data)
+                        if data.get("status") == "COMPLETE" else set()
+                    )
                     unresolved = []
                     for parent in list(pending):
                         if parent in empty and parent not in results:
@@ -889,6 +894,8 @@ def register_lakeflow_source(spark):
             while True:
                 params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
                 data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
+                if data is None:
+                    return set()
                 if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                         or any(key in data for key in ("errors", "numErrors", "category"))
                         or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -924,6 +931,8 @@ def register_lakeflow_source(spark):
                     {"properties": "hs_object_id", "archived": "false"},
                     ASSOCIATION_MIN_INTERVAL_S,
                 )
+                if obj is None:
+                    return set()
                 if (not isinstance(obj, dict) or obj.get("archived") is not False
                         or any(key in obj for key in ("errors", "numErrors", "category"))
                         or obj.get("status", "COMPLETE") != "COMPLETE"
@@ -969,6 +978,101 @@ def register_lakeflow_source(spark):
                         found.add(object_id)
                 parsed[parent] = (found, _association_next_cursor(result))
             return parsed
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_http.py
+    ########################################################
+
+    HUBSPOT_MAX_RETRIES = 5
+    HUBSPOT_MAX_BACKOFF_S = 30.0
+    HUBSPOT_REQUEST_TIMEOUT_S = 60
+    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, 500, 502, 503})
+
+
+    class HubspotHttpClient:
+        """Replay only safe GETs and read-only POSTs after transient failures."""
+
+        def __init__(
+            self,
+            auth_header: dict,
+            sleep: Optional[Callable[[float], None]] = None,
+            throttle: Optional[Callable[[str, float], None]] = None,
+        ) -> None:
+            self._auth_header = auth_header
+            self._sleep = sleep or time.sleep
+            self._external_throttle = throttle
+            self._last_call = {}
+
+        @staticmethod
+        def retry_delay(response, attempt: int) -> float:
+            headers = getattr(response, "headers", None) or {}
+            retry_after = headers.get("Retry-After")
+            if retry_after is not None:
+                try:
+                    seconds = float(retry_after)
+                    if math.isfinite(seconds) and seconds >= 0:
+                        return min(seconds, HUBSPOT_MAX_BACKOFF_S)
+                except (TypeError, ValueError):
+                    pass
+            return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
+
+        def _throttle(self, kind: Optional[str], min_interval: float) -> None:
+            if not kind or min_interval <= 0:
+                return
+            if self._external_throttle is not None:
+                self._external_throttle(kind, min_interval)
+                return
+            now = time.monotonic()
+            last = self._last_call.get(kind)
+            if last is not None and now - last < min_interval:
+                self._sleep(min_interval - (now - last))
+            self._last_call[kind] = time.monotonic()
+
+        def _request(
+            self, method: str, url: str, *, operation: str, params: Optional[dict] = None,
+            json_body: Optional[dict] = None, kind: Optional[str] = None,
+            min_interval: float = 0, timeout: int = HUBSPOT_REQUEST_TIMEOUT_S,
+        ):
+            send = getattr(requests, method)
+            request_args = {"headers": self._auth_header, "timeout": timeout}
+            if params is not None:
+                request_args["params"] = params
+            if json_body is not None:
+                request_args["json"] = json_body
+            for attempt in range(HUBSPOT_MAX_RETRIES + 1):
+                self._throttle(kind, min_interval)
+                try:
+                    response = send(url, **request_args)
+                except requests.RequestException:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries (request error)"
+                    ) from None
+                if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(self.retry_delay(response, attempt))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries "
+                        f"(status={response.status_code})"
+                    ) from None
+                return response
+            raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
+
+        def get(self, url: str, *, operation: str, params=None, kind=None, min_interval=0):
+            return self._request(
+                "get", url, operation=operation, params=params,
+                kind=kind, min_interval=min_interval,
+            )
+
+        def post(self, url: str, body: dict, *, operation: str, kind=None, min_interval=0):
+            return self._request(
+                "post", url, operation=operation, json_body=body,
+                kind=kind, min_interval=min_interval,
+            )
 
 
     ########################################################
@@ -1098,6 +1202,7 @@ def register_lakeflow_source(spark):
                 "associations": [],
                 "supports_deletes": False,  # Custom objects don't support archived queries by default
             }
+            self._http = HubspotHttpClient(self.auth_header)
             self._associations = HubspotAssociations(
                 self.base_url,
                 self._post_association_read,
@@ -1108,15 +1213,17 @@ def register_lakeflow_source(spark):
             self, kind: str, url: str, body: dict, min_interval: float
         ) -> dict:
             """POST to HubSpot's idempotent association batch-read endpoint."""
-            del kind, min_interval
-            response = requests.post(
-                url, headers=self.auth_header, json=body, timeout=60
+            response = self._http.post(
+                url, body, operation=f"{kind} POST", kind=kind, min_interval=min_interval
             )
             if response.status_code not in (200, 207):
                 raise RuntimeError(
                     f"HubSpot association POST failed (status={response.status_code})"
                 )
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot association POST JSON") from None
             if not isinstance(data, dict):
                 raise RuntimeError("Malformed HubSpot association response")
             return data
@@ -1125,16 +1232,12 @@ def register_lakeflow_source(spark):
             self, kind: str, url: str, params: dict, min_interval: float
         ) -> dict:
             """GET one association page without exposing response bodies in errors."""
-            del kind, min_interval
-            try:
-                response = requests.get(
-                    url,
-                    headers=self.auth_header,
-                    params=params,
-                    timeout=60,
-                )
-            except requests.RequestException:
-                raise RuntimeError("HubSpot association GET request failed") from None
+            response = self._http.get(
+                url, operation="association GET", params=params,
+                kind=kind, min_interval=min_interval,
+            )
+            if response.status_code == 404:
+                return None
             if response.status_code != 200:
                 raise RuntimeError(
                     f"HubSpot association GET failed (status={response.status_code})"
@@ -1165,7 +1268,14 @@ def register_lakeflow_source(spark):
             ]
 
             # Add dynamic discovery of custom objects
-            standard_tables.extend(self._discover_custom_objects())
+            try:
+                standard_tables.extend(self._discover_custom_objects())
+            except RuntimeError as exc:
+                warnings.warn(
+                    f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
             return standard_tables
 

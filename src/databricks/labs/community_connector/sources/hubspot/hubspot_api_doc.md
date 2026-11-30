@@ -53,9 +53,10 @@ connector follows it until either:
 
 Custom objects are discovered through
 `GET /crm-object-schemas/2026-09/schemas`. The connector retries 429 and 5xx
-responses, then fails closed so a transient discovery gap cannot silently remove
-tables or association columns. If that date-versioned route reports 404 or 410,
-the connector falls back to `GET /crm/v3/schemas` for tenant compatibility.
+responses. Explicit custom-object reads then fail closed, while standard-table
+discovery continues without custom association columns and emits a warning. If
+the date-versioned route reports 404 or 410, the connector falls back to
+`GET /crm/v3/schemas` for tenant compatibility.
 
 ### Cursor property mapping
 

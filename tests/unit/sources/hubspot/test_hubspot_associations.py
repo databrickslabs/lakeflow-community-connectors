@@ -328,6 +328,14 @@ def test_not_found_reconciles_all_pending_parents_with_independent_gets(generate
 
 
 @pytest.mark.parametrize("generated", [False, True])
+def test_parent_deleted_mid_read_reconciles_to_empty(generated):
+    post = Mock(return_value=missing_objects())
+    get = Mock(return_value=None)
+    helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+    assert helper.read("deals", "contacts", ["gone"]) == {"gone": []}
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_get_restarts_at_page_one_and_replaces_previous_batch_targets(generated):
     post = Mock(side_effect=[batch(result("a", ["stale"], "batch_cursor"))] + [missing_objects()] * 6)
     get = Mock(return_value=get_page("fresh"))
@@ -469,6 +477,19 @@ def test_no_associations_found_resolves_parents_without_retries_or_reads(generat
     assert helper.read("contacts", "companies", ["a", "b"]) == {"a": [], "b": []}
     assert post.call_count == 1
     sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_no_associations_shortcut_requires_complete_batch(generated):
+    helper, post, _ = reader(
+        *([batch(
+            status="PROCESSING", errors=[no_links("a")], numErrors=1,
+        )] * 6),
+        generated=generated,
+    )
+    with pytest.raises(RuntimeError):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 6
 
 
 @pytest.mark.parametrize("generated", [False, True])
