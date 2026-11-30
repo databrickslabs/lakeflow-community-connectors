@@ -1348,15 +1348,7 @@ def register_lakeflow_source(spark):
 
         @staticmethod
         def _schema_retry_delay(response, attempt: int) -> float:
-            retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
-            if retry_after is not None:
-                try:
-                    seconds = float(retry_after)
-                    if math.isfinite(seconds) and seconds >= 0:
-                        return min(seconds, HUBSPOT_SCHEMA_MAX_BACKOFF_S)
-                except (TypeError, ValueError):
-                    pass
-            return min(2.0 ** attempt, HUBSPOT_SCHEMA_MAX_BACKOFF_S)
+            return HubspotHttpClient.retry_delay(response, attempt)
 
         def _get_custom_schemas(self):
             last_status = None
@@ -1984,6 +1976,7 @@ def register_lakeflow_source(spark):
             latest_updated = checkpoint
 
             while True:
+                resume_after_cap = None
                 if incremental:
                     # Use search API for incremental reads
                     records, after, _ = self._fetch_incremental_batch(
@@ -1994,6 +1987,7 @@ def register_lakeflow_source(spark):
                         after,
                         incremental_boundary,
                     )
+                    resume_after_cap = _search_resume_boundary(records, after)
                     if checkpoint:
                         records = [
                             record
@@ -2011,6 +2005,9 @@ def register_lakeflow_source(spark):
 
                 if not records:
                     if incremental and after:
+                        if resume_after_cap is not None:
+                            incremental_boundary = resume_after_cap
+                            after = None
                         time.sleep(0.1)
                         continue
                     break
@@ -2048,9 +2045,8 @@ def register_lakeflow_source(spark):
                     break
 
                 if incremental:
-                    resume = _search_resume_boundary(records, after)
-                    if resume is not None:
-                        incremental_boundary = resume
+                    if resume_after_cap is not None:
+                        incremental_boundary = resume_after_cap
                         after = None
 
                 # Rate limiting
@@ -2371,7 +2367,11 @@ def register_lakeflow_source(spark):
                             number = Decimal(str(value))
                         except InvalidOperation as exc:
                             raise ValueError("Invalid HubSpot BIGINT property") from exc
-                        if not number.is_finite() or number != number.to_integral_value():
+                        if (
+                            not number.is_finite()
+                            or number != number.to_integral_value()
+                            or not -(2 ** 63) <= number < 2 ** 63
+                        ):
                             raise ValueError(
                                 "HubSpot BIGINT property must be a finite integral value; "
                                 "use numeric_value_mode=decimal for fractional values"

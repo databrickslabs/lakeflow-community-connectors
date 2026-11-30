@@ -182,7 +182,9 @@ def test_arbitrary_high_precision_decimal_is_not_rounded(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("number", ["NaN", "12.5", "0.5"])
+@pytest.mark.parametrize("number", [
+    "NaN", "12.5", "0.5", "9223372036854775808", "-9223372036854775809",
+])
 def test_default_bigint_mode_rejects_nonintegral_values(generated, number):
     api = ActivityAPI("meetings", number)
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
@@ -208,6 +210,26 @@ def test_search_cap_resumes_after_timestamp_and_id(generated):
         incremental=True, table_options={"associations": ""},
     )
     assert list(rows)[0]["id"] == "7"
+    assert fetch.call_args_list[1].args[5] == (STAMP, "7")
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
+    api = ActivityAPI("meetings")
+    with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
+        conn, _, _ = consumer("meetings", generated)
+    records = [{"id": "7", "updatedAt": STAMP, "properties": {}}]
+    fetch = Mock(side_effect=[(records, 10_000, None), ([], None, None)])
+    conn._fetch_incremental_batch = fetch
+    conn.read_table_metadata = Mock(return_value={
+        "property_names": [], "associations": [], "association_value_mode": "ids",
+        "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
+    })
+    rows, _ = conn._read_data(
+        "meetings", {"updatedAt": STAMP}, incremental=True,
+        table_options={"associations": ""},
+    )
+    assert list(rows) == []
     assert fetch.call_args_list[1].args[5] == (STAMP, "7")
 
 
