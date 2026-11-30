@@ -21,6 +21,7 @@ from typing import (
 import json
 import time
 
+from email.utils import parsedate_to_datetime
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
     DataSource,
@@ -51,6 +52,7 @@ from pyspark.sql.types import (
 )
 from urllib.parse import quote
 import base64
+import hashlib
 import math
 import requests
 import warnings
@@ -987,7 +989,7 @@ def register_lakeflow_source(spark):
     HUBSPOT_MAX_RETRIES = 5
     HUBSPOT_MAX_BACKOFF_S = 30.0
     HUBSPOT_REQUEST_TIMEOUT_S = 60
-    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, 500, 502, 503})
+    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
 
 
     class HubspotHttpClient:
@@ -1015,7 +1017,14 @@ def register_lakeflow_source(spark):
                     if math.isfinite(seconds) and seconds >= 0:
                         return min(seconds, HUBSPOT_MAX_BACKOFF_S)
                 except (TypeError, ValueError):
-                    pass
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                        return min(max(0.0, seconds), HUBSPOT_MAX_BACKOFF_S)
+                    except (TypeError, ValueError):
+                        pass
             return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
 
         def _throttle(self, kind: Optional[str], min_interval: float) -> None:
@@ -1098,6 +1107,43 @@ def register_lakeflow_source(spark):
     )
     HUBSPOT_SCHEMA_MAX_RETRIES = 5
     HUBSPOT_SCHEMA_MAX_BACKOFF_S = 30.0
+
+
+    def _search_resume_boundary(records, after):
+        if not str(after).isdigit() or int(after) < 10_000:
+            return None
+        if not records:
+            raise RuntimeError("HubSpot search cap page has no resume boundary")
+        updated = records[-1].get("updatedAt")
+        identity = str(records[-1].get("id"))
+        if not updated or identity in {"", "None"}:
+            raise RuntimeError("HubSpot search cap record lacks a resume boundary")
+        return updated, identity
+
+
+    def _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors):
+        if not records and after is not None:
+            raise RuntimeError("Empty HubSpot snapshot page has pagination")
+        if after is not None:
+            cursor = str(after)
+            if cursor in snapshot_cursors:
+                raise RuntimeError("HubSpot snapshot pagination cursor repeated")
+            snapshot_cursors.add(cursor)
+        for record in records:
+            if not isinstance(record, dict):
+                raise RuntimeError("Malformed HubSpot snapshot record")
+            identity = record.get("id")
+            if (
+                isinstance(identity, bool)
+                or not isinstance(identity, (str, int))
+                or not str(identity).strip()
+                or record.get("archived", False) is not False
+            ):
+                raise RuntimeError("Malformed HubSpot active snapshot identity")
+            identity = str(identity)
+            if identity in snapshot_ids:
+                raise RuntimeError("Duplicate HubSpot snapshot identity")
+            snapshot_ids.add(identity)
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1865,17 +1911,22 @@ def register_lakeflow_source(spark):
                         raise RuntimeError("Malformed HubSpot archive identity")
                     identity = str(raw_id)
                     archived = self._archive_time(record.get("archivedAt"))
-                    if identity in seen_ids:
-                        if seen_ids[identity] != record:
-                            raise RuntimeError(
-                                "Conflicting duplicate HubSpot archive identity"
-                            )
-                        continue
-                    seen_ids[identity] = record
                     if archived > upper or (
                         checkpoint is not None and archived <= checkpoint
                     ):
                         continue
+                    record_hash = hashlib.sha256(
+                        json.dumps(
+                            record, sort_keys=True, separators=(",", ":"), default=str
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    if identity in seen_ids:
+                        if seen_ids[identity] != record_hash:
+                            raise RuntimeError(
+                                "Conflicting duplicate HubSpot archive identity"
+                            )
+                        continue
+                    seen_ids[identity] = record_hash
                     row = self._transform_single_record(
                         {**record, "id": identity},
                         table_name,
@@ -1928,6 +1979,7 @@ def register_lakeflow_source(spark):
             all_records = []
             snapshot_ids, snapshot_cursors = set(), set()
             after = None
+            incremental_boundary = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
             latest_updated = checkpoint
 
@@ -1940,6 +1992,7 @@ def register_lakeflow_source(spark):
                         cursor_property_field,
                         start_offset,
                         after,
+                        incremental_boundary,
                     )
                     if checkpoint:
                         records = [
@@ -1954,32 +2007,7 @@ def register_lakeflow_source(spark):
                     )
 
                 if not incremental:
-                    if not records and after is not None:
-                        raise RuntimeError("Empty HubSpot snapshot page has pagination")
-                    if after is not None:
-                        cursor = str(after)
-                        if cursor in snapshot_cursors:
-                            raise RuntimeError(
-                                "HubSpot snapshot pagination cursor repeated"
-                            )
-                        snapshot_cursors.add(cursor)
-                    for record in records:
-                        if not isinstance(record, dict):
-                            raise RuntimeError("Malformed HubSpot snapshot record")
-                        identity = record.get("id")
-                        if (
-                            isinstance(identity, bool)
-                            or not isinstance(identity, (str, int))
-                            or not str(identity).strip()
-                            or record.get("archived", False) is not False
-                        ):
-                            raise RuntimeError(
-                                "Malformed HubSpot active snapshot identity"
-                            )
-                        identity = str(identity)
-                        if identity in snapshot_ids:
-                            raise RuntimeError("Duplicate HubSpot snapshot identity")
-                        snapshot_ids.add(identity)
+                    _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors)
 
                 if not records:
                     if incremental and after:
@@ -2019,12 +2047,18 @@ def register_lakeflow_source(spark):
                 if after is None:
                     break
 
+                if incremental:
+                    resume = _search_resume_boundary(records, after)
+                    if resume is not None:
+                        incremental_boundary = resume
+                        after = None
+
                 # Rate limiting
                 time.sleep(0.1)
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
-            if incremental and latest_updated and latest_updated > self._init_ts:
+            if latest_updated and latest_updated > self._init_ts:
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
@@ -2120,6 +2154,7 @@ def register_lakeflow_source(spark):
             cursor_property_field: str,
             start_offset: dict,
             after: str = None,
+            boundary: tuple = None,
         ):
             """Fetch a batch of records using incremental search API"""
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
@@ -2133,20 +2168,45 @@ def register_lakeflow_source(spark):
             except:
                 last_updated_ms = 0
 
+            filters = [
+                {
+                    "propertyName": cursor_property_field,
+                    "operator": "GTE",
+                    "value": str(last_updated_ms),
+                }
+            ]
+            filter_groups = [{"filters": filters}]
+            if boundary is not None:
+                boundary_updated, boundary_id = boundary
+                boundary_ms = int(
+                    datetime.fromisoformat(boundary_updated.replace("Z", "+00:00")).timestamp()
+                    * 1000
+                )
+                filter_groups = [
+                    {"filters": [{
+                        "propertyName": cursor_property_field,
+                        "operator": "GT",
+                        "value": str(boundary_ms),
+                    }]},
+                    {"filters": [
+                        {
+                            "propertyName": cursor_property_field,
+                            "operator": "EQ",
+                            "value": str(boundary_ms),
+                        },
+                        {
+                            "propertyName": "hs_object_id",
+                            "operator": "GT",
+                            "value": boundary_id,
+                        },
+                    ]},
+                ]
+
             search_body = {
-                "filterGroups": [
-                    {
-                        "filters": [
-                            {
-                                "propertyName": cursor_property_field,
-                                "operator": "GTE",
-                                "value": str(last_updated_ms),
-                            }
-                        ]
-                    }
-                ],
+                "filterGroups": filter_groups,
                 "sorts": [
-                    {"propertyName": cursor_property_field, "direction": "ASCENDING"}
+                    {"propertyName": cursor_property_field, "direction": "ASCENDING"},
+                    {"propertyName": "hs_object_id", "direction": "ASCENDING"},
                 ],
                 "limit": 100,
                 "properties": property_names or [],
@@ -2300,11 +2360,23 @@ def register_lakeflow_source(spark):
                 if value == "" or value is None:
                     output[name] = None
                 elif (
-                    numeric_value_mode == "decimal"
+                    numeric_value_mode in {"bigint", "decimal"}
                     and types.get(name) == "number"
                     and (property_names is None or name in property_names)
                 ):
-                    output[name] = self._decimal_property(value)
+                    if numeric_value_mode == "decimal":
+                        output[name] = self._decimal_property(value)
+                    else:
+                        try:
+                            number = Decimal(str(value))
+                        except InvalidOperation as exc:
+                            raise ValueError("Invalid HubSpot BIGINT property") from exc
+                        if not number.is_finite() or number != number.to_integral_value():
+                            raise ValueError(
+                                "HubSpot BIGINT property must be a finite integral value; "
+                                "use numeric_value_mode=decimal for fractional values"
+                            )
+                        output[name] = value
                 else:
                     output[name] = value
             return output

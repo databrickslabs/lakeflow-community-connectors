@@ -2,6 +2,8 @@
 
 import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
 
 import requests
@@ -9,7 +11,7 @@ import requests
 HUBSPOT_MAX_RETRIES = 5
 HUBSPOT_MAX_BACKOFF_S = 30.0
 HUBSPOT_REQUEST_TIMEOUT_S = 60
-HUBSPOT_RETRIABLE_STATUSES = frozenset({429, 500, 502, 503})
+HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
 
 
 class HubspotHttpClient:
@@ -37,7 +39,14 @@ class HubspotHttpClient:
                 if math.isfinite(seconds) and seconds >= 0:
                     return min(seconds, HUBSPOT_MAX_BACKOFF_S)
             except (TypeError, ValueError):
-                pass
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                    return min(max(0.0, seconds), HUBSPOT_MAX_BACKOFF_S)
+                except (TypeError, ValueError):
+                    pass
         return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
 
     def _throttle(self, kind: Optional[str], min_interval: float) -> None:

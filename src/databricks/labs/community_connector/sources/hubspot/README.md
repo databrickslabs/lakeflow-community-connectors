@@ -181,14 +181,23 @@ The association options above are optional source-specific table configurations.
 Activity incrementals finish every record sharing the current timestamp before
 advancing their checkpoint. Archive reads drain the complete frozen window, and
 meetings use complete active snapshots because HubSpot does not support their
-archive listing. Read-only GETs and POSTs retry `429`, `500`, `502`, and `503`
-up to five times and honor `Retry-After`.
+archive listing. Read-only GETs and POSTs retry `429` and `5xx` responses up to
+five times and honor numeric or HTTP-date `Retry-After` values.
 
-Numeric properties remain `BIGINT` by default for backward compatibility. Set
+**Upgrade note:** meetings change from CDC to complete snapshots on every run,
+and their returned offset is `{}`. Calls now read archived records and reconcile
+deletions; this behavior was verified against a live HubSpot portal. Incremental
+searches resume from an `(updatedAt, id)` boundary when they reach HubSpot's
+10,000-result paging cap, and full-scan checkpoints are capped at the watermark
+captured when the connector starts.
+
+Numeric properties remain `BIGINT` by default and must contain finite integral
+values; fractional values fail rather than being silently truncated. Set
 `numeric_value_mode=decimal` to use `DECIMAL(38,18)`. Exact values that fit stay
 exact; recognizable long binary-float expansions such as HubSpot's long form of
 `0.1` normalize to their shortest representation. Other overflow, nonfinite,
-or malformed values fail before checkpointing.
+malformed, or non-binary values with more than 18 fractional digits fail before
+checkpointing.
 
 ## How to Run
 
