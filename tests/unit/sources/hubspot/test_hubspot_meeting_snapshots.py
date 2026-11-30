@@ -33,11 +33,14 @@ def test_meetings_default_snapshot_ignores_old_offset_and_cap(generated):
     api = SnapshotAPI()
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post), patch("time.sleep"):
         conn, _, _ = consumer("meetings", generated)
-        assert conn.read_table_metadata("meetings", {})["ingestion_type"] == "snapshot"
+        assert conn.read_table_metadata("meetings", {})["ingestion_type"] == "cdc"
+        assert conn.read_table_metadata(
+            "meetings", {"meetings_sync_mode": "snapshot"}
+        )["ingestion_type"] == "snapshot"
         saved = {"updatedAt": "2099-01-01T00:00:00.000Z"}
         for options in ({}, {"association_sync_mode": "incremental", "max_records_per_batch": "1"}):
             rows, _ = conn.read_table(
-                "meetings", saved, {**options, "numeric_value_mode": "decimal"}
+                "meetings", saved, {**options, "meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"}
             )
             assert {r["id"] for r in rows} == {"1", "2"}
         assert list(conn.read_table_deletes("meetings", saved, {})[0]) == []
@@ -49,6 +52,7 @@ def test_meeting_batch_reader_lazily_drains_complete_offset_free_snapshot(genera
     api = SnapshotAPI()
     options = {
         "tableName": "meetings", "max_records_per_batch": "1",
+        "meetings_sync_mode": "snapshot",
         "numeric_value_mode": "decimal",
     }
     with patch("requests.get", side_effect=api.get), patch(
@@ -94,7 +98,9 @@ def test_meeting_snapshot_bounds_cursor_history_and_total_pages(generated):
         conn._SNAPSHOT_CURSOR_HISTORY = 2
         conn._SNAPSHOT_MAX_PAGES = 4
         rows, _ = conn.read_table(
-            "meetings", {}, {"numeric_value_mode": "decimal"}
+            "meetings", {}, {
+                "meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal",
+            }
         )
         assert [next(rows)["id"] for _ in range(4)] == ["0", "1", "2", "3"]
         with pytest.raises(RuntimeError, match="page limit"):
@@ -111,7 +117,10 @@ def test_meeting_snapshot_rejects_duplicate_across_page_boundary(generated):
     ), patch("time.sleep"):
         conn, schema, _ = consumer("meetings", generated)
         reader = LakeflowBatchReader(
-            {"tableName": "meetings", "numeric_value_mode": "decimal"}, schema, conn
+            {
+                "tableName": "meetings", "meetings_sync_mode": "snapshot",
+                "numeric_value_mode": "decimal",
+            }, schema, conn
         )
         with pytest.raises(RuntimeError, match="across pages"):
             list(reader.read(InputPartition(None)))
@@ -138,6 +147,7 @@ def test_incomplete_active_snapshot_never_publishes(generated, case):
             list(conn.read_table(
                 "meetings", start, {
                     "association_sync_mode": "full_refresh",
+                    "meetings_sync_mode": "snapshot",
                     "numeric_value_mode": "decimal",
                 }
             )[0])
@@ -149,16 +159,16 @@ def test_each_snapshot_returns_current_set_including_empty(generated):
     api = SnapshotAPI()
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post), patch("time.sleep"):
         conn, _, _ = consumer("meetings", generated)
-        rows, offset = conn.read_table("meetings", {}, {"numeric_value_mode": "decimal"})
+        rows, offset = conn.read_table("meetings", {}, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"})
         assert {r["id"] for r in rows} == {"1", "2"}
         api.active_calls = 0
         api.pages = [{"results": [{**api.parent(), "id": "2"}]}]
         rows, offset = conn.read_table(
-            "meetings", offset, {"numeric_value_mode": "decimal"}
+            "meetings", offset, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"}
         )
         assert [r["id"] for r in rows] == ["2"]
         api.pages = [{"results": []}]
-        rows, _ = conn.read_table("meetings", offset, {"numeric_value_mode": "decimal"})
+        rows, _ = conn.read_table("meetings", offset, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"})
         assert list(rows) == []
 
 
@@ -168,10 +178,12 @@ def test_meeting_strategy_does_not_change_other_objects(generated):
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
         for table in ("calls", "emails", "tasks", "notes", "deals"):
-            assert conn.read_table_metadata(table, {})["ingestion_type"] == "cdc_with_deletes"
+            expected = "cdc" if table == "calls" else "cdc_with_deletes"
+            assert conn.read_table_metadata(table, {})["ingestion_type"] == expected
             assert conn.read_table_metadata(table, {"association_sync_mode": "full_refresh"})["ingestion_type"] == "snapshot"
-            assert conn.read_table_metadata(table, {})["ingestion_type"] == "cdc_with_deletes"
-        assert conn.read_table_metadata("meetings", {"association_sync_mode": "incremental"})["ingestion_type"] == "snapshot"
+        assert conn.read_table_metadata(
+            "meetings", {"association_sync_mode": "incremental"}
+        )["ingestion_type"] == "cdc"
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -189,7 +201,7 @@ def test_numeric_zero_cursor_is_followed_not_treated_as_end(generated):
 
     with patch("requests.get", side_effect=get), patch("requests.post", side_effect=api.post), patch("time.sleep"):
         conn, _, _ = consumer("meetings", generated)
-        rows, _ = conn.read_table("meetings", {}, {"numeric_value_mode": "decimal"})
+        rows, _ = conn.read_table("meetings", {}, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"})
         assert {r["id"] for r in rows} == {"1", "2"}
         assert parse_qs(urlparse(calls[1]).query)["after"] == ["0"]
 
@@ -215,7 +227,9 @@ def test_error_envelope_never_becomes_authoritative_snapshot(generated, envelope
         start = {}
         with pytest.raises(RuntimeError, match="snapshot|object.*error|response"):
             list(conn.read_table(
-                "meetings", start, {"numeric_value_mode": "decimal"}
+                "meetings", start, {
+                    "meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal",
+                }
             )[0])
         assert start == {}
 
@@ -239,7 +253,7 @@ def test_incremental_search_forwards_numeric_zero_cursor(generated):
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=post), patch("time.sleep"):
         conn, _, _ = consumer("calls", generated)
         start = {"updatedAt": "2025-01-01T00:00:00.000Z"}
-        rows, _ = conn.read_table("calls", start, {"numeric_value_mode": "decimal"})
+        rows, _ = conn.read_table("calls", start, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"})
         assert {r["id"] for r in rows} == {"1", "2"}
         assert bodies[1]["after"] == 0
         assert start == {"updatedAt": "2025-01-01T00:00:00.000Z"}

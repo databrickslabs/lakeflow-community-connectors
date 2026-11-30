@@ -91,7 +91,8 @@ the response-level `updatedAt`:
 HubSpot supports `archived=true` queries on the following tables. The
 connector emits these via `read_table_deletes`:
 
-- `contacts`, `companies`, `deals`, `tickets`, `calls`, `emails`, `tasks`, `notes`
+- `contacts`, `companies`, `deals`, `tickets`, `emails`, `tasks`, `notes`
+- `calls` only when `calls_deletes=true`
 
 The connector drains every archived page before committing the frozen archive-time
 window. Archive listing is not ordered by archive time, so this scan ignores
@@ -100,8 +101,8 @@ paging, and later-page failures fail the read before publishing a checkpoint.
 Archive reads cover records retained and returned by HubSpot; they do not detect
 hard deletes or records outside the source retention window.
 
-Meetings use complete active snapshots instead of archive reads because HubSpot
-rejects archived listing for that object type.
+Meetings remain incremental by default. `meetings_sync_mode=snapshot` opts into
+complete active snapshots because HubSpot rejects archived listing for meetings.
 
 ## Schema discovery
 

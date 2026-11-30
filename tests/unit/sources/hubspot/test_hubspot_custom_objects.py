@@ -225,6 +225,18 @@ def test_custom_association_definitions_are_order_independent(generated):
         assert all(name in schema.fieldNames() for name in ("cars", "contacts", "garages"))
 
 
+def test_custom_object_deletes_are_opt_in():
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": []}]
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        conn.list_tables()
+    with mock.patch("requests.get", return_value=_Response({"results": []})):
+        assert conn.read_table_metadata("cars", {})["ingestion_type"] == "cdc"
+        assert conn.read_table_metadata(
+            "cars", {"custom_object_deletes": "true"}
+        )["ingestion_type"] == "cdc_with_deletes"
+
+
 @pytest.mark.parametrize("schemas", [
     [{"name": "Cars"}],
     [{"name": "Cars", "objectTypeId": "2-100"}, {"name": "cars", "objectTypeId": "2-200"}],
