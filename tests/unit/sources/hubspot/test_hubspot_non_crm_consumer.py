@@ -18,6 +18,16 @@ TABLES = (
 )
 
 
+def test_resource_options_are_available_through_managed_ingestion():
+    spec = Path(source_module.__file__).with_name("connector_spec.yaml").read_text()
+    for option in (
+        "legacy_list_id_required", "membership_processing_max_polls",
+        "membership_processing_poll_seconds", "calls_deletes",
+        "meetings_sync_mode", "custom_object_deletes",
+    ):
+        assert option in spec
+
+
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("table", TABLES)
 def test_snapshot_consumer_nested_rows_and_empty_rescan(generated, table):
