@@ -5,7 +5,7 @@ import zipfile
 from unittest.mock import Mock, patch
 
 import pytest
-from requests.exceptions import RequestException
+from requests.exceptions import ChunkedEncodingError, RequestException
 
 from databricks.labs.community_connector.sources.amplitude.amplitude import (
     AmplitudeLakeflowConnect,
@@ -166,6 +166,119 @@ def test_read_events_handles_non_zip_body():
         )
 
     assert list(records) == rows
+
+
+def _failing_export_response(content: bytes) -> Mock:
+    """A 200 Export response whose connection drops partway through the body."""
+    resp = _mock_response(200)
+
+    def chunks(chunk_size=1):
+        yield content[:10]
+        raise ChunkedEncodingError("connection dropped")
+
+    resp.iter_content = chunks
+    return resp
+
+
+def test_read_events_retries_a_dropped_download():
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+    rows = [{"uuid": "u1"}, {"uuid": "u2"}]
+    content = _make_export_zip(rows)
+    responses = [_failing_export_response(content), _mock_export_response(content)]
+
+    with (
+        patch.object(connector, "_request_with_retry", side_effect=responses) as request,
+        patch("databricks.labs.community_connector.sources.amplitude.amplitude.time.sleep"),
+    ):
+        records, _ = connector._read_events(
+            {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
+        )
+
+    assert list(records) == rows
+    assert request.call_count == 2
+
+
+def test_read_events_gives_up_on_repeated_dropped_downloads():
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+    content = _make_export_zip([{"uuid": "u1"}])
+
+    with (
+        patch.object(
+            connector,
+            "_request_with_retry",
+            side_effect=lambda *a, **k: _failing_export_response(content),
+        ) as request,
+        patch("databricks.labs.community_connector.sources.amplitude.amplitude.time.sleep"),
+        pytest.raises(RuntimeError, match="download failed"),
+    ):
+        connector._read_events(
+            {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
+        )
+
+    assert request.call_count == MAX_RETRIES
+
+
+def test_read_events_parses_a_body_spooled_to_disk():
+    """A body over the in-memory limit rolls over to a temp file and still parses."""
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+    rows = [{"uuid": f"u{i}", "event_type": "page_view"} for i in range(500)]
+    content = _make_export_zip(rows)
+    spooled = []
+    real_spool = AmplitudeLakeflowConnect._spool_response
+
+    def spy(resp):
+        body = real_spool(resp)
+        spooled.append(body)
+        return body
+
+    with (
+        patch(
+            "databricks.labs.community_connector.sources.amplitude.amplitude.EXPORT_SPOOL_MAX_MEMORY",
+            len(content) // 4,
+        ),
+        patch.object(AmplitudeLakeflowConnect, "_spool_response", side_effect=spy),
+        patch.object(
+            connector, "_request_with_retry", return_value=_mock_export_response(content)
+        ),
+    ):
+        records, _ = connector._read_events(
+            {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
+        )
+
+    assert spooled[0]._rolled
+    assert list(records) == rows
+
+
+def test_read_events_closes_body_when_consumer_stops_early():
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+    rows = [{"uuid": f"u{i}"} for i in range(10)]
+    spooled = []
+    real_spool = AmplitudeLakeflowConnect._spool_response
+
+    def spy(resp):
+        body = real_spool(resp)
+        spooled.append(body)
+        return body
+
+    with (
+        patch.object(AmplitudeLakeflowConnect, "_spool_response", side_effect=spy),
+        patch.object(
+            connector,
+            "_request_with_retry",
+            return_value=_mock_export_response(_make_export_zip(rows)),
+        ),
+    ):
+        records, _ = connector._read_events(
+            {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
+        )
+
+    assert next(records) == rows[0]
+    records.close()
+    assert spooled[0].closed
 
 
 def test_read_events_rejects_non_positive_window():

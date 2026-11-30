@@ -247,23 +247,16 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
             "start": since_dt.strftime("%Y%m%dT%H"),
             "end": window_end_dt.strftime("%Y%m%dT%H"),
         }
-        resp = self._request_with_retry(
-            "/api/2/export", params=params, stream=True, timeout=EXPORT_TIMEOUT
-        )
-
-        # 404 = no data in the requested window (not an error).
-        if resp.status_code == 404:
+        body = self._download_export(params)
+        if body is None:
+            # 404 = no data in the requested window (not an error).
             records: Iterator[dict] = iter([])
-        elif resp.status_code != 200:
-            raise RuntimeError(
-                f"Amplitude Export API error: {resp.status_code} {resp.text[:500]}"
-            )
         else:
-            # Download now so network errors surface here, but parse lazily:
-            # a busy window can hold hundreds of thousands of events, and
-            # materializing them all exceeds the 1 GB Python UDF limit on
-            # serverless.
-            records = self._iter_export_body(self._spool_response(resp))
+            # Parse lazily: a busy window can hold hundreds of thousands of
+            # events, and materializing them all exceeds the 1 GB Python UDF
+            # limit on serverless.  A corrupt body therefore raises while the
+            # records are consumed, not here; the batch still fails either way.
+            records = self._iter_export_body(body)
 
         # The Export API treats ``end`` as *inclusive* at hourly resolution, so
         # the next window must start one hour past ``window_end_dt`` — otherwise
@@ -272,16 +265,52 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
         end_offset = {"cursor": (window_end_dt + timedelta(hours=1)).isoformat()}
         return records, end_offset
 
+    def _download_export(self, params: dict) -> IO[bytes] | None:
+        """Fetch one Export window into a spooled body; ``None`` on 404.
+
+        ``_request_with_retry`` only covers the request up to the response
+        headers.  With ``stream=True`` the body downloads afterwards, so a
+        connection dropped mid-body is retried here.
+        """
+        backoff = INITIAL_BACKOFF
+        for attempt in range(MAX_RETRIES):
+            resp = self._request_with_retry(
+                "/api/2/export", params=params, stream=True, timeout=EXPORT_TIMEOUT
+            )
+            if resp.status_code == 404:
+                return None
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"Amplitude Export API error: {resp.status_code} {resp.text[:500]}"
+                )
+            try:
+                return self._spool_response(resp)
+            except RequestException as exc:
+                if attempt == MAX_RETRIES - 1:
+                    raise RuntimeError(
+                        f"Amplitude export download failed after {MAX_RETRIES} attempts: {exc}"
+                    ) from exc
+                time.sleep(backoff)
+                backoff *= 2
+        raise AssertionError("unreachable")
+
     @staticmethod
     def _spool_response(resp: requests.Response) -> IO[bytes]:
         """Copy a streamed response body to a temp file (in memory if small)."""
-        body = tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_MAX_MEMORY)
+        # Returned open; _iter_export_body closes it (or this does, on a failed download).
+        body = tempfile.SpooledTemporaryFile(  # pylint: disable=consider-using-with
+            max_size=EXPORT_SPOOL_MAX_MEMORY
+        )
         if getattr(resp, "raw", None) is None:
             # Built in memory (source simulator / cassette replay): no stream.
             body.write(resp.content or b"")
         else:
-            for chunk in resp.iter_content(chunk_size=EXPORT_CHUNK_SIZE):
-                body.write(chunk)
+            try:
+                for chunk in resp.iter_content(chunk_size=EXPORT_CHUNK_SIZE):
+                    body.write(chunk)
+            except BaseException:
+                body.close()
+                raise
         body.seek(0)
         return body
 
