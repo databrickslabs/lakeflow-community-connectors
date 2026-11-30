@@ -117,8 +117,9 @@ change that behavior:
 
 `association_sync_mode=full_refresh` makes the entire table a snapshot, not only
 its association columns; archived-record delete reads do not run in that mode.
-Run it once after upgrading to backfill associations that incremental search
-responses previously left empty, then return to incremental mode if desired.
+If historical empty associations need repair, a downstream migration can
+optionally run this mode once, then return to incremental mode. It is not
+required to upgrade or to populate associations on newly changed parent rows.
 
 ### Object Details
 
