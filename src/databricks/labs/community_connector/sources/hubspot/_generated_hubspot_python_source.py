@@ -1374,7 +1374,7 @@ def register_lakeflow_source(spark):
                     name: {
                         **self._default_object_config,
                         "associations": [],
-                        "supports_deletes": True,
+                        "supports_deletes": False,
                     }
                     for name in custom_types
                 }
@@ -1444,6 +1444,15 @@ def register_lakeflow_source(spark):
                 self._custom_object_configs.get(table_name, self._default_object_config),
             )
 
+        def _supports_deletes(self, table_name, table_options):
+            enabled = self._get_object_config(table_name).get("supports_deletes", False)
+            if table_name not in self._custom_object_configs:
+                return enabled
+            option = (table_options or {}).get("custom_object_deletes", "false")
+            if option not in {"true", "false"}:
+                raise ValueError("custom_object_deletes must be true or false")
+            return option == "true"
+
         @staticmethod
         def _association_sync_mode(table_options: Dict[str, str] | None) -> str:
             mode = (table_options or {}).get("association_sync_mode", "incremental")
@@ -1470,6 +1479,7 @@ def register_lakeflow_source(spark):
                 selected,
                 self._association_sync_mode(options),
                 self._association_value_mode(options),
+                options.get("custom_object_deletes", "false"),
             )
 
         def get_table_schema(
@@ -1586,7 +1596,7 @@ def register_lakeflow_source(spark):
             association_value_mode = self._association_value_mode(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
-            supports_deletes = config.get("supports_deletes", False)
+            supports_deletes = self._supports_deletes(table_name, table_options)
             ingestion_type = "cdc_with_deletes" if supports_deletes else "cdc"
             if self._association_sync_mode(table_options) == "full_refresh":
                 ingestion_type = "snapshot"
