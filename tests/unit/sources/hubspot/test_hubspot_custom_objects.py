@@ -123,6 +123,13 @@ def test_schema_discovery_falls_back_when_versioned_route_is_unavailable(generat
     ]
 
 
+def test_schema_retry_delay_accepts_http_date():
+    response = _Response(
+        status_code=429, headers={"Retry-After": "Wed, 01 Jan 2031 00:00:00 GMT"}
+    )
+    assert HubspotLakeflowConnect._schema_retry_delay(response, 0) == 30.0
+
+
 def _empty_associations(url, json, **_kwargs):
     assert "/crm/associations/2026-09/" in url
     return _Response({"status": "COMPLETE", "results": [
