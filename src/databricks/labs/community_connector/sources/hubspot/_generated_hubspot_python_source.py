@@ -53,6 +53,7 @@ from urllib.parse import quote
 import base64
 import math
 import requests
+import warnings
 
 
 def register_lakeflow_source(spark):
@@ -747,7 +748,10 @@ def register_lakeflow_source(spark):
                     # Error context has no universal parent-ID key. Do not commit
                     # results from an errored batch without reliable attribution.
                     has_errors = bool(errors) or error_count > 0
-                    empty = self._empty_association_parents(data)
+                    empty = (
+                        self._empty_association_parents(data)
+                        if data.get("status") == "COMPLETE" else set()
+                    )
                     unresolved = []
                     for parent in list(pending):
                         if parent in empty and parent not in results:
@@ -890,6 +894,8 @@ def register_lakeflow_source(spark):
             while True:
                 params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
                 data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
+                if data is None:
+                    return set()
                 if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                         or any(key in data for key in ("errors", "numErrors", "category"))
                         or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -925,6 +931,8 @@ def register_lakeflow_source(spark):
                     {"properties": "hs_object_id", "archived": "false"},
                     ASSOCIATION_MIN_INTERVAL_S,
                 )
+                if obj is None:
+                    return set()
                 if (not isinstance(obj, dict) or obj.get("archived") is not False
                         or any(key in obj for key in ("errors", "numErrors", "category"))
                         or obj.get("status", "COMPLETE") != "COMPLETE"
@@ -1249,6 +1257,8 @@ def register_lakeflow_source(spark):
                 kind=kind,
                 min_interval=min_interval,
             )
+            if response.status_code == 404:
+                return None
             if response.status_code != 200:
                 raise RuntimeError(
                     f"HubSpot association GET failed (status={response.status_code})"
@@ -1279,7 +1289,14 @@ def register_lakeflow_source(spark):
             ]
 
             # Add dynamic discovery of custom objects
-            standard_tables.extend(self._discover_custom_objects())
+            try:
+                standard_tables.extend(self._discover_custom_objects())
+            except RuntimeError as exc:
+                warnings.warn(
+                    f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
             return standard_tables
 

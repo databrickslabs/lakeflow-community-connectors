@@ -1,6 +1,7 @@
 import json
 import math
 import time
+import warnings
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Dict, Iterator, List, Tuple
@@ -190,6 +191,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
             kind=kind,
             min_interval=min_interval,
         )
+        if response.status_code == 404:
+            return None
         if response.status_code != 200:
             raise RuntimeError(
                 f"HubSpot association GET failed (status={response.status_code})"
@@ -220,7 +223,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
         ]
 
         # Add dynamic discovery of custom objects
-        standard_tables.extend(self._discover_custom_objects())
+        try:
+            standard_tables.extend(self._discover_custom_objects())
+        except RuntimeError as exc:
+            warnings.warn(
+                f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         return standard_tables
 
