@@ -248,3 +248,10 @@ def test_full_scan_cursor_is_capped_at_start_watermark(generated):
     rows, offset = conn._read_data("deals", {}, incremental=False, table_options={})
     assert len(list(rows)) == 1
     assert offset == {"updatedAt": conn._init_ts}
+
+
+def test_activity_opt_ins_are_available_through_managed_ingestion():
+    spec = Path(module.__file__).with_name("connector_spec.yaml").read_text()
+    assert "calls_deletes" in spec
+    assert "meetings_sync_mode" in spec
+    assert "custom_object_deletes" in spec
