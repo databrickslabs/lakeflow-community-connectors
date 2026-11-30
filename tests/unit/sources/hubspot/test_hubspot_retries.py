@@ -15,6 +15,16 @@ def _response(status, payload=None, headers=None, text=""):
 
 
 @pytest.mark.parametrize("generated", [False, True])
+def test_retry_after_http_date_and_504_are_retried(generated):
+    connector = _connector_class(generated)({"access_token": "PRIVATE_TOKEN"})
+    connector._http._sleep = sleep = Mock()
+    limited = _response(504, headers={"Retry-After": "Wed, 01 Jan 2031 00:00:00 GMT"})
+    with patch("requests.get", side_effect=[limited, _response(200)]):
+        connector._fetch_full_refresh_batch("deals", [], [])
+    sleep.assert_called_once_with(30.0)
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_primary_object_get_retries_transient_status_with_safe_backoff(generated):
     transient = _response(503, headers={"Retry-After": "not-a-delay"}, text="PRIVATE_BODY")
     success = _response(200)

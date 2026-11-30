@@ -99,6 +99,10 @@ for standard, custom, and self relationships. Association batch reads page each
 parent independently and fail before checkpointing if a response is incomplete.
 When custom objects exist, their directional definitions can therefore add new
 association columns to standard tables as well as custom tables.
+Custom objects use `cdc_with_deletes`, so archived custom-object records are
+removed on subsequent runs. A 403 schema response is cached as no custom-object
+access for the connector process. Other discovery failures leave standard tables
+readable with a warning; explicitly reading a custom table still fails closed.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:
@@ -108,6 +112,11 @@ change that behavior:
 | `associations` | omitted, empty, or comma-separated names | Fetch all discovered targets, none, or the named subset. Unknown names fail validation. |
 | `association_value_mode` | `ids` (default), `typed` | Emit `array<string>` IDs or structs containing `id`, `typeId`, `category`, and `label`. |
 | `association_sync_mode` | `incremental` (default), `full_refresh` | Refresh relationships with changed parents or rescan all parents as a snapshot so removals can be reconciled. |
+
+`association_sync_mode=full_refresh` makes the entire table a snapshot, not only
+its association columns; archived-record delete reads do not run in that mode.
+Run it once after upgrading to backfill associations that incremental search
+responses previously left empty, then return to incremental mode if desired.
 
 ### Object Details
 
@@ -212,14 +221,23 @@ The association options above are optional source-specific table configurations.
 Activity incrementals finish every record sharing the current timestamp before
 advancing their checkpoint. Archive reads drain the complete frozen window, and
 meetings use complete active snapshots because HubSpot does not support their
-archive listing. Read-only GETs and POSTs retry `429`, `500`, `502`, and `503`
-up to five times and honor `Retry-After`.
+archive listing. Read-only GETs and POSTs retry `429` and `5xx` responses up to
+five times and honor numeric or HTTP-date `Retry-After` values.
 
-Numeric properties remain `BIGINT` by default for backward compatibility. Set
+**Upgrade note:** meetings change from CDC to complete snapshots on every run,
+and their returned offset is `{}`. Calls now read archived records and reconcile
+deletions; this behavior was verified against a live HubSpot portal. Incremental
+searches resume from an `(updatedAt, id)` boundary when they reach HubSpot's
+10,000-result paging cap, and full-scan checkpoints are capped at the watermark
+captured when the connector starts.
+
+Numeric properties remain `BIGINT` by default and must contain finite integral
+values; fractional values fail rather than being silently truncated. Set
 `numeric_value_mode=decimal` to use `DECIMAL(38,18)`. Exact values that fit stay
 exact; recognizable long binary-float expansions such as HubSpot's long form of
 `0.1` normalize to their shortest representation. Other overflow, nonfinite,
-or malformed values fail before checkpointing.
+malformed, or non-binary values with more than 18 fractional digits fail before
+checkpointing.
 
 ## How to Run
 

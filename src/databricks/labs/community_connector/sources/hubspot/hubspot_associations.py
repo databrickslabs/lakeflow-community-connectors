@@ -151,7 +151,10 @@ class HubspotAssociations:
                 # Error context has no universal parent-ID key. Do not commit
                 # results from an errored batch without reliable attribution.
                 has_errors = bool(errors) or error_count > 0
-                empty = self._empty_association_parents(data)
+                empty = (
+                    self._empty_association_parents(data)
+                    if data.get("status") == "COMPLETE" else set()
+                )
                 unresolved = []
                 for parent in list(pending):
                     if parent in empty and parent not in results:
@@ -294,6 +297,8 @@ class HubspotAssociations:
         while True:
             params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
             data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
+            if data is None:
+                return set()
             if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                     or any(key in data for key in ("errors", "numErrors", "category"))
                     or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -329,6 +334,8 @@ class HubspotAssociations:
                 {"properties": "hs_object_id", "archived": "false"},
                 ASSOCIATION_MIN_INTERVAL_S,
             )
+            if obj is None:
+                return set()
             if (not isinstance(obj, dict) or obj.get("archived") is not False
                     or any(key in obj for key in ("errors", "numErrors", "category"))
                     or obj.get("status", "COMPLETE") != "COMPLETE"

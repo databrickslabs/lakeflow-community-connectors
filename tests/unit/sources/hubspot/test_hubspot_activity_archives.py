@@ -85,10 +85,12 @@ def test_archive_cursor_cycle_fails_closed(generated):
     api = ArchiveAPI("calls")
     api.cycle = True
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
-        conn, _, _ = consumer("calls", generated)
+        conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="cursor|pagination"):
-            conn.read_table_deletes("calls", dict(START), {})
+            conn.read_table_deletes(
+                "calls", dict(START), {"numeric_value_mode": "decimal"}
+            )
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -112,7 +114,9 @@ def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
     api = ArchiveAPI("calls")
     api.pages[1]["id"] = "1"
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
-        conn, _, _ = consumer("calls", generated)
+        conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
-            conn.read_table_deletes("calls", dict(START), {})
+            conn.read_table_deletes(
+                "calls", dict(START), {"numeric_value_mode": "decimal"}
+            )
