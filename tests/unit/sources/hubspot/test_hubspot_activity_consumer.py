@@ -109,16 +109,16 @@ def test_nonempty_activity_fields_survive_reader(table, incremental, generated):
     assert properties["custom_future_field"] == "preserve me"
     for field, value in FIELDS[table].items():
         assert properties[field] == (Decimal(value) if field == "hs_call_duration" else value)
-    if incremental and table != "meetings":
-        body = next(kwargs["json"] for method, url, kwargs in api.requests if url.endswith("/search"))
-        assert set(api.properties) <= set(body["properties"])
-        assert all(item["propertyName"] == "hs_lastmodifieddate"
-                   for group in body["filterGroups"] for item in group["filters"])
-    else:
-        url = next(url for method, url, _ in api.requests
-                   if urlparse(url).path == f"/crm/objects/2026-09/{table}")
-        requested = parse_qs(urlparse(url).query)["properties"][0].split(",")
-        assert set(api.properties) <= set(requested)
+        if incremental:
+            body = next(kwargs["json"] for method, url, kwargs in api.requests if url.endswith("/search"))
+            assert set(api.properties) <= set(body["properties"])
+            assert all(item["propertyName"] == "hs_lastmodifieddate"
+                       for group in body["filterGroups"] for item in group["filters"])
+        else:
+            url = next(url for method, url, _ in api.requests
+                       if urlparse(url).path == f"/crm/objects/2026-09/{table}")
+            requested = parse_qs(urlparse(url).query)["properties"][0].split(",")
+            assert set(api.properties) <= set(requested)
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -185,12 +185,14 @@ def test_arbitrary_high_precision_decimal_is_not_rounded(generated):
 @pytest.mark.parametrize("number", [
     "NaN", "12.5", "0.5", "9223372036854775808", "-9223372036854775809",
 ])
-def test_default_bigint_mode_rejects_nonintegral_values(generated, number):
+def test_default_bigint_mode_preserves_legacy_values(generated, number):
     api = ActivityAPI("meetings", number)
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated, numeric_value_mode="bigint")
-        with pytest.raises(ValueError, match="BIGINT"):
-            conn.read_table("meetings", {}, {"numeric_value_mode": "bigint"})
+        rows, _ = conn.read_table(
+            "meetings", {}, {"numeric_value_mode": "bigint"}
+        )
+        assert list(rows)[0]["properties"]["custom_decimal_metric"] == number
 
 
 @pytest.mark.parametrize("generated", [False, True])

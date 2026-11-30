@@ -51,8 +51,14 @@ def test_activity_archives_drain_pages_and_respect_frozen_window(table, generate
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
         conn, schema, stream = consumer(table, generated)
         conn._init_ts = UPPER
-        assert conn.read_table_metadata(table, {})["ingestion_type"] == "cdc_with_deletes"
+        expected = "cdc" if table == "calls" else "cdc_with_deletes"
+        assert conn.read_table_metadata(table, {})["ingestion_type"] == expected
+        assert conn.read_table_metadata(
+            table, {"calls_deletes": "true"}
+        )["ingestion_type"] == "cdc_with_deletes"
         stream.options.update({IS_DELETE_FLOW: "true", "max_records_per_batch": "1"})
+        if table == "calls":
+            stream.options["calls_deletes"] = "true"
         rows, end = stream.read(dict(START))
         rows = list(rows)
         assert {row.id for row in rows} == {"1", "2"}
@@ -76,7 +82,7 @@ def test_archive_failure_after_first_page_does_not_checkpoint(generated):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises(Exception, match="HubSpot"):
-            conn.read_table_deletes("calls", start, {})
+            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
     assert start == START
 
 
@@ -89,7 +95,9 @@ def test_archive_cursor_cycle_fails_closed(generated):
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="cursor|pagination"):
             conn.read_table_deletes(
-                "calls", dict(START), {"numeric_value_mode": "decimal"}
+                "calls", dict(START), {
+                    "calls_deletes": "true", "numeric_value_mode": "decimal",
+                }
             )
 
 
@@ -105,7 +113,7 @@ def test_malformed_archive_fails_before_checkpoint(generated, field, value):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises((RuntimeError, ValueError)):
-            conn.read_table_deletes("calls", start, {})
+            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
     assert start == START
 
 
@@ -118,5 +126,7 @@ def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
             conn.read_table_deletes(
-                "calls", dict(START), {"numeric_value_mode": "decimal"}
+                "calls", dict(START), {
+                    "calls_deletes": "true", "numeric_value_mode": "decimal",
+                }
             )

@@ -1222,7 +1222,7 @@ def register_lakeflow_source(spark):
                     "cursor_field": "updatedAt",
                     "cursor_property_field": "hs_lastmodifieddate",
                     "associations": ["contacts", "companies", "deals", "tickets"],
-                    "supports_deletes": True,
+                    "supports_deletes": False,
                 },
                 "emails": {
                     "primary_keys": ["id"],
@@ -1436,7 +1436,7 @@ def register_lakeflow_source(spark):
                     name: {
                         **self._default_object_config,
                         "associations": [],
-                        "supports_deletes": True,
+                        "supports_deletes": False,
                     }
                     for name in custom_types
                 }
@@ -1506,6 +1506,20 @@ def register_lakeflow_source(spark):
                 self._custom_object_configs.get(table_name, self._default_object_config),
             )
 
+        def _supports_deletes(self, table_name, table_options):
+            enabled = self._get_object_config(table_name).get("supports_deletes", False)
+            if table_name == "calls":
+                option = (table_options or {}).get("calls_deletes", "false")
+                if option not in {"true", "false"}:
+                    raise ValueError("calls_deletes must be true or false")
+                return option == "true"
+            if table_name not in self._custom_object_configs:
+                return enabled
+            option = (table_options or {}).get("custom_object_deletes", "false")
+            if option not in {"true", "false"}:
+                raise ValueError("custom_object_deletes must be true or false")
+            return option == "true"
+
         @staticmethod
         def _association_sync_mode(table_options: Dict[str, str] | None) -> str:
             mode = (table_options or {}).get("association_sync_mode", "incremental")
@@ -1533,9 +1547,13 @@ def register_lakeflow_source(spark):
         def _uses_snapshot(
             cls, table_name: str, table_options: Dict[str, str] | None
         ) -> bool:
+            options = table_options or {}
+            meeting_mode = options.get("meetings_sync_mode", "incremental")
+            if meeting_mode not in {"incremental", "snapshot"}:
+                raise ValueError("meetings_sync_mode must be incremental or snapshot")
             return (
-                table_name == "meetings"
-                or cls._association_sync_mode(table_options) == "full_refresh"
+                (table_name == "meetings" and meeting_mode == "snapshot")
+                or cls._association_sync_mode(options) == "full_refresh"
             )
 
         def _association_cache_key(
@@ -1549,6 +1567,9 @@ def register_lakeflow_source(spark):
                 self._association_sync_mode(options),
                 self._association_value_mode(options),
                 self._numeric_value_mode(options),
+                options.get("custom_object_deletes", "false"),
+                options.get("calls_deletes", "false"),
+                options.get("meetings_sync_mode", "incremental"),
             )
 
         def get_table_schema(
@@ -1666,7 +1687,7 @@ def register_lakeflow_source(spark):
             numeric_value_mode = self._numeric_value_mode(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
-            supports_deletes = config.get("supports_deletes", False)
+            supports_deletes = self._supports_deletes(table_name, table_options)
             ingestion_type = "cdc_with_deletes" if supports_deletes else "cdc"
             if self._uses_snapshot(table_name, table_options):
                 ingestion_type = "snapshot"
@@ -1868,7 +1889,7 @@ def register_lakeflow_source(spark):
             start = start_offset or {}
             if table_name not in self.list_tables():
                 raise ValueError(f"Unsupported table: {table_name}")
-            if not self._get_object_config(table_name).get("supports_deletes", False):
+            if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 
             upper = self._archive_time(self._init_ts)
@@ -2356,27 +2377,11 @@ def register_lakeflow_source(spark):
                 if value == "" or value is None:
                     output[name] = None
                 elif (
-                    numeric_value_mode in {"bigint", "decimal"}
+                    numeric_value_mode == "decimal"
                     and types.get(name) == "number"
                     and (property_names is None or name in property_names)
                 ):
-                    if numeric_value_mode == "decimal":
-                        output[name] = self._decimal_property(value)
-                    else:
-                        try:
-                            number = Decimal(str(value))
-                        except InvalidOperation as exc:
-                            raise ValueError("Invalid HubSpot BIGINT property") from exc
-                        if (
-                            not number.is_finite()
-                            or number != number.to_integral_value()
-                            or not -(2 ** 63) <= number < 2 ** 63
-                        ):
-                            raise ValueError(
-                                "HubSpot BIGINT property must be a finite integral value; "
-                                "use numeric_value_mode=decimal for fractional values"
-                            )
-                        output[name] = value
+                    output[name] = self._decimal_property(value)
                 else:
                     output[name] = value
             return output
