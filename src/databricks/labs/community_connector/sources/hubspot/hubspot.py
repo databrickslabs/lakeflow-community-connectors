@@ -38,6 +38,19 @@ HUBSPOT_SCHEMA_MAX_RETRIES = 5
 HUBSPOT_SCHEMA_MAX_BACKOFF_S = 30.0
 
 
+def _custom_table_alias(name, object_type, reserved, custom_types):
+    alias = name.lower()
+    if alias in reserved:
+        alias = f"custom_{alias}"
+    elif alias in custom_types:
+        raise RuntimeError("HubSpot custom schema has a conflicting identity")
+    if alias in reserved:
+        alias = f"{alias}_{object_type.replace('-', '_')}"
+    if alias in custom_types:
+        raise RuntimeError("HubSpot custom schema has a conflicting identity")
+    return alias
+
+
 class HubspotLakeflowConnect(LakeflowConnect):
     _SNAPSHOT_CURSOR_HISTORY = 64
     _SNAPSHOT_MAX_PAGES = 100_000
@@ -327,13 +340,11 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 or not name
             ):
                 raise RuntimeError("HubSpot custom schema requires name and objectTypeId")
-            alias = name.lower()
-            if (
-                alias in self._object_config
-                or alias in NON_CRM_TABLES
-                or alias in custom_types
-                or object_type in names_by_type
-            ):
+            alias = _custom_table_alias(
+                name, object_type,
+                set(self._object_config) | set(NON_CRM_TABLES), custom_types,
+            )
+            if object_type in names_by_type:
                 raise RuntimeError("HubSpot custom schema has a conflicting identity")
             custom_types[alias] = object_type
             names_by_type[object_type] = alias

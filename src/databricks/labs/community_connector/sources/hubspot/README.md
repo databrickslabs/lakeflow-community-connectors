@@ -53,10 +53,10 @@ The HubSpot connector supports the following CRM objects with dynamic schema dis
 
 ### Resource snapshots
 
-These additive tables read complete snapshots. Each page is yielded before the
-next request, while the batch fails closed if a partition or later page cannot be
-read. The snapshot consumer reconciles removals only after the complete read
-succeeds.
+These additive tables read complete snapshots. Rows are yielded page by page;
+temporary on-disk indexes detect conflicting duplicates without retaining the
+full snapshot in memory. The batch fails closed if a partition or later page
+cannot be read, and removals are reconciled only after the complete read succeeds.
 
 | Table | Primary key | Coverage |
 |---|---|---|
@@ -65,19 +65,36 @@ succeeds.
 | `forms` | `id` | Active and archived forms |
 | `contact_lists` | `listId` | Lists with current and, when available, legacy IDs |
 | `contact_list_memberships` | `listId`, `recordId` | Current membership for every discovered contact list |
-| `form_submissions` | `formId`, `conversionId` | Submissions for every discovered form |
+| `form_submissions` | `formId`, `submissionId` | Submissions for every discovered form |
 
 Resource snapshots ignore `max_records_per_batch`, because stopping early would
 publish an incomplete current set. `pipeline_object_types` may provide an
 explicit comma-separated set such as `0-3,0-5`; otherwise the connector reads
 the built-in pipeline types plus discovered custom objects. Missing permissions
-fail the selected snapshot. The optional legacy-list lookup may instead leave
-`legacyListId` null when HubSpot returns 403, 404, or 410.
+fail the selected snapshot and identify the failing endpoint.
+
+`legacy_list_id_required=false` leaves `legacyListId` null when optional legacy
+ID enrichment is unavailable or malformed. Set it to `true` to fail the snapshot
+instead. Dynamic lists that are processing are polled before reading memberships;
+`membership_processing_max_polls` (default 12) and
+`membership_processing_poll_seconds` (default 5) bound that wait.
+
+`submissionId` equals HubSpot's `conversionId` when present. Otherwise it is a
+stable hash of the form identity and raw submission, while `conversionId` remains
+null. This preserves submissions whose responses omit a conversion ID.
+
+| Tables | Required HubSpot Private App scopes |
+|---|---|
+| `owners` | `crm.objects.owners.read` |
+| `pipelines` | Read scope for each selected CRM object; `crm.schemas.custom.read` for discovered custom objects |
+| `forms`, `form_submissions` | `forms` |
+| `contact_lists`, `contact_list_memberships` | `crm.lists.read` |
 
 ### Custom objects and associations
 
 Custom tables keep their lowercase schema names while API requests use HubSpot's
-canonical `objectTypeId`. Directional schema definitions add association columns
+canonical `objectTypeId`. If that name collides with a built-in table, the custom
+table receives a deterministic `custom_` prefix. Directional definitions add columns
 for standard, custom, and self relationships. Association batch reads page each
 parent independently and fail before checkpointing if a response is incomplete.
 When custom objects exist, their directional definitions can therefore add new

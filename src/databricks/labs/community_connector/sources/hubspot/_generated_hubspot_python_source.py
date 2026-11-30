@@ -8,6 +8,7 @@
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import (
     Any,
     Callable,
@@ -21,6 +22,7 @@ from typing import (
 import json
 import time
 
+from contextlib import contextmanager
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
     DataSource,
@@ -1099,6 +1101,8 @@ def register_lakeflow_source(spark):
     NON_CRM_CURSOR_HISTORY = 64
     NON_CRM_MAX_PAGES = 100_000
     NON_CRM_MAX_CURSOR_BYTES = 4096
+    NON_CRM_LIST_PROCESSING_MAX_POLLS = 12
+    NON_CRM_LIST_PROCESSING_POLL_S = 5.0
     NON_CRM_PIPELINE_TYPES = {
         "0-3", "0-5", "0-27", "0-421", "0-410", "0-136", "0-420",
         "0-123", "0-970", "0-162", "0-115",
@@ -1106,7 +1110,7 @@ def register_lakeflow_source(spark):
     NON_CRM_KEYS = {
         "owners": ["id"], "pipelines": ["objectTypeId", "id"], "forms": ["id"],
         "contact_lists": ["listId"], "contact_list_memberships": ["listId", "recordId"],
-        "form_submissions": ["formId", "conversionId"],
+        "form_submissions": ["formId", "submissionId"],
     }
 
 
@@ -1182,6 +1186,7 @@ def register_lakeflow_source(spark):
                     "ingestion_type": "snapshot"}
 
         @staticmethod
+        @lru_cache(maxsize=None)
         def get_table_schema(table) -> StructType:
             HubspotNonCrm.read_table_metadata(table)
             team = StructType(_non_crm_fields(["id", "name"]) +
@@ -1213,7 +1218,9 @@ def register_lakeflow_source(spark):
                 "contact_list_memberships": _non_crm_fields([
                     "listId", "recordId", "membershipTimestamp",
                 ]),
-                "form_submissions": _non_crm_fields(["formId", "conversionId", "pageUrl"]) +
+                "form_submissions": _non_crm_fields([
+                    "formId", "submissionId", "conversionId", "pageUrl",
+                ]) +
                     _non_crm_fields(["submittedAt"], LongType()) +
                     _non_crm_fields(["values"], ArrayType(value)),
             }
@@ -1228,7 +1235,9 @@ def register_lakeflow_source(spark):
                 min_interval=NON_CRM_MIN_INTERVAL_S,
             )
             if response.status_code != 200:
-                raise RuntimeError(f"HubSpot non-CRM HTTP {response.status_code}")
+                raise RuntimeError(
+                    f"HubSpot non-CRM GET {route} failed: HTTP {response.status_code}"
+                )
             try:
                 return response.json()
             except ValueError:
@@ -1309,26 +1318,51 @@ def register_lakeflow_source(spark):
                     return
                 cursor = next_cursor
 
-        def _pages(
-            self,
-            route,
-            params=None,
-            body=None,
-            records_key="results",
-            offset_paging=False,
-        ):
-            rows = []
-            for page in self._page_batches(
-                route,
-                params,
-                body,
-                records_key=records_key,
-                offset_paging=offset_paging,
-            ):
-                rows.extend(page)
-            return rows
+        @staticmethod
+        def _processing_options(table_options):
+            options = table_options or {}
+            try:
+                max_polls = int(options.get(
+                    "membership_processing_max_polls",
+                    NON_CRM_LIST_PROCESSING_MAX_POLLS,
+                ))
+                interval = float(options.get(
+                    "membership_processing_poll_seconds",
+                    NON_CRM_LIST_PROCESSING_POLL_S,
+                ))
+            except (TypeError, ValueError):
+                raise ValueError("Invalid HubSpot membership processing options") from None
+            if max_polls < 0 or not math.isfinite(interval) or interval < 0:
+                raise ValueError(
+                    "HubSpot membership processing options must be finite and nonnegative"
+                )
+            return max_polls, interval
 
-        def _membership_rows(self):
+        def _complete_list(self, parent, table_options):
+            max_polls, interval = self._processing_options(table_options)
+            identity = parent["listId"]
+            for attempt in range(max_polls + 1):
+                status = parent.get("processingStatus")
+                if status == "COMPLETE":
+                    return
+                if status != "PROCESSING":
+                    raise RuntimeError(
+                        f"HubSpot list {identity} has invalid processing status {status!r}"
+                    )
+                if attempt == max_polls:
+                    break
+                self._sleep(interval)
+                parent = self._get(
+                    f"/crm/lists/2026-09/{quote(identity, safe='')}", {}
+                )
+                if not isinstance(parent, dict) or not isinstance(parent.get("list"), dict):
+                    raise RuntimeError("Malformed HubSpot list processing response")
+                parent = parent["list"]
+            raise RuntimeError(
+                f"HubSpot list {identity} did not reach COMPLETE after {max_polls} polls"
+            )
+
+        def _membership_rows(self, table_options):
             state = self._page_state()
             inventory_body = {
                 "objectTypeId": "0-1",
@@ -1360,8 +1394,7 @@ def register_lakeflow_source(spark):
                                     "Non-contact list in HubSpot contact-list inventory"
                                 )
                             parent = self._row("contact_lists", parent_source)
-                            if parent.get("processingStatus") != "COMPLETE":
-                                raise RuntimeError("HubSpot list membership is not COMPLETE")
+                            self._complete_list(parent, table_options)
                             identity = parent["listId"]
                             try:
                                 seen.execute("INSERT INTO parents VALUES (?)", (identity,))
@@ -1404,17 +1437,17 @@ def register_lakeflow_source(spark):
         def _inventory(self, table):
             if table in {"owners", "forms"}:
                 route = "/crm/owners/2026-09" if table == "owners" else "/marketing/v3/forms"
-                rows = []
                 for archived in (False, True):
                     params = {"archived": str(archived).lower(), "limit": 100}
                     if table == "forms":
                         params["formTypes"] = "all"
-                    for source in self._pages(route, params):
-                        row = dict(source)
-                        row.setdefault("archived", archived)
-                        rows.append(row)
-                return rows
-            rows = self._pages(
+                    for page in self._page_batches(route, params):
+                        for source in page:
+                            row = dict(source)
+                            row.setdefault("archived", archived)
+                            yield row
+                return
+            for page in self._page_batches(
                 "/crm/lists/2026-09/search",
                 body={
                     "objectTypeId": "0-1",
@@ -1424,104 +1457,15 @@ def register_lakeflow_source(spark):
                 },
                 records_key="lists",
                 offset_paging=True,
-            )
-            for row in rows:
-                if row.get("objectTypeId") != "0-1":
-                    raise RuntimeError("Non-contact list in HubSpot contact-list inventory")
-            return rows
+            ):
+                for row in page:
+                    if row.get("objectTypeId") != "0-1":
+                        raise RuntimeError("Non-contact list in HubSpot contact-list inventory")
+                    yield row
 
-        def _legacy_list_catalog(self):
-            """Return v1 list IDs, or None when HubSpot has retired the catalog."""
-            offset = None
-            seen = set()
-            identities = []
-            known = set()
-            while True:
-                params = {"count": LEGACY_LIST_PAGE}
-                if offset is not None:
-                    params["offset"] = offset
-                try:
-                    data = self._get("/contacts/v1/lists", params)
-                except RuntimeError as exc:
-                    if offset is None and str(exc) in {
-                        "HubSpot non-CRM HTTP 403", "HubSpot non-CRM HTTP 404",
-                        "HubSpot non-CRM HTTP 410",
-                    }:
-                        return None
-                    raise
-                if not isinstance(data, dict) or not isinstance(data.get("lists"), list):
-                    raise RuntimeError("Malformed HubSpot legacy list catalog")
-                for source in data["lists"]:
-                    if not isinstance(source, dict):
-                        raise RuntimeError("Malformed HubSpot legacy list catalog")
-                    identity = _non_crm_id(source.get("listId"))
-                    if identity not in known:
-                        known.add(identity)
-                        identities.append(identity)
-                has_more = data.get("has-more")
-                if not isinstance(has_more, bool):
-                    raise RuntimeError("Malformed HubSpot legacy list catalog")
-                if not has_more:
-                    return identities
-                nxt = data.get("offset")
-                if isinstance(nxt, bool) or not isinstance(nxt, (int, str)) or str(nxt) == "":
-                    raise RuntimeError("Malformed HubSpot legacy list catalog")
-                token = str(nxt)
-                if token in seen:
-                    raise RuntimeError("Repeated or cyclic HubSpot legacy list catalog")
-                seen.add(token)
-                offset = nxt
-
-        def _legacy_by_list_id(self):
-            """Map current v3 list IDs to their corresponding v1 IDs."""
-            legacy_ids = self._legacy_list_catalog()
-            if not legacy_ids:
-                return {}
-            mapping = {}
-            for start in range(0, len(legacy_ids), LEGACY_MAP_BATCH):
-                requested = legacy_ids[start : start + LEGACY_MAP_BATCH]
-                data = self._post(
-                    "non_crm",
-                    self.base_url + "/crm/lists/2026-09/idmapping",
-                    requested,
-                    NON_CRM_MIN_INTERVAL_S,
-                )
-                if not isinstance(data, dict):
-                    raise RuntimeError("Malformed HubSpot list id mapping")
-                pairs = data.get("legacyListIdsToIdsMapping")
-                missing = data.get("missingLegacyListIds")
-                if not isinstance(pairs, list) or not isinstance(missing, list):
-                    raise RuntimeError("Malformed HubSpot list id mapping")
-                accounted = set()
-                for pair in pairs:
-                    if not isinstance(pair, dict):
-                        raise RuntimeError("Malformed HubSpot list id mapping")
-                    current = _non_crm_id(pair.get("listId"))
-                    legacy = _non_crm_id(pair.get("legacyListId"))
-                    if legacy not in requested or legacy in accounted:
-                        raise RuntimeError("Unexpected HubSpot legacy list id mapping")
-                    accounted.add(legacy)
-                    if current in mapping and mapping[current] != legacy:
-                        raise RuntimeError("Conflicting HubSpot legacy list id")
-                    mapping[current] = legacy
-                for value in missing:
-                    legacy = _non_crm_id(value)
-                    if legacy not in requested or legacy in accounted:
-                        raise RuntimeError("Unexpected HubSpot missing legacy list id")
-                    accounted.add(legacy)
-                if accounted != set(requested):
-                    raise RuntimeError("Incomplete HubSpot list id mapping")
-            return mapping
-
-        def read_table(self, table, table_options=None) -> list[dict]:
-            self.read_table_metadata(table)
-            if table == "contact_list_memberships":
-                return self._membership_rows()
-            legacy_by_list_id = {}
+        def _stream_rows(self, table, table_options):
             if table in {"owners", "forms", "contact_lists"}:
-                sources = self._inventory(table)
-                if table == "contact_lists" and sources:
-                    legacy_by_list_id = self._legacy_by_list_id()
+                yield from self._inventory(table)
             elif table == "pipelines":
                 options = table_options or {}
                 if "pipeline_object_types" in options:
@@ -1529,47 +1473,211 @@ def register_lakeflow_source(spark):
                     types = [value.strip() for value in types]
                 else:
                     types = ["0-3", "0-5", "0-27", *self._custom_types()]
-                sources = []
                 for object_type in dict.fromkeys(types):
                     object_type = _non_crm_id(object_type)
                     if object_type not in NON_CRM_PIPELINE_TYPES and not (
                         object_type.startswith("2-") and object_type[2:].isdigit()
                     ):
                         raise ValueError("Unsupported HubSpot pipeline object type")
-                    for source in self._pages(f"/crm/pipelines/2026-09/{object_type}"):
-                        sources.append(_non_crm_with_identity(source, "objectTypeId", object_type))
+                    for page in self._page_batches(
+                        f"/crm/pipelines/2026-09/{object_type}"
+                    ):
+                        for source in page:
+                            yield _non_crm_with_identity(
+                                source, "objectTypeId", object_type
+                            )
+            elif table == "form_submissions":
+                for parent in self._inventory("forms"):
+                    identity = _non_crm_id(parent.get("id"))
+                    route = f"/form-integrations/v1/submissions/forms/{quote(identity, safe='')}"
+                    for page in self._page_batches(route, {"limit": 50}):
+                        for source in page:
+                            yield _non_crm_with_identity(source, "formId", identity)
             else:
-                inventory_table = "forms" if table == "form_submissions" else "contact_lists"
-                parents = self.read_table(inventory_table, {})
-                sources = []
-                for parent in parents:
-                    if table == "contact_list_memberships":
-                        if parent.get("processingStatus") == "PROCESSING":
-                            raise RuntimeError("HubSpot list membership is still PROCESSING")
-                        identity = parent["listId"]
-                        route = f"/crm/lists/2026-09/{quote(identity, safe='')}/memberships"
-                        field, limit = "listId", 100
-                    else:
-                        identity = parent["id"]
-                        route = f"/form-integrations/v1/submissions/forms/{quote(identity, safe='')}"
-                        field, limit = "formId", 50
-                    for source in self._pages(route, {"limit": limit}):
-                        sources.append(_non_crm_with_identity(source, field, identity))
-            output = {}
-            for source in sources:
-                row = self._row(table, source)
-                if table == "contact_lists":
-                    row["legacyListId"] = legacy_by_list_id.get(row["listId"])
-                identity = tuple(row[key] for key in NON_CRM_KEYS[table])
-                if identity in output and output[identity] != row:
-                    raise RuntimeError("Conflicting duplicate HubSpot non-CRM identity")
-                output[identity] = row
-            return list(output.values())
+                raise ValueError("Unknown streaming HubSpot non-CRM table")
+
+        def _deduplicated(self, table, rows):
+            with tempfile.TemporaryDirectory(prefix="hubspot-snapshot-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute(
+                        "CREATE TABLE rows_seen (identity TEXT PRIMARY KEY, row_hash TEXT)"
+                    )
+                    for row in rows:
+                        identity = _non_crm_json([row[key] for key in NON_CRM_KEYS[table]])
+                        row_hash = hashlib.sha256(_non_crm_json(row).encode("utf-8")).hexdigest()
+                        previous = seen.execute(
+                            "SELECT row_hash FROM rows_seen WHERE identity = ?", (identity,)
+                        ).fetchone()
+                        if previous is None:
+                            seen.execute("INSERT INTO rows_seen VALUES (?, ?)", (identity, row_hash))
+                            yield row
+                        elif previous[0] != row_hash:
+                            raise RuntimeError("Conflicting duplicate HubSpot non-CRM identity")
+                finally:
+                    seen.close()
+
+        def _contact_list_rows(self, table_options):
+            options = table_options or {}
+            required = options.get("legacy_list_id_required", "false")
+            if required not in {"true", "false"}:
+                raise ValueError("legacy_list_id_required must be true or false")
+            with self._legacy_mapping(required == "true") as legacy_by_list_id:
+                rows = self._stream_rows("contact_lists", options)
+                for source in rows:
+                    row = self._row("contact_lists", source)
+                    row["legacyListId"] = legacy_by_list_id(row["listId"])
+                    yield row
+
+        @contextmanager
+        def _legacy_mapping(self, required):
+            with tempfile.TemporaryDirectory(prefix="hubspot-list-ids-") as directory:
+                connection = sqlite3.connect(f"{directory}/ids.sqlite3")
+                try:
+                    connection.execute(
+                        "CREATE TABLE legacy_ids (current_id TEXT PRIMARY KEY, legacy_id TEXT)"
+                    )
+                    connection.execute("CREATE TABLE requested (legacy_id TEXT PRIMARY KEY)")
+                    try:
+                        self._populate_legacy_mapping(connection)
+                    except Exception:
+                        if required:
+                            raise
+                        connection.execute("DELETE FROM legacy_ids")
+
+                    def lookup(current_id):
+                        result = connection.execute(
+                            "SELECT legacy_id FROM legacy_ids WHERE current_id = ?", (current_id,)
+                        ).fetchone()
+                        return result[0] if result else None
+
+                    yield lookup
+                finally:
+                    connection.close()
+
+        def _populate_legacy_mapping(self, connection):
+            requested = []
+
+            def flush():
+                if requested:
+                    self._store_legacy_mapping(connection, requested)
+                    requested.clear()
+
+            for legacy_id in self._legacy_list_ids(connection):
+                requested.append(legacy_id)
+                if len(requested) == LEGACY_MAP_BATCH:
+                    flush()
+            flush()
+
+        def _legacy_list_ids(self, connection):
+            offset = None
+            recent_cursors = []
+            recent_set = set()
+            pages = 0
+            while True:
+                if pages >= self._MAX_PAGES:
+                    raise RuntimeError("HubSpot legacy list catalog exceeded the page limit")
+                pages += 1
+                params = {"count": LEGACY_LIST_PAGE}
+                if offset is not None:
+                    params["offset"] = offset
+                data = self._get("/contacts/v1/lists", params)
+                if not isinstance(data, dict) or not isinstance(data.get("lists"), list):
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                for source in data["lists"]:
+                    if not isinstance(source, dict):
+                        raise RuntimeError("Malformed HubSpot legacy list catalog")
+                    identity = _non_crm_id(source.get("listId"))
+                    cursor = connection.execute(
+                        "INSERT OR IGNORE INTO requested VALUES (?)", (identity,)
+                    )
+                    if cursor.rowcount:
+                        yield identity
+                has_more = data.get("has-more")
+                if not isinstance(has_more, bool):
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                if not has_more:
+                    return
+                nxt = data.get("offset")
+                if isinstance(nxt, bool) or not isinstance(nxt, (int, str)) or str(nxt) == "":
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                token = str(nxt)
+                if token in recent_set:
+                    raise RuntimeError("Repeated or cyclic HubSpot legacy list catalog")
+                recent_set.add(token)
+                recent_cursors.append(token)
+                if len(recent_cursors) > self._CURSOR_HISTORY:
+                    recent_set.remove(recent_cursors.pop(0))
+                offset = nxt
+
+        def _store_legacy_mapping(self, connection, requested):
+            data = self._post(
+                "non_crm",
+                self.base_url + "/crm/lists/2026-09/idmapping",
+                list(requested),
+                NON_CRM_MIN_INTERVAL_S,
+            )
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed HubSpot list id mapping")
+            pairs = data.get("legacyListIdsToIdsMapping")
+            missing = data.get("missingLegacyListIds")
+            if not isinstance(pairs, list) or not isinstance(missing, list):
+                raise RuntimeError("Malformed HubSpot list id mapping")
+            requested_set = set(requested)
+            accounted = set()
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    raise RuntimeError("Malformed HubSpot list id mapping")
+                current = _non_crm_id(pair.get("listId"))
+                legacy = _non_crm_id(pair.get("legacyListId"))
+                if legacy not in requested_set or legacy in accounted:
+                    raise RuntimeError("Unexpected HubSpot legacy list id mapping")
+                accounted.add(legacy)
+                previous = connection.execute(
+                    "SELECT legacy_id FROM legacy_ids WHERE current_id = ?", (current,)
+                ).fetchone()
+                if previous is not None and previous[0] != legacy:
+                    raise RuntimeError("Conflicting HubSpot legacy list id")
+                connection.execute(
+                    "INSERT OR REPLACE INTO legacy_ids VALUES (?, ?)", (current, legacy)
+                )
+            for value in missing:
+                legacy = _non_crm_id(value)
+                if legacy not in requested_set or legacy in accounted:
+                    raise RuntimeError("Unexpected HubSpot missing legacy list id")
+                accounted.add(legacy)
+            if accounted != requested_set:
+                raise RuntimeError("Incomplete HubSpot list id mapping")
+
+        def read_table(self, table, table_options=None):
+            self.read_table_metadata(table)
+            if table == "contact_list_memberships":
+                return self._membership_rows(table_options)
+            if table == "contact_lists":
+                rows = self._contact_list_rows(table_options)
+            else:
+                rows = (
+                    self._row(table, source)
+                    for source in self._stream_rows(table, table_options)
+                )
+            return self._deduplicated(table, rows)
 
         def _row(self, table, source):
             row = {field.name: source.get(field.name) for field in self.get_table_schema(table)}
+            if table == "form_submissions":
+                conversion_id = source.get("conversionId")
+                if conversion_id is None:
+                    source_json = _non_crm_json(source)
+                    row["submissionId"] = hashlib.sha256(
+                        f"{row['formId']}\0{source_json}".encode("utf-8")
+                    ).hexdigest()
+                    row["conversionId"] = None
+                else:
+                    row["submissionId"] = _non_crm_id(conversion_id)
+                    row["conversionId"] = _non_crm_id(conversion_id)
             for key in NON_CRM_KEYS[table]:
-                row[key] = _non_crm_id(source.get(key))
+                if key != "submissionId":
+                    row[key] = _non_crm_id(source.get(key))
             for key in ("userId", "userIdIncludingInactive"):
                 if key in row and row[key] is not None:
                     row[key] = _non_crm_id(row[key])
@@ -1610,6 +1718,19 @@ def register_lakeflow_source(spark):
     )
     HUBSPOT_SCHEMA_MAX_RETRIES = 5
     HUBSPOT_SCHEMA_MAX_BACKOFF_S = 30.0
+
+
+    def _custom_table_alias(name, object_type, reserved, custom_types):
+        alias = name.lower()
+        if alias in reserved:
+            alias = f"custom_{alias}"
+        elif alias in custom_types:
+            raise RuntimeError("HubSpot custom schema has a conflicting identity")
+        if alias in reserved:
+            alias = f"{alias}_{object_type.replace('-', '_')}"
+        if alias in custom_types:
+            raise RuntimeError("HubSpot custom schema has a conflicting identity")
+        return alias
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1901,13 +2022,11 @@ def register_lakeflow_source(spark):
                     or not name
                 ):
                     raise RuntimeError("HubSpot custom schema requires name and objectTypeId")
-                alias = name.lower()
-                if (
-                    alias in self._object_config
-                    or alias in NON_CRM_TABLES
-                    or alias in custom_types
-                    or object_type in names_by_type
-                ):
+                alias = _custom_table_alias(
+                    name, object_type,
+                    set(self._object_config) | set(NON_CRM_TABLES), custom_types,
+                )
+                if object_type in names_by_type:
                     raise RuntimeError("HubSpot custom schema has a conflicting identity")
                 custom_types[alias] = object_type
                 names_by_type[object_type] = alias

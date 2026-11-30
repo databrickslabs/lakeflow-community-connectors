@@ -59,7 +59,7 @@ def test_partitions_pagination_and_identical_duplicate(table):
     with patch(NON_CRM_TEST_GET, side_effect=[
         response(page(source, after="next")), response(page(source)), response(page(archived)),
     ]) as get:
-        rows = read.read_table(table, {})
+        rows = list(read.read_table(table, {}))
     assert [r["id"] for r in rows] == ["1", "2"]
     assert json.loads(rows[0]["payload"]) == source
     assert [c.kwargs["params"]["archived"] for c in get.call_args_list] == [
@@ -79,7 +79,7 @@ def test_lists_post_body_and_body_offset():
         list_page(contact_list("2"), offset=2, total=2),
     )
     with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
-        rows = read.read_table("contact_lists", {})
+        rows = list(read.read_table("contact_lists", {}))
     assert [r["listId"] for r in rows] == ["1", "2"]
     assert [r["legacyListId"] for r in rows] == [None, None]
     first, second = post.call_args_list
@@ -116,12 +116,13 @@ def test_submissions_all_forms_pages_and_composite_identity():
                   "unknown": {"keep": True}}
     read, _, _ = helper()
     with patch(NON_CRM_TEST_GET, side_effect=[
-        response(page({"id": "f1"})), response(page({"id": "f2"})),
+        response(page({"id": "f1"})),
         response(page(submission, after="opaque")),
         response(page({"conversionId": "other", "submittedAt": 124, "values": []})),
+        response(page({"id": "f2"})),
         response(page(submission)),
     ]) as get:
-        rows = read.read_table("form_submissions", {})
+        rows = list(read.read_table("form_submissions", {}))
     assert {(r["formId"], r["conversionId"]) for r in rows} == {
         ("f1", "same"), ("f1", "other"), ("f2", "same"),
     }
@@ -129,8 +130,44 @@ def test_submissions_all_forms_pages_and_composite_identity():
     assert rows[0]["values"][0]["value"] == "a@example.invalid"
     for row in rows:
         _make_type_verifier(read.get_table_schema("form_submissions"))(row)
-    assert get.call_args_list[2].args[0].endswith("/form-integrations/v1/submissions/forms/f1")
-    assert get.call_args_list[3].kwargs["params"] == {"limit": 50, "after": "opaque"}
+    assert get.call_args_list[1].args[0].endswith("/form-integrations/v1/submissions/forms/f1")
+    assert get.call_args_list[2].kwargs["params"] == {"limit": 50, "after": "opaque"}
+
+
+def test_submission_without_conversion_id_has_stable_fallback_identity():
+    read, _, _ = helper()
+    source = {"formId": "f1", "submittedAt": 123, "values": []}
+    first = read._row("form_submissions", source)
+    second = read._row("form_submissions", dict(source))
+    assert first["submissionId"] == second["submissionId"]
+    assert first["conversionId"] is None
+
+
+@pytest.mark.parametrize("table", ["owners", "forms", "pipelines", "form_submissions"])
+def test_snapshot_rows_are_emitted_before_later_pages(table):
+    read, _, _ = helper()
+    identity = {"owners": "id", "forms": "id", "pipelines": "id",
+                "form_submissions": "conversionId"}[table]
+    source = {identity: "one", "objectTypeId": "0-3"}
+    side_effect = [response(page(source, after="next"))]
+    if table == "form_submissions":
+        side_effect.insert(0, response(page({"id": "f1"})))
+    with patch(NON_CRM_TEST_GET, side_effect=side_effect) as get:
+        rows = read.read_table(table, {"pipeline_object_types": "0-3"})
+        assert next(rows)[identity] == "one"
+        assert get.call_count == len(side_effect)
+        rows.close()
+
+
+def test_contact_list_rows_are_emitted_before_later_inventory_pages():
+    read, post, _ = helper(
+        list_page(contact_list("1"), offset=1, has_more=True, total=2),
+    )
+    with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
+        rows = read.read_table("contact_lists", {})
+        assert next(rows)["listId"] == "1"
+        assert post.call_count == 1
+        rows.close()
 
 
 def test_pipeline_defaults_overrides_and_nested_lossless_payload():
@@ -140,7 +177,7 @@ def test_pipeline_defaults_overrides_and_nested_lossless_payload():
                           "extra": [1]}], "extra": {"nested": True}}
     read, _, _ = helper(custom_types=["2-9"])
     with patch(NON_CRM_TEST_GET, return_value=response(page(source))) as get:
-        rows = read.read_table("pipelines", {})
+        rows = list(read.read_table("pipelines", {}))
     assert [r["objectTypeId"] for r in rows] == ["0-3", "0-5", "0-27", "2-9"]
     assert [c.args[0].rsplit("/", 1)[1] for c in get.call_args_list] == [
         "0-3", "0-5", "0-27", "2-9",
@@ -150,10 +187,12 @@ def test_pipeline_defaults_overrides_and_nested_lossless_payload():
     assert json.loads(rows[0]["payload"]) == {**source, "objectTypeId": "0-3"}
     _make_type_verifier(read.get_table_schema("pipelines"))(rows[0])
     with patch(NON_CRM_TEST_GET, return_value=response(page())) as get:
-        assert read.read_table("pipelines", {"pipeline_object_types": "0-136, 0-421"}) == []
+        assert list(read.read_table(
+            "pipelines", {"pipeline_object_types": "0-136, 0-421"}
+        )) == []
     assert get.call_count == 2
     with pytest.raises(ValueError, match="Unsupported"):
-        read.read_table("pipelines", {"pipeline_object_types": "0-999"})
+        list(read.read_table("pipelines", {"pipeline_object_types": "0-999"}))
 
 
 @pytest.mark.parametrize("table,source", [
@@ -167,10 +206,10 @@ def test_consumer_schemas_and_lossless_fields(table, source):
     read, _, _ = helper(list_page(source) if table == "contact_lists" else page(source))
     if table == "contact_lists":
         with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
-            rows = read.read_table(table, {})
+            rows = list(read.read_table(table, {}))
     else:
         with patch(NON_CRM_TEST_GET, side_effect=[response(page(source)), response(page())]):
-            rows = read.read_table(table, {})
+            rows = list(read.read_table(table, {}))
     _make_type_verifier(read.get_table_schema(table))(rows[0])
     payload = json.loads(rows[0]["payload"])
     assert all(payload[k] == v for k, v in source.items())
@@ -207,8 +246,13 @@ def test_required_id_validation(table, id_field, bad):
         source["formId"] = "f"
     if table == "pipelines":
         source["objectTypeId"] = "0-3"
-    with pytest.raises(RuntimeError, match="identity"):
-        read._row(table, source)
+    if table == "form_submissions" and bad is None:
+        row = read._row(table, source)
+        assert row["conversionId"] is None
+        assert len(row["submissionId"]) == 64
+    else:
+        with pytest.raises(RuntimeError, match="identity"):
+            read._row(table, source)
 
 
 @pytest.mark.parametrize("data", [{}, {"results": None}, {"results": {}}, page(None)])
@@ -216,7 +260,7 @@ def test_missing_or_malformed_results(data):
     read, _, _ = helper()
     with patch(NON_CRM_TEST_GET, return_value=response(data)):
         with pytest.raises(RuntimeError, match="Malformed"):
-            read.read_table("owners", {})
+            list(read.read_table("owners", {}))
 
 
 @pytest.mark.parametrize("paging", [None, [], {"next": {}}, {"next": {"after": True}}])
@@ -224,7 +268,7 @@ def test_malformed_paging(paging):
     read, _, _ = helper()
     with patch(NON_CRM_TEST_GET, return_value=response({"results": [], "paging": paging})):
         with pytest.raises(RuntimeError, match="Malformed"):
-            read.read_table("owners", {})
+            list(read.read_table("owners", {}))
 
 
 @pytest.mark.parametrize("offsets", [[1, 1], [2, 1]])
@@ -233,7 +277,7 @@ def test_list_offsets_must_advance(offsets):
         *(list_page(offset=value, has_more=True, total=3) for value in offsets)
     )
     with pytest.raises(RuntimeError, match="offset"):
-        read.read_table("contact_lists", {})
+        list(read.read_table("contact_lists", {}))
 
 
 @pytest.mark.parametrize("payload", [
@@ -246,7 +290,7 @@ def test_list_offsets_must_advance(offsets):
 def test_malformed_list_offset_paging(payload):
     read, _, _ = helper(payload)
     with pytest.raises(RuntimeError, match="offset"):
-        read.read_table("contact_lists", {})
+        list(read.read_table("contact_lists", {}))
 
 
 @pytest.mark.parametrize("status", [403, 404])
@@ -256,8 +300,10 @@ def test_error_after_successful_page_aborts_snapshot_without_body_leak(status):
         response(page({"id": "a"}, after="next")), response(status=status),
     ]) as get:
         with pytest.raises(RuntimeError, match=f"HTTP {status}") as error:
-            read.read_table("owners", {})
-    assert str(error.value) == f"HubSpot non-CRM HTTP {status}"
+            list(read.read_table("owners", {}))
+    assert str(error.value) == (
+        f"HubSpot non-CRM GET /crm/owners/2026-09 failed: HTTP {status}"
+    )
     assert get.call_count == 2
 
 
@@ -265,7 +311,7 @@ def test_failed_archived_partition_is_not_skipped():
     read, _, _ = helper()
     with patch(NON_CRM_TEST_GET, side_effect=[response(page()), response(status=403)]):
         with pytest.raises(RuntimeError, match="403"):
-            read.read_table("forms", {})
+            list(read.read_table("forms", {}))
 
 
 def test_429_retry_after_and_exhaustion():
@@ -275,22 +321,58 @@ def test_429_retry_after_and_exhaustion():
         response(status=429, headers={"Retry-After": "bad"}),
         response(page()), response(page()),
     ]) as get:
-        assert read.read_table("owners", {}) == []
+        assert list(read.read_table("owners", {})) == []
     assert get.call_count == 4
     assert sum(c.args == (2.0,) for c in sleep.call_args_list) == 2
     with patch(NON_CRM_TEST_GET, return_value=response(status=429)) as get:
         with pytest.raises(RuntimeError, match="429"):
-            read.read_table("forms", {})
+            list(read.read_table("forms", {}))
     assert get.call_count == NON_CRM_MAX_RETRIES + 1
 
 
-@pytest.mark.parametrize("status", ["PROCESSING", "CANCELED", "UNKNOWN", None])
+@pytest.mark.parametrize("status", ["CANCELED", "UNKNOWN", None])
 def test_incomplete_list_cannot_claim_complete_memberships(status):
     read, _, _ = helper(list_page(contact_list(processingStatus=status)))
     with patch(NON_CRM_TEST_GET) as get:
-        with pytest.raises(RuntimeError, match="COMPLETE"):
+        with pytest.raises(RuntimeError, match="processing status"):
             list(read.read_table("contact_list_memberships", {}))
     get.assert_not_called()
+
+
+def test_processing_list_is_polled_before_membership_read():
+    read, _, sleep = helper(list_page(contact_list(processingStatus="PROCESSING")))
+    with patch(NON_CRM_TEST_GET, side_effect=[
+        response({"list": contact_list(processingStatus="PROCESSING")}),
+        response({"list": contact_list()}),
+        response(page({"recordId": 10})),
+    ]) as get:
+        rows = list(read.read_table(
+            "contact_list_memberships",
+            {"membership_processing_poll_seconds": "0.25"},
+        ))
+    assert rows[0]["recordId"] == "10"
+    assert sleep.call_args_list.count(((0.25,), {})) == 2
+    assert "/1/memberships" in get.call_args.args[0]
+
+
+def test_processing_list_timeout_is_bounded():
+    read, _, sleep = helper(list_page(contact_list(processingStatus="PROCESSING")))
+    with patch(NON_CRM_TEST_GET, return_value=response(
+        {"list": contact_list(processingStatus="PROCESSING")}
+    )) as get:
+        with pytest.raises(RuntimeError, match="after 2 polls"):
+            list(read.read_table(
+                "contact_list_memberships", {"membership_processing_max_polls": "2"}
+            ))
+    assert get.call_count == 2
+    assert sleep.call_args_list.count(((5.0,), {})) == 2
+
+
+@pytest.mark.parametrize("interval", ["nan", "inf", "-inf", "-1"])
+def test_processing_poll_interval_must_be_finite_and_nonnegative(interval):
+    read, _, _ = helper()
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        read._processing_options({"membership_processing_poll_seconds": interval})
 
 
 def test_post_failure_after_page_and_noncontact_inventory_fail():
@@ -299,10 +381,10 @@ def test_post_failure_after_page_and_noncontact_inventory_fail():
         RuntimeError("transport failed"),
     )
     with pytest.raises(RuntimeError, match="transport failed"):
-        read.read_table("contact_lists", {})
+        list(read.read_table("contact_lists", {}))
     read, _, _ = helper(list_page(contact_list(objectTypeId="0-2")))
     with pytest.raises(RuntimeError, match="Non-contact"):
-        read.read_table("contact_lists", {})
+        list(read.read_table("contact_lists", {}))
 
 
 def test_conflicting_duplicate_identity_fails():
@@ -311,7 +393,7 @@ def test_conflicting_duplicate_identity_fails():
     )
     with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
-            read.read_table("contact_lists", {})
+            list(read.read_table("contact_lists", {}))
 
 
 def test_injected_partition_cannot_overwrite_conflicting_source_identity():
@@ -320,13 +402,13 @@ def test_injected_partition_cannot_overwrite_conflicting_source_identity():
         "id": "p", "objectTypeId": "0-5",
     }))):
         with pytest.raises(RuntimeError, match="partition identity"):
-            read.read_table("pipelines", {"pipeline_object_types": "0-3"})
+            list(read.read_table("pipelines", {"pipeline_object_types": "0-3"}))
 
 
 def test_post_missing_results_is_not_empty_snapshot():
     read, _, _ = helper({})
     with pytest.raises(RuntimeError, match="Malformed"):
-        read.read_table("contact_lists", {})
+        list(read.read_table("contact_lists", {}))
 
 
 def test_membership_schema_retains_timestamp_and_unknown_payload():
@@ -344,7 +426,6 @@ def test_membership_schema_retains_timestamp_and_unknown_payload():
 
 def test_contact_lists_include_current_and_legacy_ids():
     read, post, _ = helper(
-        list_page(contact_list("7856"), contact_list("57")),
         {
             "legacyListIdsToIdsMapping": [
                 {"listId": "7856", "legacyListId": "4836"},
@@ -352,6 +433,7 @@ def test_contact_lists_include_current_and_legacy_ids():
             ],
             "missingLegacyListIds": ["999"],
         },
+        list_page(contact_list("7856"), contact_list("57")),
     )
     with patch(NON_CRM_TEST_GET, side_effect=[
         response({"lists": [{"listId": 4836}], "has-more": True, "offset": 1}),
@@ -360,19 +442,19 @@ def test_contact_lists_include_current_and_legacy_ids():
             "has-more": False,
         }),
     ]):
-        rows = read.read_table("contact_lists", {})
+        rows = list(read.read_table("contact_lists", {}))
     assert [(row["listId"], row["legacyListId"]) for row in rows] == [
         ("7856", "4836"), ("57", "16"),
     ]
-    assert post.call_args_list[1].args[1].endswith("/crm/lists/2026-09/idmapping")
-    assert post.call_args_list[1].args[2] == ["4836", "16", "999"]
+    assert post.call_args_list[0].args[1].endswith("/crm/lists/2026-09/idmapping")
+    assert post.call_args_list[0].args[2] == ["4836", "16", "999"]
 
 
 @pytest.mark.parametrize("status", [403, 404, 410])
 def test_unavailable_legacy_catalog_leaves_legacy_id_empty(status):
     read, post, _ = helper(list_page(contact_list("7856")))
     with patch(NON_CRM_TEST_GET, return_value=response(status=status)):
-        rows = read.read_table("contact_lists", {})
+        rows = list(read.read_table("contact_lists", {}))
     assert rows[0]["legacyListId"] is None
     assert post.call_count == 1
 
@@ -381,14 +463,13 @@ def test_legacy_id_is_not_added_to_raw_contact_list_payload():
     source = contact_list("7856")
     read, _, _ = helper(list_page(source))
     with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
-        row = read.read_table("contact_lists", {})[0]
+        row = next(read.read_table("contact_lists", {}))
     assert row["legacyListId"] is None
     assert json.loads(row["payload"]) == source
 
 
 def test_incomplete_or_conflicting_legacy_mapping_fails():
     read, _, _ = helper(
-        list_page(contact_list("7856")),
         {
             "legacyListIdsToIdsMapping": [
                 {"listId": "7856", "legacyListId": "1"},
@@ -396,9 +477,44 @@ def test_incomplete_or_conflicting_legacy_mapping_fails():
             ],
             "missingLegacyListIds": [],
         },
+        list_page(contact_list("7856")),
     )
     with patch(NON_CRM_TEST_GET, return_value=response({
         "lists": [{"listId": "1"}, {"listId": "2"}], "has-more": False,
     })):
         with pytest.raises(RuntimeError, match="Conflicting HubSpot legacy list id"):
-            read.read_table("contact_lists", {})
+            list(read.read_table(
+                "contact_lists", {"legacy_list_id_required": "true"}
+            ))
+
+
+@pytest.mark.parametrize("failure", [
+    response(status=429),
+    response({"unexpected": []}),
+])
+def test_optional_legacy_failures_leave_ids_empty(failure):
+    read, _, _ = helper(list_page(contact_list("7856")))
+    with patch(NON_CRM_TEST_GET, return_value=failure):
+        rows = list(read.read_table("contact_lists", {}))
+    assert rows[0]["legacyListId"] is None
+
+
+def test_required_legacy_failure_aborts_contact_lists():
+    read, _, _ = helper(list_page(contact_list("7856")))
+    with patch(NON_CRM_TEST_GET, return_value=response(status=403)):
+        with pytest.raises(RuntimeError, match="403"):
+            list(read.read_table(
+                "contact_lists", {"legacy_list_id_required": "true"}
+            ))
+
+
+def test_optional_malformed_mapping_leaves_ids_empty():
+    read, _, _ = helper(
+        {"malformed": True},
+        list_page(contact_list("7856")),
+    )
+    with patch(NON_CRM_TEST_GET, return_value=response({
+        "lists": [{"listId": "1"}], "has-more": False,
+    })):
+        rows = list(read.read_table("contact_lists", {}))
+    assert rows[0]["legacyListId"] is None

@@ -65,13 +65,15 @@ the connector falls back to `GET /crm/v3/schemas` for tenant compatibility.
 | `pipelines` | `GET /crm/v3/pipelines/{objectTypeId}` | `objectTypeId`, `id` |
 | `forms` | `GET /marketing/v3/forms` | `id` |
 | `contact_lists` | `POST /crm/lists/2026-09/search`; optional v1 ID mapping | `listId` |
-| `contact_list_memberships` | list search plus `GET /crm/lists/2026-09/{listId}/memberships` | `listId`, `recordId` |
-| `form_submissions` | forms plus `GET /form-integrations/v1/submissions/forms/{formId}` | `formId`, `conversionId` |
+| `contact_list_memberships` | list search, processing-status reads, and `GET /crm/lists/2026-09/{listId}/memberships` | `listId`, `recordId` |
+| `form_submissions` | forms plus `GET /form-integrations/v1/submissions/forms/{formId}` | `formId`, `submissionId` |
 
 These endpoints are drained as complete snapshots without a Lakeflow continuation
 offset. Pages are emitted incrementally to bound connector memory, but any
 malformed, repeated, inaccessible, or failed page aborts the task before the
-snapshot can be committed as complete.
+snapshot can be committed as complete. Temporary SQLite indexes bound duplicate
+detection and legacy-ID mapping memory. Optional legacy-ID enrichment can fail
+open to null IDs or be required with `legacy_list_id_required=true`.
 
 ### Cursor property mapping
 

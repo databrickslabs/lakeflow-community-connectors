@@ -221,7 +221,6 @@ def test_custom_association_definitions_are_order_independent(generated):
 @pytest.mark.parametrize("schemas", [
     [{"name": "Cars"}],
     [{"name": "Cars", "objectTypeId": "2-100"}, {"name": "cars", "objectTypeId": "2-200"}],
-    [{"name": "contacts", "objectTypeId": "2-100"}],
     [{"name": "Cars", "objectTypeId": "2-100", "associations": [
         {"fromObjectTypeId": "2-100", "toObjectTypeId": "2-missing"},
     ]}],
@@ -232,6 +231,17 @@ def test_invalid_custom_schema_fails_instead_of_dropping_associations(schemas):
         with pytest.raises(RuntimeError):
             conn.list_tables()
     assert conn._custom_objects is None
+
+
+@pytest.mark.parametrize("name", ["contacts", "forms", "owners", "pipelines"])
+def test_custom_name_collision_gets_isolated_alias(name):
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    schemas = [{"name": name, "objectTypeId": "2-100", "associations": []}]
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        tables = conn.list_tables()
+        assert f"custom_{name}" in tables
+        assert name in tables
+        assert conn._get_api_object_type(f"custom_{name}") == "2-100"
 
 
 @pytest.mark.parametrize("generated", [False, True])
