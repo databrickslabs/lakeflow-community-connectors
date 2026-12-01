@@ -56,6 +56,16 @@ from databricks.labs.community_connector.sources.amplitude.amplitude_schemas imp
 )
 
 
+class _SpooledBody(tempfile.SpooledTemporaryFile):
+    """SpooledTemporaryFile that zipfile accepts on Python 3.10 (no seekable() before 3.11)."""
+
+    def seekable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+
 class AmplitudeLakeflowConnect(LakeflowConnect):
     """LakeflowConnect implementation for Amplitude."""
 
@@ -298,7 +308,7 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
     def _spool_response(resp: requests.Response) -> IO[bytes]:
         """Copy a streamed response body to a temp file (in memory if small)."""
         # Returned open; _iter_export_body closes it (or this does, on a failed download).
-        body = tempfile.SpooledTemporaryFile(  # pylint: disable=consider-using-with
+        body = _SpooledBody(  # pylint: disable=consider-using-with
             max_size=EXPORT_SPOOL_MAX_MEMORY
         )
         if getattr(resp, "raw", None) is None:
