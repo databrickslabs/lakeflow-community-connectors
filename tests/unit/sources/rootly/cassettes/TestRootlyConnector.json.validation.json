@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-11-16T22:27:26.242269Z",
+  "generated_at": "2026-11-30T22:51:00.633219Z",
   "endpoints": [
     {
       "method": "GET",
@@ -16,16 +16,13 @@
     {
       "method": "GET",
       "spec_path": "/v1/incidents",
-      "sample_url": "https://api.rootly.com/v1/incidents?page%5Bsize%5D=1000&sort=updated_at&filter%5Bupdated_at%5D%5Blt%5D=2026-11-16T22%3A26%3A15%2B00%3A00",
-      "status": "mismatched",
-      "calls": 8,
-      "matched": 2,
-      "mismatched": 6,
+      "sample_url": "https://api.rootly.com/v1/incidents?page%5Bsize%5D=1000&sort=updated_at&filter%5Bupdated_at%5D%5Blt%5D=2026-11-30T22%3A50%3A06%2B00%3A00",
+      "status": "validated",
+      "calls": 7,
+      "matched": 7,
+      "mismatched": 0,
       "no_spec": 0,
-      "issues": [
-        "handler raised ValueError: synthetic corpus exhausted before live continuation; extend corpus",
-        "handler raised ValueError: unobserved live continuation token"
-      ]
+      "issues": []
     },
     {
       "method": "GET",
@@ -85,8 +82,8 @@
   ],
   "summary": {
     "endpoints_total": 7,
-    "endpoints_validated": 6,
-    "endpoints_mismatched": 1,
+    "endpoints_validated": 7,
+    "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0
   }
 }

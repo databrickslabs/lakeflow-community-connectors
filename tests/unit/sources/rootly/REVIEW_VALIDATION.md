@@ -62,3 +62,49 @@ after 50 batches while the cursor was still advancing; that was test sizing, not
 - Coverage report: all 7 spec endpoints hit; incidents used both the initial and `page[after]` shapes.
 
 Raw recordings stay private and are not committed.
+
+## Incident replay checkpoint fix — 2026-11-30
+
+Spark logs each micro-batch's end offset before running it. On recovery it replays
+`read_table(start_offset)` and discards the end offset that call returns. The connector used to read
+the first page of a new incident window with the current cutoff and the current `page_size`
+(capped by `max_records_per_batch`), saving both only in the end offset. If the page size changed
+between the crash and the restart, the replay returned fewer rows than were planned and the next
+batch resumed after the logged cursor, so the rows in between were never read.
+
+Reproduced offline with the Rootly simulator: a planned batch `[a, b]` with page size 2, replayed
+with page size 1, returned `[a]`; the next batch resumed after `b`. Incidents are sorted ascending
+by `updated_at`, so only the page-size path loses rows; the fix also removes the replay's dependence
+on the restarted run's clock.
+
+Fix: a new window (no `window_end` in the offset) now returns an empty batch with
+`{"updated_through": since, "window_end": <cutoff>, "page_size": <size>}` and makes no request.
+Every page of the window uses the pinned cutoff and page size; a checkpoint with a window but no
+page size, or with a cursor but no window, fails with "Incomplete Rootly incident checkpoint".
+Converged offsets and old-format `{"updated_through": T}` offsets stay valid (the latter pin next).
+
+- Regression test `test_replayed_batch_reads_planned_rows_after_page_size_change` fails on the
+  previous code (`assert ['a'] == ['a', 'b']`) and passes with the fix.
+- Shared harness: `incidents` is in `allow_empty_first_read`;
+  `test_incidents_read_records_after_pinning_window` runs the shared record validation, a
+  non-empty assertion and the column-coverage check on the first batch after the pinning batch.
+- Offline suites (`tests/unit/source_simulator`, `tests/unit/sources/rootly`): 180 passed,
+  2 skipped on Python 3.13.5 and 3.10.20. Pylint (CI flags) 10.00/10; ruff format/check clean.
+- Merged source regenerated; wheel rebuilt at 0.1.0 (the connector is not yet on `master`, so no
+  released version is reused); `build_wheelhouse.py rootly --check --base origin/master` passes.
+- Live suite not rerun for this change.
+
+## B11 live validation: all endpoints validated — 2026-11-30
+
+- Live validation pairs every live continuation cursor with a simulated one. The committed incidents
+  corpus has 5 records, so at `page_size=1000` the live account's continuation pages had no simulated
+  counterpart ("synthetic corpus exhausted before live continuation").
+- In live mode only, `TestRootlyConnector._simulator_corpus_dir` now copies the committed corpus to a
+  temporary directory and replaces `incidents.json` with synthetic clones of the committed template
+  (unique IDs, past timestamps), sized from one read-only `meta.total_count` request plus 2,000 records
+  of headroom. Nothing large is committed and the shared validator is unchanged; simulate mode still
+  uses the committed 5-record corpus.
+- Live run (read-only GET, 2026-11-30): 97 passed, 4 skipped, including `test_read_terminates`.
+  Validation report: 7/7 endpoints validated, 0 mismatched (`/v1/incidents`: 7 calls matched).
+  The committed coverage and validation reports were replaced only after checking they contain no
+  record values, IDs, cursors or credentials (only request shapes, counts and the run's cutoff).

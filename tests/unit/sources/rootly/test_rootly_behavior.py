@@ -96,7 +96,14 @@ def test_empty_snapshot(connector, transport):
 def test_page_size_reaches_each_table_endpoint(connector, transport, table):
     calls, replies, _ = transport
     replies.append(response(page([], next_cursor=None)))
-    rows, _ = connector.read_table(table, None, {"page_size": "1000"})
+    offset = None
+    if table == "incidents":
+        # A new incident window is pinned, with its page size, before any request.
+        rows, offset = connector.read_table(table, None, {"page_size": "1000"})
+        assert list(rows) == []
+        assert offset["page_size"] == 1000
+        assert calls == []
+    rows, _ = connector.read_table(table, offset, {"page_size": "1000"})
     assert list(rows) == []
     assert calls[0][0] == f"https://api.rootly.com/v1/{table}"
     params = calls[0][1]["params"]
@@ -278,7 +285,8 @@ def test_open_objects_and_empty_structs_remain_spark_compatible(connector, trans
     record["attributes"].update(labels=labels, severity={})
     record["attributes"]["updated_at"] = "2026-01-01T00:00:00Z"
     replies.append(response(page([record], next_cursor=None)))
-    rows, _ = connector.read_table("incidents", None, {})
+    _, pinned = connector.read_table("incidents", None, {})
+    rows, _ = connector.read_table("incidents", pinned, {})
     prepared = next(rows)
     assert prepared["attributes"]["updated_at"] == "2026-01-01T00:00:00Z"
     assert prepared["updated_at"] == "2026-01-01T00:00:00.000000+00:00"

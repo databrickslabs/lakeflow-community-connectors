@@ -59,8 +59,11 @@ one page plus a JSON-serializable checkpoint. The connector fixes a UTC whole-se
 initialization and requests half-open windows using `filter[updated_at][gte]` (when a completed
 watermark exists), `filter[updated_at][lt]`, and `sort=updated_at`. The first run has no lower bound.
 Cursors paginate within that fixed window, including when several incidents share an update time.
-The checkpoint retains the lower/upper bounds, page size and opaque next cursor until the window
-is drained, then advances to the upper bound. A completed run returns its input offset unchanged.
+A new window starts with an empty batch that only checkpoints its upper bound and page size, so
+every page, including the first, is requested from checkpointed values and a replayed batch asks
+for exactly the rows it planned. The checkpoint retains the lower/upper bounds, page size and
+opaque next cursor until the window is drained, then advances to the upper bound. A completed run
+returns its input offset unchanged.
 See the README for restart, full-refresh and deletion limitations.
 
 The other six tables use `snapshot`, streaming every numbered page and returning no offset.

@@ -15,7 +15,7 @@
     {
       "method": "GET",
       "url": "https://api.rootly.com/v1/incidents",
-      "count": 8,
+      "count": 7,
       "param_shapes": [
         [
           "filter[updated_at][lt]",

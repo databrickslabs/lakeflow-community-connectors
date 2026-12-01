@@ -1399,23 +1399,38 @@ def register_lakeflow_source(spark):
             Half-open windows [since, until) keep equal timestamps together. Opaque
             API cursors paginate within a window; only draining it advances the
             durable timestamp watermark. CDC upserts make replaying a page safe.
+
+            Spark logs a batch's end offset before running it and, on recovery,
+            replays read_table(start_offset) without the returned offset. A new
+            window is therefore pinned in an empty batch first, so every page,
+            including the first, is requested only from a checkpointed window end
+            and page size, and a replay asks for exactly the planned rows.
             """
             offset = start_offset or {}
             since = offset.get("updated_through")
-            until = offset.get("window_end", self._init_time)
             after = offset.get("after")
             if since is not None:
                 _timestamp(since)
-            _timestamp(until)
-            if not after and since is not None and _timestamp(since) >= _timestamp(self._init_time):
-                return iter(()), offset
             if after is not None and (not isinstance(after, str) or not after):
                 raise ValueError("Invalid Rootly incident checkpoint cursor")
-            if after and ("window_end" not in offset or "page_size" not in offset):
+            if "window_end" not in offset:
+                if after is not None:
+                    raise ValueError("Incomplete Rootly incident checkpoint")
+                if since is not None and _timestamp(since) >= _timestamp(self._init_time):
+                    return iter(()), offset
+                pinned = {
+                    "updated_through": since,
+                    "window_end": self._init_time,
+                    "page_size": page_size,
+                }
+                return iter(()), pinned
+            if "page_size" not in offset:
                 raise ValueError("Incomplete Rootly incident checkpoint")
-            # Keep pagination parameters unchanged when resuming a partial window,
-            # even if the user changes the configured page size between runs.
-            size = offset["page_size"] if after else page_size
+            until = offset["window_end"]
+            _timestamp(until)
+            # Keep pagination parameters unchanged for the whole window, even if
+            # the user changes the configured page size between runs.
+            size = offset["page_size"]
             if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= 1000:
                 raise ValueError("Invalid Rootly incident checkpoint page size")
             params = {"page[size]": str(size), "sort": "updated_at", "filter[updated_at][lt]": until}

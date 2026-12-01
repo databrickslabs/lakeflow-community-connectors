@@ -90,7 +90,7 @@ These options sit directly under each `table` in the pipeline specification.
 
 | Option | Required | Default | Description |
 |---|---|---|---|
-| `page_size` | No | `100` | Integer from 1 through 1,000; records requested per HTTP page. Incidents checkpoint after each page, so this also bounds each incident batch. |
+| `page_size` | No | `100` | Integer from 1 through 1,000; records requested per HTTP page. Incidents checkpoint after each page, so this also bounds each incident batch; a change applies from the next incident window. |
 | `max_records_per_batch` | No | none | Positive integer; incidents only. Caps each incident batch by lowering the requested page size to `min(page_size, max_records_per_batch)`. Snapshot tables ignore it. |
 
 `page_size` does not cap the total run size. The six snapshot tables read every visible record;
@@ -106,15 +106,28 @@ of 1,000 for these list APIs in its [pagination overview](https://docs.rootly.co
 - Windows include their lower bound and exclude their upper bound. An incident exactly at the
   cutoff is fetched on the next run. Opaque `page[after]` cursors handle ties across pages;
   filters, sort, cutoff and page size stay fixed while resuming a partial window.
-- Each batch reads one page. Its checkpoint stores the window and next cursor; the timestamp
-  watermark advances only after the final page succeeds. A retry can replay rows, which CDC
-  upserts reconcile by `id` and `updated_at`. The same completed offset ends the run.
+- Each new window begins with an empty batch whose checkpoint pins the cutoff and page size.
+  Every later batch reads one page using those pinned values, so a batch replayed after a
+  failure requests the same page even if `page_size`, `max_records_per_batch` or the clock
+  changed. Its checkpoint stores the window and next cursor; the timestamp watermark advances
+  only after the final page succeeds. A retry can replay rows, which CDC upserts reconcile by
+  `id` and `updated_at`. The same completed offset ends the run.
 - Incidents deleted in Rootly, newly hidden by permissions, or made visible without an `updated_at`
   change cannot be reconciled by this feed. Run a full refresh to rebuild from the visible set.
   The API is not a historical change log or a point-in-time snapshot; it does not preserve every
   intermediate update. Delayed/backdated source updates can require a full refresh as well.
 - Anyone testing the earlier snapshot-only PR revision must fully refresh/recreate their incident
   pipeline when adopting this revision; its ingestion mode and checkpoint contract have changed.
+
+### Batch reads and upgrades
+
+- Incremental tables are read through the Lakeflow pipeline's streaming reads. A plain batch read
+  (`spark.read.format("lakeflow_connect")`) calls the connector once, so for an incremental table it
+  returns only the first micro-batch, which is the empty batch that pins a new window. Use the
+  pipeline (or `spark.readStream`) for incremental tables; full-refresh tables work with batch reads.
+- Each window is pinned in a checkpoint before rows are read. Pipelines started on a pre-release
+  build that read the first page without pinning should be fully refreshed if a run was interrupted
+  mid-batch before upgrading; otherwise the replayed batch can resume past rows it planned to read.
 
 ## Data Type Mapping
 
