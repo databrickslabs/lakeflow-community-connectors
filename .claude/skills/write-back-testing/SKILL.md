@@ -1,63 +1,59 @@
 ---
 name: write-back-testing
-description: Implement test utilities that write test data to the source system and validate end-to-end read cycles.
+description: Implement test utilities that write test data to a non-production source, and validate the write, read and delete cycle end to end, with cleanup. Use only when a connector supports write-back and a non-production sandbox is available.
 disable-model-invocation: true
 ---
 
 # Implement Write-Back Testing
 
-## Prerequisites
-This step requires the write-back API documentation for the source system (typically found at `src/databricks/labs/community_connector/sources/{source_name}/{source_name}_api_doc.md`). If no write-back API doc is available, this step can be skipped.
-
 ## Goal
-Implement test utilities that write test data to the source system, then validate your connector correctly reads and ingests that data. This creates a complete write → read → verify cycle.
 
-**Only test against non-production environments. Write operations create real data in the source system.**
+Test the write → read → delete cycle against a real non-production sandbox:
+
+1. A row the connector can write is returned by a later read, with the expected values.
+2. A row the connector deleted at the source comes back from `read_table_deletes`, and is gone from a normal read.
+3. Everything the tests wrote is removed when the tests end.
+
+**Only use a non-production sandbox.** Write operations create real data in the source. Ask the
+user to name the sandbox before you write any test that writes, and record the name in the report.
+
+## Prerequisites
+
+- The write-back section of the connector's API doc (typically `src/databricks/labs/community_connector/sources/{source_name}/{source_name}_api_doc.md`). If there is none, stop and report it.
+- Simple read tests pass in simulate mode (`test-and-fix-connector`).
+- Credentials for the sandbox, through `CONNECTOR_TEST_CONFIG_PATH` (a file outside the repo, such as `~/secrets/{source_name}.json`) or `CONNECTOR_TEST_CONFIG_JSON`. Never write a credential value into a file in the repo, a test, a report, or a commit.
 
 ---
 
-## Implementation Steps
+## Step 1: Create the test utils
 
-### Step 1: Create Test Utils File
+Create `tests/unit/sources/{source_name}/{source_name}_test_utils.py`. It implements the interface in `tests/unit/sources/lakeflow_connect_test_utils.py`. The base class `LakeflowConnectWriteTestUtils` has no-op defaults. Override only what the source supports.
 
-Create `tests/unit/sources/{source_name}/{source_name}_test_utils.py` implementing the interface defined in `tests/unit/sources/lakeflow_connect_test_utils.py`.
+Use the write-back API doc for the endpoints, the payload shape, the field mapping, the required fields, and any delay the doc requires.
 
-The base class `LakeflowConnectWriteTestUtils` provides default no-op implementations for every method (returning empty lists and `(False, [], {})`). You only need to override the methods your source supports.
+**Methods:**
 
-**Use the write-back API documentation as your implementation guide:**
-- Write endpoints and payload structure from the "Write-Back APIs" section
-- Field name transformations from the mapping table
-- Required delays from the "Write-Specific Constraints" section
-- Required fields from the endpoint documentation
+- `list_insertable_tables()`: names of the tables the source supports writing. Each must also be in `list_tables()`.
+- `generate_rows_and_write(table_name, number_of_rows)`: writes rows with unique, identifiable values and returns `(success, written_rows, column_mapping)`.
+- `list_deletable_tables()`: names of `cdc_with_deletes` tables only. The test checks the ingestion type.
+- `delete_rows(table_name, number_of_rows)`: deletes rows the utils wrote (or existing rows it created) and returns `(success, deleted_rows, column_mapping)`.
+- `cleanup()`: deletes every row this run wrote, including any left from an earlier failed run that carries the same prefix. The harness has no cleanup hook, so the test file needs a teardown fixture that calls it (see Step 5).
 
-**Key Methods to Implement:**
-- `list_insertable_tables()`: Return table names that support write operations (only those documented in the write-back API section)
-- `generate_rows_and_write(table_name, number_of_rows)`: Generate test data and write to the source system using documented endpoints. Returns `(success, written_rows, column_mapping)`
-- `list_deletable_tables()`: Return table names that support delete testing — only for tables with `cdc_with_deletes` ingestion type
-- `delete_rows(table_name, number_of_rows)`: Delete records and return deleted row info for verification via `read_table_deletes`. Returns `(success, deleted_rows, column_mapping)`
+**Rules for the test data:**
 
-**Reference Implementation:** See `tests/unit/sources/example/example_test_utils.py` for a complete working example.
+- Prefix every generated value with a run marker, for example `wb_<run-id>_`, where the run id is `uuid.uuid4().hex[:8]` created once per run. Use it so that cleanup removes only this run's rows.
+- Put the run marker in a field the connector reads back (a name, a description, a tag). Do not rely on ids alone.
+- Keep the number of rows small (1 to 3).
 
-**The `column_mapping` Return Value:**
+**`column_mapping`:** maps a field in `written_rows` or `deleted_rows` to the path the connector returns from `read_table` or `read_table_deletes`. Use dot notation for nested paths (`{"email": "properties.email"}`), and a rename when the connector normalizes names (`{"language": "user_language"}`).
 
-The third element of the tuple returned by `generate_rows_and_write` and `delete_rows` maps field names in `written_rows`/`deleted_rows` to field paths in records returned by the connector's `read_table` / `read_table_deletes`. The test suite uses this to verify written values appear correctly when read back.
+**Waits:** read the consistency delay from the API doc. Make it a class attribute with a default (for example 5 seconds) and override it per source. Do not hard-code 60 seconds in a method.
 
-Common patterns:
-- **Names match**: `{"order_id": "order_id"}`
-- **Nested read fields**: `{"email": "properties.email"}` — source nests fields under a parent object (e.g., HubSpot)
-- **Field renaming**: `{"language": "user_language"}` — connector normalizes the field name (e.g., Qualtrics `userLanguage` → `user_language`)
+**Retries:** retry 429, 500 and 503 with a bounded backoff. Do not retry a 400 or 403; report it.
 
-Use dot notation for nested paths. The test suite resolves them by traversing nested dicts.
+## Step 2: Wire the test class
 
-**Implementation Tips:**
-- Initialize your API client in `__init__` using the `options` dict (same credentials passed to the connector)
-- Generate unique test data with timestamps/UUIDs to avoid collisions; use identifiable prefixes (e.g., `test_`, `generated_`)
-- Add delays after writes for eventual consistency (e.g., `time.sleep(15)` for Qualtrics, `time.sleep(60)` for HubSpot)
-- Include retry logic for transient errors (429, 500, 503)
-
-### Step 2: Update Test File
-
-Modify `tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py` to mix in the write-back test class **before** the base class and set the `test_utils_class` attribute. The write-back tests live in their own suite (`test_write_back_suite.py`) so they only run when explicitly mixed in — and most of them auto-skip in simulate mode (the default), so they don't run in CI:
+Modify `tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py`. The write-back mixin goes before the base class:
 
 ```python
 from databricks.labs.community_connector.sources.{source_name}.{source_name} import {SourceName}LakeflowConnect
@@ -71,80 +67,85 @@ class Test{SourceName}Connector(LakeflowConnectWriteBackTests, LakeflowConnectTe
     test_utils_class = LakeflowConnectWriteTestUtils
 ```
 
-The MRO order matters — `LakeflowConnectWriteBackTests` must come first so its `setup_class` runs and chains via `super()` to the base.
+The MRO order matters: the write-back mixin must come first so its `setup_class` runs and chains to the base.
 
-**Reference:** See `tests/unit/sources/example/test_example_lakeflow_connect.py`.
+Setup errors must surface as errors, not skips. If `test_utils_class(...)` raises during setup, the
+mixin catches the exception, and its tests skip with "No test_utils_class configured". The harness is
+not changed by this skill, so treat that skip as a failure: after you write the utils, run the test
+class once in live mode, check that `test_list_insertable_tables` ran and did not skip, and fix the
+constructor error if it did.
 
-### Step 3: Run Tests
+## Step 3: Run the tests (live mode only, sandbox only)
 
-Write-back tests that mutate the source (`test_write_to_source`,
-`test_incremental_after_write`, `test_delete_and_read_deletes`)
-auto-skip unless you set `CONNECTOR_TEST_MODE=live`. To run them
-against a real source:
+The write-back tests skip unless the mode is exactly `live`:
 
 ```bash
-source .venv/bin/activate   # or: python3.10 -m venv .venv && pip install -e ".[dev]"
-CONNECTOR_TEST_MODE=live \
-  CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
-  pytest tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py -v
+CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json .venv/bin/python -m pytest tests/unit/sources/{source_name}/ -q -k "test_list_insertable_tables or test_list_deletable_tables or test_write_to_source or test_incremental_after_write or test_delete_and_read_deletes" --junitxml=tests/unit/sources/{source_name}/junit-writeback.xml
 ```
 
-When `LakeflowConnectWriteBackTests` is mixed in and `test_utils_class` is set, these tests are added to the class:
+Do not use `CONNECTOR_TEST_MODE=record`. It is a deprecated alias, and the write-back guard compares the raw value.
 
-| Test | What it does |
-|------|-------------|
-| `test_list_insertable_tables` | Validates that every insertable table also appears in `list_tables()` |
-| `test_write_to_source` | Calls `generate_rows_and_write` for each insertable table, verifies the 3-tuple return shape, `success=True`, non-empty rows, and non-empty `column_mapping` |
-| `test_incremental_after_write` | Does an initial read to capture the offset, writes 1 row, creates a **fresh connector instance**, reads from the captured offset, and verifies the written row appears using `column_mapping` |
+Read-only live runs must not execute these five tests. They write to the source. Either do not mix
+`LakeflowConnectWriteBackTests` into the class that a read-only run uses, or deselect the five tests
+by exact name:
 
-### Step 4: Implement Delete Testing (Optional)
+```bash
+CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_PATH=<path> .venv/bin/python -m pytest tests/unit/sources/{source_name}/ -q -k "not test_list_insertable_tables and not test_list_deletable_tables and not test_write_to_source and not test_incremental_after_write and not test_delete_and_read_deletes"
+```
 
-For connectors with `cdc_with_deletes` tables whose source API supports deleting records.
+Do not use a bare `write` or `delete` filter: the base suite has `test_read_table_deletes`, which is a read test.
 
-**Methods to Override:**
+Read the junit file. A test that skipped is not a pass. Explain each skip.
 
-1. `list_deletable_tables()`: Return tables that support delete testing. Every table returned must have `ingestion_type: "cdc_with_deletes"` — the test suite validates this.
+| Test | What it checks |
+|---|---|
+| `test_list_insertable_tables` | Every insertable table is in `list_tables()`. |
+| `test_write_to_source` | `generate_rows_and_write` returns `(True, rows, mapping)` with non-empty rows and mapping. |
+| `test_incremental_after_write` | An initial read captures the offset. One row is written. A fresh connector instance reads from that offset, and the written row is present, using `column_mapping`. |
+| `test_list_deletable_tables` | Every deletable table is in `list_tables()` and is `cdc_with_deletes`. |
+| `test_delete_and_read_deletes` | One row is deleted; its primary key appears in `read_table_deletes`. |
 
-2. `delete_rows(table_name, number_of_rows)`: Recommended approach:
-   - Insert rows first (via `generate_rows_and_write`) to maintain data balance
-   - Fetch existing records and delete them via the source API
-   - Wait for eventual consistency
-   - Return `(success, deleted_rows, column_mapping)` where `deleted_rows` contains primary key values
+## Step 4: Add the delete checks (cdc_with_deletes only)
 
-   ```python
-   def delete_rows(self, table_name: str, number_of_rows: int) -> Tuple[bool, List[Dict], Dict[str, str]]:
-       self.generate_rows_and_write(table_name, number_of_rows)
-       # Fetch and delete existing records via source API
-       time.sleep(60)
-       return True, [{"id": "123"}], {"id": "properties.id"}
-   ```
+The built-in delete test checks only that the primary key appears in the deletes. Add these to the
+utils or to a connector-specific test in the same file:
 
-**Tests added:**
+1. **Normal read after delete.** Read the table with a full read after the delete. The deleted row's primary key must not be a live row.
+2. **Tombstone shape.** The deleted row has every primary key field and the cursor field, with the cursor at or after the offset from before the delete.
+3. **Not returned again.** A read from the offset captured after the delete returns no record for that primary key.
 
-| Test | What it does |
-|------|-------------|
-| `test_list_deletable_tables` | Validates that every deletable table appears in `list_tables()` and has `ingestion_type: "cdc_with_deletes"` |
-| `test_delete_and_read_deletes` | Deletes 1 row from the **first** deletable table, then verifies it appears in `read_table_deletes` results |
+Allow the eventual-consistency wait from Step 1 before each check. If the source does not reflect a delete in normal reads, record that in the API doc and in the report instead of weakening the check.
 
-## Common Issues & Debugging
+## Step 5: Cleanup
 
-**Write Operation Fails (400/403)**
-- Verify API credentials have write permissions
-- Check source API docs for required fields
-- Validate generated data matches schema requirements
+Cleanup is required.
 
-**Incremental Sync Doesn't Pick Up New Data**
-- Add `time.sleep()` after write to allow the source to commit (5–60s depending on the source)
-- The test suite creates a fresh connector instance after writing, so connectors that cap cursors at init time will observe the new data
-- Verify cursor field in new records is newer than existing data
+1. The utils record every row they write. A teardown fixture in the test file calls `cleanup()`, even when the test fails.
+2. After the run, do a read of each insertable table and confirm no row with this run's marker remains (or the rows are marked deleted, if the source only soft-deletes). Report the result.
+3. If cleanup fails, report the marker and the rows left behind, so a person can remove them. Do not delete rows that do not carry the run marker.
 
-**Column Mapping Errors (written row not found in read/delete results)**
-- Compare written field names vs. read field names in the returned records
-- Update `column_mapping` to reflect transformations (nesting, renaming)
-- Use dot notation for nested paths: `{"email": "properties.email"}`
-- If the connector normalizes names (e.g., camelCase to snake_case), map accordingly: `{"language": "user_language"}`
-- For delete testing, add sufficient delay after delete for eventual consistency
+## Common issues
 
-**Test Data Conflicts**
-- Use `uuid.uuid4().hex[:8]` in generated IDs to avoid collisions
-- Prefix test data fields with identifiable markers (e.g., `test_`, `generated_`)
+**Write fails (400 or 403)**
+- Check that the credentials have write permission in the sandbox.
+- Check the required fields in the write-back API doc. Generated data must match the schema.
+
+**Incremental read does not see the new row**
+- Allow the consistency wait after the write (see Step 1). Typical values are 5 to 60 seconds; use the API doc's number.
+- The test creates a fresh connector, so a connector that caps its cursor at init time will see the new row. If it does not, check that the new row's cursor is newer than the captured offset.
+
+**Written row not found in read or deletes**
+- Compare the written field names with the names the connector returns.
+- Fix `column_mapping` for nesting or renaming. Use dot notation for nested paths.
+- For deletes, check the delay after the delete.
+
+**Test data from an earlier run is still in the sandbox**
+- Check that the marker is unique per run, and that cleanup ran. Report any leftover rows.
+
+## Done when
+
+1. The five tests in Step 3 ran (none skipped) in live mode against the named sandbox, and passed.
+2. The delete checks in Step 4 ran for every `cdc_with_deletes` table that supports deletes.
+3. Cleanup ran, and a read shows no rows with this run's marker.
+4. No credential value appears in the utils, the test file, the report or the junit output.
+5. The report names the sandbox, the run marker, and each skip with its reason.

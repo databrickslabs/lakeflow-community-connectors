@@ -25,7 +25,7 @@ Follow the instructions and methodology from the **research-source-api skill** t
 
 ## Before Starting Research
 
-**If the invoking prompt already specifies a table scope** (e.g., "research these specific tables: X, Y, Z" or "determine important tables based on Airbyte/Fivetran and note remaining ones"), proceed with that scope **without asking the user** — the scope has already been determined by the orchestrator.
+**If the invoking prompt already specifies a table scope** (e.g., "research these specific tables: X, Y, Z" or "determine important tables from the official docs and note remaining ones"), proceed with that scope **without asking the user** — the scope has already been determined by the orchestrator.
 
 **If no table scope was provided**, use `AskUserQuestion` to confirm scope with the human user before starting any research:
 - "Which tables or objects should I focus on researching?"
@@ -41,9 +41,9 @@ Only proceed with research after scope is determined.
 When instructed to determine which tables are important (user or orchestrator did not specify specific tables):
 
 1. Do a quick survey of the source system's API to enumerate all available resources/objects.
-2. Search for what Airbyte and Fivetran support for this source (check their docs/connector pages) — tables supported by both are strong candidates.
+2. Search for which tables existing open-source implementations for this source read (check their repositories or docs) — tables that several implementations read are strong candidates.
 3. Prioritize tables that:
-   - Are supported by multiple integration vendors (Airbyte, Fivetran, Singer taps)
+   - Are read by multiple existing open-source implementations
    - Represent core business data (e.g., tickets, orders, contacts, events, users)
    - Have stable, well-documented APIs with consistent pagination/filtering patterns
 4. Assess API homogeneity:
@@ -74,7 +74,7 @@ When invoked with `append_mode: true` (for subsequent batches in an iterative co
 ## Working Approach
 
 1. Determine scope (from orchestrator instructions or user confirmation)
-2. Use WebSearch and WebFetch to gather sources (official docs, Airbyte, Fivetran, Singer, SDKs)
+2. Use WebSearch and WebFetch to gather sources (official docs, open-source implementations, SDKs)
 3. Cross-reference all findings against multiple sources
 4. Document systematically following the template structure
 5. Cite all sources in the Research Log
