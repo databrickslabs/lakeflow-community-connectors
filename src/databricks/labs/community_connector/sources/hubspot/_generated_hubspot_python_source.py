@@ -1165,6 +1165,7 @@ def register_lakeflow_source(spark):
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
+        _ARCHIVE_MAX_PAGES = 100_000
         _STANDARD_OBJECT_TYPES = {
             "contacts": "0-1",
             "companies": "0-2",
@@ -1950,10 +1951,14 @@ def register_lakeflow_source(spark):
                         seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
                         seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
                         after = None
+                        page_count = 0
                         while True:
+                            if page_count >= self._ARCHIVE_MAX_PAGES:
+                                raise RuntimeError("HubSpot archive exceeded the page limit")
                             records, next_after = self._fetch_full_refresh_batch(
                                 table_name, properties, associations=[], after=after, archived=True
                             )
+                            page_count += 1
                             if not records and next_after is not None:
                                 raise RuntimeError("Empty HubSpot archive page has pagination")
                             for record in records:
