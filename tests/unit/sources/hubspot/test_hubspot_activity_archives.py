@@ -74,17 +74,17 @@ def test_activity_archives_drain_pages_and_respect_frozen_window(table, generate
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_archive_failure_after_first_page_does_not_checkpoint(generated):
+def test_archive_failure_after_first_page_raises_in_streaming_consumer(generated):
     api = ArchiveAPI("calls")
     api.fail_page = 1
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
-        conn, _, _ = consumer("calls", generated)
+        conn, _, stream = consumer("calls", generated)
         conn._init_ts = UPPER
         start = dict(START)
+        stream.options.update({IS_DELETE_FLOW: "true", "calls_deletes": "true"})
         with pytest.raises(Exception, match="HubSpot"):
-            list(conn.read_table_deletes(
-                "calls", start, {"calls_deletes": "true"}
-            )[0])
+            rows, _ = stream.read(start)
+            list(rows)
     assert start == START
 
 
@@ -107,7 +107,7 @@ def test_archive_cursor_cycle_fails_closed(generated):
 @pytest.mark.parametrize("field,value", [("archived", False), ("archivedAt", None),
                                         ("archivedAt", "2026-03-01T00:00:00"),
                                         ("id", True), ("id", " ")])
-def test_malformed_archive_fails_before_checkpoint(generated, field, value):
+def test_malformed_archive_raises_during_iteration(generated, field, value):
     api = ArchiveAPI("calls")
     api.pages[1][field] = value
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
@@ -122,7 +122,7 @@ def test_malformed_archive_fails_before_checkpoint(generated, field, value):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
+def test_conflicting_duplicate_archive_raises_during_iteration(generated):
     api = ArchiveAPI("calls")
     api.pages[1]["id"] = "1"
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
@@ -134,6 +134,19 @@ def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
                     "calls_deletes": "true", "numeric_value_mode": "decimal",
                 }
             )[0])
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_identical_duplicate_archive_rows_are_deduplicated(generated):
+    api = ArchiveAPI("calls")
+    api.pages[1] = copy.deepcopy(api.pages[0])
+    with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
+        conn, _, _ = consumer("calls", generated)
+        conn._init_ts = UPPER
+        rows, _ = conn.read_table_deletes(
+            "calls", dict(START), {"calls_deletes": "true"}
+        )
+        assert [row["id"] for row in rows] == ["1"]
 
 
 @pytest.mark.parametrize("generated", [False, True])
