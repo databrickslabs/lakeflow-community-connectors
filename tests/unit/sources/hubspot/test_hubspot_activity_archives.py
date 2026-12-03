@@ -82,7 +82,9 @@ def test_archive_failure_after_first_page_does_not_checkpoint(generated):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises(Exception, match="HubSpot"):
-            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
+            list(conn.read_table_deletes(
+                "calls", start, {"calls_deletes": "true"}
+            )[0])
     assert start == START
 
 
@@ -94,11 +96,11 @@ def test_archive_cursor_cycle_fails_closed(generated):
         conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="cursor|pagination"):
-            conn.read_table_deletes(
+            list(conn.read_table_deletes(
                 "calls", dict(START), {
                     "calls_deletes": "true", "numeric_value_mode": "decimal",
                 }
-            )
+            )[0])
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -113,7 +115,9 @@ def test_malformed_archive_fails_before_checkpoint(generated, field, value):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises((RuntimeError, ValueError)):
-            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
+            list(conn.read_table_deletes(
+                "calls", start, {"calls_deletes": "true"}
+            )[0])
     assert start == START
 
 
@@ -125,8 +129,55 @@ def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
         conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
-            conn.read_table_deletes(
+            list(conn.read_table_deletes(
                 "calls", dict(START), {
                     "calls_deletes": "true", "numeric_value_mode": "decimal",
                 }
-            )
+            )[0])
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_archive_rows_stream_before_later_pages(generated):
+    api = ArchiveAPI("calls")
+    with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
+        conn, _, _ = consumer("calls", generated)
+        conn._init_ts = UPPER
+        rows, offset = conn.read_table_deletes(
+            "calls", dict(START), {"calls_deletes": "true"}
+        )
+        assert not isinstance(rows, list)
+        assert api.archive_calls == 0
+        assert next(rows)["id"] == "1"
+        assert api.archive_calls == 1
+        assert next(rows)["id"] == "2"
+        assert api.archive_calls == 2
+        assert list(rows) == []
+        assert api.archive_calls == 3
+        assert offset == {"updatedAt": UPPER}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_archive_fresh_cursors_have_a_total_page_bound(generated):
+    api = ArchiveAPI("calls")
+
+    def get(url, **kwargs):
+        if urlparse(url).path != "/crm/objects/2026-09/calls":
+            return api.get(url, **kwargs)
+        index = api.archive_calls
+        api.archive_calls += 1
+        return Mock(status_code=200, json=lambda: {
+            "results": [api.archived(str(index), "2026-03-03T00:00:00Z")],
+            "paging": {"next": {"after": f"fresh-{index}"}},
+        })
+
+    with patch("requests.get", side_effect=get), patch("time.sleep", return_value=None):
+        conn, _, _ = consumer("calls", generated)
+        conn._init_ts = UPPER
+        conn._SNAPSHOT_MAX_PAGES = 2
+        rows, _ = conn.read_table_deletes(
+            "calls", dict(START), {"calls_deletes": "true"}
+        )
+        assert next(rows)["id"] == "0"
+        assert next(rows)["id"] == "1"
+        with pytest.raises(RuntimeError, match="archive.*page limit"):
+            next(rows)

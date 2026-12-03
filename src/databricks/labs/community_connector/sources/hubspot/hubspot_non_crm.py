@@ -10,6 +10,7 @@ import math
 import sqlite3
 import tempfile
 import time
+import warnings
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import Callable
@@ -193,16 +194,18 @@ class HubspotNonCrm:
         records_key="results",
         offset_paging=False,
     ):
-        cursor = None
-        offset = 0
         state = state or self._page_state()
+        if offset_paging:
+            yield from self._offset_page_batches(
+                route, params, body, state, records_key
+            )
+            return
+        cursor = None
         while True:
             if state["pages"] >= self._MAX_PAGES:
                 raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
             arguments = dict(body if body is not None else (params or {}))
-            if offset_paging and offset:
-                arguments["offset"] = offset
-            elif cursor is not None:
+            if cursor is not None:
                 arguments["after"] = cursor
             if body is None:
                 data = self._get(route, arguments)
@@ -216,26 +219,8 @@ class HubspotNonCrm:
             if data.get("errors") or data.get("status") in {"PENDING", "PROCESSING", "CANCELED"}:
                 raise RuntimeError("Incomplete HubSpot non-CRM page")
             state["pages"] += 1
-            if offset_paging:
-                has_more = data.get("hasMore")
-                next_offset = data.get("offset")
-                total = data.get("total")
-                if (
-                    not isinstance(has_more, bool)
-                    or not _nonnegative_int(next_offset)
-                    or not _nonnegative_int(total)
-                ):
-                    raise RuntimeError("Malformed HubSpot list offset paging")
-                if has_more and (
-                    not data[records_key] or next_offset <= offset
-                ):
-                    raise RuntimeError("Non-advancing HubSpot list offset")
-                next_cursor = None
-            else:
-                has_more = False
-                next_offset = 0
-                next_cursor = _non_crm_after(data)
-            if not offset_paging and next_cursor is not None:
+            next_cursor = _non_crm_after(data)
+            if next_cursor is not None:
                 cursor_hash = hashlib.sha256(
                     f"{route}\0{next_cursor}".encode("utf-8")
                 ).hexdigest()
@@ -246,14 +231,75 @@ class HubspotNonCrm:
                 if len(state["recent_hashes"]) > self._CURSOR_HISTORY:
                     state["recent_set"].remove(state["recent_hashes"].pop(0))
             yield data[records_key]
-            if offset_paging:
-                if not has_more:
-                    return
-                offset = next_offset
-                continue
             if next_cursor is None:
                 return
             cursor = next_cursor
+
+    def _offset_page_batches(self, route, params, body, state, records_key):
+        with tempfile.TemporaryDirectory(prefix="hubspot-list-inventory-") as directory:
+            seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+            try:
+                seen.execute("CREATE TABLE identities (list_id TEXT PRIMARY KEY)")
+                yield from self._checked_offset_page_batches(
+                    route, params, body, state, records_key, seen
+                )
+            finally:
+                seen.close()
+
+    def _checked_offset_page_batches(
+        self, route, params, body, state, records_key, seen
+    ):
+        offset = 0
+        expected_total = None
+        while True:
+            if state["pages"] >= self._MAX_PAGES:
+                raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
+            arguments = dict(body if body is not None else (params or {}))
+            if offset:
+                arguments["offset"] = offset
+            if body is None:
+                data = self._get(route, arguments)
+            else:
+                data = self._post(
+                    "non_crm", self.base_url + route, arguments, NON_CRM_MIN_INTERVAL_S
+                )
+            if not isinstance(data, dict) or not isinstance(data.get(records_key), list):
+                raise RuntimeError("Malformed HubSpot non-CRM results")
+            rows = data[records_key]
+            if any(not isinstance(row, dict) for row in rows):
+                raise RuntimeError("Malformed HubSpot non-CRM result")
+            if data.get("errors") or data.get("status") in {
+                "PENDING", "PROCESSING", "CANCELED"
+            }:
+                raise RuntimeError("Incomplete HubSpot non-CRM page")
+            has_more = data.get("hasMore")
+            next_offset = data.get("offset")
+            total = data.get("total")
+            if (
+                not isinstance(has_more, bool)
+                or not _nonnegative_int(next_offset)
+                or not _nonnegative_int(total)
+            ):
+                raise RuntimeError("Malformed HubSpot list offset paging")
+            if expected_total is None:
+                expected_total = total
+            elif total != expected_total:
+                raise RuntimeError("HubSpot list inventory changed during offset paging")
+            if has_more and (not rows or next_offset <= offset):
+                raise RuntimeError("Non-advancing HubSpot list offset")
+            for row in rows:
+                identity = _non_crm_id(row.get("listId"))
+                seen.execute("INSERT OR IGNORE INTO identities VALUES (?)", (identity,))
+            state["pages"] += 1
+            yield rows
+            if not has_more:
+                unique_rows = seen.execute(
+                    "SELECT COUNT(*) FROM identities"
+                ).fetchone()[0]
+                if unique_rows != expected_total:
+                    raise RuntimeError("HubSpot list inventory count changed during paging")
+                return
+            offset = next_offset
 
     @staticmethod
     def _processing_options(table_options):
@@ -305,17 +351,20 @@ class HubspotNonCrm:
             "objectTypeId": "0-1",
             "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
             "additionalProperties": [],
-            # Keep only the current list parent while its membership pages drain.
-            "count": 1,
+            # Keep only the current inventory page while memberships drain.
+            "count": 500,
         }
         # pylint: disable=too-many-nested-blocks
         with tempfile.TemporaryDirectory(prefix="hubspot-membership-") as directory:
             seen = sqlite3.connect(f"{directory}/seen.sqlite3")
             try:
-                seen.execute("CREATE TABLE parents (list_id TEXT PRIMARY KEY)")
+                seen.execute(
+                    "CREATE TABLE parents (list_id TEXT PRIMARY KEY, row_hash TEXT)"
+                )
                 seen.execute(
                     "CREATE TABLE memberships ("
-                    "list_id TEXT, record_id TEXT, PRIMARY KEY (list_id, record_id))"
+                    "list_id TEXT, record_id TEXT, row_hash TEXT, "
+                    "PRIMARY KEY (list_id, record_id))"
                 )
                 for inventory_page in self._page_batches(
                     "/crm/lists/2026-09/search",
@@ -331,14 +380,23 @@ class HubspotNonCrm:
                                 "Non-contact list in HubSpot contact-list inventory"
                             )
                         parent = self._row("contact_lists", parent_source)
-                        self._complete_list(parent, table_options)
                         identity = parent["listId"]
-                        try:
-                            seen.execute("INSERT INTO parents VALUES (?)", (identity,))
-                        except sqlite3.IntegrityError as err:
-                            raise RuntimeError(
-                                "Duplicate HubSpot list identity across snapshot"
-                            ) from err
+                        row_hash = hashlib.sha256(
+                            _non_crm_json(parent).encode("utf-8")
+                        ).hexdigest()
+                        previous = seen.execute(
+                            "SELECT row_hash FROM parents WHERE list_id = ?", (identity,)
+                        ).fetchone()
+                        if previous is not None:
+                            if previous[0] != row_hash:
+                                raise RuntimeError(
+                                    "Conflicting duplicate HubSpot list identity across snapshot"
+                                )
+                            continue
+                        seen.execute(
+                            "INSERT INTO parents VALUES (?, ?)", (identity, row_hash)
+                        )
+                        self._complete_list(parent, table_options)
                         parents.append(identity)
                     for identity in parents:
                         route = (
@@ -358,14 +416,25 @@ class HubspotNonCrm:
                                         "contact_list_memberships"
                                     ]
                                 )
-                                try:
-                                    seen.execute(
-                                        "INSERT INTO memberships VALUES (?, ?)", key
-                                    )
-                                except sqlite3.IntegrityError as err:
-                                    raise RuntimeError(
-                                        "Duplicate HubSpot non-CRM identity across snapshot"
-                                    ) from err
+                                row_hash = hashlib.sha256(
+                                    _non_crm_json(row).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM memberships "
+                                    "WHERE list_id = ? AND record_id = ?",
+                                    key,
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != row_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot non-CRM "
+                                            "identity across snapshot"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO memberships VALUES (?, ?, ?)",
+                                    (*key, row_hash),
+                                )
                                 yield row
             finally:
                 seen.close()
@@ -481,6 +550,12 @@ class HubspotNonCrm:
                     if required:
                         raise
                     connection.execute("DELETE FROM legacy_ids")
+                    warnings.warn(
+                        "HubSpot legacy list-ID enrichment unavailable; "
+                        "legacyListId will be null",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
                 def lookup(current_id):
                     result = connection.execute(

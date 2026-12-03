@@ -29,3 +29,42 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
         ]
         results.append({"from": {"id": parent_id}, "to": targets})
     return _build_response(prep, status=200, payload={"status": "COMPLETE", "results": results})
+
+
+def _parent(corpus, from_type, parent_id):
+    return next(
+        (record for record in corpus.get(from_type) or []
+         if str(record.get("id")) == parent_id),
+        None,
+    )
+
+
+def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argument
+    match = re.search(
+        r"/crm/objects/2026-09/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
+    )
+    if not match:
+        return _build_response(prep, status=404, payload={"message": "unknown path"})
+    from_type, parent_id, to_type = match.groups()
+    parent = _parent(corpus, from_type, parent_id)
+    if parent is None:
+        return _build_response(prep, status=404, payload={"message": "parent not found"})
+    links = (parent.get("associations") or {}).get(to_type, parent.get(to_type, []))
+    if isinstance(links, dict):
+        links = links.get("results", [])
+    results = [
+        {"toObjectId": str(link["id"] if isinstance(link, dict) else link)}
+        for link in links
+    ]
+    return _build_response(prep, status=200, payload={"results": results, "paging": {}})
+
+
+def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
+    match = re.search(r"/crm/objects/2026-09/([^/]+)/([^/?]+)$", prep.url or "")
+    if not match:
+        return _build_response(prep, status=404, payload={"message": "unknown path"})
+    from_type, parent_id = match.groups()
+    parent = _parent(corpus, from_type, parent_id)
+    if parent is None:
+        return _build_response(prep, status=404, payload={"message": "parent not found"})
+    return _build_response(prep, status=200, payload=parent)

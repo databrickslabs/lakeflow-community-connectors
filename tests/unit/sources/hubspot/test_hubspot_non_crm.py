@@ -110,6 +110,27 @@ def test_memberships_all_lists_composite_keys_and_full_rescan_removal():
     assert post.call_count == 2
 
 
+def test_memberships_ignore_only_identical_duplicate_parents_and_rows():
+    parent = contact_list("1")
+    inventory = list_page(parent, parent, total=1)
+    read, post, _ = helper(inventory)
+    membership = {"recordId": 10, "membershipTimestamp": "now"}
+    with patch(NON_CRM_TEST_GET, return_value=response(page(membership, membership))) as get:
+        rows = list(read.read_table("contact_list_memberships", {}))
+    assert [(row["listId"], row["recordId"]) for row in rows] == [("1", "10")]
+    assert get.call_count == 1
+    assert post.call_args.args[2]["count"] == 500
+
+
+def test_memberships_reject_conflicting_duplicate_parent():
+    inventory = list_page(
+        contact_list("1", name="one"), contact_list("1", name="two"), total=1
+    )
+    read, _, _ = helper(inventory)
+    with pytest.raises(RuntimeError, match="Conflicting duplicate HubSpot list"):
+        list(read.read_table("contact_list_memberships", {}))
+
+
 def test_submissions_all_forms_pages_and_composite_identity():
     submission = {"conversionId": "same", "submittedAt": 123,
                   "values": [{"name": "email", "value": "a@example.invalid", "unknown": 1}],
@@ -293,6 +314,26 @@ def test_malformed_list_offset_paging(payload):
         list(read.read_table("contact_lists", {}))
 
 
+def test_list_inventory_total_must_remain_stable():
+    read, _, _ = helper(
+        list_page(contact_list("1"), offset=1, has_more=True, total=2),
+        list_page(offset=1, total=1),
+    )
+    with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
+        with pytest.raises(RuntimeError, match="inventory changed"):
+            list(read.read_table("contact_lists", {}))
+
+
+def test_list_inventory_final_count_must_match_total():
+    read, _, _ = helper(
+        list_page(contact_list("1"), offset=1, has_more=True, total=2),
+        list_page(offset=1, total=2),
+    )
+    with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
+        with pytest.raises(RuntimeError, match="inventory count"):
+            list(read.read_table("contact_lists", {}))
+
+
 @pytest.mark.parametrize("status", [403, 404])
 def test_error_after_successful_page_aborts_snapshot_without_body_leak(status):
     read, _, _ = helper()
@@ -389,7 +430,7 @@ def test_post_failure_after_page_and_noncontact_inventory_fail():
 
 def test_conflicting_duplicate_identity_fails():
     read, _, _ = helper(
-        list_page(contact_list(name="one"), contact_list(name="two"))
+        list_page(contact_list(name="one"), contact_list(name="two"), total=1)
     )
     with patch(NON_CRM_TEST_GET, return_value=response(EMPTY_LEGACY_CATALOG)):
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
@@ -494,7 +535,9 @@ def test_incomplete_or_conflicting_legacy_mapping_fails():
 ])
 def test_optional_legacy_failures_leave_ids_empty(failure):
     read, _, _ = helper(list_page(contact_list("7856")))
-    with patch(NON_CRM_TEST_GET, return_value=failure):
+    with patch(NON_CRM_TEST_GET, return_value=failure), pytest.warns(
+        RuntimeWarning, match="legacyListId will be null"
+    ):
         rows = list(read.read_table("contact_lists", {}))
     assert rows[0]["legacyListId"] is None
 

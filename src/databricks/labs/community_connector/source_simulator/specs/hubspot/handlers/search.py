@@ -31,12 +31,17 @@ def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
         for item in group.get("filters", []):
             actual = _search_value(record, item["propertyName"])
             expected = int(item["value"])
-            if item["operator"] == "GTE" and actual < expected:
+            operator = item.get("operator")
+            if operator == "GTE" and actual < expected:
                 return False
-            if item["operator"] == "GT" and actual <= expected:
+            if operator == "GT" and actual <= expected:
                 return False
-            if item["operator"] == "LTE" and actual > expected:
+            if operator == "LTE" and actual > expected:
                 return False
+            if operator == "EQ" and actual != expected:
+                return False
+            if operator not in {"GTE", "GT", "LTE", "EQ"}:
+                raise RuntimeError(f"Unsupported HubSpot search operator: {operator}")
         return True
 
     records = [record for record in records

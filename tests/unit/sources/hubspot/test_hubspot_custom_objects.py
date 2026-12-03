@@ -104,8 +104,7 @@ def test_schema_discovery_fails_401_and_caches_403(generated):
         "requests.get", return_value=_Response(status_code=403)
     ) as get:
         assert conn.list_tables() == conn.list_tables()
-        with pytest.raises(RuntimeError, match="HTTP 403"):
-            conn._custom_api_types()
+        assert conn._custom_api_types() == []
     get.assert_called_once()
 
 
@@ -268,6 +267,24 @@ def test_custom_name_collision_gets_isolated_alias(name):
         assert conn._get_api_object_type(f"custom_{name}") == "2-100"
 
 
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_prefixed_custom_name_collision_is_order_independent(generated, reverse):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    schemas = [
+        {"name": "forms", "objectTypeId": "2-100", "associations": []},
+        {"name": "custom_forms", "objectTypeId": "2-200", "associations": []},
+    ]
+    if reverse:
+        schemas.reverse()
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        tables = conn.list_tables()
+        assert "custom_forms_2_200" in tables
+        assert "custom_forms" in tables
+        assert conn._get_api_object_type("custom_forms_2_200") == "2-200"
+        assert conn._get_api_object_type("custom_forms") == "2-100"
+
+
 def test_discovery_failure_does_not_disable_standard_tables():
     conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
     with mock.patch("requests.get", return_value=_Response(status_code=500)), mock.patch(
@@ -276,6 +293,45 @@ def test_discovery_failure_does_not_disable_standard_tables():
         tables = conn.list_tables()
     assert tables[:len(conn._STANDARD_OBJECT_TYPES)] == list(conn._STANDARD_OBJECT_TYPES)
     assert "forms" in tables
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("failure", [
+    requests.exceptions.ChunkedEncodingError("truncated"),
+    ValueError("bad json"),
+])
+def test_discovery_containment_and_failure_cache(generated, failure):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    if isinstance(failure, ValueError):
+        response = mock.Mock(status_code=200)
+        response.json.side_effect = failure
+        conn._get_custom_schemas = mock.Mock(return_value=response)
+    else:
+        conn._get_custom_schemas = mock.Mock(side_effect=failure)
+    expected = list(conn._STANDARD_OBJECT_TYPES) + conn._non_crm.list_tables()
+    with pytest.warns(RuntimeWarning, match="standard tables only") as caught:
+        assert conn.list_tables() == expected
+        assert conn.list_tables() == expected
+    assert len(caught) == 1
+    assert conn._get_custom_schemas.call_count == 1
+    assert conn._custom_api_types() == []
+    assert conn._get_custom_schemas.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_discovery_rejects_non_dict_json_without_breaking_standard_tables(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._get_custom_schemas = mock.Mock(return_value=_Response([]))
+    with pytest.warns(RuntimeWarning, match="standard tables only"):
+        assert conn.list_tables() == (
+            list(conn._STANDARD_OBJECT_TYPES) + conn._non_crm.list_tables()
+        )
+
+
+def test_custom_delete_option_is_validated_for_standard_tables():
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    with pytest.raises(ValueError, match="custom_object_deletes"):
+        conn._supports_deletes("contacts", {"custom_object_deletes": "yes"})
 
 
 @pytest.mark.parametrize("generated", [False, True])

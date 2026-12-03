@@ -202,7 +202,7 @@ def test_non_crm_page_state_evicts_old_cursor_hashes(generated):
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("separated", [False, True])
-def test_membership_snapshot_rejects_duplicate_across_page_boundary(
+def test_membership_snapshot_deduplicates_identical_rows_across_pages(
     generated, separated
 ):
     list_row = {
@@ -233,15 +233,15 @@ def test_membership_snapshot_rejects_duplicate_across_page_boundary(
     schema = conn.get_table_schema("contact_list_memberships", options)
     reader = LakeflowBatchReader(options, schema, conn)
     with patch("requests.get", side_effect=get), patch("requests.post", side_effect=post):
-        with pytest.raises(RuntimeError, match="across snapshot"):
-            list(reader.read(InputPartition(None)))
+        rows = list(reader.read(InputPartition(None)))
+    assert {row.recordId for row in rows} == ({"same", "other"} if separated else {"same"})
 
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize(
     "boundary", ["same_page", "adjacent_pages", "separated_pages"]
 )
-def test_membership_snapshot_rejects_duplicate_list_parent(generated, boundary):
+def test_membership_snapshot_deduplicates_identical_list_parent(generated, boundary):
     list_row = {
         "listId": "list-1", "objectTypeId": "0-1", "processingType": "MANUAL",
         "processingStatus": "COMPLETE",
@@ -254,26 +254,27 @@ def test_membership_snapshot_rejects_duplicate_list_parent(generated, boundary):
         if boundary == "same_page":
             payload = {
                 "lists": [list_row, list_row], "hasMore": False,
-                "offset": 0, "total": 2,
+                "offset": 0, "total": 1,
             }
         elif inventory_calls == 1:
             payload = {
                 "lists": [list_row],
                 "hasMore": True,
                 "offset": 1,
-                "total": 3 if boundary == "separated_pages" else 2,
+                "total": 2 if boundary == "separated_pages" else 1,
             }
         elif boundary == "separated_pages" and inventory_calls == 2:
             payload = {
                 "lists": [{**list_row, "listId": "list-2"}],
                 "hasMore": True,
                 "offset": 2,
-                "total": 3,
+                "total": 2,
             }
         else:
             payload = {
                 "lists": [list_row], "hasMore": False,
-                "offset": inventory_calls, "total": inventory_calls,
+                "offset": inventory_calls,
+                "total": 2 if boundary == "separated_pages" else 1,
             }
         return Mock(status_code=200, json=lambda: payload)
 
@@ -289,5 +290,70 @@ def test_membership_snapshot_rejects_duplicate_list_parent(generated, boundary):
     with patch("requests.get", side_effect=get), patch(
         "requests.post", side_effect=post
     ):
-        with pytest.raises(RuntimeError, match="list identity"):
+        rows = list(reader.read(InputPartition(None)))
+    expected = {"list-1", "list-2"} if boundary == "separated_pages" else {"list-1"}
+    assert {row.listId for row in rows} == expected
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("boundary", ["same_page", "adjacent_pages"])
+def test_membership_snapshot_rejects_conflicting_list_parent(generated, boundary):
+    first = {
+        "listId": "list-1", "objectTypeId": "0-1", "processingType": "MANUAL",
+        "processingStatus": "COMPLETE", "name": "before",
+    }
+    second = {**first, "name": "after"}
+    pages = (
+        [[first, second]] if boundary == "same_page" else [[first], [second]]
+    )
+
+    def post(_url, **_kwargs):
+        rows = pages.pop(0)
+        return Mock(status_code=200, json=lambda: {
+            "lists": rows, "hasMore": bool(pages),
+            "offset": 2 - len(pages), "total": 1,
+        })
+
+    options = {"tableName": "contact_list_memberships"}
+    conn = _connector_class(generated)({"access_token": "offline"})
+    schema = conn.get_table_schema("contact_list_memberships", options)
+    reader = LakeflowBatchReader(options, schema, conn)
+    with patch("requests.post", side_effect=post), patch(
+        "requests.get", return_value=Mock(status_code=200, json=lambda: {"results": []})
+    ):
+        with pytest.raises(RuntimeError, match="Conflicting duplicate HubSpot list"):
+            list(reader.read(InputPartition(None)))
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("boundary", ["same_page", "adjacent_pages"])
+def test_membership_snapshot_rejects_conflicting_membership(generated, boundary):
+    list_row = {
+        "listId": "list-1", "objectTypeId": "0-1", "processingType": "MANUAL",
+        "processingStatus": "COMPLETE",
+    }
+    first = {"recordId": "same", "membershipTimestamp": "before"}
+    second = {"recordId": "same", "membershipTimestamp": "after"}
+    pages = (
+        [[first, second]] if boundary == "same_page" else [[first], [second]]
+    )
+
+    def post(_url, **_kwargs):
+        return Mock(status_code=200, json=lambda: {
+            "lists": [list_row], "hasMore": False, "offset": 0, "total": 1,
+        })
+
+    def get(_url, **_kwargs):
+        rows = pages.pop(0)
+        payload = {"results": rows}
+        if pages:
+            payload["paging"] = {"next": {"after": "next"}}
+        return Mock(status_code=200, json=lambda: payload)
+
+    options = {"tableName": "contact_list_memberships"}
+    conn = _connector_class(generated)({"access_token": "offline"})
+    schema = conn.get_table_schema("contact_list_memberships", options)
+    reader = LakeflowBatchReader(options, schema, conn)
+    with patch("requests.get", side_effect=get), patch("requests.post", side_effect=post):
+        with pytest.raises(RuntimeError, match="Conflicting duplicate HubSpot non-CRM"):
             list(reader.read(InputPartition(None)))

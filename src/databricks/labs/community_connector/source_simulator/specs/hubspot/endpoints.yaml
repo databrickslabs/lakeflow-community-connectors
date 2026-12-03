@@ -28,12 +28,7 @@ endpoints:
     response: {pagination_style: none, wrapper: {records_key: results}}
   - path: /crm/lists/2026-09/search
     method: POST
-    corpus: contact_lists
-    response:
-      pagination_style: none
-      wrapper:
-        records_key: lists
-        extras: {hasMore: false, offset: 0, total: 0}
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.list_ids:serve_list_search
   - path: /contacts/v1/lists
     method: GET
     handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.list_ids:serve_legacy_lists
@@ -77,6 +72,14 @@ endpoints:
   - path: /crm/associations/2026-09/{from_type}/{to_type}/batch/read
     method: POST
     handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_associations
+
+  - path: /crm/objects/2026-09/{from_type}/{parent_id}/associations/{to_type}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_association_pages
+
+  - path: /crm/objects/2026-09/{object_type}/{object_id}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_object
 
   # Per-table listing endpoints (GET).
   - path: /crm/objects/2026-09/contacts

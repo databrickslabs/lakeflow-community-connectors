@@ -39,6 +39,34 @@ def serve_legacy_lists(
     return _build_response(prep, status=200, payload=payload)
 
 
+def serve_list_search(
+    prep: PreparedRequest, spec: Any, corpus: Any
+) -> Response:  # noqa: ARG001
+    """Return an offset-paged current-list inventory with an accurate total."""
+    body = json.loads(prep.body or b"{}")
+    start = int(body.get("offset", 0))
+    count = int(body.get("count", 500))
+    records = [
+        record for record in corpus.get("contact_lists") or []
+        if record.get("objectTypeId") == body.get("objectTypeId", "0-1")
+        and record.get("processingType") in body.get(
+            "processingTypes", ["MANUAL", "DYNAMIC", "SNAPSHOT"]
+        )
+    ]
+    page = records[start : start + count]
+    next_offset = start + len(page)
+    return _build_response(
+        prep,
+        status=200,
+        payload={
+            "lists": page,
+            "hasMore": next_offset < len(records),
+            "offset": next_offset,
+            "total": len(records),
+        },
+    )
+
+
 def serve_list_id_mapping(
     prep: PreparedRequest, spec: Any, corpus: Any
 ) -> Response:  # noqa: ARG001

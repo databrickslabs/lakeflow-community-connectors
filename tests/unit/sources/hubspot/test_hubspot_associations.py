@@ -3,7 +3,12 @@
 from unittest.mock import Mock, patch
 
 import pytest
+from requests import Request
 
+from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations import (
+    serve_association_pages,
+    serve_object,
+)
 from databricks.labs.community_connector.sources.hubspot.hubspot_associations import (
     ASSOCIATION_MAX_RETRIES,
     HubspotAssociations,
@@ -333,6 +338,40 @@ def test_parent_deleted_mid_read_reconciles_to_empty(generated):
     get = Mock(return_value=None)
     helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
     assert helper.read("deals", "contacts", ["gone"]) == {"gone": []}
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_404_for_live_parent_fails_instead_of_dropping_edges(generated):
+    post = Mock(return_value=missing_objects())
+    get = Mock(side_effect=[None, {"id": "live", "archived": False}])
+    helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+    with pytest.raises(RuntimeError, match="existing parent"):
+        helper.read("deals", "contacts", ["live"])
+
+
+def test_simulator_association_and_parent_routes_confirm_404():
+    corpus = {"deals": [{"id": "live", "archived": False}]}
+    base = "https://api.hubapi.com/crm/objects/2026-09/deals"
+    association = Request("GET", f"{base}/missing/associations/contacts").prepare()
+    parent = Request("GET", f"{base}/missing").prepare()
+    assert serve_association_pages(association, None, corpus).status_code == 404
+    assert serve_object(parent, None, corpus).status_code == 404
+
+
+def test_fresh_association_cursors_are_bounded():
+    helper, post, _ = reader(
+        batch(result("a", [], "one")),
+        batch(result("a", [], "two")),
+        batch(result("a", [], "three")),
+    )
+    with patch(
+        "databricks.labs.community_connector.sources.hubspot."
+        "hubspot_associations.ASSOCIATION_MAX_PAGES_PER_PARENT",
+        2,
+    ), pytest.raises(RuntimeError, match="page limit"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 3
 
 
 @pytest.mark.parametrize("generated", [False, True])

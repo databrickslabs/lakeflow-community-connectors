@@ -22,7 +22,7 @@ from typing import (
 import json
 import time
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
@@ -615,6 +615,7 @@ def register_lakeflow_source(spark):
     ASSOCIATION_MIN_INTERVAL_S = 0.11
     ASSOCIATION_MAX_RETRIES = 5
     ASSOCIATION_MAX_BACKOFF_S = 30.0
+    ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
     ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
         "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
         "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
@@ -736,6 +737,7 @@ def register_lakeflow_source(spark):
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
                 pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
                 retries = dict.fromkeys(pending, 0)
+                pages = dict.fromkeys(pending, 0)
                 seen = {parent: set() for parent in pending}
                 while pending:
                     inputs = [
@@ -801,6 +803,9 @@ def register_lakeflow_source(spark):
                             unresolved.append(retries[parent])
                             continue
                         found, cursor = results[parent]
+                        pages[parent] += 1
+                        if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                            raise RuntimeError("HubSpot association parent exceeded the page limit")
                         if cursor is not None and cursor in seen[parent]:
                             raise RuntimeError("Repeated or cyclic HubSpot association cursor")
                         targets[parent].update(found)
@@ -897,11 +902,17 @@ def register_lakeflow_source(spark):
             url = f"{base}/associations/{quote(to_type, safe='')}"
             targets, seen = set(), set()
             cursor = None
+            pages = 0
             while True:
                 params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
                 data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
                 if data is None:
-                    return set()
+                    if not self._parent_is_live(base, parent):
+                        return set()
+                    raise RuntimeError("HubSpot association GET failed for an existing parent")
+                pages += 1
+                if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                    raise RuntimeError("HubSpot association parent exceeded the page limit")
                 if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                         or any(key in data for key in ("errors", "numErrors", "category"))
                         or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -931,20 +942,25 @@ def register_lakeflow_source(spark):
                 seen.add(cursor)
             if not targets:
                 # An empty collection cannot establish that the parent still exists.
-                obj = self._get(
-                    "associations",
-                    base,
-                    {"properties": "hs_object_id", "archived": "false"},
-                    ASSOCIATION_MIN_INTERVAL_S,
-                )
-                if obj is None:
+                if not self._parent_is_live(base, parent):
                     return set()
-                if (not isinstance(obj, dict) or obj.get("archived") is not False
-                        or any(key in obj for key in ("errors", "numErrors", "category"))
-                        or obj.get("status", "COMPLETE") != "COMPLETE"
-                        or _association_identifier(obj.get("id"), "GET parent ID") != parent):
-                    raise RuntimeError("Unproven HubSpot association GET parent identity")
             return targets
+
+        def _parent_is_live(self, base: str, parent: str) -> bool:
+            obj = self._get(
+                "associations",
+                base,
+                {"properties": "hs_object_id", "archived": "false"},
+                ASSOCIATION_MIN_INTERVAL_S,
+            )
+            if obj is None:
+                return False
+            if (not isinstance(obj, dict) or obj.get("archived") is not False
+                    or any(key in obj for key in ("errors", "numErrors", "category"))
+                    or obj.get("status", "COMPLETE") != "COMPLETE"
+                    or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+                raise RuntimeError("Unproven HubSpot association GET parent identity")
+            return True
 
         @staticmethod
         def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
@@ -1272,16 +1288,18 @@ def register_lakeflow_source(spark):
             records_key="results",
             offset_paging=False,
         ):
-            cursor = None
-            offset = 0
             state = state or self._page_state()
+            if offset_paging:
+                yield from self._offset_page_batches(
+                    route, params, body, state, records_key
+                )
+                return
+            cursor = None
             while True:
                 if state["pages"] >= self._MAX_PAGES:
                     raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
                 arguments = dict(body if body is not None else (params or {}))
-                if offset_paging and offset:
-                    arguments["offset"] = offset
-                elif cursor is not None:
+                if cursor is not None:
                     arguments["after"] = cursor
                 if body is None:
                     data = self._get(route, arguments)
@@ -1295,26 +1313,8 @@ def register_lakeflow_source(spark):
                 if data.get("errors") or data.get("status") in {"PENDING", "PROCESSING", "CANCELED"}:
                     raise RuntimeError("Incomplete HubSpot non-CRM page")
                 state["pages"] += 1
-                if offset_paging:
-                    has_more = data.get("hasMore")
-                    next_offset = data.get("offset")
-                    total = data.get("total")
-                    if (
-                        not isinstance(has_more, bool)
-                        or not _nonnegative_int(next_offset)
-                        or not _nonnegative_int(total)
-                    ):
-                        raise RuntimeError("Malformed HubSpot list offset paging")
-                    if has_more and (
-                        not data[records_key] or next_offset <= offset
-                    ):
-                        raise RuntimeError("Non-advancing HubSpot list offset")
-                    next_cursor = None
-                else:
-                    has_more = False
-                    next_offset = 0
-                    next_cursor = _non_crm_after(data)
-                if not offset_paging and next_cursor is not None:
+                next_cursor = _non_crm_after(data)
+                if next_cursor is not None:
                     cursor_hash = hashlib.sha256(
                         f"{route}\0{next_cursor}".encode("utf-8")
                     ).hexdigest()
@@ -1325,14 +1325,75 @@ def register_lakeflow_source(spark):
                     if len(state["recent_hashes"]) > self._CURSOR_HISTORY:
                         state["recent_set"].remove(state["recent_hashes"].pop(0))
                 yield data[records_key]
-                if offset_paging:
-                    if not has_more:
-                        return
-                    offset = next_offset
-                    continue
                 if next_cursor is None:
                     return
                 cursor = next_cursor
+
+        def _offset_page_batches(self, route, params, body, state, records_key):
+            with tempfile.TemporaryDirectory(prefix="hubspot-list-inventory-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute("CREATE TABLE identities (list_id TEXT PRIMARY KEY)")
+                    yield from self._checked_offset_page_batches(
+                        route, params, body, state, records_key, seen
+                    )
+                finally:
+                    seen.close()
+
+        def _checked_offset_page_batches(
+            self, route, params, body, state, records_key, seen
+        ):
+            offset = 0
+            expected_total = None
+            while True:
+                if state["pages"] >= self._MAX_PAGES:
+                    raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
+                arguments = dict(body if body is not None else (params or {}))
+                if offset:
+                    arguments["offset"] = offset
+                if body is None:
+                    data = self._get(route, arguments)
+                else:
+                    data = self._post(
+                        "non_crm", self.base_url + route, arguments, NON_CRM_MIN_INTERVAL_S
+                    )
+                if not isinstance(data, dict) or not isinstance(data.get(records_key), list):
+                    raise RuntimeError("Malformed HubSpot non-CRM results")
+                rows = data[records_key]
+                if any(not isinstance(row, dict) for row in rows):
+                    raise RuntimeError("Malformed HubSpot non-CRM result")
+                if data.get("errors") or data.get("status") in {
+                    "PENDING", "PROCESSING", "CANCELED"
+                }:
+                    raise RuntimeError("Incomplete HubSpot non-CRM page")
+                has_more = data.get("hasMore")
+                next_offset = data.get("offset")
+                total = data.get("total")
+                if (
+                    not isinstance(has_more, bool)
+                    or not _nonnegative_int(next_offset)
+                    or not _nonnegative_int(total)
+                ):
+                    raise RuntimeError("Malformed HubSpot list offset paging")
+                if expected_total is None:
+                    expected_total = total
+                elif total != expected_total:
+                    raise RuntimeError("HubSpot list inventory changed during offset paging")
+                if has_more and (not rows or next_offset <= offset):
+                    raise RuntimeError("Non-advancing HubSpot list offset")
+                for row in rows:
+                    identity = _non_crm_id(row.get("listId"))
+                    seen.execute("INSERT OR IGNORE INTO identities VALUES (?)", (identity,))
+                state["pages"] += 1
+                yield rows
+                if not has_more:
+                    unique_rows = seen.execute(
+                        "SELECT COUNT(*) FROM identities"
+                    ).fetchone()[0]
+                    if unique_rows != expected_total:
+                        raise RuntimeError("HubSpot list inventory count changed during paging")
+                    return
+                offset = next_offset
 
         @staticmethod
         def _processing_options(table_options):
@@ -1384,17 +1445,20 @@ def register_lakeflow_source(spark):
                 "objectTypeId": "0-1",
                 "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
                 "additionalProperties": [],
-                # Keep only the current list parent while its membership pages drain.
-                "count": 1,
+                # Keep only the current inventory page while memberships drain.
+                "count": 500,
             }
             # pylint: disable=too-many-nested-blocks
             with tempfile.TemporaryDirectory(prefix="hubspot-membership-") as directory:
                 seen = sqlite3.connect(f"{directory}/seen.sqlite3")
                 try:
-                    seen.execute("CREATE TABLE parents (list_id TEXT PRIMARY KEY)")
+                    seen.execute(
+                        "CREATE TABLE parents (list_id TEXT PRIMARY KEY, row_hash TEXT)"
+                    )
                     seen.execute(
                         "CREATE TABLE memberships ("
-                        "list_id TEXT, record_id TEXT, PRIMARY KEY (list_id, record_id))"
+                        "list_id TEXT, record_id TEXT, row_hash TEXT, "
+                        "PRIMARY KEY (list_id, record_id))"
                     )
                     for inventory_page in self._page_batches(
                         "/crm/lists/2026-09/search",
@@ -1410,14 +1474,23 @@ def register_lakeflow_source(spark):
                                     "Non-contact list in HubSpot contact-list inventory"
                                 )
                             parent = self._row("contact_lists", parent_source)
-                            self._complete_list(parent, table_options)
                             identity = parent["listId"]
-                            try:
-                                seen.execute("INSERT INTO parents VALUES (?)", (identity,))
-                            except sqlite3.IntegrityError as err:
-                                raise RuntimeError(
-                                    "Duplicate HubSpot list identity across snapshot"
-                                ) from err
+                            row_hash = hashlib.sha256(
+                                _non_crm_json(parent).encode("utf-8")
+                            ).hexdigest()
+                            previous = seen.execute(
+                                "SELECT row_hash FROM parents WHERE list_id = ?", (identity,)
+                            ).fetchone()
+                            if previous is not None:
+                                if previous[0] != row_hash:
+                                    raise RuntimeError(
+                                        "Conflicting duplicate HubSpot list identity across snapshot"
+                                    )
+                                continue
+                            seen.execute(
+                                "INSERT INTO parents VALUES (?, ?)", (identity, row_hash)
+                            )
+                            self._complete_list(parent, table_options)
                             parents.append(identity)
                         for identity in parents:
                             route = (
@@ -1437,14 +1510,25 @@ def register_lakeflow_source(spark):
                                             "contact_list_memberships"
                                         ]
                                     )
-                                    try:
-                                        seen.execute(
-                                            "INSERT INTO memberships VALUES (?, ?)", key
-                                        )
-                                    except sqlite3.IntegrityError as err:
-                                        raise RuntimeError(
-                                            "Duplicate HubSpot non-CRM identity across snapshot"
-                                        ) from err
+                                    row_hash = hashlib.sha256(
+                                        _non_crm_json(row).encode("utf-8")
+                                    ).hexdigest()
+                                    previous = seen.execute(
+                                        "SELECT row_hash FROM memberships "
+                                        "WHERE list_id = ? AND record_id = ?",
+                                        key,
+                                    ).fetchone()
+                                    if previous is not None:
+                                        if previous[0] != row_hash:
+                                            raise RuntimeError(
+                                                "Conflicting duplicate HubSpot non-CRM "
+                                                "identity across snapshot"
+                                            )
+                                        continue
+                                    seen.execute(
+                                        "INSERT INTO memberships VALUES (?, ?, ?)",
+                                        (*key, row_hash),
+                                    )
                                     yield row
                 finally:
                     seen.close()
@@ -1560,6 +1644,12 @@ def register_lakeflow_source(spark):
                         if required:
                             raise
                         connection.execute("DELETE FROM legacy_ids")
+                        warnings.warn(
+                            "HubSpot legacy list-ID enrichment unavailable; "
+                            "legacyListId will be null",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
 
                     def lookup(current_id):
                         result = connection.execute(
@@ -1740,11 +1830,9 @@ def register_lakeflow_source(spark):
         alias = name.lower()
         if alias in reserved:
             alias = f"custom_{alias}"
-        elif alias in custom_types:
-            raise RuntimeError("HubSpot custom schema has a conflicting identity")
-        if alias in reserved:
+        if alias in reserved or alias in custom_types:
             alias = f"{alias}_{object_type.replace('-', '_')}"
-        if alias in custom_types:
+        if alias in reserved or alias in custom_types:
             raise RuntimeError("HubSpot custom schema has a conflicting identity")
         return alias
 
@@ -1813,6 +1901,7 @@ def register_lakeflow_source(spark):
             self._metadata_cache = {}
             self._custom_objects = None
             self._custom_schema_access_denied = False
+            self._custom_objects_failure = None
             self._custom_object_types = {}
             self._custom_object_configs = {}
 
@@ -1913,7 +2002,9 @@ def register_lakeflow_source(spark):
             )
 
         def _custom_api_types(self) -> List[str]:
-            self._discover_custom_objects(require_access=True)
+            if self._custom_objects_failure is not None:
+                return []
+            self._discover_custom_objects()
             return list(self._custom_object_types.values())
 
         def _post_association_read(
@@ -1981,15 +2072,19 @@ def register_lakeflow_source(spark):
                 "notes",
             ]
 
-            # Add dynamic discovery of custom objects
-            try:
-                standard_tables.extend(self._discover_custom_objects())
-            except RuntimeError as exc:
-                warnings.warn(
-                    f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+            # A failed discovery is stable for this connector instance. Retrying it
+            # for metadata and every microbatch would repeatedly stall standard reads.
+            if self._custom_objects_failure is None:
+                try:
+                    standard_tables.extend(self._discover_custom_objects())
+                except RuntimeError as exc:
+                    self._custom_objects_failure = str(exc)
+                    warnings.warn(
+                        "HubSpot custom-object discovery unavailable; reading standard "
+                        f"tables only: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
             return standard_tables + self._non_crm.list_tables()
 
@@ -2006,7 +2101,7 @@ def register_lakeflow_source(spark):
                         response = requests.get(
                             url, headers=self.auth_header, timeout=60
                         )
-                    except (requests.ConnectionError, requests.Timeout) as error:
+                    except requests.RequestException as error:
                         if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
                             time.sleep(self._schema_retry_delay(None, attempt))
                             continue
@@ -2037,9 +2132,13 @@ def register_lakeflow_source(spark):
                 if require_access and self._custom_schema_access_denied:
                     raise RuntimeError("HubSpot schema discovery failed: HTTP 403")
                 return list(self._custom_objects)
-            resp = self._get_custom_schemas()
-            if resp.status_code == 403 and not require_access:
-                self._custom_schema_access_denied = True
+            try:
+                resp = self._get_custom_schemas()
+            except requests.RequestException as exc:
+                raise RuntimeError("HubSpot schema discovery request failed") from exc
+            if resp.status_code == 403:
+                if not require_access:
+                    self._custom_schema_access_denied = True
                 self._custom_objects = []
                 return []
             if resp.status_code != 200:
@@ -2047,14 +2146,20 @@ def register_lakeflow_source(spark):
                     f"HubSpot schema discovery failed: HTTP {resp.status_code}"
                 )
             try:
-                schemas = resp.json().get("results")
-            except ValueError:
+                payload = resp.json()
+            except (TypeError, ValueError):
                 raise RuntimeError("Malformed HubSpot schema discovery JSON") from None
+            if not isinstance(payload, dict):
+                raise RuntimeError("Malformed HubSpot schema discovery response")
+            schemas = payload.get("results")
             if not isinstance(schemas, list):
                 raise RuntimeError("Malformed HubSpot schema discovery results")
 
             names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
             custom_types = {}
+            source_names = set()
+            custom_schemas = []
+            reserved_names = set(self._object_config) | set(NON_CRM_TABLES)
             for schema in schemas:
                 if not isinstance(schema, dict):
                     raise RuntimeError("Malformed HubSpot custom schema")
@@ -2069,12 +2174,26 @@ def register_lakeflow_source(spark):
                     or not name
                 ):
                     raise RuntimeError("HubSpot custom schema requires name and objectTypeId")
-                alias = _custom_table_alias(
-                    name, object_type,
-                    set(self._object_config) | set(NON_CRM_TABLES), custom_types,
-                )
+                if name.lower() in source_names:
+                    raise RuntimeError("HubSpot custom schema has a conflicting identity")
+                source_names.add(name.lower())
                 if object_type in names_by_type:
                     raise RuntimeError("HubSpot custom schema has a conflicting identity")
+                custom_schemas.append(schema)
+
+            for schema in sorted(
+                custom_schemas,
+                key=lambda item: (
+                    item["name"].lower() not in reserved_names,
+                    item["name"].lower(),
+                    item["objectTypeId"],
+                ),
+            ):
+                name = schema["name"]
+                object_type = schema["objectTypeId"]
+                alias = _custom_table_alias(
+                    name, object_type, reserved_names, custom_types,
+                )
                 custom_types[alias] = object_type
                 names_by_type[object_type] = alias
 
@@ -2159,11 +2278,11 @@ def register_lakeflow_source(spark):
                 if option not in {"true", "false"}:
                     raise ValueError("calls_deletes must be true or false")
                 return option == "true"
-            if table_name not in self._custom_object_configs:
-                return enabled
             option = (table_options or {}).get("custom_object_deletes", "false")
             if option not in {"true", "false"}:
                 raise ValueError("custom_object_deletes must be true or false")
+            if table_name not in self._custom_object_configs:
+                return enabled
             return option == "true"
 
         @staticmethod
@@ -2447,11 +2566,21 @@ def register_lakeflow_source(spark):
                     )
 
                 try:
-                    return resp.json()["results"]
+                    properties = resp.json()["results"]
                 except (KeyError, TypeError, ValueError):
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     ) from None
+                if not isinstance(properties, list):
+                    raise RuntimeError(
+                        f"Malformed HubSpot properties response for {object_type}"
+                    )
+                self._property_types[object_type] = {
+                    prop.get("name"): prop.get("type")
+                    for prop in properties
+                    if isinstance(prop, dict) and prop.get("name")
+                }
+                return properties
             except Exception as e:
                 # Re-raise (don't return an error dict): callers iterate this as a
                 # list of property dicts, so a dict here turns a real API error into
@@ -2537,75 +2666,74 @@ def register_lakeflow_source(spark):
                 after = None
                 recent_hashes = []
                 recent_set = set()
-                previous_page_ids = set()
                 page_count = 0
-                while True:
-                    if page_count >= self._SNAPSHOT_MAX_PAGES:
-                        raise RuntimeError("HubSpot snapshot exceeded the page limit")
-                    records, next_after = self._fetch_full_refresh_batch(
-                        table_name,
-                        property_names,
-                        associations,
-                        after,
-                        archived=False,
-                    )
-                    page_count += 1
-                    if not records and next_after is not None:
-                        raise RuntimeError("Empty HubSpot snapshot page has pagination")
-                    page_ids = set()
-                    for record in records:
-                        if not isinstance(record, dict):
-                            raise RuntimeError("Malformed HubSpot snapshot record")
-                        identity = record.get("id")
-                        if (
-                            isinstance(identity, bool)
-                            or not isinstance(identity, (str, int))
-                            or not str(identity).strip()
-                            or record.get("archived", False) is not False
-                        ):
-                            raise RuntimeError(
-                                "Malformed HubSpot active snapshot identity"
-                            )
-                        identity = str(identity)
-                        if identity in page_ids:
-                            raise RuntimeError(
-                                "Duplicate HubSpot snapshot identity in page"
-                            )
-                        page_ids.add(identity)
-                    if page_ids & previous_page_ids:
-                        raise RuntimeError("Duplicate HubSpot snapshot identity across pages")
-                    if next_after is not None:
-                        cursor_hash = hashlib.sha256(
-                            str(next_after).encode("utf-8")
-                        ).hexdigest()
-                        if cursor_hash in recent_set:
-                            raise RuntimeError(
-                                "HubSpot snapshot pagination cursor repeated"
-                            )
-                        recent_set.add(cursor_hash)
-                        recent_hashes.append(cursor_hash)
-                        if len(recent_hashes) > self._SNAPSHOT_CURSOR_HISTORY:
-                            recent_set.remove(recent_hashes.pop(0))
-                    self._hydrate_associations(
-                        table_name,
-                        records,
-                        associations,
-                        association_value_mode,
-                    )
-                    for record in records:
-                        yield self._transform_single_record(
-                            record,
-                            table_name,
-                            associations,
-                            association_value_mode,
-                            property_names,
-                            numeric_value_mode,
+                with tempfile.TemporaryDirectory(prefix="hubspot-crm-snapshot-") as directory:
+                    with closing(sqlite3.connect(f"{directory}/seen.sqlite3")) as seen:
+                        seen.execute(
+                            "CREATE TABLE identities (identity TEXT PRIMARY KEY, row_hash TEXT)"
                         )
-                    previous_page_ids = page_ids
-                    if next_after is None:
-                        return
-                    after = next_after
-                    time.sleep(0.1)
+                        while True:
+                            if page_count >= self._SNAPSHOT_MAX_PAGES:
+                                raise RuntimeError("HubSpot snapshot exceeded the page limit")
+                            records, next_after = self._fetch_full_refresh_batch(
+                                table_name, property_names, associations, after, archived=False,
+                            )
+                            page_count += 1
+                            if not records and next_after is not None:
+                                raise RuntimeError("Empty HubSpot snapshot page has pagination")
+                            unique_records = []
+                            for record in records:
+                                if not isinstance(record, dict):
+                                    raise RuntimeError("Malformed HubSpot snapshot record")
+                                identity = record.get("id")
+                                if (
+                                    isinstance(identity, bool)
+                                    or not isinstance(identity, (str, int))
+                                    or not str(identity).strip()
+                                    or record.get("archived", False) is not False
+                                ):
+                                    raise RuntimeError("Malformed HubSpot active snapshot identity")
+                                identity = str(identity)
+                                row_hash = hashlib.sha256(
+                                    json.dumps(
+                                        record, sort_keys=True, separators=(",", ":"), default=str
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM identities WHERE identity = ?", (identity,)
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != row_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot snapshot identity"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO identities VALUES (?, ?)", (identity, row_hash)
+                                )
+                                unique_records.append({**record, "id": identity})
+                            if next_after is not None:
+                                cursor_hash = hashlib.sha256(
+                                    str(next_after).encode("utf-8")
+                                ).hexdigest()
+                                if cursor_hash in recent_set:
+                                    raise RuntimeError("HubSpot snapshot pagination cursor repeated")
+                                recent_set.add(cursor_hash)
+                                recent_hashes.append(cursor_hash)
+                                if len(recent_hashes) > self._SNAPSHOT_CURSOR_HISTORY:
+                                    recent_set.remove(recent_hashes.pop(0))
+                            self._hydrate_associations(
+                                table_name, unique_records, associations, association_value_mode,
+                            )
+                            for record in unique_records:
+                                yield self._transform_single_record(
+                                    record, table_name, associations, association_value_mode,
+                                    property_names, numeric_value_mode,
+                                )
+                            if next_after is None:
+                                return
+                            after = next_after
+                            time.sleep(0.1)
 
             return pages()
 
@@ -2643,63 +2771,84 @@ def register_lakeflow_source(spark):
             metadata = self.read_table_metadata(table_name, table_options)
             properties = metadata.get("property_names", [])
             numeric_mode = metadata.get("numeric_value_mode", "bigint")
-            rows, seen_ids, seen_cursors = [], {}, set()
-            after = None
-            while True:
-                records, next_after = self._fetch_full_refresh_batch(
-                    table_name, properties, associations=[], after=after, archived=True
-                )
-                if not records and next_after is not None:
-                    raise RuntimeError("Empty HubSpot archive page has pagination")
-                for record in records:
-                    if not isinstance(record, dict) or record.get("archived") is not True:
-                        raise RuntimeError("Malformed HubSpot archive record")
-                    raw_id = record.get("id")
-                    if (
-                        isinstance(raw_id, bool)
-                        or not isinstance(raw_id, (str, int))
-                        or not str(raw_id).strip()
-                    ):
-                        raise RuntimeError("Malformed HubSpot archive identity")
-                    identity = str(raw_id)
-                    archived = self._archive_time(record.get("archivedAt"))
-                    if archived > upper or (
-                        checkpoint is not None and archived <= checkpoint
-                    ):
-                        continue
-                    record_hash = hashlib.sha256(
-                        json.dumps(
-                            record, sort_keys=True, separators=(",", ":"), default=str
-                        ).encode("utf-8")
-                    ).hexdigest()
-                    if identity in seen_ids:
-                        if seen_ids[identity] != record_hash:
-                            raise RuntimeError(
-                                "Conflicting duplicate HubSpot archive identity"
+
+            def rows():
+                with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+                    seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                    try:
+                        seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                        seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                        after = None
+                        page_count = 0
+                        while True:
+                            if page_count >= self._SNAPSHOT_MAX_PAGES:
+                                raise RuntimeError("HubSpot archive exceeded the page limit")
+                            records, next_after = self._fetch_full_refresh_batch(
+                                table_name, properties, associations=[], after=after, archived=True
                             )
-                        continue
-                    seen_ids[identity] = record_hash
-                    row = self._transform_single_record(
-                        {**record, "id": identity},
-                        table_name,
-                        [],
-                        "ids",
-                        properties,
-                        numeric_mode,
-                    )
-                    row["updatedAt"] = archived.isoformat(
-                        timespec="milliseconds"
-                    ).replace("+00:00", "Z")
-                    rows.append(row)
-                if next_after is None:
-                    break
-                cursor = str(next_after)
-                if cursor in seen_cursors:
-                    raise RuntimeError("HubSpot archive pagination cursor repeated")
-                seen_cursors.add(cursor)
-                after = next_after
-                time.sleep(0.1)
-            return iter(rows), {"updatedAt": self._init_ts}
+                            page_count += 1
+                            if not records and next_after is not None:
+                                raise RuntimeError("Empty HubSpot archive page has pagination")
+                            for record in records:
+                                if not isinstance(record, dict) or record.get("archived") is not True:
+                                    raise RuntimeError("Malformed HubSpot archive record")
+                                raw_id = record.get("id")
+                                if (
+                                    isinstance(raw_id, bool)
+                                    or not isinstance(raw_id, (str, int))
+                                    or not str(raw_id).strip()
+                                ):
+                                    raise RuntimeError("Malformed HubSpot archive identity")
+                                identity = str(raw_id)
+                                archived = self._archive_time(record.get("archivedAt"))
+                                if archived > upper or (
+                                    checkpoint is not None and archived <= checkpoint
+                                ):
+                                    continue
+                                record_hash = hashlib.sha256(
+                                    json.dumps(
+                                        record, sort_keys=True, separators=(",", ":"), default=str
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM ids WHERE identity = ?", (identity,)
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != record_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot archive identity"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
+                                )
+                                row = self._transform_single_record(
+                                    {**record, "id": identity},
+                                    table_name,
+                                    [],
+                                    "ids",
+                                    properties,
+                                    numeric_mode,
+                                )
+                                row["updatedAt"] = archived.isoformat(
+                                    timespec="milliseconds"
+                                ).replace("+00:00", "Z")
+                                yield row
+                            if next_after is None:
+                                break
+                            cursor = str(next_after)
+                            try:
+                                seen.execute("INSERT INTO cursors VALUES (?)", (cursor,))
+                            except sqlite3.IntegrityError:
+                                raise RuntimeError(
+                                    "HubSpot archive pagination cursor repeated"
+                                ) from None
+                            after = next_after
+                            time.sleep(0.1)
+                    finally:
+                        seen.close()
+
+            return rows(), {"updatedAt": self._init_ts}
 
         def _read_data(  # pylint: disable=too-many-statements
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -2931,6 +3080,16 @@ def register_lakeflow_source(spark):
                     "value": str(last_updated_ms),
                 }
             ]
+            upper_ms = int(
+                datetime.fromisoformat(self._init_ts.replace("Z", "+00:00")).timestamp()
+                * 1000
+            )
+            upper_filter = {
+                "propertyName": cursor_property_field,
+                "operator": "LTE",
+                "value": str(upper_ms),
+            }
+            filters.append(upper_filter)
             filter_groups = [{"filters": filters}]
             if boundary is not None:
                 boundary_updated, boundary_id = boundary
@@ -2939,11 +3098,14 @@ def register_lakeflow_source(spark):
                     * 1000
                 )
                 filter_groups = [
-                    {"filters": [{
-                        "propertyName": cursor_property_field,
-                        "operator": "GT",
-                        "value": str(boundary_ms),
-                    }]},
+                    {"filters": [
+                        {
+                            "propertyName": cursor_property_field,
+                            "operator": "GT",
+                            "value": str(boundary_ms),
+                        },
+                        upper_filter,
+                    ]},
                     {"filters": [
                         {
                             "propertyName": cursor_property_field,
@@ -2955,6 +3117,7 @@ def register_lakeflow_source(spark):
                             "operator": "GT",
                             "value": boundary_id,
                         },
+                        upper_filter,
                     ]},
                 ]
 

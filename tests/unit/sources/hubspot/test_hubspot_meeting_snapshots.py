@@ -111,7 +111,7 @@ def test_meeting_snapshot_bounds_cursor_history_and_total_pages(generated):
 @pytest.mark.parametrize("generated", [False, True])
 def test_meeting_snapshot_rejects_duplicate_across_page_boundary(generated):
     api = SnapshotAPI()
-    api.pages[1]["results"][0]["id"] = "1"
+    api.pages[1]["results"][0] = {**api.parent(), "id": "1", "createdAt": "changed"}
     with patch("requests.get", side_effect=api.get), patch(
         "requests.post", side_effect=api.post
     ), patch("time.sleep"):
@@ -122,12 +122,46 @@ def test_meeting_snapshot_rejects_duplicate_across_page_boundary(generated):
                 "numeric_value_mode": "decimal",
             }, schema, conn
         )
-        with pytest.raises(RuntimeError, match="across pages"):
+        with pytest.raises(RuntimeError, match="Conflicting duplicate"):
             list(reader.read(InputPartition(None)))
 
 
 @pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("case", ["empty_continuation", "cycle", "malformed_record", "duplicate_id", "archived_record"])
+@pytest.mark.parametrize("boundary", ["same_page", "adjacent", "separated"])
+def test_meeting_snapshot_deduplicates_identical_records(generated, boundary):
+    api = SnapshotAPI()
+    first = api.parent()
+    second = {**api.parent(), "id": "2"}
+    if boundary == "same_page":
+        api.pages = [{"results": [first, first]}]
+        expected = {"1"}
+    elif boundary == "adjacent":
+        api.pages = [
+            {"results": [first], "paging": {"next": {"after": "1"}}},
+            {"results": [first]},
+        ]
+        expected = {"1"}
+    else:
+        api.pages = [
+            {"results": [first], "paging": {"next": {"after": "1"}}},
+            {"results": [second], "paging": {"next": {"after": "2"}}},
+            {"results": [first]},
+        ]
+        expected = {"1", "2"}
+    with patch("requests.get", side_effect=api.get), patch(
+        "requests.post", side_effect=api.post
+    ), patch("time.sleep"):
+        conn, _, _ = consumer("meetings", generated)
+        rows, _ = conn.read_table(
+            "meetings", {}, {
+                "meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal",
+            }
+        )
+        assert {row["id"] for row in rows} == expected
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("case", ["empty_continuation", "cycle", "malformed_record", "archived_record"])
 def test_incomplete_active_snapshot_never_publishes(generated, case):
     api = SnapshotAPI()
     if case == "empty_continuation":
@@ -136,8 +170,6 @@ def test_incomplete_active_snapshot_never_publishes(generated, case):
         api.pages[1]["paging"] = {"next": {"after": "1"}}
     elif case == "malformed_record":
         api.pages[1]["results"] = [None]
-    elif case == "duplicate_id":
-        api.pages[1]["results"].append(copy.deepcopy(api.pages[1]["results"][0]))
     else:
         api.pages[1]["results"][0]["archived"] = True
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post), patch("time.sleep"):
