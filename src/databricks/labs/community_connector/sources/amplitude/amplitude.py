@@ -27,7 +27,6 @@ serves JSON built from the table schema).
 """
 
 import gzip
-import io
 import json
 import tempfile
 import time
@@ -288,10 +287,13 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
                 "/api/2/export", params=params, stream=True, timeout=EXPORT_TIMEOUT
             )
             if resp.status_code == 404:
+                resp.close()
                 return None
             if resp.status_code != 200:
+                detail = resp.text[:500]
+                resp.close()
                 raise RuntimeError(
-                    f"Amplitude Export API error: {resp.status_code} {resp.text[:500]}"
+                    f"Amplitude Export API error: {resp.status_code} {detail}"
                 )
             try:
                 return self._spool_response(resp)
@@ -302,6 +304,8 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
                     ) from exc
                 time.sleep(backoff)
                 backoff *= 2
+            finally:
+                resp.close()
         raise AssertionError("unreachable")
 
     @staticmethod
@@ -326,7 +330,11 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
 
     @classmethod
     def _iter_export_body(cls, body: IO[bytes]) -> Iterator[dict]:
-        """Yield event dicts from a spooled Export API body, then close it."""
+        """Yield event dicts from a spooled Export API body, then close it.
+
+        Real API: a ZIP archive of gzipped NDJSON files.  Simulator: a plain
+        JSON array (or NDJSON) of event rows.  Both shapes are handled.
+        """
         with body:
             if zipfile.is_zipfile(body):
                 body.seek(0)
@@ -346,15 +354,6 @@ class AmplitudeLakeflowConnect(LakeflowConnect):
                             line = line.strip()
                             if line:
                                 yield json.loads(line)
-
-    @classmethod
-    def _parse_export_body(cls, content: bytes) -> list[dict]:
-        """Parse an in-memory Export API body into a list of event dicts.
-
-        Real API: a ZIP archive of gzipped NDJSON files.  Simulator: a plain
-        JSON array (or NDJSON) of event rows.  Both shapes are handled.
-        """
-        return list(cls._iter_export_body(io.BytesIO(content)))
 
     @staticmethod
     def _parse_non_zip_body(content: bytes) -> list[dict]:

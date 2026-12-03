@@ -34,10 +34,14 @@ def _mock_response(status_code: int, text: str = "", headers: dict | None = None
 
 
 def _make_export_zip(rows: list[dict]) -> bytes:
+    return _make_export_zip_lines([json.dumps(row) for row in rows])
+
+
+def _make_export_zip_lines(lines: list[str]) -> bytes:
     gz_buffer = io.BytesIO()
     with gzip.GzipFile(fileobj=gz_buffer, mode="wb") as gz:
-        for row in rows:
-            gz.write((json.dumps(row) + "\n").encode("utf-8"))
+        for line in lines:
+            gz.write((line + "\n").encode("utf-8"))
     gz_bytes = gz_buffer.getvalue()
 
     zip_buffer = io.BytesIO()
@@ -55,13 +59,25 @@ def _mock_export_response(content: bytes, step: int = 7) -> Mock:
     return resp
 
 
-def test_parse_export_body_reads_zip_of_gzip_ndjson():
+def _spy_on_spool() -> tuple[list, object]:
+    """Patch _spool_response to record each spooled body it returns."""
+    spooled = []
+    real_spool = AmplitudeLakeflowConnect._spool_response
+
+    def spy(resp):
+        body = real_spool(resp)
+        spooled.append(body)
+        return body
+
+    return spooled, patch.object(AmplitudeLakeflowConnect, "_spool_response", side_effect=spy)
+
+
+def test_iter_export_body_reads_zip_of_gzip_ndjson():
     rows = [{"uuid": "u1"}, {"uuid": "u2"}]
-    content = _make_export_zip(rows)
+    body = io.BytesIO(_make_export_zip(rows))
 
-    parsed = AmplitudeLakeflowConnect._parse_export_body(content)
-
-    assert parsed == rows
+    assert list(AmplitudeLakeflowConnect._iter_export_body(body)) == rows
+    assert body.closed
 
 
 def test_request_with_retry_retries_network_error_then_succeeds():
@@ -141,16 +157,84 @@ def test_read_events_streams_export_body_lazily():
     connector._init_ts = "2026-06-20T12:00:00+00:00"
     rows = [{"uuid": f"u{i}", "event_type": "page_view"} for i in range(500)]
     resp = _mock_export_response(_make_export_zip(rows))
+    spooled, spy = _spy_on_spool()
 
-    with patch.object(connector, "_request_with_retry", return_value=resp):
+    with spy, patch.object(connector, "_request_with_retry", return_value=resp):
         records, offset = connector._read_events(
             {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
         )
 
-    assert not isinstance(records, list)
     assert next(records) == rows[0]
+    assert not spooled[0].closed
     assert list(records) == rows[1:]
+    assert spooled[0].closed
     assert offset == {"cursor": "2026-06-20T02:00:00+00:00"}
+
+
+def _corrupt_export_response() -> Mock:
+    """A 200 Export response whose third NDJSON line is not valid JSON."""
+    lines = [json.dumps({"uuid": "u0"}), json.dumps({"uuid": "u1"}), "{not json"]
+    return _mock_export_response(_make_export_zip_lines(lines))
+
+
+def test_read_events_defers_parsing_until_records_are_consumed():
+    """Eager parsing would raise inside _read_events; lazy parsing yields the
+    good rows first and raises only when the corrupt line is reached."""
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+
+    with patch.object(connector, "_request_with_retry", return_value=_corrupt_export_response()):
+        records, _ = connector._read_events(
+            {"cursor": "2026-06-20T00:00:00+00:00"}, {"window_hours": "1"}
+        )
+
+    assert next(records) == {"uuid": "u0"}
+    assert next(records) == {"uuid": "u1"}
+    with pytest.raises(json.JSONDecodeError):
+        next(records)
+
+
+def test_read_events_rereads_whole_window_after_a_failed_batch():
+    """A batch that fails mid-body is replayed with read(start) again, which
+    downloads the window afresh rather than resuming the failed iterator."""
+    connector = _connector()
+    connector._init_ts = "2026-06-20T12:00:00+00:00"
+    rows = [{"uuid": "u0"}, {"uuid": "u1"}, {"uuid": "u2"}]
+    responses = [_corrupt_export_response(), _mock_export_response(_make_export_zip(rows))]
+    start = {"cursor": "2026-06-20T00:00:00+00:00"}
+
+    with patch.object(connector, "_request_with_retry", side_effect=responses) as request:
+        failed, failed_offset = connector._read_events(start, {"window_hours": "1"})
+        with pytest.raises(json.JSONDecodeError):
+            list(failed)
+        replayed, replayed_offset = connector._read_events(start, {"window_hours": "1"})
+        assert list(replayed) == rows
+
+    assert request.call_count == 2
+    assert replayed_offset == failed_offset
+
+
+def test_download_export_closes_response_on_404():
+    connector = _connector()
+    resp = _mock_response(404)
+
+    with patch.object(connector, "_request_with_retry", return_value=resp):
+        assert connector._download_export({"start": "x", "end": "y"}) is None
+
+    resp.close.assert_called_once()
+
+
+def test_download_export_closes_response_on_error_status():
+    connector = _connector()
+    resp = _mock_response(400, text="bad request")
+
+    with (
+        patch.object(connector, "_request_with_retry", return_value=resp),
+        pytest.raises(RuntimeError, match="400 bad request"),
+    ):
+        connector._download_export({"start": "x", "end": "y"})
+
+    resp.close.assert_called_once()
 
 
 def test_read_events_handles_non_zip_body():
@@ -226,20 +310,14 @@ def test_read_events_parses_a_body_spooled_to_disk():
     connector._init_ts = "2026-06-20T12:00:00+00:00"
     rows = [{"uuid": f"u{i}", "event_type": "page_view"} for i in range(500)]
     content = _make_export_zip(rows)
-    spooled = []
-    real_spool = AmplitudeLakeflowConnect._spool_response
-
-    def spy(resp):
-        body = real_spool(resp)
-        spooled.append(body)
-        return body
+    spooled, spy = _spy_on_spool()
 
     with (
         patch(
             "databricks.labs.community_connector.sources.amplitude.amplitude.EXPORT_SPOOL_MAX_MEMORY",
             len(content) // 4,
         ),
-        patch.object(AmplitudeLakeflowConnect, "_spool_response", side_effect=spy),
+        spy,
         patch.object(
             connector, "_request_with_retry", return_value=_mock_export_response(content)
         ),
@@ -256,16 +334,10 @@ def test_read_events_closes_body_when_consumer_stops_early():
     connector = _connector()
     connector._init_ts = "2026-06-20T12:00:00+00:00"
     rows = [{"uuid": f"u{i}"} for i in range(10)]
-    spooled = []
-    real_spool = AmplitudeLakeflowConnect._spool_response
-
-    def spy(resp):
-        body = real_spool(resp)
-        spooled.append(body)
-        return body
+    spooled, spy = _spy_on_spool()
 
     with (
-        patch.object(AmplitudeLakeflowConnect, "_spool_response", side_effect=spy),
+        spy,
         patch.object(
             connector,
             "_request_with_retry",
@@ -277,6 +349,7 @@ def test_read_events_closes_body_when_consumer_stops_early():
         )
 
     assert next(records) == rows[0]
+    assert not spooled[0].closed
     records.close()
     assert spooled[0].closed
 
