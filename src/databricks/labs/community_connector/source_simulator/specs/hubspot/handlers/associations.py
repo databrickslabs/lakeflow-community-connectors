@@ -1,6 +1,7 @@
 """Serve complete association batches from the selected parent corpus."""
 
 import re
+from urllib.parse import urlparse
 
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.batch_read import (
     _build_response,
@@ -53,14 +54,19 @@ def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argum
     if isinstance(links, dict):
         links = links.get("results", [])
     results = [
-        {"toObjectId": str(link["id"] if isinstance(link, dict) else link)}
+        {
+            "toObjectId": str(link["id"] if isinstance(link, dict) else link),
+            "associationTypes": [],
+        }
         for link in links
     ]
     return _build_response(prep, status=200, payload={"results": results, "paging": {}})
 
 
 def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
-    match = re.search(r"/crm/objects/2026-09/([^/]+)/([^/?]+)$", prep.url or "")
+    match = re.search(
+        r"/crm/objects/2026-09/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
+    )
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, parent_id = match.groups()

@@ -1,5 +1,6 @@
 """Association payload reconciliation, independently of the HTTP transport."""
 
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 import pytest
@@ -41,6 +42,25 @@ def reader(*responses, generated=False):
 
 def inputs(post):
     return [call.args[2]["inputs"] for call in post.call_args_list]
+
+
+@contextmanager
+def association_page_limit(function, limit):
+    cells = [
+        cell for cell in function.__closure__ or []
+        if cell.cell_contents == 10_000
+    ]
+    if not cells:
+        with patch.dict(function.__globals__, {"ASSOCIATION_MAX_PAGES_PER_PARENT": limit}):
+            yield
+        return
+    for cell in cells:
+        cell.cell_contents = limit
+    try:
+        yield
+    finally:
+        for cell in cells:
+            cell.cell_contents = 10_000
 
 
 def test_independent_cursors_reordered_parents_and_duplicate_targets():
@@ -359,19 +379,48 @@ def test_simulator_association_and_parent_routes_confirm_404():
     assert serve_object(parent, None, corpus).status_code == 404
 
 
-def test_fresh_association_cursors_are_bounded():
+@pytest.mark.parametrize("generated", [False, True])
+def test_simulator_live_parent_association_fallback(generated):
+    corpus = {"deals": [{
+        "id": "live", "archived": False,
+        "associations": {"contacts": [{"id": "company-1"}]},
+    }]}
+
+    def get(_kind, url, params, _interval):
+        prep = Request("GET", url, params=params).prepare()
+        handler = serve_association_pages if "/associations/" in url else serve_object
+        response = handler(prep, None, corpus)
+        return response.json() if response.status_code == 200 else None
+
+    helper = association_class(generated)("https://example.invalid", Mock(), Mock(), get=get)
+    assert helper._read_one("deals", "contacts", "live") == {"company-1"}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_fresh_association_cursors_are_bounded(generated):
     helper, post, _ = reader(
         batch(result("a", [], "one")),
         batch(result("a", [], "two")),
         batch(result("a", [], "three")),
+        generated=generated,
     )
-    with patch(
-        "databricks.labs.community_connector.sources.hubspot."
-        "hubspot_associations.ASSOCIATION_MAX_PAGES_PER_PARENT",
-        2,
-    ), pytest.raises(RuntimeError, match="page limit"):
+    with association_page_limit(helper.read, 2), pytest.raises(
+        RuntimeError, match="page limit"
+    ):
         helper.read("contacts", "companies", ["a"])
     assert post.call_count == 3
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_fresh_association_get_cursors_are_bounded(generated):
+    pages = [get_page("target", after=f"fresh-{index}") for index in range(3)]
+    get = Mock(side_effect=pages)
+    helper = association_class(generated)("https://example.invalid", Mock(), Mock(), get=get)
+    with association_page_limit(helper._read_one, 2), pytest.raises(
+        RuntimeError, match="page limit"
+    ):
+        helper._read_one("deals", "contacts", "live")
+    assert get.call_count == 3
 
 
 @pytest.mark.parametrize("generated", [False, True])
