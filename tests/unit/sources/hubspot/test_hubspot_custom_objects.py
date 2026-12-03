@@ -259,6 +259,40 @@ def test_discovery_failure_does_not_disable_standard_tables():
 
 
 @pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("failure", [
+    requests.exceptions.ChunkedEncodingError("truncated"),
+    ValueError("bad json"),
+])
+def test_discovery_containment_and_failure_cache(generated, failure):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    if isinstance(failure, ValueError):
+        response = mock.Mock(status_code=200)
+        response.json.side_effect = failure
+        conn._get_custom_schemas = mock.Mock(return_value=response)
+    else:
+        conn._get_custom_schemas = mock.Mock(side_effect=failure)
+    with pytest.warns(RuntimeWarning, match="standard tables only") as caught:
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
+    assert len(caught) == 1
+    assert conn._get_custom_schemas.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_discovery_rejects_non_dict_json_without_breaking_standard_tables(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._get_custom_schemas = mock.Mock(return_value=_Response([]))
+    with pytest.warns(RuntimeWarning, match="standard tables only"):
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
+
+
+def test_custom_delete_option_is_validated_for_standard_tables():
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    with pytest.raises(ValueError, match="custom_object_deletes"):
+        conn._supports_deletes("contacts", {"custom_object_deletes": "yes"})
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_association_transport_retries_and_throttles(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()

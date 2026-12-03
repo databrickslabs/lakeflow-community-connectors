@@ -43,6 +43,14 @@ endpoints:
     method: POST
     handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_associations
 
+  - path: /crm/objects/2026-09/{from_type}/{parent_id}/associations/{to_type}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_association_pages
+
+  - path: /crm/objects/2026-09/{object_type}/{object_id}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_object
+
   # Per-table listing endpoints (GET).
   - path: /crm/objects/2026-09/contacts
     method: GET

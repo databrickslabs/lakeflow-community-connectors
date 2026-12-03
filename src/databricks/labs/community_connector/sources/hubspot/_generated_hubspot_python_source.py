@@ -609,6 +609,7 @@ def register_lakeflow_source(spark):
     ASSOCIATION_MIN_INTERVAL_S = 0.11
     ASSOCIATION_MAX_RETRIES = 5
     ASSOCIATION_MAX_BACKOFF_S = 30.0
+    ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
     ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
         "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
         "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
@@ -730,6 +731,7 @@ def register_lakeflow_source(spark):
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
                 pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
                 retries = dict.fromkeys(pending, 0)
+                pages = dict.fromkeys(pending, 0)
                 seen = {parent: set() for parent in pending}
                 while pending:
                     inputs = [
@@ -795,6 +797,9 @@ def register_lakeflow_source(spark):
                             unresolved.append(retries[parent])
                             continue
                         found, cursor = results[parent]
+                        pages[parent] += 1
+                        if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                            raise RuntimeError("HubSpot association parent exceeded the page limit")
                         if cursor is not None and cursor in seen[parent]:
                             raise RuntimeError("Repeated or cyclic HubSpot association cursor")
                         targets[parent].update(found)
@@ -891,11 +896,17 @@ def register_lakeflow_source(spark):
             url = f"{base}/associations/{quote(to_type, safe='')}"
             targets, seen = set(), set()
             cursor = None
+            pages = 0
             while True:
                 params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
                 data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
                 if data is None:
-                    return set()
+                    if not self._parent_is_live(base, parent):
+                        return set()
+                    raise RuntimeError("HubSpot association GET failed for an existing parent")
+                pages += 1
+                if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                    raise RuntimeError("HubSpot association parent exceeded the page limit")
                 if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                         or any(key in data for key in ("errors", "numErrors", "category"))
                         or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -925,20 +936,25 @@ def register_lakeflow_source(spark):
                 seen.add(cursor)
             if not targets:
                 # An empty collection cannot establish that the parent still exists.
-                obj = self._get(
-                    "associations",
-                    base,
-                    {"properties": "hs_object_id", "archived": "false"},
-                    ASSOCIATION_MIN_INTERVAL_S,
-                )
-                if obj is None:
+                if not self._parent_is_live(base, parent):
                     return set()
-                if (not isinstance(obj, dict) or obj.get("archived") is not False
-                        or any(key in obj for key in ("errors", "numErrors", "category"))
-                        or obj.get("status", "COMPLETE") != "COMPLETE"
-                        or _association_identifier(obj.get("id"), "GET parent ID") != parent):
-                    raise RuntimeError("Unproven HubSpot association GET parent identity")
             return targets
+
+        def _parent_is_live(self, base: str, parent: str) -> bool:
+            obj = self._get(
+                "associations",
+                base,
+                {"properties": "hs_object_id", "archived": "false"},
+                ASSOCIATION_MIN_INTERVAL_S,
+            )
+            if obj is None:
+                return False
+            if (not isinstance(obj, dict) or obj.get("archived") is not False
+                    or any(key in obj for key in ("errors", "numErrors", "category"))
+                    or obj.get("status", "COMPLETE") != "COMPLETE"
+                    or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+                raise RuntimeError("Unproven HubSpot association GET parent identity")
+            return True
 
         @staticmethod
         def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
@@ -1112,6 +1128,7 @@ def register_lakeflow_source(spark):
             # Cache for table metadata
             self._metadata_cache = {}
             self._custom_objects = None
+            self._custom_objects_failure = None
             self._custom_object_types = {}
             self._custom_object_configs = {}
 
@@ -1267,15 +1284,19 @@ def register_lakeflow_source(spark):
                 "notes",
             ]
 
-            # Add dynamic discovery of custom objects
-            try:
-                standard_tables.extend(self._discover_custom_objects())
-            except RuntimeError as exc:
-                warnings.warn(
-                    f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+            # A failed discovery is stable for this connector instance. Retrying it
+            # for metadata and every microbatch would repeatedly stall standard reads.
+            if self._custom_objects_failure is None:
+                try:
+                    standard_tables.extend(self._discover_custom_objects())
+                except RuntimeError as exc:
+                    self._custom_objects_failure = str(exc)
+                    warnings.warn(
+                        "HubSpot custom-object discovery unavailable; reading standard "
+                        f"tables only: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
             return standard_tables
 
@@ -1300,7 +1321,7 @@ def register_lakeflow_source(spark):
                         response = requests.get(
                             url, headers=self.auth_header, timeout=60
                         )
-                    except (requests.ConnectionError, requests.Timeout) as error:
+                    except requests.RequestException as error:
                         if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
                             time.sleep(self._schema_retry_delay(None, attempt))
                             continue
@@ -1327,7 +1348,10 @@ def register_lakeflow_source(spark):
             """
             if self._custom_objects is not None:
                 return list(self._custom_objects)
-            resp = self._get_custom_schemas()
+            try:
+                resp = self._get_custom_schemas()
+            except requests.RequestException as exc:
+                raise RuntimeError("HubSpot schema discovery request failed") from exc
             if resp.status_code == 403:
                 self._custom_objects = []
                 return []
@@ -1335,7 +1359,13 @@ def register_lakeflow_source(spark):
                 raise RuntimeError(
                     f"HubSpot schema discovery failed: HTTP {resp.status_code}"
                 )
-            schemas = resp.json().get("results")
+            try:
+                payload = resp.json()
+            except (TypeError, ValueError):
+                raise RuntimeError("Malformed HubSpot schema discovery JSON") from None
+            if not isinstance(payload, dict):
+                raise RuntimeError("Malformed HubSpot schema discovery response")
+            schemas = payload.get("results")
             if not isinstance(schemas, list):
                 raise RuntimeError("Malformed HubSpot schema discovery results")
 
@@ -1446,11 +1476,11 @@ def register_lakeflow_source(spark):
 
         def _supports_deletes(self, table_name, table_options):
             enabled = self._get_object_config(table_name).get("supports_deletes", False)
-            if table_name not in self._custom_object_configs:
-                return enabled
             option = (table_options or {}).get("custom_object_deletes", "false")
             if option not in {"true", "false"}:
                 raise ValueError("custom_object_deletes must be true or false")
+            if table_name not in self._custom_object_configs:
+                return enabled
             return option == "true"
 
         @staticmethod

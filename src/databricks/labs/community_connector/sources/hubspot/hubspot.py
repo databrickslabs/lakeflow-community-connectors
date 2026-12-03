@@ -57,6 +57,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         # Cache for table metadata
         self._metadata_cache = {}
         self._custom_objects = None
+        self._custom_objects_failure = None
         self._custom_object_types = {}
         self._custom_object_configs = {}
 
@@ -212,15 +213,19 @@ class HubspotLakeflowConnect(LakeflowConnect):
             "notes",
         ]
 
-        # Add dynamic discovery of custom objects
-        try:
-            standard_tables.extend(self._discover_custom_objects())
-        except RuntimeError as exc:
-            warnings.warn(
-                f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        # A failed discovery is stable for this connector instance. Retrying it
+        # for metadata and every microbatch would repeatedly stall standard reads.
+        if self._custom_objects_failure is None:
+            try:
+                standard_tables.extend(self._discover_custom_objects())
+            except RuntimeError as exc:
+                self._custom_objects_failure = str(exc)
+                warnings.warn(
+                    "HubSpot custom-object discovery unavailable; reading standard "
+                    f"tables only: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         return standard_tables
 
@@ -245,7 +250,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     response = requests.get(
                         url, headers=self.auth_header, timeout=60
                     )
-                except (requests.ConnectionError, requests.Timeout) as error:
+                except requests.RequestException as error:
                     if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
                         time.sleep(self._schema_retry_delay(None, attempt))
                         continue
@@ -272,7 +277,10 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         if self._custom_objects is not None:
             return list(self._custom_objects)
-        resp = self._get_custom_schemas()
+        try:
+            resp = self._get_custom_schemas()
+        except requests.RequestException as exc:
+            raise RuntimeError("HubSpot schema discovery request failed") from exc
         if resp.status_code == 403:
             self._custom_objects = []
             return []
@@ -280,7 +288,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
             raise RuntimeError(
                 f"HubSpot schema discovery failed: HTTP {resp.status_code}"
             )
-        schemas = resp.json().get("results")
+        try:
+            payload = resp.json()
+        except (TypeError, ValueError):
+            raise RuntimeError("Malformed HubSpot schema discovery JSON") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("Malformed HubSpot schema discovery response")
+        schemas = payload.get("results")
         if not isinstance(schemas, list):
             raise RuntimeError("Malformed HubSpot schema discovery results")
 
@@ -391,11 +405,11 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
     def _supports_deletes(self, table_name, table_options):
         enabled = self._get_object_config(table_name).get("supports_deletes", False)
-        if table_name not in self._custom_object_configs:
-            return enabled
         option = (table_options or {}).get("custom_object_deletes", "false")
         if option not in {"true", "false"}:
             raise ValueError("custom_object_deletes must be true or false")
+        if table_name not in self._custom_object_configs:
+            return enabled
         return option == "true"
 
     @staticmethod

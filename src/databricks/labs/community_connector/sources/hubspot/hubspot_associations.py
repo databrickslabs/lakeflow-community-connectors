@@ -12,6 +12,7 @@ ASSOCIATION_BATCH_READ_SIZE = 1000
 ASSOCIATION_MIN_INTERVAL_S = 0.11
 ASSOCIATION_MAX_RETRIES = 5
 ASSOCIATION_MAX_BACKOFF_S = 30.0
+ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
 ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
     "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
     "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
@@ -133,6 +134,7 @@ class HubspotAssociations:
         for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
             pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
             retries = dict.fromkeys(pending, 0)
+            pages = dict.fromkeys(pending, 0)
             seen = {parent: set() for parent in pending}
             while pending:
                 inputs = [
@@ -198,6 +200,9 @@ class HubspotAssociations:
                         unresolved.append(retries[parent])
                         continue
                     found, cursor = results[parent]
+                    pages[parent] += 1
+                    if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                        raise RuntimeError("HubSpot association parent exceeded the page limit")
                     if cursor is not None and cursor in seen[parent]:
                         raise RuntimeError("Repeated or cyclic HubSpot association cursor")
                     targets[parent].update(found)
@@ -294,11 +299,17 @@ class HubspotAssociations:
         url = f"{base}/associations/{quote(to_type, safe='')}"
         targets, seen = set(), set()
         cursor = None
+        pages = 0
         while True:
             params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
             data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
             if data is None:
-                return set()
+                if not self._parent_is_live(base, parent):
+                    return set()
+                raise RuntimeError("HubSpot association GET failed for an existing parent")
+            pages += 1
+            if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                raise RuntimeError("HubSpot association parent exceeded the page limit")
             if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                     or any(key in data for key in ("errors", "numErrors", "category"))
                     or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -328,20 +339,25 @@ class HubspotAssociations:
             seen.add(cursor)
         if not targets:
             # An empty collection cannot establish that the parent still exists.
-            obj = self._get(
-                "associations",
-                base,
-                {"properties": "hs_object_id", "archived": "false"},
-                ASSOCIATION_MIN_INTERVAL_S,
-            )
-            if obj is None:
+            if not self._parent_is_live(base, parent):
                 return set()
-            if (not isinstance(obj, dict) or obj.get("archived") is not False
-                    or any(key in obj for key in ("errors", "numErrors", "category"))
-                    or obj.get("status", "COMPLETE") != "COMPLETE"
-                    or _association_identifier(obj.get("id"), "GET parent ID") != parent):
-                raise RuntimeError("Unproven HubSpot association GET parent identity")
         return targets
+
+    def _parent_is_live(self, base: str, parent: str) -> bool:
+        obj = self._get(
+            "associations",
+            base,
+            {"properties": "hs_object_id", "archived": "false"},
+            ASSOCIATION_MIN_INTERVAL_S,
+        )
+        if obj is None:
+            return False
+        if (not isinstance(obj, dict) or obj.get("archived") is not False
+                or any(key in obj for key in ("errors", "numErrors", "category"))
+                or obj.get("status", "COMPLETE") != "COMPLETE"
+                or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+            raise RuntimeError("Unproven HubSpot association GET parent identity")
+        return True
 
     @staticmethod
     def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
