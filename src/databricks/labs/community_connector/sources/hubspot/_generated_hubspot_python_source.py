@@ -55,6 +55,8 @@ import base64
 import hashlib
 import math
 import requests
+import sqlite3
+import tempfile
 import warnings
 
 
@@ -611,6 +613,7 @@ def register_lakeflow_source(spark):
     ASSOCIATION_MIN_INTERVAL_S = 0.11
     ASSOCIATION_MAX_RETRIES = 5
     ASSOCIATION_MAX_BACKOFF_S = 30.0
+    ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
     ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
         "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
         "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
@@ -732,6 +735,7 @@ def register_lakeflow_source(spark):
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
                 pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
                 retries = dict.fromkeys(pending, 0)
+                pages = dict.fromkeys(pending, 0)
                 seen = {parent: set() for parent in pending}
                 while pending:
                     inputs = [
@@ -797,6 +801,9 @@ def register_lakeflow_source(spark):
                             unresolved.append(retries[parent])
                             continue
                         found, cursor = results[parent]
+                        pages[parent] += 1
+                        if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                            raise RuntimeError("HubSpot association parent exceeded the page limit")
                         if cursor is not None and cursor in seen[parent]:
                             raise RuntimeError("Repeated or cyclic HubSpot association cursor")
                         targets[parent].update(found)
@@ -893,11 +900,17 @@ def register_lakeflow_source(spark):
             url = f"{base}/associations/{quote(to_type, safe='')}"
             targets, seen = set(), set()
             cursor = None
+            pages = 0
             while True:
                 params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
                 data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
                 if data is None:
-                    return set()
+                    if not self._parent_is_live(base, parent):
+                        return set()
+                    raise RuntimeError("HubSpot association GET failed for an existing parent")
+                pages += 1
+                if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                    raise RuntimeError("HubSpot association parent exceeded the page limit")
                 if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
                         or any(key in data for key in ("errors", "numErrors", "category"))
                         or data.get("status", "COMPLETE") != "COMPLETE"):
@@ -927,20 +940,25 @@ def register_lakeflow_source(spark):
                 seen.add(cursor)
             if not targets:
                 # An empty collection cannot establish that the parent still exists.
-                obj = self._get(
-                    "associations",
-                    base,
-                    {"properties": "hs_object_id", "archived": "false"},
-                    ASSOCIATION_MIN_INTERVAL_S,
-                )
-                if obj is None:
+                if not self._parent_is_live(base, parent):
                     return set()
-                if (not isinstance(obj, dict) or obj.get("archived") is not False
-                        or any(key in obj for key in ("errors", "numErrors", "category"))
-                        or obj.get("status", "COMPLETE") != "COMPLETE"
-                        or _association_identifier(obj.get("id"), "GET parent ID") != parent):
-                    raise RuntimeError("Unproven HubSpot association GET parent identity")
             return targets
+
+        def _parent_is_live(self, base: str, parent: str) -> bool:
+            obj = self._get(
+                "associations",
+                base,
+                {"properties": "hs_object_id", "archived": "false"},
+                ASSOCIATION_MIN_INTERVAL_S,
+            )
+            if obj is None:
+                return False
+            if (not isinstance(obj, dict) or obj.get("archived") is not False
+                    or any(key in obj for key in ("errors", "numErrors", "category"))
+                    or obj.get("status", "COMPLETE") != "COMPLETE"
+                    or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+                raise RuntimeError("Unproven HubSpot association GET parent identity")
+            return True
 
         @staticmethod
         def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
@@ -1172,6 +1190,7 @@ def register_lakeflow_source(spark):
             # Cache for table metadata
             self._metadata_cache = {}
             self._custom_objects = None
+            self._custom_objects_failure = None
             self._custom_object_types = {}
             self._custom_object_configs = {}
 
@@ -1334,15 +1353,19 @@ def register_lakeflow_source(spark):
                 "notes",
             ]
 
-            # Add dynamic discovery of custom objects
-            try:
-                standard_tables.extend(self._discover_custom_objects())
-            except RuntimeError as exc:
-                warnings.warn(
-                    f"HubSpot custom-object discovery unavailable; reading standard tables only: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+            # A failed discovery is stable for this connector instance. Retrying it
+            # for metadata and every microbatch would repeatedly stall standard reads.
+            if self._custom_objects_failure is None:
+                try:
+                    standard_tables.extend(self._discover_custom_objects())
+                except RuntimeError as exc:
+                    self._custom_objects_failure = str(exc)
+                    warnings.warn(
+                        "HubSpot custom-object discovery unavailable; reading standard "
+                        f"tables only: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
             return standard_tables
 
@@ -1359,7 +1382,7 @@ def register_lakeflow_source(spark):
                         response = requests.get(
                             url, headers=self.auth_header, timeout=60
                         )
-                    except (requests.ConnectionError, requests.Timeout) as error:
+                    except requests.RequestException as error:
                         if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
                             time.sleep(self._schema_retry_delay(None, attempt))
                             continue
@@ -1386,7 +1409,10 @@ def register_lakeflow_source(spark):
             """
             if self._custom_objects is not None:
                 return list(self._custom_objects)
-            resp = self._get_custom_schemas()
+            try:
+                resp = self._get_custom_schemas()
+            except requests.RequestException as exc:
+                raise RuntimeError("HubSpot schema discovery request failed") from exc
             if resp.status_code == 403:
                 self._custom_objects = []
                 return []
@@ -1395,9 +1421,12 @@ def register_lakeflow_source(spark):
                     f"HubSpot schema discovery failed: HTTP {resp.status_code}"
                 )
             try:
-                schemas = resp.json().get("results")
-            except ValueError:
+                payload = resp.json()
+            except (TypeError, ValueError):
                 raise RuntimeError("Malformed HubSpot schema discovery JSON") from None
+            if not isinstance(payload, dict):
+                raise RuntimeError("Malformed HubSpot schema discovery response")
+            schemas = payload.get("results")
             if not isinstance(schemas, list):
                 raise RuntimeError("Malformed HubSpot schema discovery results")
 
@@ -1513,11 +1542,11 @@ def register_lakeflow_source(spark):
                 if option not in {"true", "false"}:
                     raise ValueError("calls_deletes must be true or false")
                 return option == "true"
-            if table_name not in self._custom_object_configs:
-                return enabled
             option = (table_options or {}).get("custom_object_deletes", "false")
             if option not in {"true", "false"}:
                 raise ValueError("custom_object_deletes must be true or false")
+            if table_name not in self._custom_object_configs:
+                return enabled
             return option == "true"
 
         @staticmethod
@@ -1797,11 +1826,21 @@ def register_lakeflow_source(spark):
                     )
 
                 try:
-                    return resp.json()["results"]
+                    properties = resp.json()["results"]
                 except (KeyError, TypeError, ValueError):
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     ) from None
+                if not isinstance(properties, list):
+                    raise RuntimeError(
+                        f"Malformed HubSpot properties response for {object_type}"
+                    )
+                self._property_types[object_type] = {
+                    prop.get("name"): prop.get("type")
+                    for prop in properties
+                    if isinstance(prop, dict) and prop.get("name")
+                }
+                return properties
             except Exception as e:
                 # Re-raise (don't return an error dict): callers iterate this as a
                 # list of property dicts, so a dict here turns a real API error into
@@ -1904,63 +1943,79 @@ def register_lakeflow_source(spark):
             metadata = self.read_table_metadata(table_name, table_options)
             properties = metadata.get("property_names", [])
             numeric_mode = metadata.get("numeric_value_mode", "bigint")
-            rows, seen_ids, seen_cursors = [], {}, set()
-            after = None
-            while True:
-                records, next_after = self._fetch_full_refresh_batch(
-                    table_name, properties, associations=[], after=after, archived=True
-                )
-                if not records and next_after is not None:
-                    raise RuntimeError("Empty HubSpot archive page has pagination")
-                for record in records:
-                    if not isinstance(record, dict) or record.get("archived") is not True:
-                        raise RuntimeError("Malformed HubSpot archive record")
-                    raw_id = record.get("id")
-                    if (
-                        isinstance(raw_id, bool)
-                        or not isinstance(raw_id, (str, int))
-                        or not str(raw_id).strip()
-                    ):
-                        raise RuntimeError("Malformed HubSpot archive identity")
-                    identity = str(raw_id)
-                    archived = self._archive_time(record.get("archivedAt"))
-                    if archived > upper or (
-                        checkpoint is not None and archived <= checkpoint
-                    ):
-                        continue
-                    record_hash = hashlib.sha256(
-                        json.dumps(
-                            record, sort_keys=True, separators=(",", ":"), default=str
-                        ).encode("utf-8")
-                    ).hexdigest()
-                    if identity in seen_ids:
-                        if seen_ids[identity] != record_hash:
-                            raise RuntimeError(
-                                "Conflicting duplicate HubSpot archive identity"
+            def rows():
+                with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+                    seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                    try:
+                        seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                        seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                        after = None
+                        while True:
+                            records, next_after = self._fetch_full_refresh_batch(
+                                table_name, properties, associations=[], after=after, archived=True
                             )
-                        continue
-                    seen_ids[identity] = record_hash
-                    row = self._transform_single_record(
-                        {**record, "id": identity},
-                        table_name,
-                        [],
-                        "ids",
-                        properties,
-                        numeric_mode,
-                    )
-                    row["updatedAt"] = archived.isoformat(
-                        timespec="milliseconds"
-                    ).replace("+00:00", "Z")
-                    rows.append(row)
-                if next_after is None:
-                    break
-                cursor = str(next_after)
-                if cursor in seen_cursors:
-                    raise RuntimeError("HubSpot archive pagination cursor repeated")
-                seen_cursors.add(cursor)
-                after = next_after
-                time.sleep(0.1)
-            return iter(rows), {"updatedAt": self._init_ts}
+                            if not records and next_after is not None:
+                                raise RuntimeError("Empty HubSpot archive page has pagination")
+                            for record in records:
+                                if not isinstance(record, dict) or record.get("archived") is not True:
+                                    raise RuntimeError("Malformed HubSpot archive record")
+                                raw_id = record.get("id")
+                                if (
+                                    isinstance(raw_id, bool)
+                                    or not isinstance(raw_id, (str, int))
+                                    or not str(raw_id).strip()
+                                ):
+                                    raise RuntimeError("Malformed HubSpot archive identity")
+                                identity = str(raw_id)
+                                archived = self._archive_time(record.get("archivedAt"))
+                                if archived > upper or (
+                                    checkpoint is not None and archived <= checkpoint
+                                ):
+                                    continue
+                                record_hash = hashlib.sha256(
+                                    json.dumps(
+                                        record, sort_keys=True, separators=(",", ":"), default=str
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM ids WHERE identity = ?", (identity,)
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != record_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot archive identity"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
+                                )
+                                row = self._transform_single_record(
+                                    {**record, "id": identity},
+                                    table_name,
+                                    [],
+                                    "ids",
+                                    properties,
+                                    numeric_mode,
+                                )
+                                row["updatedAt"] = archived.isoformat(
+                                    timespec="milliseconds"
+                                ).replace("+00:00", "Z")
+                                yield row
+                            if next_after is None:
+                                break
+                            cursor = str(next_after)
+                            try:
+                                seen.execute("INSERT INTO cursors VALUES (?)", (cursor,))
+                            except sqlite3.IntegrityError:
+                                raise RuntimeError(
+                                    "HubSpot archive pagination cursor repeated"
+                                ) from None
+                            after = next_after
+                            time.sleep(0.1)
+                    finally:
+                        seen.close()
+
+            return rows(), {"updatedAt": self._init_ts}
 
         def _read_data(  # pylint: disable=too-many-statements
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -2192,6 +2247,16 @@ def register_lakeflow_source(spark):
                     "value": str(last_updated_ms),
                 }
             ]
+            upper_ms = int(
+                datetime.fromisoformat(self._init_ts.replace("Z", "+00:00")).timestamp()
+                * 1000
+            )
+            upper_filter = {
+                "propertyName": cursor_property_field,
+                "operator": "LTE",
+                "value": str(upper_ms),
+            }
+            filters.append(upper_filter)
             filter_groups = [{"filters": filters}]
             if boundary is not None:
                 boundary_updated, boundary_id = boundary
@@ -2200,11 +2265,14 @@ def register_lakeflow_source(spark):
                     * 1000
                 )
                 filter_groups = [
-                    {"filters": [{
-                        "propertyName": cursor_property_field,
-                        "operator": "GT",
-                        "value": str(boundary_ms),
-                    }]},
+                    {"filters": [
+                        {
+                            "propertyName": cursor_property_field,
+                            "operator": "GT",
+                            "value": str(boundary_ms),
+                        },
+                        upper_filter,
+                    ]},
                     {"filters": [
                         {
                             "propertyName": cursor_property_field,
@@ -2216,6 +2284,7 @@ def register_lakeflow_source(spark):
                             "operator": "GT",
                             "value": boundary_id,
                         },
+                        upper_filter,
                     ]},
                 ]
 

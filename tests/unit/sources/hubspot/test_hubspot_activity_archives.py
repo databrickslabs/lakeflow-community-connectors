@@ -82,7 +82,9 @@ def test_archive_failure_after_first_page_does_not_checkpoint(generated):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises(Exception, match="HubSpot"):
-            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
+            list(conn.read_table_deletes(
+                "calls", start, {"calls_deletes": "true"}
+            )[0])
     assert start == START
 
 
@@ -94,11 +96,11 @@ def test_archive_cursor_cycle_fails_closed(generated):
         conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="cursor|pagination"):
-            conn.read_table_deletes(
+            list(conn.read_table_deletes(
                 "calls", dict(START), {
                     "calls_deletes": "true", "numeric_value_mode": "decimal",
                 }
-            )
+            )[0])
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -113,7 +115,9 @@ def test_malformed_archive_fails_before_checkpoint(generated, field, value):
         conn._init_ts = UPPER
         start = dict(START)
         with pytest.raises((RuntimeError, ValueError)):
-            conn.read_table_deletes("calls", start, {"calls_deletes": "true"})
+            list(conn.read_table_deletes(
+                "calls", start, {"calls_deletes": "true"}
+            )[0])
     assert start == START
 
 
@@ -125,8 +129,28 @@ def test_conflicting_duplicate_archive_fails_before_checkpoint(generated):
         conn, _, _ = consumer("calls", generated, numeric_value_mode="decimal")
         conn._init_ts = UPPER
         with pytest.raises(RuntimeError, match="Conflicting duplicate"):
-            conn.read_table_deletes(
+            list(conn.read_table_deletes(
                 "calls", dict(START), {
                     "calls_deletes": "true", "numeric_value_mode": "decimal",
                 }
-            )
+            )[0])
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_archive_rows_stream_before_later_pages(generated):
+    api = ArchiveAPI("calls")
+    with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
+        conn, _, _ = consumer("calls", generated)
+        conn._init_ts = UPPER
+        rows, offset = conn.read_table_deletes(
+            "calls", dict(START), {"calls_deletes": "true"}
+        )
+        assert not isinstance(rows, list)
+        assert api.archive_calls == 0
+        assert next(rows)["id"] == "1"
+        assert api.archive_calls == 1
+        assert next(rows)["id"] == "2"
+        assert api.archive_calls == 2
+        assert list(rows) == []
+        assert api.archive_calls == 3
+        assert offset == {"updatedAt": UPPER}

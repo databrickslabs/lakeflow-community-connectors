@@ -63,7 +63,9 @@ Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
 custom table to opt into `cdc_with_deletes` and remove archived records on later
 runs. A 403 schema response is cached as no custom-object access for the process.
 Other discovery failures leave standard tables readable with a warning;
-explicitly reading a custom table still fails closed.
+the failure is cached for the process so standard reads do not repeat the retry
+budget. Use a new connector instance to retry discovery. Explicitly reading a
+custom table still fails closed.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:
@@ -191,8 +193,9 @@ Existing meetings and calls behavior remains unchanged by default. Set
 `meetings_sync_mode=snapshot` to reconcile all active meetings with an
 offset-free snapshot, or `calls_deletes=true` to reconcile archived calls.
 Incremental searches resume from an `(updatedAt, id)` boundary when they reach
-HubSpot's 10,000-result paging cap, and full-scan checkpoints are capped at the
-watermark captured when the connector starts.
+HubSpot's 10,000-result paging cap. Searches and returned checkpoints are capped
+at the watermark captured when the connector starts. Archive rows stream page by
+page, with duplicate identities and cursors tracked in temporary on-disk indexes.
 
 Numeric properties remain `BIGINT` by default for backward compatibility;
 fractional values retain the shared parser's existing truncation behavior. Set

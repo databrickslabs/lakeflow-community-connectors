@@ -11,7 +11,11 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from pyspark.sql.types import _make_type_verifier
+from requests import Request
 
+from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search import (
+    serve_search,
+)
 from databricks.labs.community_connector.sources.hubspot import hubspot as module
 from databricks.labs.community_connector.sources.hubspot.hubspot import HubspotLakeflowConnect
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowStreamReader
@@ -233,6 +237,63 @@ def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
     )
     assert list(rows) == []
     assert fetch.call_args_list[1].args[5] == (STAMP, "7")
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_search_cap_uses_real_simulator_tie_break_and_watermark(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._init_ts = "2026-01-03T00:00:00.000Z"
+    corpus = {"meetings": [
+        {
+            "id": str(identity),
+            "createdAt": STAMP,
+            "updatedAt": STAMP,
+            "archived": False,
+            "properties": {},
+        }
+        for identity in range(1, 10_002)
+    ]}
+    bodies = []
+
+    def post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        prep = Request("POST", url, json=kwargs["json"]).prepare()
+        return serve_search(prep, None, corpus)
+
+    conn.read_table_metadata = Mock(return_value={
+        "property_names": [], "associations": [], "association_value_mode": "ids",
+        "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
+    })
+    with patch("requests.post", side_effect=post), patch("time.sleep"):
+        rows, offset = conn._read_data(
+            "meetings", {"updatedAt": "2026-01-01T00:00:00.000Z"},
+            incremental=True, table_options={"associations": ""},
+        )
+        rows = list(rows)
+    assert len(rows) == 10_001
+    assert rows[-1]["id"] == "10001"
+    assert len(bodies) == 101
+    assert bodies[-1]["filterGroups"][1]["filters"][0]["operator"] == "EQ"
+    assert all(
+        any(item["operator"] == "LTE" for item in group["filters"])
+        for body in bodies for group in body["filterGroups"]
+    )
+    assert offset == {"updatedAt": STAMP}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_property_fetch_initializes_decimal_sanitization(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    response = Mock(status_code=200, json=lambda: {
+        "results": [{"name": "amount", "type": "number"}]
+    })
+    with patch("requests.get", return_value=response):
+        assert conn._get_object_properties("meetings") == [
+            {"name": "amount", "type": "number"}
+        ]
+    assert conn._sanitize_properties(
+        {"amount": "42.125"}, "meetings", ["amount"], "decimal"
+    ) == {"amount": Decimal("42.125")}
 
 
 @pytest.mark.parametrize("generated", [False, True])
