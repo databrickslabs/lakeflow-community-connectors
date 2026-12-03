@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from pyspark.sql.types import _make_type_verifier
+from pyspark.sql.types import LongType, _make_type_verifier
 from requests import Request
 
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search import (
@@ -78,8 +78,9 @@ def consumer(table, generated, numeric_value_mode="decimal"):
     options = {
         "access_token": "offline",
         "tableName": table,
-        "numeric_value_mode": numeric_value_mode,
     }
+    if numeric_value_mode is not None:
+        options["numeric_value_mode"] = numeric_value_mode
     if generated:
         registry = Mock()
         path = Path(module.__file__).with_name("_generated_hubspot_python_source.py")
@@ -192,10 +193,9 @@ def test_arbitrary_high_precision_decimal_is_not_rounded(generated):
 def test_default_bigint_mode_preserves_legacy_values(generated, number):
     api = ActivityAPI("meetings", number)
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
-        conn, _, _ = consumer("meetings", generated, numeric_value_mode="bigint")
-        rows, _ = conn.read_table(
-            "meetings", {}, {"numeric_value_mode": "bigint"}
-        )
+        conn, schema, _ = consumer("meetings", generated, numeric_value_mode=None)
+        rows, _ = conn.read_table("meetings", {}, {})
+        assert schema["properties"].dataType["custom_decimal_metric"].dataType == LongType()
         assert list(rows)[0]["properties"]["custom_decimal_metric"] == number
 
 
