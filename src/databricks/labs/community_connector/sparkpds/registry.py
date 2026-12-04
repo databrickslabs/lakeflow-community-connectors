@@ -1,6 +1,9 @@
 """
 Registry helpers for Lakeflow source DataSources.
 
+Connectors outside this package declare a ``lakeflow.connectors`` entry point;
+:func:`find_data_source` and :func:`register` resolve them by name.
+
 Three ways to register a source with Spark, all valid:
 
 1. Direct import (preferred for wheel-installed connectors)::
@@ -28,7 +31,9 @@ Three ways to register a source with Spark, all valid:
 """
 
 import importlib
+import importlib.metadata
 import inspect
+import sys
 from types import ModuleType
 from typing import Type
 
@@ -39,6 +44,50 @@ from databricks.labs.community_connector.sparkpds.lakeflow_datasource import Lak
 
 _BASE_PKG = "databricks.labs.community_connector.sources"
 
+ENTRY_POINT_GROUP = "lakeflow.connectors"
+
+
+def _load_entry_point_source(source_name: str):
+    """Return the ``LakeflowSource`` subclass registered under *source_name*, or ``None``."""
+    matches = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP, name=source_name)
+    if not matches:
+        return None
+    if len({ep.value for ep in matches}) > 1:
+        claimants = sorted(f"{ep.dist.name if ep.dist else '?'} ({ep.value})" for ep in matches)
+        raise ValueError(
+            f"Multiple '{ENTRY_POINT_GROUP}' entry points named '{source_name}': "
+            f"{', '.join(claimants)}. Uninstall all but one."
+        )
+    entry_point = next(iter(matches))
+    try:
+        obj = entry_point.load()
+    except Exception as exc:
+        raise ValueError(
+            f"Failed to load entry point '{source_name}' in group "
+            f"'{ENTRY_POINT_GROUP}' ({entry_point.value}): {exc}"
+        ) from exc
+    if not (inspect.isclass(obj) and issubclass(obj, LakeflowSource) and obj is not LakeflowSource):
+        raise ValueError(
+            f"Entry point '{source_name}' in group '{ENTRY_POINT_GROUP}' "
+            f"({entry_point.value}) must resolve to a LakeflowSource subclass, got {obj!r}."
+        )
+    return obj
+
+
+def _pickle_by_value(source_cls: type) -> None:
+    """Ship the connector and framework to Python workers by value.
+
+    Workers that create the data source cannot always import installed wheels, so
+    classes must travel inside the pickle, as the merged ``_generated`` module's do.
+    """
+    from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
+
+    framework = "databricks.labs.community_connector"
+    for name in dict.fromkeys((source_cls.__module__.split(".")[0], framework)):
+        module = sys.modules.get(name)
+        if module is not None:
+            cloudpickle.register_pickle_by_value(module)
+
 
 def find_data_source(source_name: str) -> Type[LakeflowSource]:
     """Return the ``<Source>DataSource`` class exposed by a source package.
@@ -48,17 +97,25 @@ def find_data_source(source_name: str) -> Type[LakeflowSource]:
     classes defined inside the source package so unrelated re-exports (e.g.
     the base ``LakeflowSource`` itself) don't satisfy the search.
 
+    Entry points in the ``lakeflow.connectors`` group take precedence over the
+    in-tree package lookup.
+
     Raises:
-        ValueError: when the source package is missing or doesn't expose a
-            :class:`LakeflowSource` subclass.
+        ValueError: when no entry point or source package matches, or the
+            package doesn't expose a :class:`LakeflowSource` subclass.
     """
+    from_entry_point = _load_entry_point_source(source_name)
+    if from_entry_point is not None:
+        return from_entry_point
+
     package_fqn = f"{_BASE_PKG}.{source_name}"
     try:
         package = importlib.import_module(package_fqn)
     except ModuleNotFoundError as exc:
         raise ValueError(
             f"Source '{source_name}' not found. "
-            f"Make sure the package '{package_fqn}' is installed."
+            f"Make sure the package '{package_fqn}' is installed or a "
+            f"'{ENTRY_POINT_GROUP}' entry point named '{source_name}' is declared."
         ) from exc
 
     for _, obj in inspect.getmembers(package, inspect.isclass):
@@ -141,5 +198,10 @@ def register(spark: SparkSession, source: str) -> None:
             f"To register a DataSource class, call spark.dataSource.register(...) "
             f"directly (e.g. spark.dataSource.register(GmailDataSource))."
         )
+    from_entry_point = _load_entry_point_source(source)
+    if from_entry_point is not None:
+        _pickle_by_value(from_entry_point)
+        spark.dataSource.register(from_entry_point)
+        return
     register_fn = _get_register_function(source)
     register_fn(spark)
