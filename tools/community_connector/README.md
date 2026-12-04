@@ -298,7 +298,7 @@ my_source = "my_package:MySourceDataSource"
 
 ```bash
 community-connector upload my_source --source-dir . \
-  --framework-wheel ./lakeflow_community_connectors-0.1.0-py3-none-any.whl \
+  --framework-wheel ./lakeflow_community_connectors-0.2.0-py3-none-any.whl \
   --volume-path /Volumes/main/default/community_connector/packages
 ```
 
