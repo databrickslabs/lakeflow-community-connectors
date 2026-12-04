@@ -7,18 +7,23 @@
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterator,
     List,
+    Optional,
     Sequence,
     Tuple,
 )
 import json
 import time
 
+from contextlib import closing, contextmanager
+from email.utils import parsedate_to_datetime
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
     DataSource,
@@ -47,8 +52,14 @@ from pyspark.sql.types import (
     VariantType,
     VariantVal,
 )
+from urllib.parse import quote
 import base64
+import hashlib
+import math
 import requests
+import sqlite3
+import tempfile
+import warnings
 
 
 def register_lakeflow_source(spark):
@@ -597,10 +608,1287 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_associations.py
+    ########################################################
+
+    ASSOCIATION_BATCH_READ_SIZE = 1000
+    ASSOCIATION_MIN_INTERVAL_S = 0.11
+    ASSOCIATION_MAX_RETRIES = 5
+    ASSOCIATION_MAX_BACKOFF_S = 30.0
+    ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
+    ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
+        "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
+        "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
+        "FORBIDDEN", "CONFLICT",
+    })
+    ASSOCIATION_TYPE_CATEGORIES = frozenset({
+        "HUBSPOT_DEFINED", "INTEGRATOR_DEFINED", "USER_DEFINED", "WORK",
+    })
+
+
+    def _association_error_labels(errors: list) -> tuple[str, str]:
+        """Emit only fixed diagnostic labels, never arbitrary API error text."""
+        categories, codes = set(), set()
+
+        def label(value):
+            if isinstance(value, str) and value in ASSOCIATION_SAFE_ERROR_LABELS:
+                return value
+            return "UNKNOWN"
+
+        for error in errors:
+            if not isinstance(error, dict):
+                categories.add("UNKNOWN")
+                continue
+            if "category" in error:
+                categories.add(label(error["category"]))
+            details = error.get("errors", [])
+            if not isinstance(details, list):
+                codes.add("UNKNOWN")
+                continue
+            for detail in details:
+                if isinstance(detail, dict) and "code" in detail:
+                    codes.add(label(detail["code"]))
+                elif not isinstance(detail, dict):
+                    codes.add("UNKNOWN")
+        return "|".join(sorted(categories)) or "NONE", "|".join(sorted(codes)) or "NONE"
+
+
+    def _association_identifier(value, kind: str) -> str:
+        # HubSpot may encode object IDs as JSON numbers or strings. Never coerce
+        # booleans, nulls, containers or fractional numbers into plausible IDs.
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return str(value)
+        if isinstance(value, str) and value and value.strip() == value:
+            return value
+        raise RuntimeError(f"Malformed HubSpot association {kind}")
+
+
+    def _association_edge(kind: dict) -> tuple[int, str, str | None]:
+        """Return a validated association type, category and optional label."""
+        type_id = kind.get("typeId") if isinstance(kind, dict) else None
+        if (
+            not isinstance(kind, dict)
+            or not isinstance(type_id, int)
+            or isinstance(type_id, bool)
+            or type_id < 0
+            or kind.get("category") not in ASSOCIATION_TYPE_CATEGORIES
+        ):
+            raise RuntimeError("Malformed HubSpot association type")
+        label = kind.get("label")
+        if label in (None, ""):
+            label = None
+        elif not isinstance(label, str):
+            raise RuntimeError("Malformed HubSpot association type")
+        return kind["typeId"], kind["category"], label
+
+
+    def _association_next_cursor(result: dict):
+        if "paging" not in result:
+            return None
+        paging = result["paging"]
+        if not isinstance(paging, dict):
+            raise RuntimeError("Malformed HubSpot association paging")
+        if "next" not in paging:
+            return None
+        next_page = paging["next"]
+        if not isinstance(next_page, dict) or "after" not in next_page:
+            raise RuntimeError("Malformed HubSpot association next page")
+        return _association_identifier(next_page["after"], "cursor")
+
+
+    class HubspotAssociations:
+        """Read all associations for each requested parent, or raise."""
+
+        def __init__(
+            self,
+            base_url: str,
+            post: Callable[[str, str, dict, float], dict],
+            sleep: Callable[[float], None] = time.sleep,
+            *,
+            get: Callable[[str, str, dict, float], dict] | None = None,
+        ) -> None:
+            self.base_url = base_url.rstrip("/")
+            self._post = post
+            self._sleep = sleep
+            self._get = get
+
+        def read(  # pylint: disable=too-many-locals,too-many-nested-blocks,too-many-statements
+            self,
+            from_type: str,
+            to_type: str,
+            parent_ids: list[str],
+            *,
+            with_types: bool = False,
+        ) -> dict[str, list]:
+            """Return sorted unique target IDs or typed edges.
+
+            Five additional attempts are allowed for each unresolved parent/page.
+            Successful pages reset that budget, so legitimate page counts are unlimited.
+            Non-COMPLETE batches are validated but their results are not committed.
+            """
+            parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
+            if len(set(parents)) != len(parents):
+                raise RuntimeError("Duplicate HubSpot association requested parent ID")
+            targets = {parent: set() for parent in parents}
+            url = (
+                f"{self.base_url}/crm/associations/2026-09/"
+                f"{from_type}/{to_type}/batch/read"
+            )
+            for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
+                pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
+                retries = dict.fromkeys(pending, 0)
+                pages = dict.fromkeys(pending, 0)
+                seen = {parent: set() for parent in pending}
+                while pending:
+                    inputs = [
+                        {"id": parent, **({"after": cursor} if cursor is not None else {})}
+                        for parent, cursor in pending.items()
+                    ]
+                    data = self._post(
+                        "associations", url, {"inputs": inputs}, ASSOCIATION_MIN_INTERVAL_S
+                    )
+                    results = self._validate_results(data, pending, with_types=with_types)
+                    errors = data.get("errors", [])
+                    error_count = data.get("numErrors", 0)
+                    if (not isinstance(errors, list) or isinstance(error_count, bool)
+                            or not isinstance(error_count, int) or error_count < 0):
+                        raise RuntimeError("Malformed HubSpot association error envelope")
+                    # Error context has no universal parent-ID key. Do not commit
+                    # results from an errored batch without reliable attribution.
+                    has_errors = bool(errors) or error_count > 0
+                    empty = (
+                        self._empty_association_parents(data)
+                        if data.get("status") == "COMPLETE" else set()
+                    )
+                    unresolved = []
+                    for parent in list(pending):
+                        if parent in empty and parent not in results:
+                            # HubSpot answers a parent with no links explicitly, so
+                            # this is a result rather than a failure: record the
+                            # empty set and move on instead of retrying and then
+                            # asking for each parent again individually.
+                            del pending[parent]
+                            continue
+                        if has_errors or data.get("status") != "COMPLETE" or parent not in results:
+                            if retries[parent] >= ASSOCIATION_MAX_RETRIES:
+                                if self._get is not None and self._can_reconcile_not_found(data):
+                                    # GET and batch cursors are not interchangeable.
+                                    # Complete fresh reads before replacing any old pages.
+                                    reconciled = {
+                                        item: self._read_one(
+                                            from_type, to_type, item, with_types=with_types
+                                        )
+                                        for item in pending
+                                    }
+                                    targets.update(reconciled)
+                                    pending.clear()
+                                    break
+                                status = data.get("status")
+                                if not isinstance(status, str) or status not in {
+                                    "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
+                                }:
+                                    status = "MISSING" if status is None else "UNKNOWN"
+                                errors = data.get("errors", [])
+                                error_count = len(errors) if isinstance(errors, list) else "malformed"
+                                categories, codes = _association_error_labels(errors)
+                                raise RuntimeError(
+                                    "Incomplete HubSpot associations: exhausted retries "
+                                    f"(from_type={from_type}, to_type={to_type}, "
+                                    f"status={status}, requested={len(pending)}, "
+                                    f"returned={len(results)}, errors={error_count}, "
+                                    f"numErrors={data.get('numErrors', 0)}, "
+                                    f"error_categories={categories}, error_codes={codes})"
+                                )
+                            retries[parent] += 1
+                            unresolved.append(retries[parent])
+                            continue
+                        found, cursor = results[parent]
+                        pages[parent] += 1
+                        if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                            raise RuntimeError("HubSpot association parent exceeded the page limit")
+                        if cursor is not None and cursor in seen[parent]:
+                            raise RuntimeError("Repeated or cyclic HubSpot association cursor")
+                        targets[parent].update(found)
+                        if cursor is None:
+                            del pending[parent]
+                        else:
+                            seen[parent].add(cursor)
+                            pending[parent] = cursor
+                            retries[parent] = 0
+                    if unresolved:
+                        self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
+            if not with_types:
+                return {parent: sorted(ids) for parent, ids in targets.items()}
+
+            def edge(item):
+                object_id, type_id, category, label = item
+                return {
+                    "id": object_id,
+                    "typeId": type_id,
+                    "category": category,
+                    "label": label,
+                }
+
+            return {
+                parent: sorted(
+                    (edge(item) for item in found),
+                    key=lambda item: (
+                        item["id"],
+                        -1 if item["typeId"] is None else item["typeId"],
+                        item["category"] or "",
+                        item["label"] or "",
+                    ),
+                )
+                for parent, found in targets.items()
+            }
+
+        @staticmethod
+        def _empty_association_parents(data: dict) -> set:
+            """Parents HubSpot explicitly reported as having no associations.
+
+            A parent with no links is not a missing parent: the batch read returns
+            ``status: COMPLETE`` with an ``OBJECT_NOT_FOUND`` error whose
+            ``subCategory`` is ``crm.associations.NO_ASSOCIATIONS_FOUND`` and whose
+            ``context.fromObjectId`` names that parent. Trusting that answer avoids
+            five retries plus two per-parent requests for every association-less
+            record, which otherwise dominates a large snapshot.
+
+            Only the explicit sub-category is trusted. Any other OBJECT_NOT_FOUND
+            (for example a parent that genuinely does not exist) still retries and
+            may still fall back to a per-parent read.
+            """
+            empty = set()
+            errors = data.get("errors")
+            if not isinstance(errors, list):
+                return empty
+            for error in errors:
+                if not isinstance(error, dict):
+                    continue
+                if error.get("category") != "OBJECT_NOT_FOUND":
+                    continue
+                if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
+                    continue
+                context = error.get("context")
+                if not isinstance(context, dict):
+                    continue
+                parents = context.get("fromObjectId")
+                if not isinstance(parents, list):
+                    continue
+                for parent in parents:
+                    if isinstance(parent, str) and parent:
+                        empty.add(parent)
+            return empty
+
+        @staticmethod
+        def _can_reconcile_not_found(data: dict) -> bool:
+            errors = data.get("errors")
+            count = data.get("numErrors")
+            return (
+                data.get("status") == "COMPLETE"
+                and isinstance(data.get("results"), list)
+                and isinstance(errors, list) and bool(errors)
+                and isinstance(count, int) and not isinstance(count, bool)
+                and count == len(errors)
+                and all(isinstance(error, dict) and error.get("category") == "OBJECT_NOT_FOUND"
+                        for error in errors)
+            )
+
+        def _read_one(
+            self, from_type: str, to_type: str, parent: str, *, with_types: bool = False
+        ) -> set:
+            encoded_from = quote(from_type, safe="")
+            encoded_parent = quote(parent, safe="")
+            base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
+            url = f"{base}/associations/{quote(to_type, safe='')}"
+            targets, seen = set(), set()
+            cursor = None
+            pages = 0
+            while True:
+                params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
+                data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
+                if data is None:
+                    if not self._parent_is_live(base, parent):
+                        return set()
+                    raise RuntimeError("HubSpot association GET failed for an existing parent")
+                pages += 1
+                if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                    raise RuntimeError("HubSpot association parent exceeded the page limit")
+                if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
+                        or any(key in data for key in ("errors", "numErrors", "category"))
+                        or data.get("status", "COMPLETE") != "COMPLETE"):
+                    raise RuntimeError("Malformed HubSpot association GET collection")
+                for result in data["results"]:
+                    if not isinstance(result, dict):
+                        raise RuntimeError("Malformed HubSpot association GET target")
+                    object_id = _association_identifier(
+                        result.get("toObjectId"), "GET target ID"
+                    )
+                    kinds = result.get("associationTypes")
+                    if not isinstance(kinds, list):
+                        raise RuntimeError("Malformed HubSpot association GET target")
+                    if with_types:
+                        if not kinds:
+                            targets.add((object_id, None, None, None))
+                        for kind in kinds:
+                            type_id, category, label = _association_edge(kind)
+                            targets.add((object_id, type_id, category, label))
+                    else:
+                        targets.add(object_id)
+                cursor = _association_next_cursor(data)
+                if cursor is None:
+                    break
+                if cursor in seen:
+                    raise RuntimeError("Repeated or cyclic HubSpot association GET cursor")
+                seen.add(cursor)
+            if not targets:
+                # An empty collection cannot establish that the parent still exists.
+                if not self._parent_is_live(base, parent):
+                    return set()
+            return targets
+
+        def _parent_is_live(self, base: str, parent: str) -> bool:
+            obj = self._get(
+                "associations",
+                base,
+                {"properties": "hs_object_id", "archived": "false"},
+                ASSOCIATION_MIN_INTERVAL_S,
+            )
+            if obj is None:
+                return False
+            if (not isinstance(obj, dict) or obj.get("archived") is not False
+                    or any(key in obj for key in ("errors", "numErrors", "category"))
+                    or obj.get("status", "COMPLETE") != "COMPLETE"
+                    or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+                raise RuntimeError("Unproven HubSpot association GET parent identity")
+            return True
+
+        @staticmethod
+        def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed HubSpot association batch")
+            results = data.get("results", [])
+            if not isinstance(results, list):
+                raise RuntimeError("Malformed HubSpot association results")
+            parsed = {}
+            for result in results:
+                if not isinstance(result, dict) or not isinstance(result.get("from"), dict):
+                    raise RuntimeError("Malformed HubSpot association parent")
+                parent = _association_identifier(result["from"].get("id"), "parent ID")
+                if parent not in pending or parent in parsed:
+                    raise RuntimeError("Unrequested or duplicate HubSpot association parent")
+                if not isinstance(result.get("to"), list):
+                    raise RuntimeError("Malformed HubSpot association target list")
+                found = set()
+                for target in result["to"]:
+                    if not isinstance(target, dict):
+                        raise RuntimeError("Malformed HubSpot association target")
+                    object_id = _association_identifier(
+                        target.get("toObjectId"), "target ID"
+                    )
+                    validated = []
+                    if with_types:
+                        kinds = target.get("associationTypes")
+                        if kinds is not None and not isinstance(kinds, list):
+                            raise RuntimeError("Malformed HubSpot association type")
+                        validated = [_association_edge(kind) for kind in (kinds or [])]
+                    if with_types:
+                        if not validated:
+                            found.add((object_id, None, None, None))
+                        for type_id, category, label in validated:
+                            found.add((object_id, type_id, category, label))
+                    else:
+                        found.add(object_id)
+                parsed[parent] = (found, _association_next_cursor(result))
+            return parsed
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_http.py
+    ########################################################
+
+    HUBSPOT_MAX_RETRIES = 5
+    HUBSPOT_MAX_BACKOFF_S = 30.0
+    HUBSPOT_REQUEST_TIMEOUT_S = 60
+    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
+
+
+    class HubspotHttpClient:
+        """Replay only safe GETs and read-only POSTs after transient failures."""
+
+        def __init__(
+            self,
+            auth_header: dict,
+            sleep: Optional[Callable[[float], None]] = None,
+            throttle: Optional[Callable[[str, float], None]] = None,
+        ) -> None:
+            self._auth_header = auth_header
+            self._sleep = sleep or time.sleep
+            self._external_throttle = throttle
+            self._last_call = {}
+
+        @staticmethod
+        def retry_delay(response, attempt: int) -> float:
+            """Return a finite, bounded delay from Retry-After or exponential backoff."""
+            headers = getattr(response, "headers", None) or {}
+            retry_after = headers.get("Retry-After")
+            if retry_after is not None:
+                try:
+                    seconds = float(retry_after)
+                    if math.isfinite(seconds) and seconds >= 0:
+                        return min(seconds, HUBSPOT_MAX_BACKOFF_S)
+                except (TypeError, ValueError):
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                        return min(max(0.0, seconds), HUBSPOT_MAX_BACKOFF_S)
+                    except (TypeError, ValueError):
+                        pass
+            return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
+
+        def _throttle(self, kind: Optional[str], min_interval: float) -> None:
+            if not kind or min_interval <= 0:
+                return
+            if self._external_throttle is not None:
+                self._external_throttle(kind, min_interval)
+                return
+            now = time.monotonic()
+            last = self._last_call.get(kind)
+            if last is not None and now - last < min_interval:
+                self._sleep(min_interval - (now - last))
+            self._last_call[kind] = time.monotonic()
+
+        def _request(
+            self,
+            method: str,
+            url: str,
+            *,
+            operation: str,
+            params: Optional[dict] = None,
+            json_body: Optional[dict] = None,
+            kind: Optional[str] = None,
+            min_interval: float = 0,
+            timeout: int = HUBSPOT_REQUEST_TIMEOUT_S,
+        ):
+            """Issue an idempotent read and retry only bounded transient failures."""
+            send = getattr(requests, method)
+            request_args = {"headers": self._auth_header, "timeout": timeout}
+            if params is not None:
+                request_args["params"] = params
+            if json_body is not None:
+                request_args["json"] = json_body
+
+            for attempt in range(HUBSPOT_MAX_RETRIES + 1):
+                self._throttle(kind, min_interval)
+                try:
+                    response = send(url, **request_args)
+                except requests.RequestException:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries (request error)"
+                    ) from None
+
+                if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(self.retry_delay(response, attempt))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries "
+                        f"(status={response.status_code})"
+                    ) from None
+                return response
+
+            raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
+
+        def get(self, url: str, *, operation: str, params=None, kind=None, min_interval=0):
+            return self._request(
+                "get", url, operation=operation, params=params,
+                kind=kind, min_interval=min_interval,
+            )
+
+        def post(self, url: str, body: dict, *, operation: str, kind=None, min_interval=0):
+            """POST only to HubSpot Search, batch-read, and list-read endpoints."""
+            return self._request(
+                "post", url, operation=operation, json_body=body,
+                kind=kind, min_interval=min_interval,
+            )
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_non_crm.py
+    ########################################################
+
+    NON_CRM_TABLES = (
+        "owners", "pipelines", "forms", "contact_lists",
+        "contact_list_memberships", "form_submissions",
+    )
+    NON_CRM_MAX_RETRIES = HUBSPOT_MAX_RETRIES
+    NON_CRM_TIMEOUT_S = HUBSPOT_REQUEST_TIMEOUT_S
+    NON_CRM_MIN_INTERVAL_S = 0.11
+    LEGACY_LIST_PAGE = 250
+    LEGACY_MAP_BATCH = 10_000
+    NON_CRM_CURSOR_HISTORY = 64
+    NON_CRM_MAX_PAGES = 100_000
+    NON_CRM_MAX_CURSOR_BYTES = 4096
+    NON_CRM_LIST_PROCESSING_MAX_POLLS = 12
+    NON_CRM_LIST_PROCESSING_POLL_S = 5.0
+    NON_CRM_PIPELINE_TYPES = {
+        "0-3", "0-5", "0-27", "0-421", "0-410", "0-136", "0-420",
+        "0-123", "0-970", "0-162", "0-115",
+    }
+    NON_CRM_KEYS = {
+        "owners": ["id"], "pipelines": ["objectTypeId", "id"], "forms": ["id"],
+        "contact_lists": ["listId"], "contact_list_memberships": ["listId", "recordId"],
+        "form_submissions": ["formId", "submissionId"],
+    }
+
+
+    def _non_crm_id(value):
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return str(value)
+        if isinstance(value, str) and value and value.strip() == value:
+            return value
+        raise RuntimeError("Malformed HubSpot non-CRM identity or cursor")
+
+
+    def _non_crm_json(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+    def _non_crm_after(data):
+        if "paging" not in data:
+            return None
+        paging = data["paging"]
+        if not isinstance(paging, dict):
+            raise RuntimeError("Malformed HubSpot non-CRM paging")
+        if "next" not in paging:
+            return None
+        nxt = paging["next"]
+        if not isinstance(nxt, dict) or "after" not in nxt:
+            raise RuntimeError("Malformed HubSpot non-CRM next page")
+        cursor = _non_crm_id(nxt["after"])
+        if len(cursor.encode("utf-8")) > NON_CRM_MAX_CURSOR_BYTES:
+            raise RuntimeError("Malformed HubSpot non-CRM identity or cursor")
+        return cursor
+
+
+    def _non_crm_with_identity(source, field, identity):
+        if field in source:
+            if _non_crm_id(source[field]) != identity:
+                raise RuntimeError("Conflicting HubSpot non-CRM partition identity")
+            return dict(source)
+        return {**source, field: identity}
+
+
+    def _non_crm_fields(names, dtype=None):
+        return [StructField(name, dtype or StringType(), True) for name in names]
+
+
+    def _nonnegative_int(value) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+    class HubspotNonCrm:
+        """Read all partitions and pages before returning a snapshot."""
+
+        _MAX_PAGES = NON_CRM_MAX_PAGES
+        _CURSOR_HISTORY = NON_CRM_CURSOR_HISTORY
+
+        def __init__(self, base_url, auth_header, custom_types: Callable, post: Callable,
+                     sleep: Callable = time.sleep, http=None):
+            self.base_url = base_url.rstrip("/")
+            self.auth_header = auth_header
+            self._custom_types = custom_types
+            self._post = post
+            self._sleep = sleep
+            self._http = http or HubspotHttpClient(auth_header, sleep=sleep)
+
+        @staticmethod
+        def list_tables() -> list[str]:
+            return list(NON_CRM_TABLES)
+
+        @staticmethod
+        def read_table_metadata(table) -> dict:
+            if table not in NON_CRM_KEYS:
+                raise ValueError("Unknown HubSpot non-CRM table")
+            return {"primary_keys": list(NON_CRM_KEYS[table]), "cursor_field": None,
+                    "ingestion_type": "snapshot"}
+
+        @staticmethod
+        @lru_cache(maxsize=None)
+        def get_table_schema(table) -> StructType:
+            HubspotNonCrm.read_table_metadata(table)
+            team = StructType(_non_crm_fields(["id", "name"]) +
+                              _non_crm_fields(["primary"], BooleanType()))
+            stage = StructType(_non_crm_fields(["id", "label", "createdAt", "updatedAt"]) +
+                               _non_crm_fields(["displayOrder"], LongType()) +
+                               _non_crm_fields(["metadata"], MapType(StringType(), StringType())))
+            value = StructType(_non_crm_fields(["name", "value"]))
+            fields = {
+                "owners": _non_crm_fields([
+                    "id", "email", "firstName", "lastName", "type", "userId",
+                    "userIdIncludingInactive", "createdAt", "updatedAt",
+                ]) + _non_crm_fields(["archived"], BooleanType()) +
+                    _non_crm_fields(["teams"], ArrayType(team)),
+                "pipelines": _non_crm_fields([
+                    "objectTypeId", "id", "label", "createdAt", "updatedAt",
+                ]) + _non_crm_fields(["displayOrder"], LongType()) +
+                    _non_crm_fields(["archived"], BooleanType()) +
+                    _non_crm_fields(["stages"], ArrayType(stage)),
+                "forms": _non_crm_fields([
+                    "id", "name", "formType", "createdAt", "updatedAt", "archivedAt",
+                    "configuration", "displayOptions", "fieldGroups", "legalConsentOptions",
+                ]) + _non_crm_fields(["archived"], BooleanType()),
+                "contact_lists": _non_crm_fields([
+                    "listId", "legacyListId", "name", "objectTypeId",
+                    "processingType", "processingStatus",
+                    "createdAt", "updatedAt", "additionalProperties",
+                ]) + _non_crm_fields(["listVersion"], LongType()),
+                "contact_list_memberships": _non_crm_fields([
+                    "listId", "recordId", "membershipTimestamp",
+                ]),
+                "form_submissions": _non_crm_fields([
+                    "formId", "submissionId", "conversionId", "pageUrl",
+                ]) +
+                    _non_crm_fields(["submittedAt"], LongType()) +
+                    _non_crm_fields(["values"], ArrayType(value)),
+            }
+            return StructType(fields[table] + _non_crm_fields(["payload"]))
+
+        def _get(self, route, params):
+            response = self._http.get(
+                self.base_url + route,
+                operation="non-CRM GET",
+                params=params,
+                kind="non_crm",
+                min_interval=NON_CRM_MIN_INTERVAL_S,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"HubSpot non-CRM GET {route} failed: HTTP {response.status_code}"
+                )
+            try:
+                return response.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot non-CRM JSON") from None
+
+        @staticmethod
+        def _page_state():
+            return {"pages": 0, "recent_hashes": [], "recent_set": set()}
+
+        def _page_batches(
+            self,
+            route,
+            params=None,
+            body=None,
+            state=None,
+            records_key="results",
+            offset_paging=False,
+        ):
+            state = state or self._page_state()
+            if offset_paging:
+                yield from self._offset_page_batches(
+                    route, params, body, state, records_key
+                )
+                return
+            cursor = None
+            while True:
+                if state["pages"] >= self._MAX_PAGES:
+                    raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
+                arguments = dict(body if body is not None else (params or {}))
+                if cursor is not None:
+                    arguments["after"] = cursor
+                if body is None:
+                    data = self._get(route, arguments)
+                else:
+                    data = self._post("non_crm", self.base_url + route, arguments,
+                                      NON_CRM_MIN_INTERVAL_S)
+                if not isinstance(data, dict) or not isinstance(data.get(records_key), list):
+                    raise RuntimeError("Malformed HubSpot non-CRM results")
+                if any(not isinstance(row, dict) for row in data[records_key]):
+                    raise RuntimeError("Malformed HubSpot non-CRM result")
+                if data.get("errors") or data.get("status") in {"PENDING", "PROCESSING", "CANCELED"}:
+                    raise RuntimeError("Incomplete HubSpot non-CRM page")
+                state["pages"] += 1
+                next_cursor = _non_crm_after(data)
+                if next_cursor is not None:
+                    cursor_hash = hashlib.sha256(
+                        f"{route}\0{next_cursor}".encode("utf-8")
+                    ).hexdigest()
+                    if cursor_hash in state["recent_set"]:
+                        raise RuntimeError("Repeated or cyclic HubSpot non-CRM cursor")
+                    state["recent_set"].add(cursor_hash)
+                    state["recent_hashes"].append(cursor_hash)
+                    if len(state["recent_hashes"]) > self._CURSOR_HISTORY:
+                        state["recent_set"].remove(state["recent_hashes"].pop(0))
+                yield data[records_key]
+                if next_cursor is None:
+                    return
+                cursor = next_cursor
+
+        def _offset_page_batches(self, route, params, body, state, records_key):
+            with tempfile.TemporaryDirectory(prefix="hubspot-list-inventory-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute("CREATE TABLE identities (list_id TEXT PRIMARY KEY)")
+                    yield from self._checked_offset_page_batches(
+                        route, params, body, state, records_key, seen
+                    )
+                finally:
+                    seen.close()
+
+        def _checked_offset_page_batches(
+            self, route, params, body, state, records_key, seen
+        ):
+            offset = 0
+            expected_total = None
+            while True:
+                if state["pages"] >= self._MAX_PAGES:
+                    raise RuntimeError("HubSpot non-CRM snapshot exceeded the page limit")
+                arguments = dict(body if body is not None else (params or {}))
+                if offset:
+                    arguments["offset"] = offset
+                if body is None:
+                    data = self._get(route, arguments)
+                else:
+                    data = self._post(
+                        "non_crm", self.base_url + route, arguments, NON_CRM_MIN_INTERVAL_S
+                    )
+                if not isinstance(data, dict) or not isinstance(data.get(records_key), list):
+                    raise RuntimeError("Malformed HubSpot non-CRM results")
+                rows = data[records_key]
+                if any(not isinstance(row, dict) for row in rows):
+                    raise RuntimeError("Malformed HubSpot non-CRM result")
+                if data.get("errors") or data.get("status") in {
+                    "PENDING", "PROCESSING", "CANCELED"
+                }:
+                    raise RuntimeError("Incomplete HubSpot non-CRM page")
+                has_more = data.get("hasMore")
+                next_offset = data.get("offset")
+                total = data.get("total")
+                if (
+                    not isinstance(has_more, bool)
+                    or not _nonnegative_int(next_offset)
+                    or not _nonnegative_int(total)
+                ):
+                    raise RuntimeError("Malformed HubSpot list offset paging")
+                if expected_total is None:
+                    expected_total = total
+                elif total != expected_total:
+                    raise RuntimeError("HubSpot list inventory changed during offset paging")
+                if has_more and (not rows or next_offset <= offset):
+                    raise RuntimeError("Non-advancing HubSpot list offset")
+                for row in rows:
+                    identity = _non_crm_id(row.get("listId"))
+                    seen.execute("INSERT OR IGNORE INTO identities VALUES (?)", (identity,))
+                state["pages"] += 1
+                yield rows
+                if not has_more:
+                    unique_rows = seen.execute(
+                        "SELECT COUNT(*) FROM identities"
+                    ).fetchone()[0]
+                    if unique_rows != expected_total:
+                        raise RuntimeError("HubSpot list inventory count changed during paging")
+                    return
+                offset = next_offset
+
+        @staticmethod
+        def _processing_options(table_options):
+            options = table_options or {}
+            try:
+                max_polls = int(options.get(
+                    "membership_processing_max_polls",
+                    NON_CRM_LIST_PROCESSING_MAX_POLLS,
+                ))
+                interval = float(options.get(
+                    "membership_processing_poll_seconds",
+                    NON_CRM_LIST_PROCESSING_POLL_S,
+                ))
+            except (TypeError, ValueError):
+                raise ValueError("Invalid HubSpot membership processing options") from None
+            if max_polls < 0 or not math.isfinite(interval) or interval < 0:
+                raise ValueError(
+                    "HubSpot membership processing options must be finite and nonnegative"
+                )
+            return max_polls, interval
+
+        def _complete_list(self, parent, table_options):
+            max_polls, interval = self._processing_options(table_options)
+            identity = parent["listId"]
+            for attempt in range(max_polls + 1):
+                status = parent.get("processingStatus")
+                if status == "COMPLETE":
+                    return
+                if status != "PROCESSING":
+                    raise RuntimeError(
+                        f"HubSpot list {identity} has invalid processing status {status!r}"
+                    )
+                if attempt == max_polls:
+                    break
+                self._sleep(interval)
+                parent = self._get(
+                    f"/crm/lists/2026-09/{quote(identity, safe='')}", {}
+                )
+                if not isinstance(parent, dict) or not isinstance(parent.get("list"), dict):
+                    raise RuntimeError("Malformed HubSpot list processing response")
+                parent = parent["list"]
+            raise RuntimeError(
+                f"HubSpot list {identity} did not reach COMPLETE after {max_polls} polls"
+            )
+
+        def _membership_rows(self, table_options):
+            state = self._page_state()
+            inventory_body = {
+                "objectTypeId": "0-1",
+                "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
+                "additionalProperties": [],
+                # Keep only the current inventory page while memberships drain.
+                "count": 500,
+            }
+            # pylint: disable=too-many-nested-blocks
+            with tempfile.TemporaryDirectory(prefix="hubspot-membership-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute(
+                        "CREATE TABLE parents (list_id TEXT PRIMARY KEY, row_hash TEXT)"
+                    )
+                    seen.execute(
+                        "CREATE TABLE memberships ("
+                        "list_id TEXT, record_id TEXT, row_hash TEXT, "
+                        "PRIMARY KEY (list_id, record_id))"
+                    )
+                    for inventory_page in self._page_batches(
+                        "/crm/lists/2026-09/search",
+                        body=inventory_body,
+                        state=state,
+                        records_key="lists",
+                        offset_paging=True,
+                    ):
+                        parents = []
+                        for parent_source in inventory_page:
+                            if parent_source.get("objectTypeId") != "0-1":
+                                raise RuntimeError(
+                                    "Non-contact list in HubSpot contact-list inventory"
+                                )
+                            parent = self._row("contact_lists", parent_source)
+                            identity = parent["listId"]
+                            row_hash = hashlib.sha256(
+                                _non_crm_json(parent).encode("utf-8")
+                            ).hexdigest()
+                            previous = seen.execute(
+                                "SELECT row_hash FROM parents WHERE list_id = ?", (identity,)
+                            ).fetchone()
+                            if previous is not None:
+                                if previous[0] != row_hash:
+                                    raise RuntimeError(
+                                        "Conflicting duplicate HubSpot list identity across snapshot"
+                                    )
+                                continue
+                            seen.execute(
+                                "INSERT INTO parents VALUES (?, ?)", (identity, row_hash)
+                            )
+                            self._complete_list(parent, table_options)
+                            parents.append(identity)
+                        for identity in parents:
+                            route = (
+                                f"/crm/lists/2026-09/{quote(identity, safe='')}/memberships"
+                            )
+                            for membership_page in self._page_batches(
+                                route, {"limit": 100}, state=state
+                            ):
+                                for source in membership_page:
+                                    source = _non_crm_with_identity(
+                                        source, "listId", identity
+                                    )
+                                    row = self._row("contact_list_memberships", source)
+                                    key = tuple(
+                                        row[name]
+                                        for name in NON_CRM_KEYS[
+                                            "contact_list_memberships"
+                                        ]
+                                    )
+                                    row_hash = hashlib.sha256(
+                                        _non_crm_json(row).encode("utf-8")
+                                    ).hexdigest()
+                                    previous = seen.execute(
+                                        "SELECT row_hash FROM memberships "
+                                        "WHERE list_id = ? AND record_id = ?",
+                                        key,
+                                    ).fetchone()
+                                    if previous is not None:
+                                        if previous[0] != row_hash:
+                                            raise RuntimeError(
+                                                "Conflicting duplicate HubSpot non-CRM "
+                                                "identity across snapshot"
+                                            )
+                                        continue
+                                    seen.execute(
+                                        "INSERT INTO memberships VALUES (?, ?, ?)",
+                                        (*key, row_hash),
+                                    )
+                                    yield row
+                finally:
+                    seen.close()
+            # pylint: enable=too-many-nested-blocks
+
+        def _inventory(self, table):
+            if table in {"owners", "forms"}:
+                route = "/crm/owners/2026-09" if table == "owners" else "/marketing/v3/forms"
+                for archived in (False, True):
+                    params = {"archived": str(archived).lower(), "limit": 100}
+                    if table == "forms":
+                        params["formTypes"] = "all"
+                    for page in self._page_batches(route, params):
+                        for source in page:
+                            row = dict(source)
+                            row.setdefault("archived", archived)
+                            yield row
+                return
+            for page in self._page_batches(
+                "/crm/lists/2026-09/search",
+                body={
+                    "objectTypeId": "0-1",
+                    "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
+                    "additionalProperties": [],
+                    "count": 500,
+                },
+                records_key="lists",
+                offset_paging=True,
+            ):
+                for row in page:
+                    if row.get("objectTypeId") != "0-1":
+                        raise RuntimeError("Non-contact list in HubSpot contact-list inventory")
+                    yield row
+
+        def _stream_rows(self, table, table_options):
+            if table in {"owners", "forms", "contact_lists"}:
+                yield from self._inventory(table)
+            elif table == "pipelines":
+                options = table_options or {}
+                if "pipeline_object_types" in options:
+                    types = options["pipeline_object_types"].split(",")
+                    types = [value.strip() for value in types]
+                else:
+                    types = ["0-3", "0-5", "0-27", *self._custom_types()]
+                for object_type in dict.fromkeys(types):
+                    object_type = _non_crm_id(object_type)
+                    if object_type not in NON_CRM_PIPELINE_TYPES and not (
+                        object_type.startswith("2-") and object_type[2:].isdigit()
+                    ):
+                        raise ValueError("Unsupported HubSpot pipeline object type")
+                    for page in self._page_batches(
+                        f"/crm/pipelines/2026-09/{object_type}"
+                    ):
+                        for source in page:
+                            yield _non_crm_with_identity(
+                                source, "objectTypeId", object_type
+                            )
+            elif table == "form_submissions":
+                for parent in self._inventory("forms"):
+                    identity = _non_crm_id(parent.get("id"))
+                    route = f"/form-integrations/v1/submissions/forms/{quote(identity, safe='')}"
+                    for page in self._page_batches(route, {"limit": 50}):
+                        for source in page:
+                            yield _non_crm_with_identity(source, "formId", identity)
+            else:
+                raise ValueError("Unknown streaming HubSpot non-CRM table")
+
+        def _deduplicated(self, table, rows):
+            with tempfile.TemporaryDirectory(prefix="hubspot-snapshot-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute(
+                        "CREATE TABLE rows_seen (identity TEXT PRIMARY KEY, row_hash TEXT)"
+                    )
+                    for row in rows:
+                        identity = _non_crm_json([row[key] for key in NON_CRM_KEYS[table]])
+                        row_hash = hashlib.sha256(_non_crm_json(row).encode("utf-8")).hexdigest()
+                        previous = seen.execute(
+                            "SELECT row_hash FROM rows_seen WHERE identity = ?", (identity,)
+                        ).fetchone()
+                        if previous is None:
+                            seen.execute("INSERT INTO rows_seen VALUES (?, ?)", (identity, row_hash))
+                            yield row
+                        elif previous[0] != row_hash:
+                            raise RuntimeError("Conflicting duplicate HubSpot non-CRM identity")
+                finally:
+                    seen.close()
+
+        def _contact_list_rows(self, table_options):
+            options = table_options or {}
+            required = options.get("legacy_list_id_required", "false")
+            if required not in {"true", "false"}:
+                raise ValueError("legacy_list_id_required must be true or false")
+            with self._legacy_mapping(required == "true") as legacy_by_list_id:
+                rows = self._stream_rows("contact_lists", options)
+                for source in rows:
+                    row = self._row("contact_lists", source)
+                    row["legacyListId"] = legacy_by_list_id(row["listId"])
+                    yield row
+
+        @contextmanager
+        def _legacy_mapping(self, required):
+            with tempfile.TemporaryDirectory(prefix="hubspot-list-ids-") as directory:
+                connection = sqlite3.connect(f"{directory}/ids.sqlite3")
+                try:
+                    connection.execute(
+                        "CREATE TABLE legacy_ids (current_id TEXT PRIMARY KEY, legacy_id TEXT)"
+                    )
+                    connection.execute("CREATE TABLE requested (legacy_id TEXT PRIMARY KEY)")
+                    try:
+                        self._populate_legacy_mapping(connection)
+                    except Exception:
+                        if required:
+                            raise
+                        connection.execute("DELETE FROM legacy_ids")
+                        warnings.warn(
+                            "HubSpot legacy list-ID enrichment unavailable; "
+                            "legacyListId will be null",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+
+                    def lookup(current_id):
+                        result = connection.execute(
+                            "SELECT legacy_id FROM legacy_ids WHERE current_id = ?", (current_id,)
+                        ).fetchone()
+                        return result[0] if result else None
+
+                    yield lookup
+                finally:
+                    connection.close()
+
+        def _populate_legacy_mapping(self, connection):
+            requested = []
+
+            def flush():
+                if requested:
+                    self._store_legacy_mapping(connection, requested)
+                    requested.clear()
+
+            for legacy_id in self._legacy_list_ids(connection):
+                requested.append(legacy_id)
+                if len(requested) == LEGACY_MAP_BATCH:
+                    flush()
+            flush()
+
+        def _legacy_list_ids(self, connection):
+            offset = None
+            recent_cursors = []
+            recent_set = set()
+            pages = 0
+            while True:
+                if pages >= self._MAX_PAGES:
+                    raise RuntimeError("HubSpot legacy list catalog exceeded the page limit")
+                pages += 1
+                params = {"count": LEGACY_LIST_PAGE}
+                if offset is not None:
+                    params["offset"] = offset
+                data = self._get("/contacts/v1/lists", params)
+                if not isinstance(data, dict) or not isinstance(data.get("lists"), list):
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                for source in data["lists"]:
+                    if not isinstance(source, dict):
+                        raise RuntimeError("Malformed HubSpot legacy list catalog")
+                    identity = _non_crm_id(source.get("listId"))
+                    cursor = connection.execute(
+                        "INSERT OR IGNORE INTO requested VALUES (?)", (identity,)
+                    )
+                    if cursor.rowcount:
+                        yield identity
+                has_more = data.get("has-more")
+                if not isinstance(has_more, bool):
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                if not has_more:
+                    return
+                nxt = data.get("offset")
+                if isinstance(nxt, bool) or not isinstance(nxt, (int, str)) or str(nxt) == "":
+                    raise RuntimeError("Malformed HubSpot legacy list catalog")
+                token = str(nxt)
+                if token in recent_set:
+                    raise RuntimeError("Repeated or cyclic HubSpot legacy list catalog")
+                recent_set.add(token)
+                recent_cursors.append(token)
+                if len(recent_cursors) > self._CURSOR_HISTORY:
+                    recent_set.remove(recent_cursors.pop(0))
+                offset = nxt
+
+        def _store_legacy_mapping(self, connection, requested):
+            data = self._post(
+                "non_crm",
+                self.base_url + "/crm/lists/2026-09/idmapping",
+                list(requested),
+                NON_CRM_MIN_INTERVAL_S,
+            )
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed HubSpot list id mapping")
+            pairs = data.get("legacyListIdsToIdsMapping")
+            missing = data.get("missingLegacyListIds")
+            if not isinstance(pairs, list) or not isinstance(missing, list):
+                raise RuntimeError("Malformed HubSpot list id mapping")
+            requested_set = set(requested)
+            accounted = set()
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    raise RuntimeError("Malformed HubSpot list id mapping")
+                current = _non_crm_id(pair.get("listId"))
+                legacy = _non_crm_id(pair.get("legacyListId"))
+                if legacy not in requested_set or legacy in accounted:
+                    raise RuntimeError("Unexpected HubSpot legacy list id mapping")
+                accounted.add(legacy)
+                previous = connection.execute(
+                    "SELECT legacy_id FROM legacy_ids WHERE current_id = ?", (current,)
+                ).fetchone()
+                if previous is not None and previous[0] != legacy:
+                    raise RuntimeError("Conflicting HubSpot legacy list id")
+                connection.execute(
+                    "INSERT OR REPLACE INTO legacy_ids VALUES (?, ?)", (current, legacy)
+                )
+            for value in missing:
+                legacy = _non_crm_id(value)
+                if legacy not in requested_set or legacy in accounted:
+                    raise RuntimeError("Unexpected HubSpot missing legacy list id")
+                accounted.add(legacy)
+            if accounted != requested_set:
+                raise RuntimeError("Incomplete HubSpot list id mapping")
+
+        def read_table(self, table, table_options=None):
+            self.read_table_metadata(table)
+            if table == "contact_list_memberships":
+                return self._membership_rows(table_options)
+            if table == "contact_lists":
+                rows = self._contact_list_rows(table_options)
+            else:
+                rows = (
+                    self._row(table, source)
+                    for source in self._stream_rows(table, table_options)
+                )
+            return self._deduplicated(table, rows)
+
+        def _row(self, table, source):
+            row = {field.name: source.get(field.name) for field in self.get_table_schema(table)}
+            if table == "form_submissions":
+                conversion_id = source.get("conversionId")
+                if conversion_id is None:
+                    source_json = _non_crm_json(source)
+                    row["submissionId"] = hashlib.sha256(
+                        f"{row['formId']}\0{source_json}".encode("utf-8")
+                    ).hexdigest()
+                    row["conversionId"] = None
+                else:
+                    row["submissionId"] = _non_crm_id(conversion_id)
+                    row["conversionId"] = _non_crm_id(conversion_id)
+            for key in NON_CRM_KEYS[table]:
+                if key != "submissionId":
+                    row[key] = _non_crm_id(source.get(key))
+            for key in ("userId", "userIdIncludingInactive"):
+                if key in row and row[key] is not None:
+                    row[key] = _non_crm_id(row[key])
+            for key in ("configuration", "displayOptions", "fieldGroups",
+                        "legalConsentOptions", "additionalProperties"):
+                if key in source:
+                    row[key] = _non_crm_json(source[key])
+            for key in ("teams", "stages", "values"):
+                if key not in row or row[key] is None:
+                    continue
+                if not isinstance(row[key], list) or any(not isinstance(v, dict) for v in row[key]):
+                    raise RuntimeError("Malformed HubSpot non-CRM nested array")
+                nested = []
+                for value in row[key]:
+                    value = dict(value)
+                    if key in {"teams", "stages"}:
+                        value["id"] = _non_crm_id(value.get("id"))
+                    if key == "stages" and value.get("metadata") is not None:
+                        if not isinstance(value["metadata"], dict):
+                            raise RuntimeError("Malformed HubSpot pipeline stage metadata")
+                        value["metadata"] = {
+                            k: v if isinstance(v, str) else _non_crm_json(v)
+                            for k, v in value["metadata"].items()
+                        }
+                    nested.append(value)
+                row[key] = nested
+            row["payload"] = _non_crm_json(source)
+            return row
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
     ########################################################
 
+    HUBSPOT_SCHEMA_ROUTES = (
+        "/crm-object-schemas/2026-09/schemas",
+        "/crm/v3/schemas",
+    )
+    HUBSPOT_SCHEMA_MAX_RETRIES = 5
+    HUBSPOT_SCHEMA_MAX_BACKOFF_S = 30.0
+
+
+    def _custom_table_alias(name, object_type, reserved, custom_types):
+        alias = name.lower()
+        if alias in reserved:
+            alias = f"custom_{alias}"
+        if alias in reserved or alias in custom_types:
+            alias = f"{alias}_{object_type.replace('-', '_')}"
+        if alias in reserved or alias in custom_types:
+            raise RuntimeError("HubSpot custom schema has a conflicting identity")
+        return alias
+
+
+    def _search_resume_boundary(records, after):
+        if not str(after).isdigit() or int(after) < 10_000:
+            return None
+        if not records:
+            raise RuntimeError("HubSpot search cap page has no resume boundary")
+        updated = records[-1].get("updatedAt")
+        identity = str(records[-1].get("id"))
+        if not updated or identity in {"", "None"}:
+            raise RuntimeError("HubSpot search cap record lacks a resume boundary")
+        return updated, identity
+
+
+    def _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors):
+        if not records and after is not None:
+            raise RuntimeError("Empty HubSpot snapshot page has pagination")
+        if after is not None:
+            cursor = str(after)
+            if cursor in snapshot_cursors:
+                raise RuntimeError("HubSpot snapshot pagination cursor repeated")
+            snapshot_cursors.add(cursor)
+        for record in records:
+            if not isinstance(record, dict):
+                raise RuntimeError("Malformed HubSpot snapshot record")
+            identity = record.get("id")
+            if (
+                isinstance(identity, bool)
+                or not isinstance(identity, (str, int))
+                or not str(identity).strip()
+                or record.get("archived", False) is not False
+            ):
+                raise RuntimeError("Malformed HubSpot active snapshot identity")
+            identity = str(identity)
+            if identity in snapshot_ids:
+                raise RuntimeError("Duplicate HubSpot snapshot identity")
+            snapshot_ids.add(identity)
+
+
     class HubspotLakeflowConnect(LakeflowConnect):
+        _SNAPSHOT_CURSOR_HISTORY = 64
+        _SNAPSHOT_MAX_PAGES = 100_000
+        _STANDARD_OBJECT_TYPES = {
+            "contacts": "0-1",
+            "companies": "0-2",
+            "deals": "0-3",
+            "tickets": "0-5",
+            "calls": "0-48",
+            "emails": "0-49",
+            "meetings": "0-47",
+            "tasks": "0-27",
+            "notes": "0-46",
+        }
+
         def __init__(self, options: dict) -> None:
             self.access_token = options["access_token"]
             self.base_url = "https://api.hubapi.com"
@@ -608,23 +1896,22 @@ def register_lakeflow_source(spark):
                 "Authorization": f"Bearer {self.access_token}",
                 "Content-Type": "application/json",
             }
-            # Cache for discovered schemas to avoid repeated API calls
             self._schema_cache = {}
-            # Cache for table metadata
+            self._property_types = {}
             self._metadata_cache = {}
+            self._custom_objects = None
+            self._custom_schema_access_denied = False
+            self._custom_objects_failure = None
+            self._custom_object_types = {}
+            self._custom_object_configs = {}
 
-            # Freeze the upper cursor bound at init time so read_table returns a
-            # stable cursor across microbatches in a single Trigger.AvailableNow
-            # trigger.  Without this, the connector would chase continuously
-            # arriving updatedAt timestamps indefinitely.  HubSpot timestamps are
-            # ISO 8601 with milliseconds (e.g. "2026-04-23T12:34:56.789Z").
+            # Freeze the cursor upper bound so Trigger.AvailableNow terminates.
             self._init_ts = (
                 datetime.now(timezone.utc)
                 .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
                 + "Z"
             )
 
-            # Centralized object metadata configuration
             # supports_deletes: HubSpot only supports archived/deleted queries for core CRM objects
             self._object_config = {
                 "contacts": {
@@ -660,7 +1947,7 @@ def register_lakeflow_source(spark):
                     "cursor_field": "updatedAt",
                     "cursor_property_field": "hs_lastmodifieddate",
                     "associations": ["contacts", "companies", "deals", "tickets"],
-                    "supports_deletes": False,  # HubSpot doesn't support archived queries for calls
+                    "supports_deletes": False,
                 },
                 "emails": {
                     "primary_keys": ["id"],
@@ -700,6 +1987,73 @@ def register_lakeflow_source(spark):
                 "associations": [],
                 "supports_deletes": False,  # Custom objects don't support archived queries by default
             }
+            self._http = HubspotHttpClient(self.auth_header)
+            self._associations = HubspotAssociations(
+                self.base_url,
+                self._post_association_read,
+                get=self._get_association_page,
+            )
+            self._non_crm = HubspotNonCrm(
+                self.base_url,
+                self.auth_header,
+                self._custom_api_types,
+                self._post_association_read,
+                http=self._http,
+            )
+
+        def _custom_api_types(self) -> List[str]:
+            if self._custom_objects_failure is not None:
+                return []
+            self._discover_custom_objects()
+            return list(self._custom_object_types.values())
+
+        def _post_association_read(
+            self, kind: str, url: str, body: dict, min_interval: float
+        ) -> dict:
+            """POST to HubSpot's idempotent association batch-read endpoint."""
+            response = self._http.post(
+                url,
+                body,
+                operation=f"{kind} POST",
+                kind=kind,
+                min_interval=min_interval,
+            )
+            if response.status_code not in (200, 207):
+                raise RuntimeError(
+                    f"HubSpot association POST failed (status={response.status_code})"
+                )
+            try:
+                data = response.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot association POST JSON") from None
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed HubSpot association response")
+            return data
+
+        def _get_association_page(
+            self, kind: str, url: str, params: dict, min_interval: float
+        ) -> dict:
+            """GET one association page without exposing response bodies in errors."""
+            response = self._http.get(
+                url,
+                operation="association GET",
+                params=params,
+                kind=kind,
+                min_interval=min_interval,
+            )
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"HubSpot association GET failed (status={response.status_code})"
+                )
+            try:
+                data = response.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot association GET JSON") from None
+            if not isinstance(data, dict):
+                raise RuntimeError("Malformed HubSpot association GET response")
+            return data
 
         def list_tables(self) -> list[str]:
             """
@@ -718,46 +2072,270 @@ def register_lakeflow_source(spark):
                 "notes",
             ]
 
-            # Add dynamic discovery of custom objects
-            try:
-                custom_objects = self._discover_custom_objects()
-                standard_tables.extend(custom_objects)
-            except Exception as e:
-                print(f"Warning: Could not discover custom objects: {e}")
+            # A failed discovery is stable for this connector instance. Retrying it
+            # for metadata and every microbatch would repeatedly stall standard reads.
+            if self._custom_objects_failure is None:
+                try:
+                    standard_tables.extend(self._discover_custom_objects())
+                except RuntimeError as exc:
+                    self._custom_objects_failure = str(exc)
+                    warnings.warn(
+                        "HubSpot custom-object discovery unavailable; reading standard "
+                        f"tables only: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
-            return standard_tables
+            return standard_tables + self._non_crm.list_tables()
 
-        def _discover_custom_objects(self) -> List[str]:
+        @staticmethod
+        def _schema_retry_delay(response, attempt: int) -> float:
+            return HubspotHttpClient.retry_delay(response, attempt)
+
+        def _get_custom_schemas(self):
+            last_status = None
+            for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+                url = self.base_url + route
+                for attempt in range(HUBSPOT_SCHEMA_MAX_RETRIES + 1):
+                    try:
+                        response = requests.get(
+                            url, headers=self.auth_header, timeout=60
+                        )
+                    except requests.RequestException as error:
+                        if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
+                            time.sleep(self._schema_retry_delay(None, attempt))
+                            continue
+                        raise RuntimeError(
+                            "HubSpot schema discovery request failed"
+                        ) from error
+                    last_status = response.status_code
+                    if last_status in {200, 403}:
+                        return response
+                    if last_status in {404, 410} and route_index == 0:
+                        break
+                    if last_status == 429 or 500 <= last_status < 600:
+                        if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
+                            time.sleep(self._schema_retry_delay(response, attempt))
+                            continue
+                    raise RuntimeError(
+                        f"HubSpot schema discovery failed: HTTP {last_status}"
+                    )
+            raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+
+        def _discover_custom_objects(  # pylint: disable=too-many-statements
+            self, require_access: bool = False
+        ) -> List[str]:
             """
             Discover custom objects from HubSpot CRM schemas API
             """
+            if self._custom_objects is not None:
+                if require_access and self._custom_schema_access_denied:
+                    raise RuntimeError("HubSpot schema discovery failed: HTTP 403")
+                return list(self._custom_objects)
             try:
-                url = f"{self.base_url}/crm/v3/schemas"
-                resp = requests.get(url, headers=self.auth_header, timeout=60)
-
-                if resp.status_code != 200:
-                    return []
-
-                data = resp.json()
-                custom_objects = []
-
-                # Extract custom object names
-                for schema in data.get("results", []):
-                    object_type = schema.get("objectTypeId", "")
-                    name = schema.get("name", "")
-
-                    # Skip standard objects, only include custom ones
-                    if object_type not in ["0-1", "0-2", "0-3", "0-5"] and name:
-                        custom_objects.append(name.lower())
-
-                return custom_objects
-            except Exception as e:
-                print(f"Error discovering custom objects: {e}")
+                resp = self._get_custom_schemas()
+            except requests.RequestException as exc:
+                raise RuntimeError("HubSpot schema discovery request failed") from exc
+            if resp.status_code == 403:
+                if not require_access:
+                    self._custom_schema_access_denied = True
+                self._custom_objects = []
                 return []
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"HubSpot schema discovery failed: HTTP {resp.status_code}"
+                )
+            try:
+                payload = resp.json()
+            except (TypeError, ValueError):
+                raise RuntimeError("Malformed HubSpot schema discovery JSON") from None
+            if not isinstance(payload, dict):
+                raise RuntimeError("Malformed HubSpot schema discovery response")
+            schemas = payload.get("results")
+            if not isinstance(schemas, list):
+                raise RuntimeError("Malformed HubSpot schema discovery results")
+
+            names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
+            custom_types = {}
+            source_names = set()
+            custom_schemas = []
+            reserved_names = set(self._object_config) | set(NON_CRM_TABLES)
+            for schema in schemas:
+                if not isinstance(schema, dict):
+                    raise RuntimeError("Malformed HubSpot custom schema")
+                object_type = schema.get("objectTypeId")
+                name = schema.get("name")
+                if object_type in self._STANDARD_OBJECT_TYPES.values():
+                    continue
+                if (
+                    not isinstance(object_type, str)
+                    or not object_type.startswith("2-")
+                    or not isinstance(name, str)
+                    or not name
+                ):
+                    raise RuntimeError("HubSpot custom schema requires name and objectTypeId")
+                if name.lower() in source_names:
+                    raise RuntimeError("HubSpot custom schema has a conflicting identity")
+                source_names.add(name.lower())
+                if object_type in names_by_type:
+                    raise RuntimeError("HubSpot custom schema has a conflicting identity")
+                custom_schemas.append(schema)
+
+            for schema in sorted(
+                custom_schemas,
+                key=lambda item: (
+                    item["name"].lower() not in reserved_names,
+                    item["name"].lower(),
+                    item["objectTypeId"],
+                ),
+            ):
+                name = schema["name"]
+                object_type = schema["objectTypeId"]
+                alias = _custom_table_alias(
+                    name, object_type, reserved_names, custom_types,
+                )
+                custom_types[alias] = object_type
+                names_by_type[object_type] = alias
+
+            configs = {
+                name: {**config, "associations": list(config["associations"])}
+                for name, config in self._object_config.items()
+            }
+            configs.update(
+                {
+                    name: {
+                        **self._default_object_config,
+                        "associations": [],
+                        "supports_deletes": False,
+                    }
+                    for name in custom_types
+                }
+            )
+            reserved = {"id", "createdat", "updatedat", "archived", "properties"}
+            discovered = {name: set() for name in configs}
+            for schema in schemas:
+                definitions = schema.get("associations", [])
+                if not isinstance(definitions, list):
+                    raise RuntimeError("Malformed HubSpot association definitions")
+                for definition in definitions:
+                    if not isinstance(definition, dict):
+                        raise RuntimeError("Malformed HubSpot association definition")
+                    source = names_by_type.get(definition.get("fromObjectTypeId"))
+                    target = names_by_type.get(definition.get("toObjectTypeId"))
+                    if source is None or target is None:
+                        # Internal object types have no destination association column.
+                        unresolved = [
+                            value for value, resolved in (
+                                (definition.get("fromObjectTypeId"), source),
+                                (definition.get("toObjectTypeId"), target),
+                            ) if resolved is None
+                        ]
+                        if all(
+                            isinstance(value, str) and value.startswith("0-")
+                            for value in unresolved
+                        ):
+                            continue
+                        # An unresolved custom type means a schema was dropped or the
+                        # account is mid-provisioning; do not silently lose the edge.
+                        raise RuntimeError("Unsupported HubSpot association object type")
+                    if target.lower() in reserved:
+                        raise RuntimeError(
+                            "HubSpot association column conflicts with a base field"
+                        )
+                    discovered[source].add(target)
+            for name, targets in discovered.items():
+                configs[name]["associations"].extend(
+                    sorted(targets - set(configs[name]["associations"]))
+                )
+
+            self._custom_object_types = custom_types
+            self._custom_object_configs = {
+                name: configs[name] for name in custom_types
+            }
+            self._object_config = {
+                name: configs[name] for name in self._object_config
+            }
+            self._custom_objects = list(custom_types)
+            return list(self._custom_objects)
+
+        def _get_api_object_type(self, table_name: str) -> str:
+            """Address custom types by objectTypeId while preserving table aliases."""
+            if table_name not in self._object_config:
+                self._discover_custom_objects()
+            return self._custom_object_types.get(table_name, table_name)
 
         def _get_object_config(self, table_name: str) -> Dict:
             """Get configuration for a specific object type"""
-            return self._object_config.get(table_name, self._default_object_config)
+            return self._object_config.get(
+                table_name,
+                self._custom_object_configs.get(table_name, self._default_object_config),
+            )
+
+        def _supports_deletes(self, table_name, table_options):
+            enabled = self._get_object_config(table_name).get("supports_deletes", False)
+            if table_name == "calls":
+                option = (table_options or {}).get("calls_deletes", "false")
+                if option not in {"true", "false"}:
+                    raise ValueError("calls_deletes must be true or false")
+                return option == "true"
+            option = (table_options or {}).get("custom_object_deletes", "false")
+            if option not in {"true", "false"}:
+                raise ValueError("custom_object_deletes must be true or false")
+            if table_name not in self._custom_object_configs:
+                return enabled
+            return option == "true"
+
+        @staticmethod
+        def _association_sync_mode(table_options: Dict[str, str] | None) -> str:
+            mode = (table_options or {}).get("association_sync_mode", "incremental")
+            if mode not in ("incremental", "full_refresh"):
+                raise ValueError(
+                    "association_sync_mode must be incremental or full_refresh"
+                )
+            return mode
+
+        @staticmethod
+        def _association_value_mode(table_options: Dict[str, str] | None) -> str:
+            mode = (table_options or {}).get("association_value_mode", "ids")
+            if mode not in ("ids", "typed"):
+                raise ValueError("association_value_mode must be ids or typed")
+            return mode
+
+        @staticmethod
+        def _numeric_value_mode(table_options: Dict[str, str] | None) -> str:
+            mode = (table_options or {}).get("numeric_value_mode", "bigint")
+            if mode not in ("bigint", "decimal"):
+                raise ValueError("numeric_value_mode must be bigint or decimal")
+            return mode
+
+        @classmethod
+        def _uses_snapshot(
+            cls, table_name: str, table_options: Dict[str, str] | None
+        ) -> bool:
+            options = table_options or {}
+            meeting_mode = options.get("meetings_sync_mode", "incremental")
+            if meeting_mode not in {"incremental", "snapshot"}:
+                raise ValueError("meetings_sync_mode must be incremental or snapshot")
+            return (
+                (table_name == "meetings" and meeting_mode == "snapshot")
+                or cls._association_sync_mode(options) == "full_refresh"
+            )
+
+        def _association_cache_key(
+            self, table_name: str, table_options: Dict[str, str] | None
+        ) -> tuple:
+            options = table_options or {}
+            selected = tuple(self._get_associations_for_object(table_name, options))
+            return (
+                table_name,
+                selected,
+                self._association_sync_mode(options),
+                self._association_value_mode(options),
+                self._numeric_value_mode(options),
+                options.get("custom_object_deletes", "false"),
+                options.get("calls_deletes", "false"),
+                options.get("meetings_sync_mode", "incremental"),
+            )
 
         def get_table_schema(
             self, table_name: str, table_options: Dict[str, str]
@@ -771,6 +2349,8 @@ def register_lakeflow_source(spark):
             Returns:
                 A StructType object representing the schema of the table.
             """
+            if table_name in NON_CRM_TABLES:
+                return self._non_crm.get_table_schema(table_name)
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -778,15 +2358,15 @@ def register_lakeflow_source(spark):
                     f"Supported tables are: {supported_tables}"
                 )
 
-            # Check cache first
-            if table_name in self._schema_cache:
-                return self._schema_cache[table_name]
+            cache_key = self._association_cache_key(table_name, table_options)
+            if cache_key in self._schema_cache:
+                return self._schema_cache[cache_key]
 
             # Discover schema via API
-            schema = self._discover_table_schema(table_name)
+            schema = self._discover_table_schema(table_name, table_options)
 
             # Cache the result
-            self._schema_cache[table_name] = schema
+            self._schema_cache[cache_key] = schema
 
             return schema
 
@@ -823,6 +2403,8 @@ def register_lakeflow_source(spark):
                         - "cdc": capture incremental changes
                         - "append": incremental append
             """
+            if table_name in NON_CRM_TABLES:
+                return self._non_crm.read_table_metadata(table_name)
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -831,18 +2413,21 @@ def register_lakeflow_source(spark):
                 )
 
             # Check cache first
-            if table_name in self._metadata_cache:
-                return self._metadata_cache[table_name]
+            cache_key = self._association_cache_key(table_name, table_options)
+            if cache_key in self._metadata_cache:
+                return self._metadata_cache[cache_key]
 
             # Get metadata from object configuration
-            metadata = self._get_table_metadata(table_name)
+            metadata = self._get_table_metadata(table_name, table_options)
 
             # Cache the result
-            self._metadata_cache[table_name] = metadata
+            self._metadata_cache[cache_key] = metadata
 
             return metadata
 
-        def _discover_table_schema(self, table_name: str) -> StructType:
+        def _discover_table_schema(
+            self, table_name: str, table_options: Dict[str, str] | None = None
+        ) -> StructType:
             """
             Discover table schema by calling HubSpot Properties API.
 
@@ -853,9 +2438,11 @@ def register_lakeflow_source(spark):
                 StructType representing the table schema
             """
             # All CRM objects follow the same schema pattern
-            return self._discover_crm_object_schema(table_name)
+            return self._discover_crm_object_schema(table_name, table_options)
 
-        def _get_table_metadata(self, table_name: str) -> dict:
+        def _get_table_metadata(
+            self, table_name: str, table_options: Dict[str, str] | None = None
+        ) -> dict:
             """
             Get metadata for a table based on object configuration.
             """
@@ -864,21 +2451,30 @@ def register_lakeflow_source(spark):
             # Get property names and cursor property field for API calls
             properties = self._get_object_properties(table_name)
             property_names = [prop["name"] for prop in properties]
+            associations = self._get_associations_for_object(table_name, table_options)
+            association_value_mode = self._association_value_mode(table_options)
+            numeric_value_mode = self._numeric_value_mode(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
-            supports_deletes = config.get("supports_deletes", False)
+            supports_deletes = self._supports_deletes(table_name, table_options)
             ingestion_type = "cdc_with_deletes" if supports_deletes else "cdc"
+            if self._uses_snapshot(table_name, table_options):
+                ingestion_type = "snapshot"
 
             return {
                 "primary_keys": config["primary_keys"],
                 "cursor_field": config["cursor_field"],
                 "cursor_property_field": config["cursor_property_field"],
                 "property_names": property_names,
-                "associations": config.get("associations", []),
+                "associations": associations,
+                "association_value_mode": association_value_mode,
+                "numeric_value_mode": numeric_value_mode,
                 "ingestion_type": ingestion_type,
             }
 
-        def _discover_crm_object_schema(self, table_name: str) -> StructType:
+        def _discover_crm_object_schema(
+            self, table_name: str, table_options: Dict[str, str] | None = None
+        ) -> StructType:
             """
             Discover CRM object schema using HubSpot Properties API.
             Works for contacts, companies, deals, tickets, and custom objects.
@@ -895,20 +2491,31 @@ def register_lakeflow_source(spark):
                 StructField("archived", BooleanType(), True),
             ]
 
-            # Add association fields based on configuration
-            for association in config["associations"]:
-                base_fields.append(StructField(association, ArrayType(StringType()), True))
+            associations = self._get_associations_for_object(table_name, table_options)
+            association_type = (
+                self._typed_association_type()
+                if self._association_value_mode(table_options) == "typed"
+                else ArrayType(StringType(), True)
+            )
+            for association in associations:
+                base_fields.append(StructField(association, association_type, True))
 
             # Build nested properties schema based on API response
             properties_fields = []
 
+            self._property_types[table_name] = {
+                prop.get("name"): prop.get("type")
+                for prop in properties
+                if isinstance(prop, dict) and prop.get("name")
+            }
+            numeric_mode = self._numeric_value_mode(table_options)
             if isinstance(properties, list):
                 for prop in properties:
                     prop_name = prop.get("name", "")
                     prop_type = prop.get("type", "string")
 
                     # Map HubSpot property types to Spark types
-                    spark_type = self._map_hubspot_type_to_spark(prop_type)
+                    spark_type = self._map_hubspot_type_to_spark(prop_type, numeric_mode)
                     properties_fields.append(StructField(prop_name, spark_type, True))
 
             # Create nested properties StructType
@@ -921,26 +2528,59 @@ def register_lakeflow_source(spark):
 
             return schema
 
-        def _get_associations_for_object(self, table_name: str) -> List[str]:
-            """Get associations to include for the given object type"""
+        def _get_associations_for_object(
+            self, table_name: str, table_options: Dict[str, str] | None = None
+        ) -> List[str]:
+            """Return all, none, or a validated named subset of associations."""
             config = self._get_object_config(table_name)
-            return config["associations"]
+            available = list(config["associations"])
+            options = table_options or {}
+            if "associations" not in options:
+                return available
+            raw = options["associations"]
+            if not isinstance(raw, str):
+                raise ValueError("associations must be a comma-separated string")
+            selected = [value.strip() for value in raw.split(",") if value.strip()]
+            if len(selected) != len(set(selected)):
+                raise ValueError("associations contains duplicate names")
+            unknown = sorted(set(selected) - set(available))
+            if unknown:
+                raise ValueError(
+                    f"Unknown associations for {table_name}: {', '.join(unknown)}"
+                )
+            return selected
 
         def _get_object_properties(self, object_type: str) -> List[Dict]:
             """
             Fetch object properties from HubSpot Properties API
             """
-            url = f"{self.base_url}/properties/v2/{object_type}/properties"
+            api_type = self._get_api_object_type(object_type)
+            url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
 
             try:
-                resp = requests.get(url, headers=self.auth_header, timeout=60)
+                resp = self._http.get(url, operation="properties GET")
                 if resp.status_code != 200:
                     raise RuntimeError(
                         f"HubSpot Properties API error for {object_type}: "
-                        f"{resp.status_code} {resp.text}"
+                        f"status={resp.status_code}"
                     )
 
-                return resp.json()
+                try:
+                    properties = resp.json()["results"]
+                except (KeyError, TypeError, ValueError):
+                    raise RuntimeError(
+                        f"Malformed HubSpot properties response for {object_type}"
+                    ) from None
+                if not isinstance(properties, list):
+                    raise RuntimeError(
+                        f"Malformed HubSpot properties response for {object_type}"
+                    )
+                self._property_types[object_type] = {
+                    prop.get("name"): prop.get("type")
+                    for prop in properties
+                    if isinstance(prop, dict) and prop.get("name")
+                }
+                return properties
             except Exception as e:
                 # Re-raise (don't return an error dict): callers iterate this as a
                 # list of property dicts, so a dict here turns a real API error into
@@ -949,7 +2589,9 @@ def register_lakeflow_source(spark):
                     f"Failed to get object properties for {object_type}: {e}"
                 ) from e
 
-        def _map_hubspot_type_to_spark(self, hubspot_type: str) -> DataType:
+        def _map_hubspot_type_to_spark(
+            self, hubspot_type: str, numeric_value_mode: str = "bigint"
+        ) -> DataType:
             """
             Map HubSpot property types to Spark DataTypes
             Following the requirement: strings -> StringType, integers -> LongType
@@ -958,7 +2600,11 @@ def register_lakeflow_source(spark):
                 "string": StringType(),
                 "enumeration": StringType(),
                 "bool": BooleanType(),  # Keep boolean as boolean for better data handling
-                "number": LongType(),
+                "number": (
+                    DecimalType(38, 18)
+                    if numeric_value_mode == "decimal"
+                    else LongType()
+                ),
                 "date": StringType(),  # Store as string to preserve ISO format
                 "date-time": StringType(),  # Store as string to preserve ISO format
                 "datetime": StringType(),
@@ -983,6 +2629,8 @@ def register_lakeflow_source(spark):
             Returns:
                 Tuple of (records, new_offset)
             """
+            if table_name in NON_CRM_TABLES:
+                return iter(self._non_crm.read_table(table_name, table_options)), {}
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -994,6 +2642,8 @@ def register_lakeflow_source(spark):
             is_incremental = (
                 start_offset is not None and start_offset.get("updatedAt") is not None
             )
+            if self._uses_snapshot(table_name, table_options):
+                return self._read_snapshot(table_name, table_options), {}
 
             return self._read_data(
                 table_name,
@@ -1002,101 +2652,205 @@ def register_lakeflow_source(spark):
                 table_options=table_options,
             )
 
-        def read_table_deletes(
-            self, table_name: str, start_offset: dict, table_options: Dict[str, str]
-        ) -> (Iterator[dict], dict):
-            """
-            Read deleted (archived) records from HubSpot API.
-
-            HubSpot uses "archived" status to represent deleted records. This method
-            fetches all archived records and filters them client-side for incremental reads.
-
-            Internally uses archivedAt for filtering, but copies it to updatedAt in the
-            output records and offset for consistency with the normal read flow cursor.
-
-            Args:
-                table_name: Name of the table to read deleted records from
-                start_offset: Dictionary containing cursor information for incremental reads
-                             (uses 'updatedAt' key, which stores archivedAt values)
-                table_options: Additional options for reading
-
-            Returns:
-                Tuple of (deleted_records, new_offset) where updatedAt contains archivedAt value
-            """
-            supported_tables = self.list_tables()
-            if table_name not in supported_tables:
-                raise ValueError(
-                    f"Unsupported table: {table_name}. "
-                    f"Supported tables are: {supported_tables}"
-                )
-
-            # Short-circuit once the cursor has caught up to the init-time cap,
-            # so Trigger.AvailableNow can terminate.
-            if (
-                start_offset
-                and start_offset.get("updatedAt", "") >= self._init_ts
-            ):
-                return [], start_offset
-
-            # Get discovered properties (no associations needed for deletes)
+        def _read_snapshot(
+            self, table_name: str, table_options: Dict[str, str]
+        ) -> Iterator[dict]:
+            """Yield complete active-object pages while retaining bounded state."""
             metadata = self.read_table_metadata(table_name, table_options)
             property_names = metadata.get("property_names", [])
+            associations = metadata.get("associations", [])
+            association_value_mode = metadata.get("association_value_mode", "ids")
+            numeric_value_mode = metadata.get("numeric_value_mode", "bigint")
 
-            max_records = self._parse_max_records(table_options)
+            def pages():
+                after = None
+                recent_hashes = []
+                recent_set = set()
+                page_count = 0
+                with tempfile.TemporaryDirectory(prefix="hubspot-crm-snapshot-") as directory:
+                    with closing(sqlite3.connect(f"{directory}/seen.sqlite3")) as seen:
+                        seen.execute(
+                            "CREATE TABLE identities (identity TEXT PRIMARY KEY, row_hash TEXT)"
+                        )
+                        while True:
+                            if page_count >= self._SNAPSHOT_MAX_PAGES:
+                                raise RuntimeError("HubSpot snapshot exceeded the page limit")
+                            records, next_after = self._fetch_full_refresh_batch(
+                                table_name, property_names, associations, after, archived=False,
+                            )
+                            page_count += 1
+                            if not records and next_after is not None:
+                                raise RuntimeError("Empty HubSpot snapshot page has pagination")
+                            unique_records = []
+                            for record in records:
+                                if not isinstance(record, dict):
+                                    raise RuntimeError("Malformed HubSpot snapshot record")
+                                identity = record.get("id")
+                                if (
+                                    isinstance(identity, bool)
+                                    or not isinstance(identity, (str, int))
+                                    or not str(identity).strip()
+                                    or record.get("archived", False) is not False
+                                ):
+                                    raise RuntimeError("Malformed HubSpot active snapshot identity")
+                                identity = str(identity)
+                                row_hash = hashlib.sha256(
+                                    json.dumps(
+                                        record, sort_keys=True, separators=(",", ":"), default=str
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM identities WHERE identity = ?", (identity,)
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != row_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot snapshot identity"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO identities VALUES (?, ?)", (identity, row_hash)
+                                )
+                                unique_records.append({**record, "id": identity})
+                            if next_after is not None:
+                                cursor_hash = hashlib.sha256(
+                                    str(next_after).encode("utf-8")
+                                ).hexdigest()
+                                if cursor_hash in recent_set:
+                                    raise RuntimeError("HubSpot snapshot pagination cursor repeated")
+                                recent_set.add(cursor_hash)
+                                recent_hashes.append(cursor_hash)
+                                if len(recent_hashes) > self._SNAPSHOT_CURSOR_HISTORY:
+                                    recent_set.remove(recent_hashes.pop(0))
+                            self._hydrate_associations(
+                                table_name, unique_records, associations, association_value_mode,
+                            )
+                            for record in unique_records:
+                                yield self._transform_single_record(
+                                    record, table_name, associations, association_value_mode,
+                                    property_names, numeric_value_mode,
+                                )
+                            if next_after is None:
+                                return
+                            after = next_after
+                            time.sleep(0.1)
 
-            all_records = []
-            after = None
-            # Use updatedAt from offset (which stores archivedAt values for delete flow)
-            checkpoint = start_offset.get("updatedAt") if start_offset else None
-            latest_archived = checkpoint
+            return pages()
 
-            while True:
-                # Fetch archived records using the Objects API with archived=true
-                records, after = self._fetch_full_refresh_batch(
-                    table_name, property_names, associations=[], after=after, archived=True
-                )
+        @staticmethod
+        def _archive_time(value):
+            if not isinstance(value, str):
+                raise RuntimeError("Malformed HubSpot archive timestamp")
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise RuntimeError("Malformed HubSpot archive timestamp") from exc
+            if parsed.tzinfo is None:
+                raise RuntimeError("Malformed HubSpot archive timestamp timezone")
+            return parsed.astimezone(timezone.utc)
 
-                if not records:
-                    break
+        def read_table_deletes(self, table_name, start_offset, table_options):
+            """Drain the frozen archive window before advancing its checkpoint."""
+            start = start_offset or {}
+            if table_name in NON_CRM_TABLES:
+                return iter([]), start
+            if table_name not in self.list_tables():
+                raise ValueError(f"Unsupported table: {table_name}")
+            if not self._supports_deletes(table_name, table_options):
+                return iter([]), start
 
-                # Filter client-side for incremental deletes based on archivedAt (from raw records)
-                if checkpoint:
-                    records = [r for r in records if r.get("archivedAt", "") > checkpoint]
+            upper = self._archive_time(self._init_ts)
+            checkpoint = (
+                self._archive_time(start["updatedAt"])
+                if "updatedAt" in start
+                else None
+            )
+            if checkpoint is not None and checkpoint >= upper:
+                return iter([]), start
 
-                # Transform records
-                transformed_records = self._transform_records(records, table_name)
+            metadata = self.read_table_metadata(table_name, table_options)
+            properties = metadata.get("property_names", [])
+            numeric_mode = metadata.get("numeric_value_mode", "bigint")
 
-                # Copy archivedAt to updatedAt for consistency with normal flow cursor
-                for i, transformed in enumerate(transformed_records):
-                    archived_at = records[i].get("archivedAt")
-                    if archived_at:
-                        transformed["updatedAt"] = archived_at
-                        if not latest_archived or archived_at > latest_archived:
-                            latest_archived = archived_at
+            def rows():
+                with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+                    seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                    try:
+                        seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                        seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                        after = None
+                        page_count = 0
+                        while True:
+                            if page_count >= self._SNAPSHOT_MAX_PAGES:
+                                raise RuntimeError("HubSpot archive exceeded the page limit")
+                            records, next_after = self._fetch_full_refresh_batch(
+                                table_name, properties, associations=[], after=after, archived=True
+                            )
+                            page_count += 1
+                            if not records and next_after is not None:
+                                raise RuntimeError("Empty HubSpot archive page has pagination")
+                            for record in records:
+                                if not isinstance(record, dict) or record.get("archived") is not True:
+                                    raise RuntimeError("Malformed HubSpot archive record")
+                                raw_id = record.get("id")
+                                if (
+                                    isinstance(raw_id, bool)
+                                    or not isinstance(raw_id, (str, int))
+                                    or not str(raw_id).strip()
+                                ):
+                                    raise RuntimeError("Malformed HubSpot archive identity")
+                                identity = str(raw_id)
+                                archived = self._archive_time(record.get("archivedAt"))
+                                if archived > upper or (
+                                    checkpoint is not None and archived <= checkpoint
+                                ):
+                                    continue
+                                record_hash = hashlib.sha256(
+                                    json.dumps(
+                                        record, sort_keys=True, separators=(",", ":"), default=str
+                                    ).encode("utf-8")
+                                ).hexdigest()
+                                previous = seen.execute(
+                                    "SELECT row_hash FROM ids WHERE identity = ?", (identity,)
+                                ).fetchone()
+                                if previous is not None:
+                                    if previous[0] != record_hash:
+                                        raise RuntimeError(
+                                            "Conflicting duplicate HubSpot archive identity"
+                                        )
+                                    continue
+                                seen.execute(
+                                    "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
+                                )
+                                row = self._transform_single_record(
+                                    {**record, "id": identity},
+                                    table_name,
+                                    [],
+                                    "ids",
+                                    properties,
+                                    numeric_mode,
+                                )
+                                row["updatedAt"] = archived.isoformat(
+                                    timespec="milliseconds"
+                                ).replace("+00:00", "Z")
+                                yield row
+                            if next_after is None:
+                                break
+                            cursor = str(next_after)
+                            try:
+                                seen.execute("INSERT INTO cursors VALUES (?)", (cursor,))
+                            except sqlite3.IntegrityError:
+                                raise RuntimeError(
+                                    "HubSpot archive pagination cursor repeated"
+                                ) from None
+                            after = next_after
+                            time.sleep(0.1)
+                    finally:
+                        seen.close()
 
-                all_records.extend(transformed_records)
+            return rows(), {"updatedAt": self._init_ts}
 
-                if not after:
-                    break
-
-                # Stop if we've hit the per-microbatch record cap. The next
-                # microbatch resumes from latest_archived via the cursor filter.
-                if max_records is not None and len(all_records) >= max_records:
-                    break
-
-                # Rate limiting
-                time.sleep(0.1)
-
-            # Cap the returned cursor at the init-time bound so the next call
-            # eventually short-circuits.
-            if latest_archived and latest_archived > self._init_ts:
-                latest_archived = self._init_ts
-
-            # Return offset with updatedAt key for consistency with normal flow
-            offset = {"updatedAt": latest_archived} if latest_archived else {}
-            return all_records, offset
-
-        def _read_data(
+        def _read_data(  # pylint: disable=too-many-statements
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
             table_options: Dict[str, str] = None
         ):
@@ -1116,41 +2870,78 @@ def register_lakeflow_source(spark):
             property_names = metadata.get("property_names", [])
             cursor_property_field = metadata.get("cursor_property_field")
             associations = metadata.get("associations", [])
+            association_value_mode = metadata.get("association_value_mode", "ids")
+            numeric_value_mode = metadata.get("numeric_value_mode", "bigint")
 
             # Only cap on the incremental path — full-refresh snapshots need
             # to drain everything in a single call to keep the snapshot atomic.
             max_records = self._parse_max_records(table_options) if incremental else None
 
             all_records = []
+            snapshot_ids, snapshot_cursors = set(), set()
             after = None
+            incremental_boundary = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
             latest_updated = checkpoint
 
             while True:
+                resume_after_cap = None
                 if incremental:
                     # Use search API for incremental reads
-                    records, after, updated_time = self._fetch_incremental_batch(
+                    records, after, _ = self._fetch_incremental_batch(
                         table_name,
                         property_names,
                         cursor_property_field,
                         start_offset,
                         after,
+                        incremental_boundary,
                     )
-                    if updated_time and (
-                        not latest_updated or updated_time > latest_updated
-                    ):
-                        latest_updated = updated_time
+                    resume_after_cap = _search_resume_boundary(records, after)
+                    if checkpoint:
+                        records = [
+                            record
+                            for record in records
+                            if (record.get("updatedAt") or "") > checkpoint
+                        ]
                 else:
                     # Use objects API for full refresh
                     records, after = self._fetch_full_refresh_batch(
                         table_name, property_names, associations, after, archived=False
                     )
 
+                if not incremental:
+                    _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors)
+
                 if not records:
+                    if incremental and after:
+                        if resume_after_cap is not None:
+                            incremental_boundary = resume_after_cap
+                            after = None
+                        time.sleep(0.1)
+                        continue
                     break
 
+                if (
+                    incremental
+                    and max_records is not None
+                    and len(all_records) >= max_records
+                    and latest_updated
+                    and (records[0].get("updatedAt") or "") > latest_updated
+                ):
+                    break
+
+                self._hydrate_associations(
+                    table_name, records, associations, association_value_mode
+                )
                 # Transform records
-                transformed_records = self._transform_records(records, table_name)
+                transformed_records = self._transform_records(
+                    records,
+                    table_name,
+                    associations,
+                    association_value_mode,
+                    property_names,
+                    numeric_value_mode,
+                )
                 all_records.extend(transformed_records)
 
                 # Update latest timestamp
@@ -1159,24 +2950,53 @@ def register_lakeflow_source(spark):
                     if updated_at and (not latest_updated or updated_at > latest_updated):
                         latest_updated = updated_at
 
-                if not after:
+                if after is None:
                     break
 
-                # Stop if we've hit the per-microbatch record cap. The next
-                # microbatch resumes from latest_updated via the cursor filter.
-                if max_records is not None and len(all_records) >= max_records:
-                    break
+                if incremental:
+                    if resume_after_cap is not None:
+                        incremental_boundary = resume_after_cap
+                        after = None
 
                 # Rate limiting
                 time.sleep(0.1)
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
-            if incremental and latest_updated and latest_updated > self._init_ts:
+            if latest_updated and latest_updated > self._init_ts:
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
             return all_records, offset
+
+        def _hydrate_associations(
+            self,
+            table_name: str,
+            records: List[Dict],
+            targets: List[str],
+            association_value_mode: str = "ids",
+        ) -> None:
+            if not targets or not records:
+                return
+            from_type = self._get_api_object_type(table_name)
+            parent_ids = [str(record["id"]) for record in records]
+            with_types = association_value_mode == "typed"
+            for target in targets:
+                target_type = self._get_api_object_type(target)
+                links = self._associations.read(
+                    from_type,
+                    target_type,
+                    parent_ids,
+                    **({"with_types": True} if with_types else {}),
+                )
+                for record in records:
+                    record["associations"] = record.get("associations") or {}
+                    values = links[str(record["id"])]
+                    record["associations"][target] = {
+                        "results": values if with_types else [
+                            {"id": value} for value in values
+                        ]
+                    }
 
         def _fetch_full_refresh_batch(
             self,
@@ -1188,24 +3008,47 @@ def register_lakeflow_source(spark):
         ):
             """Fetch a batch of records using full refresh API"""
             archived_param = "true" if archived else "false"
-            url = f"{self.base_url}/crm/v3/objects/{table_name}?limit=100&archived={archived_param}"
+            api_type = self._get_api_object_type(table_name)
+            url = f"{self.base_url}/crm/objects/2026-09/{api_type}?limit=100&archived={archived_param}"
 
-            if after:
+            if after is not None:
                 url += f"&after={after}"
             if property_names:
                 url += f"&properties={','.join(property_names)}"
-            if associations:
-                url += f"&associations={','.join(associations)}"
+            # Associations are read separately so each parent can be fully paged.
 
-            resp = requests.get(url, headers=self.auth_header, timeout=60)
+            resp = self._http.get(url, operation="object-list GET")
             if resp.status_code != 200:
-                raise Exception(
-                    f"HubSpot API error for {table_name}: {resp.status_code} {resp.text}"
+                raise RuntimeError(
+                    f"HubSpot object-list GET failed (status={resp.status_code})"
                 )
 
-            data = resp.json()
-            records = data.get("results", [])
-            next_after = data.get("paging", {}).get("next", {}).get("after")
+            try:
+                data = resp.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot object-list JSON") from None
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                raise RuntimeError("Malformed HubSpot object results")
+            if any(key in data for key in ("errors", "numErrors", "category")) or (
+                "status" in data and data["status"] not in ("success", "SUCCESS")
+            ):
+                raise RuntimeError("HubSpot object response contains an error envelope")
+            records = data["results"]
+            paging = data.get("paging", {})
+            if not isinstance(paging, dict):
+                raise RuntimeError("Malformed HubSpot object pagination")
+            next_after = None
+            if "next" in paging:
+                next_page = paging["next"]
+                if not isinstance(next_page, dict) or "after" not in next_page:
+                    raise RuntimeError("Malformed HubSpot object pagination cursor")
+                next_after = next_page["after"]
+                if (
+                    isinstance(next_after, bool)
+                    or not isinstance(next_after, (str, int))
+                    or not str(next_after)
+                ):
+                    raise RuntimeError("Malformed HubSpot object pagination cursor")
 
             return records, next_after
 
@@ -1216,6 +3059,7 @@ def register_lakeflow_source(spark):
             cursor_property_field: str,
             start_offset: dict,
             after: str = None,
+            boundary: tuple = None,
         ):
             """Fetch a batch of records using incremental search API"""
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
@@ -1229,37 +3073,82 @@ def register_lakeflow_source(spark):
             except:
                 last_updated_ms = 0
 
+            filters = [
+                {
+                    "propertyName": cursor_property_field,
+                    "operator": "GTE",
+                    "value": str(last_updated_ms),
+                }
+            ]
+            upper_ms = int(
+                datetime.fromisoformat(self._init_ts.replace("Z", "+00:00")).timestamp()
+                * 1000
+            )
+            upper_filter = {
+                "propertyName": cursor_property_field,
+                "operator": "LTE",
+                "value": str(upper_ms),
+            }
+            filters.append(upper_filter)
+            filter_groups = [{"filters": filters}]
+            if boundary is not None:
+                boundary_updated, boundary_id = boundary
+                boundary_ms = int(
+                    datetime.fromisoformat(boundary_updated.replace("Z", "+00:00")).timestamp()
+                    * 1000
+                )
+                filter_groups = [
+                    {"filters": [
+                        {
+                            "propertyName": cursor_property_field,
+                            "operator": "GT",
+                            "value": str(boundary_ms),
+                        },
+                        upper_filter,
+                    ]},
+                    {"filters": [
+                        {
+                            "propertyName": cursor_property_field,
+                            "operator": "EQ",
+                            "value": str(boundary_ms),
+                        },
+                        {
+                            "propertyName": "hs_object_id",
+                            "operator": "GT",
+                            "value": boundary_id,
+                        },
+                        upper_filter,
+                    ]},
+                ]
+
             search_body = {
-                "filterGroups": [
-                    {
-                        "filters": [
-                            {
-                                "propertyName": cursor_property_field,
-                                "operator": "GTE",
-                                "value": str(last_updated_ms),
-                            }
-                        ]
-                    }
-                ],
+                "filterGroups": filter_groups,
                 "sorts": [
-                    {"propertyName": cursor_property_field, "direction": "ASCENDING"}
+                    {"propertyName": cursor_property_field, "direction": "ASCENDING"},
+                    {"propertyName": "hs_object_id", "direction": "ASCENDING"},
                 ],
                 "limit": 100,
                 "properties": property_names or [],
             }
 
-            if after:
+            if after is not None:
                 search_body["after"] = after
 
-            url = f"{self.base_url}/crm/v3/objects/{table_name}/search"
-            resp = requests.post(url, headers=self.auth_header, json=search_body, timeout=60)
+            api_type = self._get_api_object_type(table_name)
+            url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
+            resp = self._http.post(
+                url, search_body, operation="object-search POST"
+            )
 
             if resp.status_code != 200:
-                raise Exception(
-                    f"HubSpot API error for {table_name}: {resp.status_code} {resp.text}"
+                raise RuntimeError(
+                    f"HubSpot object-search POST failed (status={resp.status_code})"
                 )
 
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot object-search JSON") from None
             records = data.get("results", [])
             next_after = data.get("paging", {}).get("next", {}).get("after")
 
@@ -1272,11 +3161,37 @@ def register_lakeflow_source(spark):
 
             return records, next_after, latest_in_batch
 
-        def _transform_records(self, records: List[Dict], table_name: str) -> List[Dict]:
+        def _transform_records(
+            self,
+            records: List[Dict],
+            table_name: str,
+            associations: List[str] | None = None,
+            association_value_mode: str = "ids",
+            property_names: List[str] | None = None,
+            numeric_value_mode: str = "bigint",
+        ) -> List[Dict]:
             """Transform HubSpot records by flattening properties and associations"""
-            return [self._transform_single_record(record, table_name) for record in records]
+            return [
+                self._transform_single_record(
+                    record,
+                    table_name,
+                    associations,
+                    association_value_mode,
+                    property_names,
+                    numeric_value_mode,
+                )
+                for record in records
+            ]
 
-        def _transform_single_record(self, record: Dict, table_name: str) -> Dict:
+        def _transform_single_record(
+            self,
+            record: Dict,
+            table_name: str,
+            associations: List[str] | None = None,
+            association_value_mode: str = "ids",
+            property_names: List[str] | None = None,
+            numeric_value_mode: str = "bigint",
+        ) -> Dict:
             """Transform a single HubSpot record"""
             transformed_record = {}
 
@@ -1288,28 +3203,113 @@ def register_lakeflow_source(spark):
             # Copy properties with empty string to None conversion
             # HubSpot API returns "" for null values in many fields
             if "properties" in record:
-                transformed_record["properties"] = self._sanitize_properties(record["properties"])
+                transformed_record["properties"] = self._sanitize_properties(
+                    record["properties"],
+                    table_name,
+                    property_names,
+                    numeric_value_mode,
+                )
 
             # Handle associations
-            transformed_record.update(self._extract_associations(record, table_name))
+            transformed_record.update(
+                self._extract_associations(
+                    record,
+                    associations
+                    if associations is not None
+                    else self._get_associations_for_object(table_name),
+                    association_value_mode,
+                )
+            )
 
             return transformed_record
 
-        def _sanitize_properties(self, properties: Dict) -> Dict:
-            """Convert empty strings to None in properties dict.
+        @staticmethod
+        def _decimal_property(value):
+            """Fit exact decimals and binary64 expansions into decimal(38,18)."""
+            try:
+                number = Decimal(str(value))
+            except InvalidOperation as exc:
+                raise ValueError("Invalid HubSpot numeric property") from exc
+            if not number.is_finite():
+                raise ValueError("Nonfinite HubSpot numeric property")
+            def packed(candidate):
+                if candidate == 0:
+                    return Decimal(0)
+                sign, digits, exponent = candidate.as_tuple()
+                digits = list(digits)
+                while digits and digits[-1] == 0:
+                    digits.pop()
+                    exponent += 1
+                scale = max(-exponent, 0)
+                integer_digits = max(len(digits) + exponent, 0)
+                return sign, digits, exponent, scale, integer_digits
 
-            HubSpot API returns empty strings "" instead of null for many fields,
-            which causes issues when parsing to typed schemas (e.g., LongType).
-            """
+            parts = packed(number)
+            if parts == Decimal(0):
+                return Decimal(0)
+            sign, digits, exponent, scale, integer_digits = parts
+            if scale > 18:
+                binary = float(number)
+                if Decimal.from_float(binary) != number:
+                    raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+                shortest = Decimal(str(binary))
+                if not shortest.is_finite():
+                    raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+                parts = packed(shortest)
+                if parts == Decimal(0):
+                    return Decimal(0)
+                sign, digits, exponent, scale, integer_digits = parts
+            if scale > 18 or integer_digits > 20:
+                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+            return Decimal((sign, tuple(digits), exponent))
+
+        def _sanitize_properties(
+            self,
+            properties: Dict,
+            table_name: str | None = None,
+            property_names: List[str] | None = None,
+            numeric_value_mode: str = "bigint",
+        ) -> Dict:
+            """Normalize nulls and optionally preserve representable decimals."""
             if not properties:
                 return properties
-            return {k: (None if v == "" else v) for k, v in properties.items()}
+            types = self._property_types.get(table_name, {})
+            output = {}
+            for name, value in properties.items():
+                if value == "" or value is None:
+                    output[name] = None
+                elif (
+                    numeric_value_mode == "decimal"
+                    and types.get(name) == "number"
+                    and (property_names is None or name in property_names)
+                ):
+                    output[name] = self._decimal_property(value)
+                else:
+                    output[name] = value
+            return output
 
-        def _extract_associations(self, record: Dict, table_name: str) -> Dict:
-            """Extract association IDs from record"""
+        @staticmethod
+        def _typed_association_type() -> ArrayType:
+            return ArrayType(
+                StructType(
+                    [
+                        StructField("id", StringType(), True),
+                        StructField("typeId", LongType(), True),
+                        StructField("category", StringType(), True),
+                        StructField("label", StringType(), True),
+                    ]
+                ),
+                True,
+            )
+
+        @staticmethod
+        def _extract_associations(
+            record: Dict,
+            expected_associations: List[str],
+            association_value_mode: str = "ids",
+        ) -> Dict:
+            """Extract association IDs or typed edge values from a hydrated record."""
             associations_data = record.get("associations", {})
-            config = self._get_object_config(table_name)
-            expected_associations = config["associations"]
             result = {}
 
             for association_type in expected_associations:
@@ -1317,13 +3317,26 @@ def register_lakeflow_source(spark):
                 if association_type in associations_data:
                     assoc_data = associations_data[association_type]
                     if isinstance(assoc_data, dict) and "results" in assoc_data:
-                        association_list = [
-                            item.get("id", "") for item in assoc_data["results"]
-                        ]
+                        values = assoc_data["results"]
                     elif isinstance(assoc_data, list):
+                        values = assoc_data
+                    else:
+                        values = []
+                    if association_value_mode == "typed":
+                        association_list = [
+                            {
+                                "id": item.get("id"),
+                                "typeId": item.get("typeId"),
+                                "category": item.get("category"),
+                                "label": item.get("label"),
+                            }
+                            for item in values
+                            if isinstance(item, dict)
+                        ]
+                    else:
                         association_list = [
                             str(item) if not isinstance(item, dict) else item.get("id", "")
-                            for item in assoc_data
+                            for item in values
                         ]
 
                 result[association_type] = association_list
@@ -1333,15 +3346,15 @@ def register_lakeflow_source(spark):
         def test_connection(self) -> dict:
             """Test the connection to HubSpot API"""
             try:
-                url = f"{self.base_url}/crm/v3/objects/contacts?limit=1"
-                resp = requests.get(url, headers=self.auth_header, timeout=60)
+                url = f"{self.base_url}/crm/objects/2026-09/contacts?limit=1"
+                resp = self._http.get(url, operation="connection-test GET")
 
                 if resp.status_code == 200:
                     return {"status": "success", "message": "Connection successful"}
                 else:
                     return {
                         "status": "error",
-                        "message": f"API error: {resp.status_code} {resp.text}",
+                        "message": f"API error: {resp.status_code}",
                     }
             except Exception as e:
                 return {"status": "error", "message": f"Connection failed: {str(e)}"}

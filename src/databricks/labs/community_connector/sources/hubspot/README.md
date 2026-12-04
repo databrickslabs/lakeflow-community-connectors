@@ -51,6 +51,81 @@ The HubSpot connector supports the following CRM objects with dynamic schema dis
 
 > **Note**: Table names are case-sensitive. Use the exact names shown above (lowercase with underscores). Custom objects are also supported and will be discovered automatically.
 
+### Resource snapshots
+
+These additive tables read complete snapshots. Rows are yielded page by page;
+temporary on-disk indexes detect conflicting duplicates without retaining the
+full snapshot in memory. The batch fails closed if a partition or later page
+cannot be read, and removals are reconciled only after the complete read succeeds.
+
+| Table | Primary key | Coverage |
+|---|---|---|
+| `owners` | `id` | Active and archived owners |
+| `pipelines` | `objectTypeId`, `id` | Pipelines and nested stages |
+| `forms` | `id` | Active and archived forms |
+| `contact_lists` | `listId` | Lists with current and, when available, legacy IDs |
+| `contact_list_memberships` | `listId`, `recordId` | Current membership for every discovered contact list |
+| `form_submissions` | `formId`, `submissionId` | Submissions for every discovered form |
+
+Resource snapshots ignore `max_records_per_batch`, because stopping early would
+publish an incomplete current set. `pipeline_object_types` may provide an
+explicit comma-separated set such as `0-3,0-5`; otherwise the connector reads
+the built-in pipeline types plus discovered custom objects. Missing permissions
+fail the selected snapshot and identify the failing endpoint.
+
+`legacy_list_id_required=false` leaves `legacyListId` null when optional legacy
+ID enrichment is unavailable or malformed. Set it to `true` to fail the snapshot
+instead. Dynamic lists that are processing are polled before reading memberships;
+`membership_processing_max_polls` (default 12) and
+`membership_processing_poll_seconds` (default 5) bound that wait.
+
+`submissionId` equals HubSpot's `conversionId` when present. Otherwise it is a
+stable hash of the form identity and raw submission, while `conversionId` remains
+null. This preserves submissions whose responses omit a conversion ID.
+
+| Tables | Required HubSpot Private App scopes |
+|---|---|
+| `owners` | `crm.objects.owners.read` |
+| `pipelines` | Read scope for each selected CRM object; `crm.schemas.custom.read` for discovered custom objects |
+| `forms`, `form_submissions` | `forms` |
+| `contact_lists`, `contact_list_memberships` | `crm.lists.read` |
+
+### Custom objects and associations
+
+Custom tables keep their lowercase schema names while API requests use HubSpot's
+canonical `objectTypeId`. If that name collides with a built-in table, the custom
+table receives a deterministic `custom_` prefix, with an object-type suffix if the
+prefixed name is also occupied. **Migration note:** an existing pipeline whose custom
+object gains a built-in name collision must update its `tableName` and destination to
+the reported alias before upgrading. Directional definitions add columns
+for standard, custom, and self relationships. Association batch reads page each
+parent independently and fail before checkpointing if a response is incomplete.
+When custom objects exist, their directional definitions can therefore add new
+association columns to standard tables as well as custom tables.
+Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
+custom table to opt into `cdc_with_deletes` and remove archived records on later
+runs. A 403 schema response is cached as no custom-object access for the process.
+Other discovery failures leave standard tables readable with a warning;
+the failure is cached for the process so standard reads do not repeat the retry
+budget. Use a new connector instance to retry discovery. Explicitly reading a
+custom table still fails closed.
+
+Association columns are ID arrays by default. Source-specific table options can
+change that behavior:
+
+| Option | Values | Behavior |
+|---|---|---|
+| `associations` | omitted, empty, or comma-separated names | Fetch all discovered targets, none, or the named subset. Unknown names fail validation. |
+| `association_value_mode` | `ids` (default), `typed` | Emit `array<string>` IDs or structs containing `id`, `typeId`, `category`, and `label`. |
+| `association_sync_mode` | `incremental` (default), `full_refresh` | Refresh relationships with changed parents or rescan all parents as a snapshot so removals can be reconciled. |
+| `custom_object_deletes` | `false` (default), `true` | Opt a custom object into archived-record reconciliation without changing existing defaults. |
+
+`association_sync_mode=full_refresh` makes the entire table a snapshot, not only
+its association columns; archived-record delete reads do not run in that mode.
+If historical empty associations need repair, a downstream migration can
+optionally run this mode once, then return to incremental mode. It is not
+required to upgrade or to populate associations on newly changed parent rows.
+
 ### Object Details
 
 ### Standard CRM Objects
@@ -147,7 +222,31 @@ These are set inside the `table_configuration` map alongside any source-specific
 | `primary_keys` | No | List of columns to override the connector's default primary keys |
 | `sequence_by` | No | Column used to order records for SCD Type 2 change tracking |
 
-This connector does not require any source-specific table configuration options.
+The association options above are optional source-specific table configurations.
+
+### Activity reliability and numeric values
+
+Activity incrementals finish every record sharing the current timestamp before
+advancing their checkpoint. Archive reads drain the complete frozen window, and
+meetings can opt into complete active snapshots because HubSpot does not support
+their archive listing. Read-only GETs and POSTs retry `429` and `5xx` responses
+up to five times and honor numeric or HTTP-date `Retry-After` values.
+
+Existing meetings and calls behavior remains unchanged by default. Set
+`meetings_sync_mode=snapshot` to reconcile all active meetings with an
+offset-free snapshot, or `calls_deletes=true` to reconcile archived calls.
+Incremental searches resume from an `(updatedAt, id)` boundary when they reach
+HubSpot's 10,000-result paging cap. Searches and returned checkpoints are capped
+at the watermark captured when the connector starts. Archive rows stream page by
+page, with duplicate identities and cursors tracked in temporary on-disk indexes.
+
+Numeric properties remain `BIGINT` by default for backward compatibility;
+fractional values retain the shared parser's existing truncation behavior. Set
+`numeric_value_mode=decimal` to preserve exact values with `DECIMAL(38,18)`.
+Recognizable long binary-float expansions such as HubSpot's long form of `0.1`
+normalize to their shortest representation. Other overflow, nonfinite,
+malformed, or non-binary values with more than 18 fractional digits fail before
+checkpointing in decimal mode.
 
 ## How to Run
 
