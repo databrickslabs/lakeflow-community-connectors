@@ -10,6 +10,7 @@ Configuration Precedence:
 # pylint: disable=too-many-lines
 
 import base64
+import configparser
 import dataclasses
 import json
 import os
@@ -1065,25 +1066,40 @@ def _build_connector_wheel(source_dir: Path, outdir: Path, debug: bool) -> Path:
     return wheels[-1]
 
 
-def _validate_wheel_layout(wheel_path: Path, source_name: str) -> None:
-    """Sanity check: the wheel must ship files under the connector's namespace.
+def _wheel_declares_entry_point(zf: zipfile.ZipFile, source_name: str) -> bool:
+    """True if the wheel registers ``source_name`` in ``lakeflow.connectors``."""
+    for name in zf.namelist():
+        if name.count("/") != 1 or not name.endswith(".dist-info/entry_points.txt"):
+            continue
+        parser = configparser.ConfigParser(delimiters=("=",), interpolation=None, strict=False)
+        parser.optionxform = str
+        try:
+            parser.read_string(zf.read(name).decode("utf-8"))
+        except (configparser.Error, UnicodeDecodeError):
+            continue
+        if parser.has_option("lakeflow.connectors", source_name):
+            return True
+    return False
 
-    Catches mistakes like building from a directory whose pyproject.toml
-    doesn't include the right package — without this the upload would silently
-    publish an unusable wheel.
-    """
+
+def _validate_wheel_layout(wheel_path: Path, source_name: str) -> None:
+    """The wheel must ship ``sources/<source_name>/`` or a ``lakeflow.connectors`` entry point."""
     expected_prefix = f"databricks/labs/community_connector/sources/{source_name}/"
     try:
         with zipfile.ZipFile(wheel_path) as zf:
             names = zf.namelist()
+            has_entry_point = _wheel_declares_entry_point(zf, source_name)
     except zipfile.BadZipFile as e:
         raise click.ClickException(f"Built artifact {wheel_path} is not a valid wheel: {e}")
 
-    if not any(name.startswith(expected_prefix) for name in names):
-        raise click.ClickException(
-            f"Wheel {wheel_path.name} does not contain '{expected_prefix}'. "
-            "Check the connector's pyproject.toml [tool.setuptools.packages]."
-        )
+    if has_entry_point or any(name.startswith(expected_prefix) for name in names):
+        return
+    raise click.ClickException(
+        f"Wheel {wheel_path.name} does not contain '{expected_prefix}' and does not "
+        f"declare a '{source_name}' entry point in the 'lakeflow.connectors' group. "
+        "Check the connector's pyproject.toml ([tool.setuptools.packages] or "
+        "[project.entry-points.\"lakeflow.connectors\"])."
+    )
 
 
 def _validate_framework_wheel(wheel_path: Path) -> None:
@@ -1484,6 +1500,12 @@ def _build_and_upload_managed_wheels(  # pylint: disable=too-many-arguments,too-
             "Pass --package with pre-built wheels, or provide the source name."
         )
 
+    if _find_local_source_path(source_name) is None:
+        raise click.ClickException(
+            f"Could not find source directory for '{source_name}'. For a connector "
+            "outside this repo, build its wheel and the framework wheel and pass "
+            "both with --package."
+        )
     src = _resolve_source_dir(source_name, None)
     repo_root = _resolve_repo_root_for_upload(
         src, skip_framework=False, framework_wheel_path=None
