@@ -71,7 +71,18 @@ def _load_entry_point_source(source_name: str):
             f"Entry point '{source_name}' in group '{ENTRY_POINT_GROUP}' "
             f"({entry_point.value}) must resolve to a LakeflowSource subclass, got {obj!r}."
         )
+    _pickle_by_value(obj)
     return obj
+
+
+def _regular_package_root(module_name: str) -> str:
+    """Return the outermost ancestor of *module_name* that is not a namespace package."""
+    parts = module_name.split(".")
+    for end in range(1, len(parts) + 1):
+        name = ".".join(parts[:end])
+        if getattr(sys.modules.get(name), "__file__", None):
+            return name
+    return module_name
 
 
 def _pickle_by_value(source_cls: type) -> None:
@@ -82,8 +93,8 @@ def _pickle_by_value(source_cls: type) -> None:
     """
     from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
 
-    framework = "databricks.labs.community_connector"
-    for name in dict.fromkeys((source_cls.__module__.split(".")[0], framework)):
+    roots = (_regular_package_root(source_cls.__module__), "databricks.labs.community_connector")
+    for name in dict.fromkeys(roots):
         module = sys.modules.get(name)
         if module is not None:
             cloudpickle.register_pickle_by_value(module)
@@ -200,7 +211,6 @@ def register(spark: SparkSession, source: str) -> None:
         )
     from_entry_point = _load_entry_point_source(source)
     if from_entry_point is not None:
-        _pickle_by_value(from_entry_point)
         spark.dataSource.register(from_entry_point)
         return
     register_fn = _get_register_function(source)
