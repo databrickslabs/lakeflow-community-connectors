@@ -2943,6 +2943,49 @@ class TestValidateWheelLayout:
         with pytest.raises(click.ClickException, match="not a valid wheel"):
             _validate_wheel_layout(bad, "example")
 
+    @staticmethod
+    def _entry_point_wheel(tmp_path, entry_points_txt, dist="my_conn-0.1.0"):
+        import zipfile
+
+        wheel = tmp_path / "my_conn-0.1.0-py3-none-any.whl"
+        with zipfile.ZipFile(wheel, "w") as zf:
+            zf.writestr("my_conn/__init__.py", "")
+            if entry_points_txt is not None:
+                zf.writestr(f"{dist}.dist-info/entry_points.txt", entry_points_txt)
+        return wheel
+
+    def test_entry_point_layout_accepted(self, tmp_path):
+        wheel = self._entry_point_wheel(
+            tmp_path, "[lakeflow.connectors]\nmy_conn = my_conn:MyDataSource\n"
+        )
+        _validate_wheel_layout(wheel, "my_conn")
+
+    def test_entry_point_name_must_match_source(self, tmp_path):
+        wheel = self._entry_point_wheel(
+            tmp_path, "[lakeflow.connectors]\nother = my_conn:MyDataSource\n"
+        )
+        with pytest.raises(click.ClickException, match="entry point"):
+            _validate_wheel_layout(wheel, "my_conn")
+
+    def test_entry_point_in_other_group_rejected(self, tmp_path):
+        wheel = self._entry_point_wheel(
+            tmp_path, "[console_scripts]\nmy_conn = my_conn:main\n"
+        )
+        with pytest.raises(click.ClickException, match="entry point"):
+            _validate_wheel_layout(wheel, "my_conn")
+
+    def test_duplicate_option_in_entry_points_still_accepted(self, tmp_path):
+        wheel = self._entry_point_wheel(
+            tmp_path,
+            "[lakeflow.connectors]\nmy_conn = a:A\nmy_conn = a:A\n",
+        )
+        _validate_wheel_layout(wheel, "my_conn")
+
+    def test_no_entry_points_file_rejected(self, tmp_path):
+        wheel = self._entry_point_wheel(tmp_path, None)
+        with pytest.raises(click.ClickException, match="does not contain"):
+            _validate_wheel_layout(wheel, "my_conn")
+
 
 class TestValidateFrameworkWheel:
     """Tests for _validate_framework_wheel."""
@@ -3738,3 +3781,14 @@ class TestUnpublishCommand:
 
         assert result.exit_code != 0
         mock_ws.workspace.delete.assert_not_called()
+
+
+class TestBuildManagedWheelsOutsideRepo:
+    def test_missing_source_dir_points_to_package_option(self):
+        from databricks.labs.community_connector_cli import cli
+
+        with patch.object(cli, "_find_local_source_path", return_value=None):
+            with pytest.raises(click.ClickException, match="--package"):
+                cli._build_and_upload_managed_wheels(
+                    MagicMock(), "my_conn", "/Volumes/c/s/v", (), debug=False
+                )
