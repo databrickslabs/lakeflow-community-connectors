@@ -5,7 +5,13 @@ import zipfile
 from unittest.mock import Mock, patch
 
 import pytest
+from requests import PreparedRequest
 from requests.exceptions import ChunkedEncodingError, RequestException
+
+from databricks.labs.community_connector.source_simulator.cassette import ResponseRecord
+from databricks.labs.community_connector.source_simulator.interceptor import (
+    response_from_record,
+)
 
 from databricks.labs.community_connector.sources.amplitude.amplitude import (
     AmplitudeLakeflowConnect,
@@ -222,6 +228,18 @@ def test_download_export_closes_response_on_404():
         assert connector._download_export({"start": "x", "end": "y"}) is None
 
     resp.close.assert_called_once()
+
+
+def test_download_export_returns_none_on_replayed_404():
+    """A cassette-replayed response has no raw stream; closing it must not fail."""
+    connector = _connector()
+    rec = ResponseRecord(
+        status_code=404, headers={}, body_text=None, body_b64=None, encoding=None, url=None
+    )
+    resp = response_from_record(rec, PreparedRequest())
+
+    with patch.object(connector, "_request_with_retry", return_value=resp):
+        assert connector._download_export({"start": "x", "end": "y"}) is None
 
 
 def test_download_export_closes_response_on_error_status():

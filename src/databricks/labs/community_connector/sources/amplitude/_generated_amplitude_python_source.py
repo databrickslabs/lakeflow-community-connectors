@@ -1162,11 +1162,11 @@ def register_lakeflow_source(spark):
                     "/api/2/export", params=params, stream=True, timeout=EXPORT_TIMEOUT
                 )
                 if resp.status_code == 404:
-                    resp.close()
+                    self._close_response(resp)
                     return None
                 if resp.status_code != 200:
                     detail = resp.text[:500]
-                    resp.close()
+                    self._close_response(resp)
                     raise RuntimeError(
                         f"Amplitude Export API error: {resp.status_code} {detail}"
                     )
@@ -1180,8 +1180,14 @@ def register_lakeflow_source(spark):
                     time.sleep(backoff)
                     backoff *= 2
                 finally:
-                    resp.close()
+                    self._close_response(resp)
             raise AssertionError("unreachable")
+
+        @staticmethod
+        def _close_response(resp: requests.Response) -> None:
+            """Close a response; a cassette-replayed one has no raw stream to close."""
+            if getattr(resp, "raw", None) is not None:
+                resp.close()
 
         @staticmethod
         def _spool_response(resp: requests.Response) -> IO[bytes]:
