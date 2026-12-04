@@ -1,3 +1,6 @@
+import importlib
+import sys
+
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -105,3 +108,125 @@ def test_find_data_source_respects_package_boundary():
 
     with patch.object(registry.importlib, "import_module", return_value=fake_pkg):
         assert registry.find_data_source("github") is ZzzGithubDataSource
+
+
+class _EpDataSource(LakeflowSource):
+    _lakeflow_connect_cls = DummyLakeflowConnect
+
+
+def _fake_entry_point(obj, value="pkg.mod:Cls", dist_name="dist"):
+    ep = MagicMock()
+    ep.value = value
+    ep.dist.name = dist_name
+    ep.load.return_value = obj
+    return ep
+
+
+def _patch_entry_points(eps):
+    return patch.object(registry.importlib.metadata, "entry_points", return_value=eps)
+
+
+def test_find_data_source_prefers_entry_point_over_in_tree():
+    ep = _fake_entry_point(_EpDataSource)
+    with _patch_entry_points([ep]) as mock_eps:
+        assert registry.find_data_source("example") is _EpDataSource
+    mock_eps.assert_called_once_with(group="lakeflow.connectors", name="example")
+
+
+def test_find_data_source_resolves_out_of_tree_name_via_entry_point():
+    with _patch_entry_points([_fake_entry_point(_EpDataSource)]):
+        assert registry.find_data_source("nonexistent_source_xyz") is _EpDataSource
+
+
+def test_find_data_source_falls_back_when_no_entry_point():
+    with _patch_entry_points([]):
+        ds = registry.find_data_source("example")
+    assert issubclass(ds, LakeflowSource)
+    with _patch_entry_points([]):
+        with pytest.raises(ValueError, match="entry point"):
+            registry.find_data_source("nonexistent_source_xyz")
+
+
+def test_entry_point_must_be_lakeflow_source_subclass():
+    for bad in (DummyLakeflowConnect, LakeflowSource, "not a class"):
+        with _patch_entry_points([_fake_entry_point(bad)]):
+            with pytest.raises(ValueError, match="must resolve to a LakeflowSource subclass"):
+                registry.find_data_source("x")
+
+
+def test_conflicting_entry_points_raise():
+    class Other(LakeflowSource):
+        _lakeflow_connect_cls = DummyLakeflowConnect
+
+    a = _fake_entry_point(_EpDataSource, value="a.mod:Cls", dist_name="a")
+    b = _fake_entry_point(Other, value="b.mod:Cls", dist_name="b")
+    with _patch_entry_points([b, a]):
+        with pytest.raises(ValueError, match=r"Multiple .* a \(a.mod:Cls\), b \(b.mod:Cls\)"):
+            registry.find_data_source("x")
+
+
+def test_duplicate_identical_entry_points_are_not_a_conflict():
+    a = _fake_entry_point(_EpDataSource, value="a.mod:Cls", dist_name="a")
+    b = _fake_entry_point(_EpDataSource, value="a.mod:Cls", dist_name="b")
+    with _patch_entry_points([a, b]):
+        assert registry.find_data_source("x") is _EpDataSource
+
+
+def test_entry_point_import_failure_is_wrapped():
+    ep = _fake_entry_point(None, value="broken.mod:Cls")
+    ep.load.side_effect = ImportError("No module named 'broken'")
+    with _patch_entry_points([ep]):
+        with pytest.raises(ValueError, match="Failed to load entry point 'x'.*broken.mod:Cls") as ei:
+            registry.find_data_source("x")
+    assert isinstance(ei.value.__cause__, ImportError)
+
+
+def test_register_by_name_uses_entry_point_without_merged_module():
+    mock_spark = MagicMock()
+    with _patch_entry_points([_fake_entry_point(_EpDataSource)]), \
+            patch.object(registry, "_pickle_by_value") as mock_pickle, \
+            patch.object(registry, "_get_register_function") as mock_get_reg:
+        registry.register(mock_spark, "my_source")
+    mock_pickle.assert_called_once_with(_EpDataSource)
+    mock_spark.dataSource.register.assert_called_once_with(_EpDataSource)
+    mock_get_reg.assert_not_called()
+
+
+def test_entry_point_discovery_with_real_distribution_metadata(tmp_path, monkeypatch):
+    pkg = tmp_path / "ep_real_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "from databricks.labs.community_connector.sparkpds import LakeflowSource\n"
+        "class RealDataSource(LakeflowSource):\n"
+        "    _lakeflow_connect_cls = object\n"
+    )
+    dist = tmp_path / "ep_real_pkg-0.1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: ep-real-pkg\nVersion: 0.1.0\n")
+    (dist / "entry_points.txt").write_text(
+        "[lakeflow.connectors]\nep_real = ep_real_pkg:RealDataSource\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "ep_real_pkg", raising=False)
+    importlib.invalidate_caches()
+
+    ds = registry.find_data_source("ep_real")
+    assert ds.__name__ == "RealDataSource"
+    assert issubclass(ds, LakeflowSource)
+
+    mock_spark = MagicMock()
+    registry.register(mock_spark, "ep_real")
+    mock_spark.dataSource.register.assert_called_once_with(ds)
+
+
+def test_pickle_by_value_registers_connector_and_framework_modules():
+    from pyspark import cloudpickle
+
+    with patch.object(cloudpickle, "register_pickle_by_value") as mock_reg:
+        registry._pickle_by_value(_EpDataSource)
+
+    registered = {c.args[0].__name__ for c in mock_reg.call_args_list}
+    assert registered == {
+        _EpDataSource.__module__.split(".")[0],
+        "databricks.labs.community_connector",
+    }
