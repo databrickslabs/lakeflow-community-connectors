@@ -1168,7 +1168,8 @@ def _resolve_source_dir(source_name: str, source_dir: Optional[str]) -> Path:
     if src is None:
         raise click.ClickException(
             f"Could not find source directory for '{source_name}'. "
-            "Run from the repo root, or pass --source-dir explicitly."
+            "Run from the repo root, or pass --source-dir explicitly. For a connector "
+            "outside this repo, pass pre-built connector and framework wheels with --package."
         )
     return src
 
@@ -1500,12 +1501,6 @@ def _build_and_upload_managed_wheels(  # pylint: disable=too-many-arguments,too-
             "Pass --package with pre-built wheels, or provide the source name."
         )
 
-    if _find_local_source_path(source_name) is None:
-        raise click.ClickException(
-            f"Could not find source directory for '{source_name}'. For a connector "
-            "outside this repo, build its wheel and the framework wheel and pass "
-            "both with --package."
-        )
     src = _resolve_source_dir(source_name, None)
     repo_root = _resolve_repo_root_for_upload(
         src, skip_framework=False, framework_wheel_path=None
