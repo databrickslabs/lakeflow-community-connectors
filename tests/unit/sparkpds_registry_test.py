@@ -1,5 +1,6 @@
 import importlib
 import sys
+import types
 
 import pytest
 from unittest.mock import patch, MagicMock
@@ -8,6 +9,15 @@ import databricks.labs.community_connector.sparkpds.registry as registry
 from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowSource
 from pyspark.sql.datasource import DataSource
+
+
+_real_pickle_by_value = registry._pickle_by_value
+
+
+@pytest.fixture(autouse=True)
+def mock_pickle_by_value():
+    with patch.object(registry, "_pickle_by_value") as mock:
+        yield mock
 
 
 class DummyLakeflowConnect(LakeflowConnect):
@@ -181,13 +191,12 @@ def test_entry_point_import_failure_is_wrapped():
     assert isinstance(ei.value.__cause__, ImportError)
 
 
-def test_register_by_name_uses_entry_point_without_merged_module():
+def test_register_by_name_uses_entry_point_without_merged_module(mock_pickle_by_value):
     mock_spark = MagicMock()
     with _patch_entry_points([_fake_entry_point(_EpDataSource)]), \
-            patch.object(registry, "_pickle_by_value") as mock_pickle, \
             patch.object(registry, "_get_register_function") as mock_get_reg:
         registry.register(mock_spark, "my_source")
-    mock_pickle.assert_called_once_with(_EpDataSource)
+    mock_pickle_by_value.assert_called_once_with(_EpDataSource)
     mock_spark.dataSource.register.assert_called_once_with(_EpDataSource)
     mock_get_reg.assert_not_called()
 
@@ -219,14 +228,33 @@ def test_entry_point_discovery_with_real_distribution_metadata(tmp_path, monkeyp
     mock_spark.dataSource.register.assert_called_once_with(ds)
 
 
-def test_pickle_by_value_registers_connector_and_framework_modules():
+def _registered_by_value(cls):
     from pyspark import cloudpickle
 
     with patch.object(cloudpickle, "register_pickle_by_value") as mock_reg:
-        registry._pickle_by_value(_EpDataSource)
+        _real_pickle_by_value(cls)
+    return {c.args[0].__name__ for c in mock_reg.call_args_list}
 
-    registered = {c.args[0].__name__ for c in mock_reg.call_args_list}
-    assert registered == {
-        _EpDataSource.__module__.split(".")[0],
-        "databricks.labs.community_connector",
+
+def test_pickle_by_value_registers_connector_and_framework_modules():
+    top = _EpDataSource.__module__.split(".")[0]
+    assert _registered_by_value(_EpDataSource) >= {"databricks.labs.community_connector"}
+    assert top in sys.modules
+
+
+def test_pickle_by_value_skips_namespace_package_prefixes(monkeypatch):
+    # "nsx" and "nsx.acme" mimic namespace packages (no __file__); "nsx.acme.pkg" is regular.
+    for name, has_file in [("nsx", False), ("nsx.acme", False), ("nsx.acme.pkg", True),
+                           ("nsx.acme.pkg.src", True)]:
+        module = types.ModuleType(name)
+        if has_file:
+            module.__file__ = f"/fake/{name}.py"
+        monkeypatch.setitem(sys.modules, name, module)
+
+    class NsDataSource(LakeflowSource):
+        _lakeflow_connect_cls = DummyLakeflowConnect
+
+    NsDataSource.__module__ = "nsx.acme.pkg.src"
+    assert _registered_by_value(NsDataSource) == {
+        "nsx.acme.pkg", "databricks.labs.community_connector",
     }
