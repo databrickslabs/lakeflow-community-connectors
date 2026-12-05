@@ -284,6 +284,29 @@ community-connector upload my_source \
   --keep-wheel ./dist
 ```
 
+**Connectors in their own repo.** `upload` also accepts a connector wheel that
+declares a `lakeflow.connectors` entry point named after the source instead of
+shipping files under `databricks/labs/community_connector/sources/<source>/`.
+Outside the framework repo there is no root to build the framework wheel from,
+so pass `--framework-wheel` (or `--skip-framework`):
+
+```toml
+# the connector's own pyproject.toml
+[project.entry-points."lakeflow.connectors"]
+my_source = "my_package:MySourceDataSource"
+```
+
+```bash
+community-connector upload my_source --source-dir . \
+  --framework-wheel ./lakeflow_community_connectors-0.2.0-py3-none-any.whl \
+  --volume-path /Volumes/main/default/community_connector/packages
+```
+
+For `create_pipeline` and `update_pipeline`, pass the connector wheel and the
+framework wheel with `--package` (the wheels are not built outside the repo), and
+pass `--spec <path>` to `create_connection`. `publish` has not been verified for
+connectors outside the repo layout.
+
 The build step shells out to `python -m build`, which runs setuptools inside a
 PEP 517 isolated environment — no per-connector venv setup needed. Install the
 `build` frontend once into the venv that owns the CLI:
