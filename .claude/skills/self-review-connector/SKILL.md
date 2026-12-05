@@ -78,7 +78,7 @@ report actionable.
 
 ---
 
-### Section A — Connector implementation (13 checks)
+### Section A — Connector implementation (15 checks)
 
 Source under audit:
 `src/databricks/labs/community_connector/sources/{{source_name}}/{{source_name}}.py`
@@ -95,18 +95,21 @@ Source under audit:
 | A8 | MINOR | Schemas use `LongType` not `IntegerType`; `StructType` not `MapType` | `grep -nE "IntegerType\\|MapType" ...` |
 | A9 | MINOR | `get_table_schema` does not flatten nested fields | spot-check schemas for `StructType` returns |
 | A10 | MAJOR | Imports clean — no imports outside `sources/{{source_name}}/`, `interface/`, `libs/`, `requests`, `pyspark`, std-lib | `grep -nE "^(from\\|import) " ...` |
-| A11 | MAJOR | Pylint clean on connector source — same gate as `.github/workflows/pylint.yml` and the `tools/scripts/precommit_pylint.sh` PreToolUse hook | see "Running pylint" below |
+| A11 | MAJOR | Pylint clean on connector source — same gate as `.github/workflows/pylint.yml`, including untracked files | see "Running pylint" below |
 | A12 | MAJOR | Connector does **not** implement the experimental ingestion-agent surface (still in design). | `grep -nE "SupportsIngestionAgent\|AgentOperation\|agent_operations\(\)" src/.../sources/{{source_name}}/` — must be empty |
 | A13 | BLOCKER | Source package exposes a `<Source>DataSource(LakeflowSource)` subclass binding the connector via `_lakeflow_connect_cls`, so it can register via `spark.dataSource.register` / `find_data_source`. Leaves `_format_name` at its default. | `grep -nE "class \\w+DataSource\\(LakeflowSource\\)" src/.../sources/{{source_name}}/__init__.py` and verify `_lakeflow_connect_cls\\s*=` is set |
+| A14 | MAJOR | Default and configured page size are at or below the **Maximum page size** in the API doc's Source Limits table | read the page-size default and any constant or table option that sets it in the connector; compare with `src/.../sources/{{source_name}}/{{source_name}}_api_doc.md`. If the doc gives no maximum, `warn`. |
+| A15 | MAJOR | If the Source Limits table documents a throttling signal (status code or header), the connector handles it with a bounded retry | grep the status code and header name from the **Throttling signal** row in the connector source; find the retry loop around the request and confirm it has a bound |
 
 #### Running pylint (A11)
 
 Run pylint against the connector source with the exact flag set used
-by CI and the precommit hook (keep them in sync — if CI changes,
-update here too):
+by `.github/workflows/pylint.yml` (keep them in sync — if CI changes,
+update here too). The file list includes untracked files, so a new
+module is linted before it is staged:
 
 ```bash
-files=$(git ls-files \
+files=$(git ls-files --cached --others --exclude-standard \
   "src/databricks/labs/community_connector/sources/{{source_name}}/*.py" \
   | grep -v '_generated_')
 
@@ -163,14 +166,16 @@ tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json.covera
 tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json.validation.json
 ```
 
-Gitignored — they exist only on the developer's machine after they
-ran record mode. **They are the evidence.**
+The raw cassette (`Test{{Source}}Connector.json`) is gitignored, and
+is not evidence. The `.coverage.json` and `.validation.json` reports
+are not gitignored: `.gitignore` re-includes them, so they are committed
+as record-mode evidence. **The two reports are the evidence.**
 
 For B11:
 
 1. Look for any `cassettes/*.json.validation.json`. If none → B11 =
    `fail`: "No record-mode run on file. Run
-   `CONNECTOR_TEST_MODE=record CONNECTOR_TEST_CONFIG_PATH=… pytest …`."
+   `CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_PATH=… pytest …`."
 2. Parse the most recent validation report. **If the report has a
    top-level `summary` block with `status: clean | drift`** (the
    recommended enhancement to `validator.py`), use that directly.
@@ -238,7 +243,7 @@ Three artifacts describe the connector at different levels: the
 
 | # | Severity | What | How |
 |---|---|---|---|
-| E1 | MAJOR | `list_tables()` ≡ tables in API doc ≡ tables in README | parse all three; set diffs |
+| E1 | MAJOR | `list_tables()` ≡ tables in API doc ≡ tables in README ≡ corpus file names in `source_simulator/specs/{{source_name}}/corpus/` | parse all four; set diffs. Names must match exactly (spelling and case), with no description or parentheses. |
 | E2 | MAJOR | Connection-parameter keys: `__init__` `options.get("...")` ≡ `connector_spec.yaml` `connection_parameters` ≡ README mentions | parse all three; set diffs. **OAuth exemption:** for connectors with a `connection.oauth` block, the UC-injected runtime tokens (`access_token`, `refresh_token`) that `__init__` reads are expected to be absent from the spec parameters and README — do not flag them. The user-supplied params (`client_id`, `client_secret`, …) must still agree across all three. |
 | E3 | MINOR | Per-table schemas: column names from `connector.get_table_schema(t, {})` (run via simulator) are a subset of fields in API doc | run `get_table_schema` against simulator; compare |
 | E4 | MAJOR | Per-table primary keys: `read_table_metadata(t, {})['primary_keys']` matches API doc's natural identifier | parse both |
@@ -273,7 +278,7 @@ Run at: 2026-05-06T15:32:00Z
    *Fix: align all three on one name.*
 3. **MAJOR** — Last record-mode run was 23 days ago and connector
    source has been edited since. Re-run
-   `CONNECTOR_TEST_MODE=record pytest …`.
+   `CONNECTOR_TEST_MODE=live pytest …`.
 4. **MINOR** — 3 `requests.get(...)` calls lack `timeout=` —
    `source.py:142, 178, 256`.
 
@@ -421,10 +426,6 @@ pass. Sticky comment updated: <comment URL>.
   exists. The companion workflow does that — see the design doc
   for shape. New pushes automatically remove the label, forcing
   the developer to re-review.
-
-This pattern is borrowed verbatim from `plugin-marketplace`'s
-`/plugin-self-review` skill, where the `plugin-self-reviewed` label
-plays the same role.
 
 If `gh` is not authenticated or the user lacks PR write permissions,
 surface the error verbatim and skip Phases 7–8 — do **not** attempt

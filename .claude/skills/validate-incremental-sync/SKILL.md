@@ -1,6 +1,6 @@
 ---
 name: validate-incremental-sync
-description: Validate that a connector's CDC/incremental sync implementation correctly tracks offsets and filters records.
+description: Validate that a connector's incremental sync (cdc, cdc_with_deletes and append tables) tracks offsets, filters records without losing any, and reports deletes. Use after the test suite passes, and before a connector is marked ready.
 disable-model-invocation: true
 ---
 
@@ -8,367 +8,250 @@ disable-model-invocation: true
 
 ## Goal
 
-Manually validate that a connector's CDC/incremental or Append-Only sync implementation is correct by:
-1. Understanding how the offset structure works from the code
-2. Verifying the offset matches the cursor field of the last record
-3. Testing that passing an offset filters records correctly
+Prove, on the connector's own test data, that incremental sync is right:
+
+1. The offset the connector returns is the position of the last record it returned.
+2. Passing an offset returns only records at or after it, and loses none.
+3. The connector stops (the offset stops moving) when the source has nothing new.
+4. Deletes, for `cdc_with_deletes` tables, come back with the primary key and the cursor.
+
+Use the test suite for the basic contract. This skill checks the behavior the suite does not.
 
 ## Scope
 
-This guide validates cursor-based incremental sync where:
-- Offset contains one or more **cursor fields** (timestamps, IDs)
-- Filtering can be tested by setting a midpoint cursor value
-
-**Supported:**
-- Single cursor: `{"updated_since": "2024-01-15T00:00:00Z"}`
-- Multi-field with cursor: `{"team_id": "...", "updated_since": "2024-01-15T00:00:00Z"}`
-
-**Not supported:**
-- Delta tokens (API-provided opaque URLs)
-- Opaque pagination tokens (non-cursor-based)
+- **Covered:** `cdc`, `cdc_with_deletes`, and `append` tables. All three read incrementally with an
+  offset (see `implement-connector` for the rules), so all three need these checks.
+- **Covered offset shapes:** a single cursor (`{"updated_since": "..."}`), or a cursor with other
+  keys (`{"team_id": "...", "updated_since": "..."}`).
+- **Not covered:** `snapshot` tables (no offset). Opaque delta tokens and page tokens are covered only
+  by the resume rule in the test skill, not here.
 
 ## Prerequisites
 
-- Connector must have CDC tables (tables with `ingestion_type: cdc` or `cdc_with_deletes`)
-- Access to connector code and test configuration
-- **Run the test suite first** to get table metadata and ingestion types
+- The test suite passes in simulate mode (`test-and-fix-connector`, section 3).
+- The table list and each table's `ingestion_type`, `primary_keys` and `cursor_field` come from
+  `read_table_metadata`. Do not guess them.
+- Simulate mode for the checks by default. Run against a live sandbox only when the user asks, and
+  only in read-only mode.
 
----
-
-## Step 1: Understand the Offset Structure
-
-### 1.1 Read the Connector Code
-
-First, examine the connector's `read_table` method to understand:
-
-```python
-# Look for patterns like:
-def read_table(self, table_name: str, start_offset: dict, table_options: dict):
-    # How is start_offset used?
-    updated_since = start_offset.get("updated_since")  # <-- offset key
-    
-    # How is the next offset calculated?
-    max_updated_at = self._find_max_updated_at(records)
-    next_offset = {"updated_since": max_updated_at}  # <-- offset structure
-    
-    return iter(records), next_offset
-```
-
-### 1.2 Document the Offset Structure per table
-
-| Question | Answer |
-|----------|--------|
-| What are the offset keys? | e.g., `updated_since`, `last_id`, `team_id` |
-| Which key is the cursor? | e.g., `updated_since` (the one used for filtering) |
-| Single or multi-field? | e.g., single `{"updated_since": "..."}` vs multi `{"team_id": "...", "updated_since": "..."}` |
-| How is cursor calculated? | e.g., max of `updated_at` field from records |
-
----
-
-## Step 2: Run the Test Suite First
-
-Instead of manually reading tables, **run the test suite** which already provides:
-- Table metadata (including `ingestion_type` and `cursor_field`)
-- Sample records from each table
-- Offset information
-
-### 2.1 Run the Test Suite
-
-Use the project virtual environment (Python 3.10+ required):
+Use the venv's interpreter by path. One command per call.
 
 ```bash
-python3.10 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-python -m pytest tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py -v -s
+env -u CONNECTOR_TEST_MODE .venv/bin/python -m pytest tests/unit/sources/{source_name}/ -q
 ```
-
-### 2.2 Extract Information from Test Output
-
-The test suite output shows:
-
-```
-✅ test_read_table_metadata
-  Details: {
-    "passed_tables": [
-      {"table": "ideas", "metadata_keys": ["primary_keys", "cursor_field", "ingestion_type"]},
-      ...
-    ]
-  }
-
-✅ test_read_table
-  Details: {
-    "passed_tables": [
-      {"table": "ideas", "records_sampled": 3, "offset_keys": ["updated_since"], "sample_records": [...]},
-      ...
-    ]
-  }
-```
-
-### 2.3 Identify CDC Tables for Validation
-
-**Only validate tables with `ingestion_type: cdc` or `cdc_with_deletes`.**
-
-Skip tables with:
-- `ingestion_type: snapshot` - Full refresh, no offset tracking
-- `ingestion_type: append` - Append-only, no cursor filtering
-
-From the test output, note:
-- Which tables are CDC
-- Their `cursor_field` (e.g., `updated_at`)
-- The `offset_keys` from `test_read_table` (e.g., `["updated_since"]`)
-
-### 2.4 Verify Offset Structure Matches Code
-
-Compare the test output with what you found in Step 1:
-
-| From Test Suite | From Code Analysis | Match? |
-|-----------------|-------------------|--------|
-| `offset_keys: ["updated_since"]` | Offset key: `updated_since` | ✅/❌ |
-| `cursor_field: updated_at` | Used in `_find_max_updated_at()` | ✅/❌ |
-
-### 2.5 Validate from Test Suite Output
-
-The test_suite output shows the offset returned for each table:
-
-```
-✅ test_read_table
-  Details: {
-    "passed_tables": [
-      {
-        "table": "ideas",
-        "records_sampled": 3,
-        "offset_keys": ["updated_since"],     <-- offset key(s) returned
-        "sample_records": [...]
-      }
-    ]
-  }
-```
-
-**Check:**
-1. `offset_keys` is non-empty → offset is being returned ✅
-2. For CDC tables, offset should be present
-
-If the test_suite passes and shows `offset_keys`, proceed to Step 3 to verify **filtering actually works**.
-
-### Expected Result
-
-| Check | Expected |
-|-------|----------|
-| Offset key matches code | ✅ e.g., `updated_since` |
-| Offset value equals max cursor from records | ✅ e.g., `2024-01-15T10:30:00Z` |
-| Only CDC tables are validated | ✅ Snapshot/Append skipped |
-
-> ⚠️ **IMPORTANT:** If no offset is returned, or passing the offset doesn't change results, 
-> there may be an issue with the connector's incremental sync implementation.
 
 ---
 
-## Step 3: Test Incremental Filtering
+## Step 1: Read the offset code
 
-Verify that passing a midpoint cursor value filters records correctly.
+Open the connector's `read_table` and find:
 
-### 3.1 Setup
+- how `start_offset` is used (which key, what it filters with on the source);
+- how the returned offset is computed (from which records, with which key);
+- whether a lookback is applied (it must be applied once per trigger, not on each page, per `implement-connector`).
+
+Record the answers in the report table of Step 4.
+
+## Step 2: Get the table metadata
 
 ```python
 from tests.unit.sources.test_utils import load_config
-from databricks.labs.community_connector.sources.{source}.{source} import LakeflowConnect
+from databricks.labs.community_connector.sources.{source_name}.{source_name} import {SourceName}LakeflowConnect
 
-# Honors CONNECTOR_TEST_CONFIG_JSON / CONNECTOR_TEST_CONFIG_PATH env vars.
-# Pass an explicit fallback path if you want one.
-config = load_config()
-connector = LakeflowConnect(config)
+connector = {SourceName}LakeflowConnect(load_config())
+for table in connector.list_tables():
+    print(table, connector.read_table_metadata(table, {}))
 ```
 
-### 3.2 Read Without Offset
+Keep only the incremental tables: `ingestion_type` in `cdc`, `cdc_with_deletes`, `append`. For each
+one, note `primary_keys` and `cursor_field`. If a table's metadata has no `cursor_field`, report it;
+an incremental table without a cursor cannot be checked here and is a finding.
+
+`load_config()` reads `CONNECTOR_TEST_CONFIG_JSON` or `CONNECTOR_TEST_CONFIG_PATH`, and raises when neither
+is set. In simulate mode, build the connector from the test class's `replay_config` instead.
+
+## Step 3: Check the offset against the records
+
+For each incremental table, read the first batch with a small batch size:
 
 ```python
-table = '{table}'
-table_options = {}  # Add options if needed
+table = "{table}"
+opts = {"max_records_per_batch": "100"}   # the connector's option name; check table options in the code
 
-records, offset = connector.read_table(table, {}, table_options)
-all_records = list(records)
-
-print(f"Record count: {len(all_records)}")
-print(f"Offset: {offset}")
-
-# Get cursor values
-cursor_field = 'updated_at'  # From metadata
-cursors = sorted([r.get(cursor_field) for r in all_records if r.get(cursor_field)])
-print(f"Cursor range: {cursors[0]} to {cursors[-1]}")
+records, offset = connector.read_table(table, {}, opts)
+batch = list(records)
+cursor = "{cursor_field}"                  # from the metadata, not a guess
+values = [r[cursor] for r in batch if r.get(cursor) is not None]
 ```
 
-### 3.3 Pick Midpoint and Test Filtering
+Check each of these, and report pass or fail with the evidence:
+
+| Check | Rule |
+|---|---|
+| Offset is not empty | `offset` has the cursor key. An empty offset on an incremental table is a fail. |
+| Offset is the last cursor | Its cursor value equals the maximum cursor among `batch` records (or the documented init-time cap, if the connector caps). Compare parsed values, not strings. |
+| Nothing returned is behind the offset | Re-reading from `offset` returns no record with a cursor below it. |
+| Termination | Reading again from the returned offset returns no record and the same offset, once the source has nothing new. |
+
+For timestamps, parse before you compare:
 
 ```python
-# Pick midpoint
-midpoint = cursors[len(cursors) // 2]
-print(f"Midpoint: {midpoint}")
+from datetime import datetime
 
-# Read with midpoint offset
-offset_key = list(offset.keys())[0]  # e.g., 'updated_since'
-filtered_records, _ = connector.read_table(table, {offset_key: midpoint}, table_options)
+def ts(value):
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+```
+
+Compare `ts(a) < ts(b)`, never `a < b` on strings. Timestamps with `Z` and `+00:00` sort wrongly as strings.
+
+## Step 4: The midpoint check (no records lost)
+
+This is the check that catches data loss. It needs at least four records with distinct cursor values.
+
+```python
+full_records, _ = connector.read_table(table, {}, {"max_records_per_batch": "1000"})
+full = list(full_records)
+ordered = sorted(full, key=lambda r: ts(r[cursor]))
+midpoint_record = ordered[len(ordered) // 2]
+midpoint = midpoint_record[cursor]
+
+filtered_records, _ = connector.read_table(table, {offset_key: midpoint}, {"max_records_per_batch": "1000"})
 filtered = list(filtered_records)
-
-print(f"Filtered count: {len(filtered)} (was {len(all_records)})")
-
-# Validate
-violations = [r for r in filtered if r.get(cursor_field) < midpoint]
-if len(filtered) < len(all_records) and not violations:
-    print("✅ Filtering works correctly")
-else:
-    print(f"❌ Issues: {len(violations)} records before midpoint")
 ```
 
-### 3.4 Validate
+Here `offset_key` is the key in the offset that holds the cursor (from Step 1). Check:
 
-| Check | Expected |
-|-------|----------|
-| Filtered count < total count | ✅ e.g., 45 < 100 |
-| All returned records have cursor >= midpoint | ✅ |
+| Check | Rule |
+|---|---|
+| Nothing behind the midpoint | Every record in `filtered` has `ts(r[cursor]) >= ts(midpoint)` (or `>` if the connector documents strict). |
+| No loss | Every record in `full` with `ts(r[cursor]) > ts(midpoint)` appears in `filtered`. Match by the primary key, not by counts. |
+| Ties kept | Records in `full` that share the midpoint cursor value are either all in `filtered`, or the connector documents that it re-reads them. A tie that is split and not documented is a fail. |
+| Filter, not a window | `len(filtered) < len(full)` when the midpoint is not the first record. This check only shows that the filter does something. It does not prove correctness on its own. |
 
-If both pass, incremental filtering works correctly.
+A connector that uses a sliding window (`implement-connector`, Strategy A) returns records only up to
+the window end. The no-loss check then applies to the records up to the window end: compare against
+the full read limited to the same window, and state the window in the report.
 
-### Expected Result
+## Step 5: Deletes (cdc_with_deletes only)
 
-| Check | Expected |
-|-------|----------|
-| Filtered count is ~30-70% of total | ✅ |
-| All returned records have cursor >= midpoint | ✅ |
-| New offset reflects max cursor of filtered records | ✅ |
+Skip this step for other ingestion types.
 
----
+```python
+deleted_records, deleted_offset = connector.read_table_deletes(table, {offset_key: "{earliest}"}, opts)
+deleted = list(deleted_records)
+```
 
-## Step 4: Document Findings
+Check:
 
-### Validation Report Template
+| Check | Rule |
+|---|---|
+| Shape | Every deleted row has every primary key field and the cursor field (see `implement-connector`, Implementation Requirements, Deletes). |
+| Window | Deleted rows are at or after the offset you passed. |
+| Not in the normal read | A primary key returned as deleted does not appear as a live row in a full read taken after the delete. If the sandbox has no deleted rows, report `deletes: unverified (no deleted rows in sandbox)`. Do not report pass. |
+
+## Step 6: Document findings
+
+Fill this in for each incremental table, in the report:
 
 ```markdown
-## Incremental Sync Validation: {connector_name}
+## Incremental sync validation: {source_name}
 
-### Offset Structure
-- **Offset key:** `{offset_key}`
-- **Value type:** {timestamp/id/token}
-- **Calculation:** max({cursor_field}) from returned records
+### Offset structure
+- Offset keys: `{offset_key}`
+- Cursor field (from metadata): `{cursor_field}`
+- Offset computed from: max `{cursor_field}` of returned records (or the init-time cap: ...)
+- Lookback applied: yes/no, once per trigger
 
-### Validation Results
+### Results
 
-| Table | Ingestion Type | Cursor Field | Offset Key | Offset Matches Max? | Filtering Works? |
-|-------|----------------|--------------|------------|---------------------|------------------|
-| {table} | CDC | {cursor_field} | {offset_key} | ✅/❌ | ✅/❌/⏭️ |
+| Table | ingestion_type | Offset is last cursor | Nothing behind offset | Termination | No loss at midpoint | Deletes |
+|---|---|---|---|---|---|---|
+| {table} | cdc | pass/fail | pass/fail | pass/fail | pass/fail | n/a |
 
-> **Note:** Filtering test is skipped (⏭️) if offset doesn't match max cursor.
+### Unverified
+- {table}: {reason, for example "sandbox has no deleted rows"}
 
-### Code References
-- Offset extraction: `{source}.py:L{line}`
-- Next offset calculation: `{source}.py:L{line}`
-- API filtering: `{source}.py:L{line}`
-
-### Issues Found
-- [ ] **BLOCKING:** Offset doesn't match max cursor value (cannot test filtering)
-- [ ] Filtering doesn't work (same records returned with offset)
-- [ ] Records before offset value are included
+### Code references
+- Offset computed: `{source_name}.py:{line}`
+- Offset used for filtering: `{source_name}.py:{line}`
 ```
 
----
+Any failed row blocks the connector. Name the file and line.
 
-## Common Issues to Check
+## Common issues
 
-### 1. Offset Not Updated Correctly
+### 1. Offset not updated correctly
 
 ```python
-# BAD: Returning empty offset
-return iter(records), {}
+# BAD: returns the same offset every time, so the trigger never advances
+return iter(records), start_offset
 
-# GOOD: Returning max cursor as offset
-max_cursor = max(r.get(cursor_field) for r in records)
-return iter(records), {offset_key: max_cursor}
+# GOOD: the max cursor of the records returned
+max_cursor = max(r[cursor_field] for r in records) if records else start_offset.get(OFFSET_KEY)
+return iter(records), {OFFSET_KEY: max_cursor}
 ```
 
-### 2. Offset Not Used for Filtering
+### 2. Offset not used for filtering
 
 ```python
-# BAD: Ignoring start_offset
+# BAD: ignores start_offset, so every trigger re-reads the whole source
 def read_table(self, table_name, start_offset, table_options):
-    records = self._fetch_all()  # Ignores start_offset!
-    return iter(records), {...}
+    records = self._fetch_all()
 
-# GOOD: Using start_offset for API filtering
+# GOOD: filters on the source side
 def read_table(self, table_name, start_offset, table_options):
-    updated_since = start_offset.get("updated_since")
+    updated_since = start_offset.get(OFFSET_KEY)
     records = self._fetch_with_filter(updated_since=updated_since)
-    return iter(records), {...}
 ```
 
-### 3. Offset Key Mismatch
+### 3. Offset key mismatch
 
 ```python
-# BAD: Using different keys for read vs write
-start_offset.get("since")  # Reading with "since"
-return {..., "updated_since": max_val}  # Writing with "updated_since"
+# BAD: reads one key and writes another
+start_offset.get("since")
+return iter(records), {"updated_since": max_val}
 
-# GOOD: Consistent key usage
+# GOOD: one constant for both
 OFFSET_KEY = "updated_since"
-start_offset.get(OFFSET_KEY)
-return {..., OFFSET_KEY: max_val}
 ```
 
----
+### 4. Ties split at a batch boundary
 
-## When to Use This Prompt
+If the batch stops in the middle of records that share a cursor value, and the table is `append`,
+the next trigger re-reads them and the rows duplicate. For `cdc` tables the upsert absorbs the
+duplicates. Check which case the table is and that the connector handles it.
 
-1. **After running test_suite.py** - Use test output to identify CDC tables
-2. **During connector quality review** - Validate offset behavior is correct
-3. **When debugging incremental sync issues** - Identify offset mismatches
-4. **Before marking a connector as production-ready** - Ensure CDC works correctly
+### 5. Dropped records at the page edge
 
-### Workflow
+If the connector stops reading when the page is full and the last page is partly consumed, the
+rest of that page is lost. The midpoint check (Step 4) finds this.
+
+## When to use
+
+- After the test suite passes (`test-and-fix-connector`), for every connector with an incremental table.
+- Before a connector is marked ready (`validate-connector`).
+- When an incremental bug is reported.
+
+## Workflow
 
 ```
-1. Run test_suite.py
-   └── Get: ingestion_type, cursor_field, offset_keys for each table
-
-2. Identify CDC tables (ingestion_type: cdc or cdc_with_deletes)
-   └── Skip: snapshot, append tables
-
-3. Read connector code (Step 1)
-   └── Understand: offset key, how it's calculated, server-side filtering
-
-4. Validate from test output (Step 2)
-   └── Check offset_keys are returned for CDC tables
-
-5. Test incremental filtering (Step 3)
-   └── Use simple Python: connector.read_table() with midpoint offset
+1. Read read_table (Step 1)
+2. Get metadata; keep the incremental tables (Step 2)
+3. Check offset and termination on the first batch (Step 3)
+4. Midpoint check for no loss (Step 4)
+5. Deletes for cdc_with_deletes (Step 5)
+6. Write the report (Step 6)
 ```
 
-### Quick Python Reference
-
-Activate the virtual environment first:
-```bash
-python3.10 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"
-```
+## Quick reference
 
 ```python
 from tests.unit.sources.test_utils import load_config
-from databricks.labs.community_connector.sources.{source}.{source} import LakeflowConnect
+from databricks.labs.community_connector.sources.{source_name}.{source_name} import {SourceName}LakeflowConnect
 
-# Load config (honors CONNECTOR_TEST_CONFIG_JSON / _PATH env vars).
-config = load_config()
-connector = LakeflowConnect(config)
-
-# List tables
+connector = {SourceName}LakeflowConnect(load_config())
 connector.list_tables()
-
-# Get metadata
-connector.read_table_metadata('table_name', {})
-
-# Read table
-records, offset = connector.read_table('table_name', {}, {})
-
-# Read with offset (for filtering test)
-records, offset = connector.read_table('table_name', {'updated_since': '2024-06-01'}, {})
-
-# Read with table options
-records, offset = connector.read_table('table_name', {}, {'max_items': '50'})
+connector.read_table_metadata("table_name", {})
+records, offset = connector.read_table("table_name", {}, {"max_records_per_batch": "100"})
+records, offset = connector.read_table("table_name", {"updated_since": "2024-06-01T00:00:00Z"}, {})
 ```
-

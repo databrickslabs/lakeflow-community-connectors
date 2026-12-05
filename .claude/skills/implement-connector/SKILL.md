@@ -1,6 +1,6 @@
 ---
 name: implement-connector
-description: "Single step only: implement the connector in Python when the API doc already exists. Do NOT use for full connector creation — use the create-connector agent instead."
+description: "Single step only: implement the connector in Python when the API doc already exists. Use `/develop-connector` for the full flow."
 disable-model-invocation: true
 ---
 
@@ -18,6 +18,7 @@ For simple connectors, keeping everything in a single `{source_name}.py` file is
 
 ## Implementation Requirements
 
+- **Table names:** `list_tables()` must return exactly the table names in the API doc's Object List table: same spelling, same set. Do not add or drop a table silently. If the set must change, update the API doc first.
 - **Schema:** In `get_table_schema`, prefer `StructType` over `MapType` to enforce explicit typing. Avoid flattening nested fields. Prefer `LongType` over `IntegerType` to avoid overflow. Do not convert the JSON into dictionaries based on the schema before returning in `read_table`; return the raw parsed JSON and let the framework handle type coercion.
 - **Metadata:** If `ingestion_type` returned from `read_table_metadata` is `cdc` or `cdc_with_deletes`, both `primary_keys` and `cursor_field` are required.
 - **Deletes:** If `ingestion_type` is `cdc_with_deletes`, you must implement `read_table_deletes()`. This method should return records with at minimum the primary key fields and cursor field populated.
@@ -27,7 +28,7 @@ For simple connectors, keeping everything in a single `{source_name}.py` file is
 
 ## Incremental read_table with offsets 
 
-For incremental ingestion of tables (`cdc` and `append_only`), the framework calls `read_table` repeatedly within a single trigger run. Each call produces one microbatch. A trigger run stops when the returned `end_offset` equals `start_offset`.
+For incremental ingestion of tables (`cdc`, `cdc_with_deletes`, and `append`), the framework calls `read_table` repeatedly within a single trigger run. Each call produces one microbatch. A trigger run stops when the returned `end_offset` equals `start_offset`.
 
 **This termination condition is critical for Trigger AvailableNow.** The connector runs under `Trigger.AvailableNow`, which issues microbatches until the source reports "no more data available" — signalled by `read_table` returning `end_offset == start_offset`. If the connector keeps advancing the offset (e.g. by chasing continuously-arriving new data), the trigger never terminates and the pipeline hangs. Every incremental connector must guarantee this condition is reached — see **Guaranteeing Termination** below.
 
@@ -72,7 +73,7 @@ When accumulating records to reach `max_records_per_batch`, how you stop depends
 - **What to do:** You can accumulate records and strictly truncate them on the client side to exactly `max_records_per_batch`. The client decides exactly when to stop, and you use the last processed record's timestamp as the offset.
 - **Why it's safe:** The next trigger will query starting from that timestamp. It might re-fetch some of the records you already processed in the previous batch. However, CDC tables have primary keys, so Databricks will perform an Upsert (Merge) and safely deduplicate them.
 
-**For Append-Only tables (NO client-side truncation):**
+**For `append` tables (NO client-side truncation):**
 - **What to do:** You **must not** truncate records on the client side. You must process every record returned in the API's page. You stop making *additional* API calls once your total accumulated count reaches or exceeds `max_records_per_batch`.
 - **Why truncation fails:** Append-only tables do not have primary keys and use Inserts instead of Upserts. If you stop halfway through a set of records with the same timestamp, the next trigger will query that timestamp again. The server will return those records again, resulting in permanent duplicate rows in Databricks (or data loss if the API uses strict greater-than `>` filtering).
 - **How to control batch size:** Because you must process full pages, you must keep the server's pages small. You must use **Strategy B** (pass a small limit parameter, e.g., `limit=50`, directly to the API) so the server controls the boundary. You accumulate these small full pages until you reach or slightly exceed `max_records_per_batch`.
@@ -82,7 +83,7 @@ When accumulating records to reach `max_records_per_batch`, how you stop depends
 The connector must ensure `read_table` eventually returns `end_offset == start_offset` to signal that all currently available data has been read. This happens in two cases:
 
 1. **End of data:** The API indicates there are no more pages.
-2. **Short-circuit at init time:** If a source system has continuous, high-volume updates and we do not short-circuit, the connector will keep fetching new records indefinitely and the trigger/microbatch will never finish. To prevent the connector from indefinitely chasing data that is actively being written, record `datetime.now(UTC)` in `__init__` (`self._init_ts`). At the top of each incremental read, if `start_offset` already has a cursor >= `_init_ts`, return immediately with `(iter([]), start_offset)`. Do **not** cap the cursor itself to `_init_ts` when yielding records; let the cursor be the last record's actual value so it advances naturally until it hits the short-circuit condition.
+2. **Short-circuit at init time:** If a source system has continuous, high-volume updates and we do not short-circuit, the connector will keep fetching new records indefinitely and the trigger/microbatch will never finish. To prevent the connector from indefinitely chasing data that is actively being written, record the current UTC time in `__init__` as an ISO-8601 string (`self._init_time = datetime.now(timezone.utc).isoformat()`). At the top of each incremental read, if `start_offset` already has a cursor >= `_init_time` (compare parsed datetimes, not strings), return immediately with `(iter([]), start_offset)`. Do **not** cap the cursor itself to `_init_time` when yielding records; let the cursor be the last record's actual value so it advances naturally until it hits the short-circuit condition.
 
 ### Lookback Window
 
@@ -102,6 +103,26 @@ These options are **critical for testing**. Without them, tests may hang or take
 - **Always set explicit timeouts:** Every HTTP request must include a `timeout` parameter (e.g., `timeout=20`). Without it, a slow API hangs the connector and tests indefinitely with no error output.
 - **Prefer server-side filtering:** Push filters (`since`/`until` etc.) to the API instead of fetching everything and filtering in Python. Client-side filtering still forces the server to scan the full dataset, which can cause timeouts on large accounts.
 - **Design for large accounts:** What works on a small dev account may hang on a production account with millions of records. Avoid unbounded full-history parameters like `date_range=all`. Always scope queries to a bounded range.
+
+## Rate Limits, Retries and Page Size
+
+Route every HTTP request through one helper, so the rules below apply to every call.
+
+- **Throttling.** When the API doc's Source Limits table names a throttling signal (for example a 429
+  with a `Retry-After` header in seconds), wait for that value. If the header is missing, back off
+  exponentially with a cap.
+- **Retries.** Retry 429, 5xx and request timeouts with exponential backoff, a maximum delay and a fixed
+  number of attempts. Raise every other error without retrying.
+- **Empty results.** A transient failure is never turned into an empty result.
+- **Throttling in the body.** If the API signals throttling in a successful response body, check the body
+  on every page, not only the status code.
+
+**Page size.** Use the default page size from the Source Limits table, and never send a page size above
+the documented maximum. Accept a table option that lowers the page size for tests (for example
+`page_size`), and set it small in `dev_table_config.json`. Stop paging on the documented end condition:
+a short page ends the read only if the doc says so, and if the doc gives no end signal, read until an
+empty page. A query that reaches the result cap is split with a narrower window (for incremental tables),
+or stopped with a logged warning that names the table and the window. It is never silently truncated.
 
 ## Out of scope: ingestion-agent surface
 

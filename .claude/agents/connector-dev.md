@@ -56,6 +56,8 @@ When the source API supports range queries, **default to the partitioned stream 
 
 Regardless of which approach you choose, follow the **implement-connector** skill for all shared concerns: schema design, metadata, incremental offsets, `max_records_per_batch`, API call best practices, merge files, etc. The **implement-partitioned-connector** skill covers only the additional partitioning requirements.
 
+Table names come from the API doc's Object List table, spelled exactly; do not rename them. Apply the rate-limit, retry and page-size rules in **implement-connector** to every HTTP request, using the limits in the API doc's Source Limits table.
+
 ## Internal Batching
 
 When the table set is large or heterogeneous (very different API patterns), split implementation into batches of ~5 tables automatically:

@@ -133,8 +133,10 @@ For `auth_methods`, also include:
 **Important**: Do NOT include table-specific options in the connection parameters.
 
 ### External Options Allowlist
-- Review all `read_table`, `get_table_schema`, and `read_table_metadata` methods to identify table-specific options accessed from `table_options`.
+- Scan every `.py` file in the connector directory, including helper modules, for options read from `table_options` (for example `table_options.get("...")`). Do not stop at `read_table`, `get_table_schema`, and `read_table_metadata`: helper modules read options too.
+- Compare option names in lowercase. Spark option keys are case-insensitive, so `Owner` and `owner` are the same option.
 - Compile all unique option names into a comma-separated string.
+- Flag every option in the allowlist that no code reads. Remove it, or state in your report why it stays.
 - Common table-specific options include:
   - Resource identifiers (e.g., `owner`, `repo`, `account_id`)
   - Filters (e.g., `state`, `status`, `type`)

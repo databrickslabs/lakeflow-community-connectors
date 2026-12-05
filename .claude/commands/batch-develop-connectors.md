@@ -75,10 +75,10 @@ After the subagent returns, run a final synchronous verification:
 
 ```bash
 source .venv/bin/activate 2>/dev/null || (python3.10 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]" -q)
-pytest tests/unit/sources/{source_name}/ -v --tb=short
+env -u CONNECTOR_TEST_MODE pytest tests/unit/sources/{source_name}/ -v --tb=short
 ```
 
-If any test still fails → mark connector failed (record pytest output), do NOT open a PR, continue to next connector.
+If any test still fails, or any test is skipped for a reason outside the allowed list in `.claude/skills/test-and-fix-connector/SKILL.md` (section 4) → mark connector failed (record pytest output), do NOT open a PR, continue to next connector.
 
 ### Step 6 — Prebuilt Wheel
 
@@ -91,11 +91,22 @@ python tools/scripts/build_wheelhouse.py {source_name} --check --base origin/mas
 
 If either command fails → mark connector failed (record the error), do NOT open a PR, continue to next connector.
 
-### Step 7 — Commit and Open PR
+### Step 7 — Local CI Checks
+
+Fork PRs get no CI until a maintainer applies the `safe-to-test` label (see `CONTRIBUTING.md`), so run the checks that CI runs before the PR is opened. Run from the repo root, one command per call:
+
+1. Merged source is current (the `generate-merged-source-file` CI job fails on a stale file): `python tools/scripts/merge_python_source.py {source_name}`
+2. Pylint with the CI flags, on every connector `.py` file, tracked and untracked, excluding generated files. The flags match `.github/workflows/pylint.yml`: `.venv/bin/pylint --max-line-length=100 --max-locals=25 --max-branches=20 --max-module-lines=1500 --disable=W,C0114,C0115,C0116,C0415,R0801,R0902,R0903,R0911,R0913,R0917,R1705 --ignore-long-lines='^\s*(#|f?".*"|f?'\''.*'\'')$' $(git ls-files --cached --others --exclude-standard "src/databricks/labs/community_connector/sources/{source_name}/*.py" | grep -v '_generated_')`
+3. Wheel: Step 6 passed. Run both Step 6 commands again after any edit.
+4. Scope: `git status --porcelain --untracked-files=all` shows only `src/databricks/labs/community_connector/sources/{source_name}/`, `src/databricks/labs/community_connector/source_simulator/specs/{source_name}/`, `tests/unit/sources/{source_name}/` and `wheelhouse/{source_name}/`. Remove anything else, or leave it out of the commit.
+
+If any check fails → mark connector failed (record the error), do NOT open a PR, continue to next connector.
+
+### Step 8 — Commit and Open PR
 
 ```bash
 git checkout -b feat/connector-{source_name}
-git add {SRC}/ {TESTS}/ wheelhouse/{source_name}/
+git add {SRC}/ src/databricks/labs/community_connector/source_simulator/specs/{source_name}/ tests/unit/sources/{source_name}/ wheelhouse/{source_name}/
 git commit -m "feat({source_name}): add {source_name} connector [needs-live-testing]"
 ```
 
@@ -117,7 +128,11 @@ The simulator spec and corpus have not yet been validated against the live API.
   /validate-connector {source_name}
 ```
 
-Record the PR URL. Return to master/main branch before starting the next connector.
+### Step 9 — Self-Review (last step)
+
+Run the `self-review-connector` skill for `{source_name}` on the open PR. It posts the report as a sticky PR comment and adds the `connector-self-reviewed` label when the verdict passes. CI requires that label for a new connector (`.github/workflows/connector-self-review.yml`). If the verdict is NEEDS WORK or NOT READY, do not add the label: record the verdict and the top findings as a failure, and continue to the next connector with the PR left open.
+
+Record the PR URL and the self-review verdict. Return to master/main branch before starting the next connector.
 
 ---
 
