@@ -1,10 +1,36 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from databricks.labs.community_connector.source_simulator import (
+    corpus as simulator_corpus,
+)
+from databricks.labs.community_connector.source_simulator.corpus import CorpusStore
+from databricks.labs.community_connector.source_simulator.modes import MODE_SIMULATE
+from databricks.labs.community_connector.sources.actitime import (
+    actitime as actitime_module,
+)
 from databricks.labs.community_connector.sources.actitime.actitime import (
     ActitimeLakeflowConnect,
 )
 from tests.unit.sources.test_suite import LakeflowConnectTests
+
+# The connector anchors its read window to ``datetime.now()`` while the
+# simulator corpus is static, so simulate mode pins the clock to the corpus
+# max date (corpus/timetrack.json and corpus/leavetime.json end 2026-09-04).
+# The simulator's synthesize_future_records is pinned to the same instant so
+# its future rows stay after the connector's init date on any wall clock.
+SIMULATED_NOW = datetime(2026, 9, 4, 12, 0, tzinfo=timezone.utc)
+
+
+class _SimulatedNowDatetime(datetime):
+    """``datetime`` whose ``now()`` returns SIMULATED_NOW; every other
+    classmethod (fromisoformat, fromtimestamp) is inherited unchanged."""
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return SIMULATED_NOW.replace(tzinfo=None)
+        return SIMULATED_NOW.astimezone(tz)
 
 
 class TestActitimeConnector(LakeflowConnectTests):
@@ -42,6 +68,57 @@ class TestActitimeConnector(LakeflowConnectTests):
     # (395 days of range / 7-day window). Bump the cap so the suite's
     # convergence assertion still has headroom for a few outliers.
     read_termination_max_iterations = 100
+
+    @classmethod
+    def setup_class(cls):
+        # Live and record runs keep the real clock: the pin is only for the
+        # static simulate-mode corpus. Both patches end when setup returns;
+        # the connector keeps the pinned ``_init_date`` and the corpus keeps
+        # the future rows synthesized against the pinned clock.
+        if cls._resolve_mode_and_simulator_args()["mode"] != MODE_SIMULATE:
+            super().setup_class()
+            return
+        with patch.object(actitime_module, "datetime", _SimulatedNowDatetime), \
+                patch.object(simulator_corpus, "datetime", _SimulatedNowDatetime):
+            super().setup_class()
+
+    def test_synthesized_future_timetrack_rows_outside_read_window(self):
+        """The simulator's synthesized future timetrack rows must sort after
+        the connector's ``_init_date`` and never be emitted by a full drain,
+        so ``test_read_terminates`` keeps exercising rows past "now"."""
+        if self._resolve_mode_and_simulator_args()["mode"] != MODE_SIMULATE:
+            return  # synthesized rows exist only in the simulate corpus
+        original = CorpusStore.load(self._simulator_corpus_dir()).get("timetrack")
+        served = self._record_replay_patch.corpus.get("timetrack")
+        synthesized_dates = [r["date"] for r in served[len(original):]]
+        assert len(synthesized_dates) == 3, (
+            f"expected 3 synthesized timetrack rows (endpoints.yaml count: 3), "
+            f"got {synthesized_dates}"
+        )
+        init_date = self.connector._init_date.isoformat()
+        assert all(d > init_date for d in synthesized_dates), (
+            f"synthesized timetrack dates {synthesized_dates} must sort after "
+            f"the connector's init date {init_date}"
+        )
+
+        rows = []
+        offset: dict = {}
+        for _ in range(self.read_termination_max_iterations):
+            records, next_offset = self.connector.read_table(
+                "timetrack", offset, self._opts("timetrack")
+            )
+            rows.extend(records)
+            if next_offset == offset:
+                break
+            offset = next_offset
+        else:
+            raise AssertionError(
+                f"timetrack drain did not converge within "
+                f"{self.read_termination_max_iterations} calls"
+            )
+        assert rows, "full timetrack drain returned no rows"
+        leaked = [r for r in rows if r["date"] in set(synthesized_dates)]
+        assert not leaked, f"synthesized future rows were emitted: {leaked}"
 
     # ------------------------------------------------------------------
     # Issue #178 — per-user fan-out on /timetrack and /leavetime
