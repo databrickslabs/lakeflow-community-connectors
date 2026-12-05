@@ -1,0 +1,77 @@
+[
+  {
+    "profileId": 1000,
+    "countryCode": "xray-920",
+    "currencyCode": "golf-379",
+    "dailyBudget": 468.63,
+    "timezone": "victor-204",
+    "accountInfo": {
+      "marketplaceStringId": "romeo-592",
+      "id": "whiskey-912",
+      "type": "papa-649",
+      "name": "echo-400",
+      "subType": "tango-122",
+      "validPaymentMethod": false
+    }
+  },
+  {
+    "profileId": 1001,
+    "countryCode": "mike-939",
+    "currencyCode": "foxtrot-489",
+    "dailyBudget": 546.9,
+    "timezone": "quebec-410",
+    "accountInfo": {
+      "marketplaceStringId": "uniform-322",
+      "id": "echo-321",
+      "type": "xray-671",
+      "name": "mike-531",
+      "subType": "zulu-853",
+      "validPaymentMethod": true
+    }
+  },
+  {
+    "profileId": 1002,
+    "countryCode": "xray-893",
+    "currencyCode": "tango-227",
+    "dailyBudget": 907.05,
+    "timezone": "oscar-688",
+    "accountInfo": {
+      "marketplaceStringId": "tango-162",
+      "id": "victor-967",
+      "type": "whiskey-864",
+      "name": "quebec-563",
+      "subType": "juliet-703",
+      "validPaymentMethod": true
+    }
+  },
+  {
+    "profileId": 1003,
+    "countryCode": "victor-746",
+    "currencyCode": "juliet-151",
+    "dailyBudget": 755.73,
+    "timezone": "whiskey-609",
+    "accountInfo": {
+      "marketplaceStringId": "zulu-901",
+      "id": "oscar-151",
+      "type": "papa-843",
+      "name": "echo-286",
+      "subType": "whiskey-910",
+      "validPaymentMethod": false
+    }
+  },
+  {
+    "profileId": 1004,
+    "countryCode": "oscar-945",
+    "currencyCode": "india-211",
+    "dailyBudget": 437.19,
+    "timezone": "kilo-627",
+    "accountInfo": {
+      "marketplaceStringId": "juliet-140",
+      "id": "whiskey-254",
+      "type": "quebec-717",
+      "name": "victor-143",
+      "subType": "alpha-193",
+      "validPaymentMethod": false
+    }
+  }
+]
