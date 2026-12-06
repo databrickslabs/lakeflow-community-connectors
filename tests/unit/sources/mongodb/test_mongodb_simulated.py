@@ -7,6 +7,7 @@ behaviour is covered by test_mongodb_live.py against a real replica set.
 """
 
 import json
+import time
 import uuid
 
 import pytest
@@ -140,6 +141,31 @@ def test_idle_token_keeps_advancing_across_triggers(fake, monkeypatch):
         assert not rows
         tokens.append(offset["token"])
     assert tokens == sorted(tokens) and len(set(tokens)) == 4
+
+
+def test_no_idle_advance_right_after_a_batch(fake, monkeypatch):
+    uri, db = fake
+    coll = db.create_collection("c")
+    other = db.create_collection("other")
+    options = {"idle_advance_seconds": "60"}
+    clock = [int(time.time()) + 3600]  # after the fake's cluster times, so the cap reads them
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+    monkeypatch.setattr(mongodb.MongodbLakeflowConnect, "_now",
+                        staticmethod(lambda: Timestamp(clock[0], 0)))
+    coll.insert_one({"_id": 0})
+    conn = _connector(uri)
+    snap, offset = drive(conn, "c", options)          # the snapshot's last page
+    assert len(snap) == 1 and offset["phase"] == "stream" and offset["at"] == clock[0]
+    coll.insert_one({"_id": 1})
+    records, offset = conn.read_table("c", offset, options)  # a batch with an event
+    assert [r["_id"] for r in records] == [encode_id(1)] and offset["at"] == clock[0]
+    other.insert_one({"x": 1})                         # the oplog moves past the token
+    clock[0] += 10                                     # well within idle_advance_seconds
+    _, idle = _connector(uri).read_table("c", offset, options)
+    assert idle == offset                              # no extra empty batch to commit
+    clock[0] += 120
+    _, idle = _connector(uri).read_table("c", offset, options)
+    assert idle["token"] > offset["token"] and idle["idle"]  # advances once it is idle
 
 
 def test_replay_between_offsets(fake):

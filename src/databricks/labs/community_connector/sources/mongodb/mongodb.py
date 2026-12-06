@@ -454,6 +454,10 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             )
 
     def _offset(self, cfg: _TableConfig, phase: str, token: str, **extra: Any) -> dict:
+        if phase == "stream":
+            # The time the token was last known to be current: an idle poll
+            # moves the token forward only idle_advance_seconds after it.
+            extra.setdefault("at", self._now().time)
         return {"v": OFFSET_VERSION, "ns": cfg.namespace, "phase": phase, "token": token, **extra}
 
     def _current_token(self, cfg: _TableConfig) -> str:
