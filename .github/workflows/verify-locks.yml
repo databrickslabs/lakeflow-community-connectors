@@ -1,8 +1,8 @@
 name: Verify Dependency Locks
 
 # Regenerates requirements/*.txt and fails if the committed locks differ
-# from a fresh regeneration. Enforces the internal guidance's "strongly
-# recommended" assertion that running uv pip compile produces no diff.
+# from a fresh regeneration, so that running uv pip compile on the committed
+# inputs produces no diff.
 
 # Triggers: see pull_request_target rationale in .github/workflows/pylint.yml.
 on:
@@ -84,12 +84,11 @@ jobs:
       # produce noise that we don't want to fail PRs on:
       #   1. JFrog Artifactory's PyPI proxy strips upload-time metadata for
       #      some packages, breaking `uv pip compile --exclude-newer` even
-      #      when no actual drift exists. Tracked in
-      #      #unblock-github-action-for-eng.
+      #      when no actual drift exists.
       #   2. PySpark is intentionally pinned to a prerelease floor
       #      (>=4.2.0.dev0) so the lock can track upstream eagerly. New
       #      pyspark dev/RC releases legitimately trigger drift between
-      #      regenerations on arca; we don't want PRs blocked on that — the
+      #      regenerations; we don't want PRs blocked on that — the
       #      author who wants a fresh pyspark just re-runs the regen script.
       # The drift summary is still emitted to the job step summary for
       # anyone who wants to investigate.
@@ -109,7 +108,7 @@ jobs:
             echo "### ⚠️ Dependency lock drift detected"
             echo ""
             echo "The committed \`requirements/*.txt\` files do not match a fresh regeneration."
-            echo "Regenerate on arca (per internal guidance) and commit:"
+            echo "Regenerate on a Linux host with PyPI access and commit:"
             echo ""
             echo '```sh'
             echo './tools/scripts/regenerate-locks.sh'
