@@ -1904,6 +1904,10 @@ def register_lakeflow_source(spark):
             self._custom_objects_failure = None
             self._custom_object_types = {}
             self._custom_object_configs = {}
+            # Exposed resource snapshot table name -> built-in table. A custom
+            # object that owns a built-in name keeps it, and the built-in table
+            # takes the prefixed alias, so existing pipelines keep their tables.
+            self._non_crm_exposed = {name: name for name in NON_CRM_TABLES}
 
             # Freeze the cursor upper bound so Trigger.AvailableNow terminates.
             self._init_ts = (
@@ -2071,12 +2075,18 @@ def register_lakeflow_source(spark):
                 "tasks",
                 "notes",
             ]
+            standard_tables.extend(self._discover_custom_object_names())
+            return standard_tables + list(self._non_crm_exposed)
 
-            # A failed discovery is stable for this connector instance. Retrying it
-            # for metadata and every microbatch would repeatedly stall standard reads.
-            if self._custom_objects_failure is None:
+        def _discover_custom_object_names(self) -> List[str]:
+            """Discover custom tables once, containing failure as a cached warning.
+
+            A failed discovery is stable for this connector instance. Retrying it
+            for metadata and every microbatch would repeatedly stall standard reads.
+            """
+            if self._custom_objects_failure is None and self._custom_objects is None:
                 try:
-                    standard_tables.extend(self._discover_custom_objects())
+                    self._discover_custom_objects()
                 except RuntimeError as exc:
                     self._custom_objects_failure = str(exc)
                     warnings.warn(
@@ -2085,8 +2095,16 @@ def register_lakeflow_source(spark):
                         RuntimeWarning,
                         stacklevel=2,
                     )
+            return list(self._custom_objects or [])
 
-            return standard_tables + self._non_crm.list_tables()
+        def _non_crm_route(self, table_name: str) -> str | None:
+            """Resolve an exposed table name to its built-in resource table.
+
+            Custom objects are discovered first because a custom object that owns
+            a built-in resource name keeps it; the name alone cannot route a read.
+            """
+            self._discover_custom_object_names()
+            return self._non_crm_exposed.get(table_name)
 
         @staticmethod
         def _schema_retry_delay(response, attempt: int) -> float:
@@ -2159,7 +2177,10 @@ def register_lakeflow_source(spark):
             custom_types = {}
             source_names = set()
             custom_schemas = []
-            reserved_names = set(self._object_config) | set(NON_CRM_TABLES)
+            # Only the standard CRM tables are reserved: those names were never
+            # available to custom objects. The resource snapshot tables yield to
+            # a custom object that already owns the name.
+            reserved_names = set(self._object_config)
             for schema in schemas:
                 if not isinstance(schema, dict):
                     raise RuntimeError("Malformed HubSpot custom schema")
@@ -2181,21 +2202,26 @@ def register_lakeflow_source(spark):
                     raise RuntimeError("HubSpot custom schema has a conflicting identity")
                 custom_schemas.append(schema)
 
-            for schema in sorted(
+            # Reserve the plain names of custom schemas first so a schema that
+            # already owns a table name keeps it; only then hand out the prefixed
+            # aliases for names colliding with the standard CRM tables.
+            ordered = sorted(
                 custom_schemas,
-                key=lambda item: (
-                    item["name"].lower() not in reserved_names,
-                    item["name"].lower(),
-                    item["objectTypeId"],
-                ),
-            ):
-                name = schema["name"]
-                object_type = schema["objectTypeId"]
+                key=lambda item: (item["name"].lower(), item["objectTypeId"]),
+            )
+            deferred = []
+            for schema in ordered:
+                if schema["name"].lower() in reserved_names:
+                    deferred.append(schema)
+                    continue
+                custom_types[schema["name"].lower()] = schema["objectTypeId"]
+                names_by_type[schema["objectTypeId"]] = schema["name"].lower()
+            for schema in deferred:
                 alias = _custom_table_alias(
-                    name, object_type, reserved_names, custom_types,
+                    schema["name"], schema["objectTypeId"], reserved_names, custom_types,
                 )
-                custom_types[alias] = object_type
-                names_by_type[object_type] = alias
+                custom_types[alias] = schema["objectTypeId"]
+                names_by_type[schema["objectTypeId"]] = alias
 
             configs = {
                 name: {**config, "associations": list(config["associations"])}
@@ -2255,6 +2281,26 @@ def register_lakeflow_source(spark):
             self._object_config = {
                 name: configs[name] for name in self._object_config
             }
+            # A custom object keeps the resource table name it already owns; the
+            # built-in table takes the prefixed alias, or stays hidden when a
+            # custom object owns the alias too.
+            exposed = {}
+            hidden = []
+            for builtin in NON_CRM_TABLES:
+                if builtin not in custom_types:
+                    exposed[builtin] = builtin
+                elif f"custom_{builtin}" not in custom_types:
+                    exposed[f"custom_{builtin}"] = builtin
+                else:
+                    hidden.append(builtin)
+            self._non_crm_exposed = exposed
+            if hidden:
+                warnings.warn(
+                    "HubSpot resource tables hidden because custom objects own "
+                    f"their names and aliases: {', '.join(hidden)}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             self._custom_objects = list(custom_types)
             return list(self._custom_objects)
 
@@ -2349,8 +2395,9 @@ def register_lakeflow_source(spark):
             Returns:
                 A StructType object representing the schema of the table.
             """
-            if table_name in NON_CRM_TABLES:
-                return self._non_crm.get_table_schema(table_name)
+            resource = self._non_crm_route(table_name)
+            if resource is not None:
+                return self._non_crm.get_table_schema(resource)
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -2403,8 +2450,9 @@ def register_lakeflow_source(spark):
                         - "cdc": capture incremental changes
                         - "append": incremental append
             """
-            if table_name in NON_CRM_TABLES:
-                return self._non_crm.read_table_metadata(table_name)
+            resource = self._non_crm_route(table_name)
+            if resource is not None:
+                return self._non_crm.read_table_metadata(resource)
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -2629,8 +2677,9 @@ def register_lakeflow_source(spark):
             Returns:
                 Tuple of (records, new_offset)
             """
-            if table_name in NON_CRM_TABLES:
-                return iter(self._non_crm.read_table(table_name, table_options)), {}
+            resource = self._non_crm_route(table_name)
+            if resource is not None:
+                return iter(self._non_crm.read_table(resource, table_options)), {}
             supported_tables = self.list_tables()
             if table_name not in supported_tables:
                 raise ValueError(
@@ -2752,7 +2801,8 @@ def register_lakeflow_source(spark):
         def read_table_deletes(self, table_name, start_offset, table_options):
             """Drain the frozen archive window before advancing its checkpoint."""
             start = start_offset or {}
-            if table_name in NON_CRM_TABLES:
+            resource = self._non_crm_route(table_name)
+            if resource is not None:
                 return iter([]), start
             if table_name not in self.list_tables():
                 raise ValueError(f"Unsupported table: {table_name}")

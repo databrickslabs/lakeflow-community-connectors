@@ -12,6 +12,20 @@ from databricks.labs.community_connector.sources.hubspot import hubspot as sourc
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowBatchReader
 from tests.unit.sources.hubspot.test_hubspot_custom_objects import _connector_class
 
+
+@pytest.fixture(autouse=True)
+def empty_custom_schema_discovery():
+    """Table routing performs one contained custom-schema discovery."""
+    discovery = Mock(status_code=200, json=lambda: {"results": []})
+
+    def get(url, **_kwargs):
+        assert url.endswith("/crm-object-schemas/2026-09/schemas"), url
+        return discovery
+
+    with patch("requests.get", side_effect=get):
+        yield
+
+
 TABLES = (
     "owners", "pipelines", "forms", "contact_lists",
     "contact_list_memberships", "form_submissions",

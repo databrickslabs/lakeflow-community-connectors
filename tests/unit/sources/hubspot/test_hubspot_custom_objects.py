@@ -256,8 +256,8 @@ def test_invalid_custom_schema_fails_instead_of_dropping_associations(schemas):
     assert conn._custom_objects is None
 
 
-@pytest.mark.parametrize("name", ["contacts", "forms", "owners", "pipelines"])
-def test_custom_name_collision_gets_isolated_alias(name):
+@pytest.mark.parametrize("name", ["contacts", "deals", "notes"])
+def test_standard_name_collision_gets_isolated_alias(name):
     conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
     schemas = [{"name": name, "objectTypeId": "2-100", "associations": []}]
     with mock.patch("requests.get", return_value=_Response({"results": schemas})):
@@ -267,9 +267,24 @@ def test_custom_name_collision_gets_isolated_alias(name):
         assert conn._get_api_object_type(f"custom_{name}") == "2-100"
 
 
+@pytest.mark.parametrize("name", ["forms", "owners", "pipelines"])
+def test_resource_name_collision_keeps_the_existing_custom_table(name):
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    schemas = [{"name": name, "objectTypeId": "2-100", "associations": []}]
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        tables = conn.list_tables()
+        assert name in tables
+        assert f"custom_{name}" in tables
+        # The existing custom table keeps its name; the built-in resource
+        # table takes the prefixed alias.
+        assert conn._get_api_object_type(name) == "2-100"
+        assert conn._non_crm_route(name) is None
+        assert conn._non_crm_route(f"custom_{name}") == name
+
+
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_prefixed_custom_name_collision_is_order_independent(generated, reverse):
+def test_owned_custom_names_are_preserved_order_independent(generated, reverse):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     schemas = [
         {"name": "forms", "objectTypeId": "2-100", "associations": []},
@@ -278,11 +293,44 @@ def test_prefixed_custom_name_collision_is_order_independent(generated, reverse)
     if reverse:
         schemas.reverse()
     with mock.patch("requests.get", return_value=_Response({"results": schemas})):
-        tables = conn.list_tables()
-        assert "custom_forms_2_200" in tables
-        assert "custom_forms" in tables
-        assert conn._get_api_object_type("custom_forms_2_200") == "2-200"
-        assert conn._get_api_object_type("custom_forms") == "2-100"
+        with pytest.warns(RuntimeWarning, match="resource tables hidden"):
+            tables = conn.list_tables()
+        # Both custom objects keep the table names they already owned, so an
+        # existing pipeline never finds its table reading a different object.
+        assert conn._get_api_object_type("forms") == "2-100"
+        assert conn._get_api_object_type("custom_forms") == "2-200"
+        assert "custom_forms_2_100" not in tables
+        assert "custom_forms_2_200" not in tables
+        # The built-in forms table has no free alias and stays hidden.
+        assert conn._non_crm_route("forms") is None
+        assert conn._non_crm_route("custom_forms") is None
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_resource_name_collision_routes_each_read_to_its_owner(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    schemas = [{"name": "forms", "objectTypeId": "2-100", "associations": []}]
+    stamp = "2024-03-01T00:00:00.000Z"
+    parent = {"id": "1", "updatedAt": stamp, "properties": {}}
+
+    def get(url, **kwargs):
+        path = urlparse(url).path
+        if path == "/crm-object-schemas/2026-09/schemas":
+            return _Response({"results": schemas})
+        if path == "/crm/properties/2026-09/2-100":
+            return _Response({"results": []})
+        if path == "/crm/objects/2026-09/2-100":
+            return _Response({"results": [parent]})
+        assert path == "/marketing/v3/forms"
+        archived = kwargs.get("params", {}).get("archived")
+        return _Response({"results": [] if archived == "true" else [{"id": "f1"}]})
+
+    with mock.patch("requests.get", side_effect=get):
+        assert "custom_forms" in conn.list_tables()
+        rows, _ = conn.read_table("forms", {}, {})
+        assert [row["id"] for row in rows] == ["1"]
+        rows, _ = conn.read_table("custom_forms", {}, {})
+        assert [row["id"] for row in rows] == ["f1"]
 
 
 def test_discovery_failure_does_not_disable_standard_tables():
