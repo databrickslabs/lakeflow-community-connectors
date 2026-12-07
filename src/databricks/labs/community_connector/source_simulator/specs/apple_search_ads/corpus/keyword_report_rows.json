@@ -1,0 +1,185 @@
+[
+  {
+    "metadata": {
+      "keywordId": 2001,
+      "keyword": "keyword 2001",
+      "keywordStatus": "ACTIVE",
+      "keywordDisplayStatus": "RUNNING",
+      "matchType": "EXACT",
+      "bidAmount": {
+        "amount": "1",
+        "currency": "USD"
+      },
+      "adGroupId": 3001,
+      "adGroupName": "Ad group",
+      "adGroupDeleted": false,
+      "deleted": false,
+      "countryOrRegion": "US",
+      "modificationTime": "2026-11-01T10:00:00.000"
+    },
+    "granularity": [
+      {
+        "impressions": 1000,
+        "taps": 50,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "tapInstalls": 5,
+        "tapNewDownloads": 4,
+        "tapRedownloads": 1,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 1,
+        "latOffInstalls": 4
+      }
+    ],
+    "insights": {
+      "bidRecommendation": {
+        "bidMin": {
+          "amount": "0.5",
+          "currency": "USD"
+        },
+        "bidMax": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "suggestedBidAmount": {
+          "amount": "1",
+          "currency": "USD"
+        }
+      }
+    },
+    "other": false
+  },
+  {
+    "metadata": {
+      "keywordId": 2002,
+      "keyword": "keyword 2002",
+      "keywordStatus": "ACTIVE",
+      "keywordDisplayStatus": "RUNNING",
+      "matchType": "EXACT",
+      "bidAmount": {
+        "amount": "1",
+        "currency": "USD"
+      },
+      "adGroupId": 3001,
+      "adGroupName": "Ad group",
+      "adGroupDeleted": false,
+      "deleted": false,
+      "countryOrRegion": "US",
+      "modificationTime": "2026-11-01T10:00:00.000"
+    },
+    "granularity": [
+      {
+        "impressions": 2000,
+        "taps": 100,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "20",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "tapInstalls": 10,
+        "tapNewDownloads": 8,
+        "tapRedownloads": 2,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 2,
+        "latOffInstalls": 8
+      }
+    ],
+    "insights": {
+      "bidRecommendation": {
+        "bidMin": {
+          "amount": "0.5",
+          "currency": "USD"
+        },
+        "bidMax": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "suggestedBidAmount": {
+          "amount": "1",
+          "currency": "USD"
+        }
+      }
+    },
+    "other": false
+  },
+  {
+    "metadata": {
+      "keywordId": 2003,
+      "keyword": "keyword 2003",
+      "keywordStatus": "ACTIVE",
+      "keywordDisplayStatus": "RUNNING",
+      "matchType": "EXACT",
+      "bidAmount": {
+        "amount": "1",
+        "currency": "USD"
+      },
+      "adGroupId": 3001,
+      "adGroupName": "Ad group",
+      "adGroupDeleted": false,
+      "deleted": false,
+      "countryOrRegion": "GB",
+      "modificationTime": "2026-11-01T10:00:00.000"
+    },
+    "granularity": [
+      {
+        "impressions": 3000,
+        "taps": 150,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "30",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "tapInstalls": 15,
+        "tapNewDownloads": 12,
+        "tapRedownloads": 3,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 3,
+        "latOffInstalls": 12
+      }
+    ],
+    "insights": {
+      "bidRecommendation": {
+        "bidMin": {
+          "amount": "0.5",
+          "currency": "USD"
+        },
+        "bidMax": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "suggestedBidAmount": {
+          "amount": "1",
+          "currency": "USD"
+        }
+      }
+    },
+    "other": false
+  }
+]

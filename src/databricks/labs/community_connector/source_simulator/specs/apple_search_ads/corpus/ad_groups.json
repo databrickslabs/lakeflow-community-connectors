@@ -1,0 +1,515 @@
+[
+  {
+    "id": 1000,
+    "campaignId": 85695,
+    "orgId": 54610,
+    "name": "whiskey-915",
+    "automatedKeywordsOptIn": true,
+    "automatedKeywordsRequired": false,
+    "biddingStrategy": "victor-502",
+    "cpaGoal": {
+      "amount": "charlie-783",
+      "currency": "delta-915"
+    },
+    "defaultBidAmount": {
+      "amount": "hotel-179",
+      "currency": "november-518"
+    },
+    "pricingModel": "delta-282",
+    "paymentModel": "tango-359",
+    "creationTime": "romeo-618",
+    "modificationTime": "alpha-685",
+    "startTime": "bravo-851",
+    "endTime": "kilo-168",
+    "deleted": false,
+    "displayStatus": "juliet-945",
+    "servingStatus": "whiskey-183",
+    "servingStateReasons": [
+      "uniform-152"
+    ],
+    "status": "alpha-459",
+    "targetingDimensions": {
+      "adminArea": {
+        "included": [
+          "oscar-404"
+        ],
+        "excluded": [
+          "quebec-911"
+        ]
+      },
+      "age": {
+        "included": [
+          {
+            "minAge": 7094,
+            "maxAge": 67492
+          },
+          {
+            "minAge": 13764,
+            "maxAge": 66816
+          }
+        ],
+        "excluded": []
+      },
+      "appCategories": {
+        "included": [
+          84992,
+          93720
+        ],
+        "excluded": []
+      },
+      "appDownloaders": {
+        "included": [],
+        "excluded": [
+          "foxtrot-731"
+        ]
+      },
+      "country": {
+        "included": [
+          "mike-163"
+        ],
+        "excluded": [
+          "yankee-180"
+        ]
+      },
+      "daypart": {
+        "included": [],
+        "excluded": []
+      },
+      "deviceClass": {
+        "included": [
+          "quebec-476",
+          "papa-310"
+        ],
+        "excluded": [
+          "charlie-648",
+          "victor-111"
+        ]
+      },
+      "gender": {
+        "included": [],
+        "excluded": []
+      },
+      "locality": {
+        "included": [
+          "oscar-138"
+        ],
+        "excluded": []
+      }
+    }
+  },
+  {
+    "id": 1001,
+    "campaignId": 37429,
+    "orgId": 28868,
+    "name": "kilo-721",
+    "automatedKeywordsOptIn": false,
+    "automatedKeywordsRequired": true,
+    "biddingStrategy": "uniform-944",
+    "cpaGoal": {
+      "amount": "uniform-250",
+      "currency": "oscar-875"
+    },
+    "defaultBidAmount": {
+      "amount": "charlie-381",
+      "currency": "xray-923"
+    },
+    "pricingModel": "november-631",
+    "paymentModel": "delta-772",
+    "creationTime": "sierra-272",
+    "modificationTime": "yankee-115",
+    "startTime": "hotel-749",
+    "endTime": "romeo-593",
+    "deleted": false,
+    "displayStatus": "kilo-887",
+    "servingStatus": "yankee-592",
+    "servingStateReasons": [],
+    "status": "lima-308",
+    "targetingDimensions": {
+      "adminArea": {
+        "included": [
+          "xray-219"
+        ],
+        "excluded": [
+          "yankee-172",
+          "echo-218"
+        ]
+      },
+      "age": {
+        "included": [],
+        "excluded": []
+      },
+      "appCategories": {
+        "included": [
+          76328,
+          63008
+        ],
+        "excluded": [
+          71976,
+          53739
+        ]
+      },
+      "appDownloaders": {
+        "included": [
+          "quebec-807",
+          "alpha-272"
+        ],
+        "excluded": [
+          "quebec-626",
+          "zulu-460"
+        ]
+      },
+      "country": {
+        "included": [
+          "uniform-161"
+        ],
+        "excluded": [
+          "xray-638",
+          "uniform-866"
+        ]
+      },
+      "daypart": {
+        "included": [],
+        "excluded": [
+          "papa-266"
+        ]
+      },
+      "deviceClass": {
+        "included": [],
+        "excluded": [
+          "foxtrot-301",
+          "zulu-127"
+        ]
+      },
+      "gender": {
+        "included": [
+          "juliet-244",
+          "delta-132"
+        ],
+        "excluded": [
+          "india-508"
+        ]
+      },
+      "locality": {
+        "included": [],
+        "excluded": [
+          "echo-757"
+        ]
+      }
+    }
+  },
+  {
+    "id": 1002,
+    "campaignId": 71005,
+    "orgId": 35442,
+    "name": "delta-158",
+    "automatedKeywordsOptIn": true,
+    "automatedKeywordsRequired": false,
+    "biddingStrategy": "foxtrot-980",
+    "cpaGoal": {
+      "amount": "tango-915",
+      "currency": "november-366"
+    },
+    "defaultBidAmount": {
+      "amount": "yankee-671",
+      "currency": "golf-812"
+    },
+    "pricingModel": "oscar-113",
+    "paymentModel": "echo-455",
+    "creationTime": "uniform-974",
+    "modificationTime": "juliet-837",
+    "startTime": "tango-915",
+    "endTime": "zulu-932",
+    "deleted": false,
+    "displayStatus": "whiskey-688",
+    "servingStatus": "november-297",
+    "servingStateReasons": [
+      "india-192"
+    ],
+    "status": "sierra-185",
+    "targetingDimensions": {
+      "adminArea": {
+        "included": [],
+        "excluded": [
+          "zulu-356",
+          "foxtrot-823"
+        ]
+      },
+      "age": {
+        "included": [
+          {
+            "minAge": 47851,
+            "maxAge": 72436
+          }
+        ],
+        "excluded": [
+          {
+            "minAge": 52135,
+            "maxAge": 35276
+          }
+        ]
+      },
+      "appCategories": {
+        "included": [
+          31173,
+          83485
+        ],
+        "excluded": [
+          30804
+        ]
+      },
+      "appDownloaders": {
+        "included": [],
+        "excluded": [
+          "victor-387",
+          "juliet-594"
+        ]
+      },
+      "country": {
+        "included": [
+          "charlie-825",
+          "victor-541"
+        ],
+        "excluded": [
+          "lima-589"
+        ]
+      },
+      "daypart": {
+        "included": [
+          "mike-523",
+          "delta-426"
+        ],
+        "excluded": [
+          "tango-589",
+          "yankee-388"
+        ]
+      },
+      "deviceClass": {
+        "included": [
+          "tango-504",
+          "alpha-636"
+        ],
+        "excluded": []
+      },
+      "gender": {
+        "included": [
+          "victor-800"
+        ],
+        "excluded": [
+          "oscar-605",
+          "india-880"
+        ]
+      },
+      "locality": {
+        "included": [
+          "india-734",
+          "charlie-770"
+        ],
+        "excluded": [
+          "november-390"
+        ]
+      }
+    }
+  },
+  {
+    "id": 1003,
+    "campaignId": 76695,
+    "orgId": 81954,
+    "name": "echo-117",
+    "automatedKeywordsOptIn": false,
+    "automatedKeywordsRequired": false,
+    "biddingStrategy": "golf-402",
+    "cpaGoal": {
+      "amount": "juliet-799",
+      "currency": "mike-245"
+    },
+    "defaultBidAmount": {
+      "amount": "yankee-305",
+      "currency": "mike-235"
+    },
+    "pricingModel": "foxtrot-364",
+    "paymentModel": "whiskey-720",
+    "creationTime": "delta-467",
+    "modificationTime": "yankee-576",
+    "startTime": "november-927",
+    "endTime": "zulu-632",
+    "deleted": true,
+    "displayStatus": "foxtrot-430",
+    "servingStatus": "whiskey-268",
+    "servingStateReasons": [
+      "zulu-695",
+      "india-575"
+    ],
+    "status": "kilo-590",
+    "targetingDimensions": {
+      "adminArea": {
+        "included": [
+          "tango-402"
+        ],
+        "excluded": [
+          "india-906",
+          "alpha-119"
+        ]
+      },
+      "age": {
+        "included": [
+          {
+            "minAge": 24198,
+            "maxAge": 90667
+          }
+        ],
+        "excluded": []
+      },
+      "appCategories": {
+        "included": [
+          16962
+        ],
+        "excluded": [
+          23648
+        ]
+      },
+      "appDownloaders": {
+        "included": [
+          "sierra-600",
+          "kilo-921"
+        ],
+        "excluded": [
+          "papa-864",
+          "papa-899"
+        ]
+      },
+      "country": {
+        "included": [
+          "uniform-645",
+          "tango-639"
+        ],
+        "excluded": []
+      },
+      "daypart": {
+        "included": [
+          "november-754",
+          "quebec-388"
+        ],
+        "excluded": []
+      },
+      "deviceClass": {
+        "included": [],
+        "excluded": [
+          "zulu-459"
+        ]
+      },
+      "gender": {
+        "included": [
+          "delta-729",
+          "lima-450"
+        ],
+        "excluded": [
+          "kilo-189",
+          "oscar-569"
+        ]
+      },
+      "locality": {
+        "included": [],
+        "excluded": []
+      }
+    }
+  },
+  {
+    "id": 1004,
+    "campaignId": 9311,
+    "orgId": 14390,
+    "name": "sierra-153",
+    "automatedKeywordsOptIn": true,
+    "automatedKeywordsRequired": true,
+    "biddingStrategy": "golf-185",
+    "cpaGoal": {
+      "amount": "uniform-606",
+      "currency": "uniform-370"
+    },
+    "defaultBidAmount": {
+      "amount": "bravo-664",
+      "currency": "echo-543"
+    },
+    "pricingModel": "uniform-132",
+    "paymentModel": "papa-420",
+    "creationTime": "whiskey-753",
+    "modificationTime": "bravo-702",
+    "startTime": "india-367",
+    "endTime": "tango-346",
+    "deleted": true,
+    "displayStatus": "juliet-337",
+    "servingStatus": "echo-980",
+    "servingStateReasons": [
+      "lima-266",
+      "mike-772"
+    ],
+    "status": "yankee-400",
+    "targetingDimensions": {
+      "adminArea": {
+        "included": [
+          "india-561",
+          "mike-419"
+        ],
+        "excluded": []
+      },
+      "age": {
+        "included": [],
+        "excluded": [
+          {
+            "minAge": 7018,
+            "maxAge": 28579
+          },
+          {
+            "minAge": 21819,
+            "maxAge": 4417
+          }
+        ]
+      },
+      "appCategories": {
+        "included": [],
+        "excluded": [
+          84944
+        ]
+      },
+      "appDownloaders": {
+        "included": [
+          "victor-698",
+          "lima-461"
+        ],
+        "excluded": [
+          "xray-339"
+        ]
+      },
+      "country": {
+        "included": [
+          "hotel-287",
+          "quebec-386"
+        ],
+        "excluded": [
+          "bravo-261"
+        ]
+      },
+      "daypart": {
+        "included": [
+          "bravo-785"
+        ],
+        "excluded": [
+          "charlie-774"
+        ]
+      },
+      "deviceClass": {
+        "included": [],
+        "excluded": []
+      },
+      "gender": {
+        "included": [],
+        "excluded": []
+      },
+      "locality": {
+        "included": [
+          "victor-261"
+        ],
+        "excluded": []
+      }
+    }
+  }
+]
