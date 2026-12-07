@@ -147,13 +147,13 @@ required to upgrade or to populate associations on newly changed parent rows.
 #### `contacts`
 - **Primary Key**: `id`
 - **Incremental Strategy**: Cursor-based on `updatedAt`
-- **Associations**: companies, deals, tickets
+- **Associations**: companies
 - **Schema**: All contact properties (discovered dynamically) including standard fields like email, firstname, lastname, and all custom properties
 
 #### `companies`
 - **Primary Key**: `id`
 - **Incremental Strategy**: Cursor-based on `updatedAt`
-- **Associations**: contacts, deals, tickets
+- **Associations**: contacts
 - **Schema**: All company properties (discovered dynamically) including standard fields like name, domain, and all custom properties
 
 #### `deals`

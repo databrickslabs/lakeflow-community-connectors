@@ -286,15 +286,32 @@ def test_exhaustion_diagnostics_are_bounded_and_do_not_expose_payload(generated)
 
 
 @pytest.mark.parametrize("extra", [
-    {"errors": [{"message": "attributable context not guaranteed"}]},
+    {"errors": [{"message": "unattributed error text"}]},
     {"numErrors": 1},
 ])
 @pytest.mark.parametrize("generated", [False, True])
-def test_complete_with_errors_never_commits_explicit_empty(extra, generated):
-    helper, post, _ = reader(*([batch(result("a"), **extra)] * 6), generated=generated)
-    with pytest.raises(RuntimeError, match="exhausted retries"):
-        helper.read("deals", "tickets", ["a"])
-    assert post.call_count == 6
+def test_complete_batch_with_errors_keeps_returned_parents(extra, generated):
+    """A COMPLETE batch's returned pages stay valid when the batch errors."""
+    helper, post, sleep = reader(batch(result("a"), **extra), generated=generated)
+    assert helper.read("deals", "tickets", ["a"]) == {"a": []}
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_unexplained_errors_retry_only_parents_missing_from_the_batch(generated):
+    """One deleted parent must not re-read the parents HubSpot answered."""
+    post = Mock(side_effect=[
+        batch(result("a", ["2"]), errors=[{"category": "OBJECT_NOT_FOUND"}], numErrors=1),
+        *([missing_objects()] * ASSOCIATION_MAX_RETRIES),
+    ])
+    get = Mock(return_value=None)
+    helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+    assert helper.read("deals", "contacts", ["a", "b"]) == {"a": ["2"], "b": []}
+    assert post.call_count == ASSOCIATION_MAX_RETRIES + 1
+    assert inputs(post)[1:] == [[{"id": "b"}]] * ASSOCIATION_MAX_RETRIES
+    assert get.call_count == 2
+    assert all("/b" in call.args[1] for call in get.call_args_list)
 
 
 @pytest.mark.parametrize("extra", [{"errors": "bad"}, {"numErrors": -1},
@@ -494,6 +511,46 @@ def transport_connector(generated):
     return registry.register.call_args.args[0]({"access_token": "offline"}).lakeflow_connect
 
 
+class _HttpResponse:
+    def __init__(self, payload=None, status_code=200):
+        self.payload = payload
+        self.status_code = status_code
+        self.headers = {}
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_get_page_maps_404_to_none_and_raises_other_statuses(generated):
+    """The 404->None branch only runs against the real transport statuses."""
+    connector = transport_connector(generated)
+    connector._http._sleep = Mock()
+    url = "https://api.hubapi.com/crm/objects/2026-09/deals/1/associations/contacts"
+    with patch("requests.get", return_value=_HttpResponse(status_code=404)) as get:
+        assert connector._get_association_page(
+            "associations", url, {"limit": 500}, 0
+        ) is None
+    assert get.call_args.kwargs["params"] == {"limit": 500}
+    for status in (400, 403):
+        with patch("requests.get", return_value=_HttpResponse(status_code=status)):
+            with pytest.raises(RuntimeError, match=f"status={status}"):
+                connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(status_code=500)):
+        with pytest.raises(RuntimeError, match="status=500"):
+            connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(payload=ValueError("bad"))):
+        with pytest.raises(RuntimeError, match="Malformed HubSpot association GET JSON"):
+            connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(payload=[1])):
+        with pytest.raises(
+            RuntimeError, match="Malformed HubSpot association GET response"
+        ):
+            connector._get_association_page("associations", url, {}, 0)
+
+
 @pytest.mark.parametrize("generated", [False, True])
 def test_failed_get_reconciliation_returns_no_connector_rows_or_checkpoint(generated):
     connector = transport_connector(generated)
@@ -582,20 +639,20 @@ def test_no_associations_shortcut_requires_complete_batch(generated):
 
 @pytest.mark.parametrize("generated", [False, True])
 def test_mixed_response_resolves_populated_and_empty_parents_together(generated):
-    """Empty parents resolve immediately; populated ones survive the retry.
+    """A fully explained batch commits in one POST.
 
-    An error in a batch still makes the *other* parents retry, which is
-    deliberate conservatism, so the populated parent costs one extra round trip
-    rather than the O(parents) per-parent read it used to cost.
+    NO_ASSOCIATIONS_FOUND errors name their parent in context.fromObjectId, so
+    when every error is explained the batch carries no real failure: the empty
+    parent resolves and the populated parent commits without a retry, sleep,
+    or per-parent read.
     """
     helper, post, sleep = reader(
         batch(result("a", ["2", "3"]), errors=[no_links("b")], numErrors=1),
-        batch(result("a", ["2", "3"])),
         generated=generated,
     )
     assert helper.read("contacts", "companies", ["a", "b"]) == {"a": ["2", "3"], "b": []}
-    assert post.call_count == 2
-    assert inputs(post)[1] == [{"id": "a"}]
+    assert post.call_count == 1
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("generated", [False, True])

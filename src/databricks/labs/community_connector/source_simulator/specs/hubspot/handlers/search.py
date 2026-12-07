@@ -70,6 +70,17 @@ def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
     archived = query.get("archived", ["false"])[0].lower() == "true"
     records = [record for record in (corpus.get(table) or [])
                if bool(record.get("archived", False)) == archived]
+    # A listing returns each object's current state once. The corpus may carry
+    # same-id future versions (synthesize_future_records clones probe the
+    # search path's init-time cap); keep the first, authored version here.
+    seen_ids = set()
+    unique_records = []
+    for record in records:
+        identity = str(record.get("id"))
+        if identity not in seen_ids:
+            seen_ids.add(identity)
+            unique_records.append(record)
+    records = unique_records
     start = int(query.get("after", ["0"])[0])
     limit = int(query.get("limit", ["100"])[0])
     results = records[start:start + limit]

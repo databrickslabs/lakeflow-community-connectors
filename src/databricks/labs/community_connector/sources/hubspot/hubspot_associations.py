@@ -122,6 +122,8 @@ class HubspotAssociations:
         Five additional attempts are allowed for each unresolved parent/page.
         Successful pages reset that budget, so legitimate page counts are unlimited.
         Non-COMPLETE batches are validated but their results are not committed.
+        A COMPLETE batch with errors still commits the parents it returned;
+        only parents missing from the response retry.
         """
         parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
         if len(set(parents)) != len(parents):
@@ -150,23 +152,40 @@ class HubspotAssociations:
                 if (not isinstance(errors, list) or isinstance(error_count, bool)
                         or not isinstance(error_count, int) or error_count < 0):
                     raise RuntimeError("Malformed HubSpot association error envelope")
-                # Error context has no universal parent-ID key. Do not commit
-                # results from an errored batch without reliable attribution.
-                has_errors = bool(errors) or error_count > 0
                 empty = (
                     self._empty_association_parents(data)
                     if data.get("status") == "COMPLETE" else set()
                 )
+                # NO_ASSOCIATIONS_FOUND errors name their parent in
+                # context.fromObjectId, so this one error kind is reliably
+                # attributable to a parent HubSpot explicitly answered. A
+                # batch whose errors are all explained carries no real
+                # failure; anything else still sends the batch's parents
+                # through the retry branch.
+                explained = [
+                    error
+                    for error in errors
+                    if isinstance(error, dict)
+                    and "NO_ASSOCIATIONS_FOUND" in str(error.get("subCategory") or "")
+                    and isinstance((error.get("context") or {}).get("fromObjectId"), list)
+                    and set(error["context"]["fromObjectId"]) <= empty
+                ]
+                has_errors = (
+                    len(errors) > len(explained) or error_count > len(explained)
+                )
                 unresolved = []
                 for parent in list(pending):
-                    if parent in empty and parent not in results:
+                    if parent in empty and parent not in results and not has_errors:
                         # HubSpot answers a parent with no links explicitly, so
                         # this is a result rather than a failure: record the
                         # empty set and move on instead of retrying and then
                         # asking for each parent again individually.
                         del pending[parent]
                         continue
-                    if has_errors or data.get("status") != "COMPLETE" or parent not in results:
+                    # A returned parent page is valid on its own: HubSpot
+                    # answered it. Keep it even when the same batch carries
+                    # errors, and retry only the parents that are missing.
+                    if data.get("status") != "COMPLETE" or parent not in results:
                         if retries[parent] >= ASSOCIATION_MAX_RETRIES:
                             if self._get is not None and self._can_reconcile_not_found(data):
                                 # GET and batch cursors are not interchangeable.
