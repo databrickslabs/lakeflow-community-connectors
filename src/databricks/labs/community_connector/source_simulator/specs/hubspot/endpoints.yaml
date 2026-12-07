@@ -94,35 +94,44 @@ endpoints:
     method: POST
     corpus: contacts
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/companies/search
     method: POST
     corpus: companies
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/deals/search
     method: POST
     corpus: deals
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/tickets/search
     method: POST
     corpus: tickets
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/calls/search
     method: POST
     corpus: calls
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/emails/search
     method: POST
     corpus: emails
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/meetings/search
     method: POST
     corpus: meetings
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/tasks/search
     method: POST
     corpus: tasks
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
   - path: /crm/objects/2026-09/notes/search
     method: POST
     corpus: notes
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
