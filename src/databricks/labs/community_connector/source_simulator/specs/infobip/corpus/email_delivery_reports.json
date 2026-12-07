@@ -1,0 +1,167 @@
+[
+  {
+    "messageId": "whiskey--pk0",
+    "bulkId": "quebec-601",
+    "to": "foxtrot-525",
+    "sentAt": "alpha-646",
+    "doneAt": "romeo-983",
+    "messageCount": 82448,
+    "price": {
+      "pricePerMessage": 148.79,
+      "currency": "lima-562"
+    },
+    "status": {
+      "groupId": 93306,
+      "groupName": "echo-964",
+      "id": 57274,
+      "name": "november-381",
+      "description": "uniform-950",
+      "action": "foxtrot-963"
+    },
+    "error": {
+      "groupId": 53907,
+      "groupName": "xray-783",
+      "id": 79835,
+      "name": "romeo-769",
+      "description": "zulu-229",
+      "permanent": false
+    },
+    "channel": "kilo-363",
+    "callbackData": "xray-884",
+    "campaignReferenceId": "zulu-680",
+    "applicationId": "victor-230",
+    "entityId": "zulu-993"
+  },
+  {
+    "messageId": "papa-725-pk1",
+    "bulkId": "alpha-102",
+    "to": "zulu-449",
+    "sentAt": "kilo-206",
+    "doneAt": "kilo-792",
+    "messageCount": 34493,
+    "price": {
+      "pricePerMessage": 31.44,
+      "currency": "papa-962"
+    },
+    "status": {
+      "groupId": 18139,
+      "groupName": "hotel-180",
+      "id": 77965,
+      "name": "bravo-259",
+      "description": "hotel-361",
+      "action": "zulu-119"
+    },
+    "error": {
+      "groupId": 81380,
+      "groupName": "echo-806",
+      "id": 1600,
+      "name": "bravo-884",
+      "description": "charlie-661",
+      "permanent": true
+    },
+    "channel": "sierra-908",
+    "callbackData": "juliet-139",
+    "campaignReferenceId": "zulu-714",
+    "applicationId": "victor-387",
+    "entityId": "romeo-462"
+  },
+  {
+    "messageId": "tango-27-pk2",
+    "bulkId": "romeo-643",
+    "to": "sierra-526",
+    "sentAt": "lima-834",
+    "doneAt": "zulu-932",
+    "messageCount": 14418,
+    "price": {
+      "pricePerMessage": 345.43,
+      "currency": "bravo-879"
+    },
+    "status": {
+      "groupId": 99940,
+      "groupName": "delta-184",
+      "id": 99657,
+      "name": "foxtrot-831",
+      "description": "charlie-730",
+      "action": "tango-907"
+    },
+    "error": {
+      "groupId": 34092,
+      "groupName": "romeo-318",
+      "id": 50460,
+      "name": "oscar-604",
+      "description": "delta-730",
+      "permanent": true
+    },
+    "channel": "golf-259",
+    "callbackData": "november-304",
+    "campaignReferenceId": "quebec-531",
+    "applicationId": "golf-422",
+    "entityId": "quebec-915"
+  },
+  {
+    "messageId": "xray-451-pk3",
+    "bulkId": "quebec-171",
+    "to": "sierra-315",
+    "sentAt": "foxtrot-929",
+    "doneAt": "whiskey-816",
+    "messageCount": 22393,
+    "price": {
+      "pricePerMessage": 714.29,
+      "currency": "quebec-575"
+    },
+    "status": {
+      "groupId": 37554,
+      "groupName": "golf-251",
+      "id": 67296,
+      "name": "whiskey-202",
+      "description": "romeo-197",
+      "action": "bravo-997"
+    },
+    "error": {
+      "groupId": 88491,
+      "groupName": "papa-821",
+      "id": 92519,
+      "name": "golf-924",
+      "description": "whiskey-801",
+      "permanent": false
+    },
+    "channel": "delta-240",
+    "callbackData": "mike-655",
+    "campaignReferenceId": "uniform-144",
+    "applicationId": "yankee-508",
+    "entityId": "tango-698"
+  },
+  {
+    "messageId": "sierra-2-pk4",
+    "bulkId": "tango-719",
+    "to": "november-433",
+    "sentAt": "quebec-930",
+    "doneAt": "india-566",
+    "messageCount": 35129,
+    "price": {
+      "pricePerMessage": 628.96,
+      "currency": "whiskey-204"
+    },
+    "status": {
+      "groupId": 43025,
+      "groupName": "uniform-627",
+      "id": 57581,
+      "name": "romeo-834",
+      "description": "delta-372",
+      "action": "golf-916"
+    },
+    "error": {
+      "groupId": 8233,
+      "groupName": "november-155",
+      "id": 35826,
+      "name": "zulu-264",
+      "description": "yankee-116",
+      "permanent": true
+    },
+    "channel": "november-964",
+    "callbackData": "papa-467",
+    "campaignReferenceId": "foxtrot-327",
+    "applicationId": "lima-535",
+    "entityId": "delta-619"
+  }
+]

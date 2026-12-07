@@ -1,0 +1,53 @@
+# Infobip message logs and delivery reports.
+#
+# Logs (/sms/3/logs, /email/1/logs): sentSince/sentUntil filter on sentAt;
+# cursor pagination (useCursor/cursor) is ignored -- the simulator returns the
+# whole filtered set in one page under ``results`` with no nextCursor, which
+# ends the connector's cursor loop.
+#
+# Reports (/sms/3/reports, /email/1/reports): consumed on read in the real
+# API. A custom handler (handlers/reports.py) serves each corpus record once,
+# then empty pages, per corpus object.
+
+endpoints:
+  - path: "/sms/3/logs"
+    method: GET
+    corpus: sms_logs
+    response:
+      pagination_style: none
+      default_sort: "sentAt asc"
+      wrapper: {records_key: results}
+    params:
+      sentSince:   {role: filter, field: sentAt, op: gte}
+      sentUntil:   {role: filter, field: sentAt, op: lte}
+      limit:       {role: ignore}
+      useCursor:   {role: ignore}
+      cursor:      {role: ignore}
+    synthesize_future_records:
+      cursor_field: sentAt
+      count: 3
+
+  - path: "/email/1/logs"
+    method: GET
+    corpus: email_logs
+    response:
+      pagination_style: none
+      default_sort: "sentAt asc"
+      wrapper: {records_key: results}
+    params:
+      sentSince:   {role: filter, field: sentAt, op: gte}
+      sentUntil:   {role: filter, field: sentAt, op: lte}
+      limit:       {role: ignore}
+      useCursor:   {role: ignore}
+      cursor:      {role: ignore}
+    synthesize_future_records:
+      cursor_field: sentAt
+      count: 3
+
+  - path: "/sms/3/reports"
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.infobip.handlers.reports:sms_reports
+
+  - path: "/email/1/reports"
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.infobip.handlers.reports:email_reports
