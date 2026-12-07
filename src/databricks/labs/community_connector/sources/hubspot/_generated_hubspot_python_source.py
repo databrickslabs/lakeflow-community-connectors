@@ -1428,8 +1428,31 @@ def register_lakeflow_source(spark):
                     for name in custom_types
                 }
             )
+            discovered = self._collect_association_edges(
+                schemas, names_by_type, list(configs)
+            )
+            for name, targets in discovered.items():
+                configs[name]["associations"].extend(
+                    sorted(targets - set(configs[name]["associations"]))
+                )
+
+            self._custom_object_types = custom_types
+            self._custom_object_configs = {
+                name: configs[name] for name in custom_types
+            }
+            self._object_config = {
+                name: configs[name] for name in self._object_config
+            }
+            self._custom_objects = list(custom_types)
+            return list(self._custom_objects)
+
+        @staticmethod
+        def _collect_association_edges(
+            schemas: List[Dict], names_by_type: Dict[str, str], tables: List[str]
+        ) -> Dict[str, set]:
+            """Map each discovered table to the association targets HubSpot declares."""
             reserved = {"id", "createdat", "updatedat", "archived", "properties"}
-            discovered = {name: set() for name in configs}
+            discovered = {name: set() for name in tables}
             for schema in schemas:
                 definitions = schema.get("associations", [])
                 if not isinstance(definitions, list):
@@ -1465,20 +1488,7 @@ def register_lakeflow_source(spark):
                             "HubSpot association column conflicts with a base field"
                         )
                     discovered[source].add(target)
-            for name, targets in discovered.items():
-                configs[name]["associations"].extend(
-                    sorted(targets - set(configs[name]["associations"]))
-                )
-
-            self._custom_object_types = custom_types
-            self._custom_object_configs = {
-                name: configs[name] for name in custom_types
-            }
-            self._object_config = {
-                name: configs[name] for name in self._object_config
-            }
-            self._custom_objects = list(custom_types)
-            return list(self._custom_objects)
+            return discovered
 
         def _get_api_object_type(self, table_name: str) -> str:
             """Address custom types by objectTypeId while preserving table aliases."""
