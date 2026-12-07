@@ -258,6 +258,38 @@ def test_duplicate_records_in_a_page_hydrate_from_one_parent_read(generated):
     ]
 
 
+@pytest.mark.parametrize("generated", [False, True])
+def test_associations_hydrate_once_across_pages(generated):
+    """Parents from every 100-record page share one association read."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    stamp = "2024-03-01T00:00:00.000Z"
+    page_one = {
+        "results": [
+            {"id": str(i), "updatedAt": stamp, "properties": {}} for i in range(3)
+        ],
+        "paging": {"next": {"after": "cursor-1"}},
+    }
+    page_two = {
+        "results": [
+            {"id": str(i), "updatedAt": stamp, "properties": {}} for i in range(3, 5)
+        ]
+    }
+
+    def get(url, **_kwargs):
+        if url.endswith("/schemas"):
+            return _Response({"results": []})
+        if "/properties/" in url:
+            return _Response({"results": []})
+        return _Response(page_two if "after=cursor-1" in url else page_one)
+
+    with mock.patch("requests.get", side_effect=get), mock.patch.object(
+        conn._associations, "read", return_value={str(i): [] for i in range(5)}
+    ) as read:
+        rows, _ = conn.read_table("deals", {}, {"associations": "contacts"})
+        assert [row["id"] for row in rows] == [str(i) for i in range(5)]
+    read.assert_called_once_with("deals", "contacts", [str(i) for i in range(5)])
+
+
 @pytest.mark.parametrize("schemas", [
     [{"name": "Cars"}],
     [{"name": "Cars", "objectTypeId": "2-100"}, {"name": "cars", "objectTypeId": "2-200"}],

@@ -1926,7 +1926,7 @@ def register_lakeflow_source(spark):
             # to drain everything in a single call to keep the snapshot atomic.
             max_records = self._parse_max_records(table_options) if incremental else None
 
-            all_records = []
+            raw_records = []
             after = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
             latest_updated = checkpoint
@@ -1954,17 +1954,10 @@ def register_lakeflow_source(spark):
                 if not records:
                     break
 
-                self._hydrate_associations(
-                    table_name, records, associations, association_value_mode
-                )
-                # Transform records
-                transformed_records = self._transform_records(
-                    records, table_name, associations, association_value_mode
-                )
-                all_records.extend(transformed_records)
+                raw_records.extend(records)
 
                 # Update latest timestamp
-                for record in transformed_records:
+                for record in records:
                     updated_at = record.get("updatedAt")
                     if updated_at and (not latest_updated or updated_at > latest_updated):
                         latest_updated = updated_at
@@ -1974,11 +1967,23 @@ def register_lakeflow_source(spark):
 
                 # Stop if we've hit the per-microbatch record cap. The next
                 # microbatch resumes from latest_updated via the cursor filter.
-                if max_records is not None and len(all_records) >= max_records:
+                if max_records is not None and len(raw_records) >= max_records:
                     break
 
                 # Rate limiting
                 time.sleep(0.1)
+
+            # Hydrate once per read, not once per page: the association batch-read
+            # API accepts 1000 inputs per POST, so collecting parents across
+            # 100-record pages cuts association POST volume by up to 10x. The
+            # association reader still chunks and reconciles per parent.
+            self._hydrate_associations(
+                table_name, raw_records, associations, association_value_mode
+            )
+            # Transform records
+            all_records = self._transform_records(
+                raw_records, table_name, associations, association_value_mode
+            )
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
