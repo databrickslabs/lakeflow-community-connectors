@@ -98,7 +98,7 @@ All of these are optional and must be listed in `externalOptionsAllowList`.
 | `marketplace_ids` | all tables | Comma-separated marketplace IDs (for example `ATVPDKIKX0DER`) to include. If both `profile_ids` and `marketplace_ids` are set, a profile matching either is included. | all profiles in the region |
 | `start_date` | `sp_campaigns_report_daily` | First report date to ingest on the initial run, `YYYY-MM-DD`. Limited to the last 60 days. | yesterday |
 | `look_back_window` | `sp_campaigns_report_daily` | Number of days re-read before the saved cursor at the start of each run. | `3` |
-| `window_days` | `sp_campaigns_report_daily` | Number of days requested per run/batch. Larger values mean fewer runs to catch up but larger reports. | `30` |
+| `window_days` | `sp_campaigns_report_daily` | Number of days requested per microbatch. Larger values mean fewer microbatches to catch up but larger reports. | `30` |
 | `poll_interval_seconds` | `sp_campaigns_report_daily` | Seconds between report status checks. | `30` |
 | `report_timeout_seconds` | `sp_campaigns_report_daily` | Maximum seconds to wait for a report to complete before failing. | `3600` |
 | `report_chunk_days` | `sp_campaigns_report_daily` | Days per report request; a batch is built from chunks. | `7` |
@@ -166,7 +166,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 #### Best Practices
 
 - **Start Small**: Begin with `profiles` and a single profile via `profile_ids` to validate credentials and region.
-- **Use Incremental Sync**: Schedule `sp_campaigns_report_daily` regularly (for example daily). Each run advances up to `window_days` days, so a long backfill needs several runs.
+- **Use Incremental Sync**: Schedule `sp_campaigns_report_daily` regularly (for example daily). Within one trigger, the reader requests successive microbatches of up to `window_days` days until it catches up to yesterday.
 - **Filter Profiles**: Use `profile_ids` or `marketplace_ids` to avoid running reports for profiles you do not need; each profile runs its own asynchronous report.
 - **Set Appropriate Schedules**: Reports can take several minutes to generate. Amazon Ads enforces API rate limits; the connector retries with backoff on throttling (HTTP 429) and server errors.
 

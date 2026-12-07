@@ -888,9 +888,9 @@ def register_lakeflow_source(spark):
                     continue
                 if resp.status_code in RETRIABLE and attempt < MAX_RETRIES - 1:
                     try:
-                        wait = min(float(resp.headers.get("Retry-After", 2 ** attempt)), 900)
+                        wait = min(float(resp.headers.get("Retry-After", 2**attempt)), 900)
                     except ValueError:
-                        wait = 2 ** attempt
+                        wait = 2**attempt
                     time.sleep(wait)
                     continue
                 break
@@ -1020,10 +1020,14 @@ def register_lakeflow_source(spark):
             chunk_start = since
             while chunk_start <= window_end:
                 chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), window_end)
-                for profile in profiles:
-                    records.extend(
-                        self._run_report(profile["profileId"], chunk_start, chunk_end, table_options)
+                records.extend(
+                    self._run_reports(
+                        [profile["profileId"] for profile in profiles],
+                        chunk_start,
+                        chunk_end,
+                        table_options,
                     )
+                )
                 until = chunk_end
                 if len(records) >= max_records:
                     break
@@ -1036,9 +1040,7 @@ def register_lakeflow_source(spark):
                 return iter(records), start_offset
             return iter(records), end_offset
 
-        def _run_report(
-            self, profile_id: int, since: date, until: date, table_options: dict[str, str]
-        ) -> list[dict]:
+        def _create_report(self, profile_id: int, since: date, until: date) -> str:
             media_type = "application/vnd.createasyncreportrequest.v3+json"
             body = {
                 "name": f"campaigns report daily {since} {until}",
@@ -1068,11 +1070,7 @@ def register_lakeflow_source(spark):
             else:
                 report_id = resp.json()["reportId"]
 
-            url = self._wait_for_report(profile_id, report_id, table_options)
-            rows = self._download_report(url)
-            for row in rows:
-                row["profileId"] = profile_id
-            return rows
+            return report_id
 
         @staticmethod
         def _duplicate_report_id(resp) -> str:
@@ -1084,23 +1082,45 @@ def register_lakeflow_source(spark):
                 raise RuntimeError(f"Duplicate report request without report id: {resp.text[:300]}")
             return match.group(0)
 
-        def _wait_for_report(self, profile_id: int, report_id: str, table_options: dict) -> str:
+        def _run_reports(
+            self, profile_ids: list[int], since: date, until: date, table_options: dict
+        ) -> list[dict]:
+            # Start every profile's report before polling so generation overlaps without
+            # concurrent access to the shared OAuth token. Keep chunks sequential for the cap.
+            pending = [
+                (profile_id, self._create_report(profile_id, since, until))
+                for profile_id in profile_ids
+            ]
             interval = float(table_options.get("poll_interval_seconds", 30))
             timeout = float(table_options.get("report_timeout_seconds", 3600))
-            deadline = time.time() + timeout
-            while True:
-                resp = self._request("GET", f"/reporting/reports/{report_id}", profile_id=profile_id)
-                payload = resp.json()
-                status = payload.get("status")
-                if status == "COMPLETED":
-                    return payload["url"]
-                if status == "FAILED":
-                    raise RuntimeError(
-                        f"Amazon Ads report {report_id} failed: {payload.get('failureReason')}"
+            deadline = time.monotonic() + timeout
+            records = []
+            while pending:
+                waiting = []
+                for profile_id, report_id in pending:
+                    resp = self._request(
+                        "GET", f"/reporting/reports/{report_id}", profile_id=profile_id
                     )
-                if time.time() >= deadline:
-                    raise TimeoutError(f"Amazon Ads report {report_id} not ready after {timeout}s")
-                time.sleep(interval)
+                    payload = resp.json()
+                    status = payload.get("status")
+                    if status == "COMPLETED":
+                        rows = self._download_report(payload["url"])
+                        for row in rows:
+                            row["profileId"] = profile_id
+                        records.extend(rows)
+                    elif status == "FAILED":
+                        raise RuntimeError(
+                            f"Amazon Ads report {report_id} failed: {payload.get('failureReason')}"
+                        )
+                    else:
+                        waiting.append((profile_id, report_id))
+                pending = waiting
+                if pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Amazon Ads reports not ready after {timeout}s")
+                    time.sleep(min(interval, remaining))
+            return records
 
         @staticmethod
         def _download_report(url: str) -> list[dict]:
