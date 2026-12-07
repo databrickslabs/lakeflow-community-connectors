@@ -233,6 +233,22 @@ def test_custom_delete_option_is_available_through_managed_ingestion():
     assert "custom_object_deletes" in spec
 
 
+@pytest.mark.parametrize("generated", [False, True])
+def test_duplicate_records_in_a_page_hydrate_from_one_parent_read(generated):
+    """A duplicated record must not fail the association batch read."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    records = [{"id": "1", "properties": {}}, {"id": "1", "properties": {}}]
+    with mock.patch.object(
+        conn._associations, "read", return_value={"1": ["2"]}
+    ) as read:
+        conn._hydrate_associations("deals", records, ["contacts"])
+    read.assert_called_once_with("deals", "contacts", ["1"])
+    assert [record["associations"]["contacts"]["results"] for record in records] == [
+        [{"id": "2"}],
+        [{"id": "2"}],
+    ]
+
+
 @pytest.mark.parametrize("schemas", [
     [{"name": "Cars"}],
     [{"name": "Cars", "objectTypeId": "2-100"}, {"name": "cars", "objectTypeId": "2-200"}],

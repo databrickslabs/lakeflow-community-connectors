@@ -1985,7 +1985,10 @@ def register_lakeflow_source(spark):
             if not targets or not records:
                 return
             from_type = self._get_api_object_type(table_name)
-            parent_ids = [str(record["id"]) for record in records]
+            # A page should not repeat a record, but hydrate unique parents so a
+            # duplicate cannot fail the whole batch read; every record still looks
+            # up its own links below.
+            parent_ids = list(dict.fromkeys(str(record["id"]) for record in records))
             with_types = association_value_mode == "typed"
             for target in targets:
                 target_type = self._get_api_object_type(target)
