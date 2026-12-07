@@ -362,8 +362,62 @@ def test_discovery_containment_and_failure_cache(generated, failure):
         assert conn.list_tables() == expected
     assert len(caught) == 1
     assert conn._get_custom_schemas.call_count == 1
-    assert conn._custom_api_types() == []
+    with pytest.raises(RuntimeError, match="HubSpot schema discovery"):
+        conn._custom_api_types()
     assert conn._get_custom_schemas.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_cached_discovery_failure_fails_resource_snapshot_reads(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    stamp = "2024-03-01T00:00:00.000Z"
+    parent = {"id": "1", "updatedAt": stamp, "properties": {}}
+
+    def get(url, **_kwargs):
+        path = urlparse(url).path
+        if path == "/crm-object-schemas/2026-09/schemas":
+            return _Response(status_code=503)
+        if path == "/crm/properties/2026-09/contacts":
+            return _Response({"results": []})
+        assert path == "/crm/objects/2026-09/contacts"
+        return _Response({"results": [parent]})
+
+    with mock.patch("requests.get", side_effect=get), mock.patch(
+        "requests.post", side_effect=_empty_associations
+    ), mock.patch("time.sleep"):
+        with pytest.warns(RuntimeWarning, match="standard tables only"):
+            tables = conn.list_tables()
+        assert tables[:len(conn._STANDARD_OBJECT_TYPES)] == list(
+            conn._STANDARD_OBJECT_TYPES
+        )
+        assert "pipelines" in tables
+        # A transient failure must not publish a "complete" resource snapshot
+        # while a hidden custom object may own the table name or pipelines.
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            conn.read_table("pipelines", {}, {})
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            conn.get_table_schema("owners", {})
+        # Standard CRM tables keep the warning-only behavior.
+        rows, _ = conn.read_table("contacts", {}, {})
+        assert [row["id"] for row in rows] == ["1"]
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_denied_custom_schema_scope_tolerates_resource_snapshot_reads(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    pipeline = {"id": "p1", "label": "Sales", "displayOrder": 1, "stages": []}
+
+    def get(url, **_kwargs):
+        path = urlparse(url).path
+        if path == "/crm-object-schemas/2026-09/schemas":
+            return _Response(status_code=403)
+        assert path.startswith("/crm/pipelines/2026-09/")
+        return _Response({"results": [pipeline]})
+
+    with mock.patch("requests.get", side_effect=get):
+        assert "pipelines" in conn.list_tables()
+        rows, _ = conn.read_table("pipelines", {}, {})
+        assert {row["objectTypeId"] for row in rows} == {"0-3", "0-5", "0-27"}
 
 
 @pytest.mark.parametrize("generated", [False, True])

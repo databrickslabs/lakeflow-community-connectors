@@ -225,7 +225,10 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
     def _custom_api_types(self) -> List[str]:
         if self._custom_objects_failure is not None:
-            return []
+            # A transient discovery failure must not degrade the default
+            # pipelines snapshot to standard object types only; that would
+            # remove every custom pipeline from the full snapshot downstream.
+            raise RuntimeError(self._custom_objects_failure)
         self._discover_custom_objects()
         return list(self._custom_object_types.values())
 
@@ -322,7 +325,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
         a built-in resource name keeps it; the name alone cannot route a read.
         """
         self._discover_custom_object_names()
-        return self._non_crm_exposed.get(table_name)
+        route = self._non_crm_exposed.get(table_name)
+        if route is not None and self._custom_objects_failure is not None:
+            # A transient discovery failure may hide a custom object that owns
+            # this name, so the built-in resource must not produce a complete
+            # snapshot over an existing destination.
+            raise RuntimeError(self._custom_objects_failure)
+        return route
 
     @staticmethod
     def _schema_retry_delay(response, attempt: int) -> float:
