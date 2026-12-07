@@ -448,10 +448,11 @@ def test_custom_delete_option_parses_case_insensitively(value):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_association_transport_retries_and_throttles(generated):
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_association_transport_retries_transient_statuses(generated, status):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
-    limited = _Response(status_code=429, headers={"Retry-After": "0"})
+    limited = _Response(status_code=status, headers={"Retry-After": "0"})
     success = _Response({"status": "COMPLETE", "results": []})
     with mock.patch("requests.post", side_effect=[limited, success]) as post:
         result = conn._post_association_read(
@@ -459,6 +460,40 @@ def test_association_transport_retries_and_throttles(generated):
         )
     assert result["status"] == "COMPLETE"
     assert post.call_count == 2
+    conn._http._sleep.assert_called_once_with(0.0)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_transport_retries_connection_errors(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    success = _Response({"status": "COMPLETE", "results": []})
+    with mock.patch(
+        "requests.post",
+        side_effect=[requests.ConnectionError("reset by peer"), success],
+    ) as post:
+        result = conn._post_association_read(
+            "associations", "https://example.invalid", {"inputs": []}, 0
+        )
+    assert result["status"] == "COMPLETE"
+    assert post.call_count == 2
+    conn._http._sleep.assert_called_once_with(1.0)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_transport_throttles_calls_within_min_interval(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    success = _Response({"status": "COMPLETE", "results": []})
+    with mock.patch("requests.post", return_value=success), mock.patch(
+        "time.monotonic", side_effect=[100.0, 100.0, 100.05, 100.06]
+    ):
+        for _ in range(2):
+            conn._post_association_read(
+                "associations", "https://example.invalid", {"inputs": []}, 0.11
+            )
+    conn._http._sleep.assert_called_once()
+    assert conn._http._sleep.call_args.args[0] == pytest.approx(0.06)
 
 
 @pytest.mark.parametrize("generated", [False, True])
