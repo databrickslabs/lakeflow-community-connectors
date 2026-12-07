@@ -511,6 +511,46 @@ def transport_connector(generated):
     return registry.register.call_args.args[0]({"access_token": "offline"}).lakeflow_connect
 
 
+class _HttpResponse:
+    def __init__(self, payload=None, status_code=200):
+        self.payload = payload
+        self.status_code = status_code
+        self.headers = {}
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_get_page_maps_404_to_none_and_raises_other_statuses(generated):
+    """The 404->None branch only runs against the real transport statuses."""
+    connector = transport_connector(generated)
+    connector._http._sleep = Mock()
+    url = "https://api.hubapi.com/crm/objects/2026-09/deals/1/associations/contacts"
+    with patch("requests.get", return_value=_HttpResponse(status_code=404)) as get:
+        assert connector._get_association_page(
+            "associations", url, {"limit": 500}, 0
+        ) is None
+    assert get.call_args.kwargs["params"] == {"limit": 500}
+    for status in (400, 403):
+        with patch("requests.get", return_value=_HttpResponse(status_code=status)):
+            with pytest.raises(RuntimeError, match=f"status={status}"):
+                connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(status_code=500)):
+        with pytest.raises(RuntimeError, match="status=500"):
+            connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(payload=ValueError("bad"))):
+        with pytest.raises(RuntimeError, match="Malformed HubSpot association GET JSON"):
+            connector._get_association_page("associations", url, {}, 0)
+    with patch("requests.get", return_value=_HttpResponse(payload=[1])):
+        with pytest.raises(
+            RuntimeError, match="Malformed HubSpot association GET response"
+        ):
+            connector._get_association_page("associations", url, {}, 0)
+
+
 @pytest.mark.parametrize("generated", [False, True])
 def test_failed_get_reconciliation_returns_no_connector_rows_or_checkpoint(generated):
     connector = transport_connector(generated)
