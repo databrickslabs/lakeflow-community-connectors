@@ -17,6 +17,11 @@ markdown report at
 - Top 3–5 prioritized recommendations.
 - Per-section findings with `path:line` citations so the developer
   can navigate to each spot in seconds.
+- A **connector overview** at the top: a diagram and table of every
+  table with its sync mode (incremental, incremental with deletes,
+  append, full refresh), primary key and cursor, plus the connection
+  parameters, auth methods and allowed table options. The report is
+  posted to the PR, so every connector PR carries the overview.
 
 The skill **does not modify connector code or run agents**. Output is
 the input to a fix loop, not part of one.
@@ -75,6 +80,23 @@ check, record one line in the report:
 Cite a path on every finding except where genuinely none exists
 (e.g. "no record-mode run on file"). Citations are what make the
 report actionable.
+
+### Connector overview (before the checks)
+
+Generate the overview from the connector itself and paste it, unedited,
+into the report under its own heading (see the layout below):
+
+```bash
+python tools/scripts/connector_overview.py {{source_name}}
+```
+
+The script creates the connector the way its test class does, against
+the source simulator with the class's stand-in credentials, and reads
+`list_tables()`, `read_table_metadata()` and `connector_spec.yaml`. It
+makes no network calls and never runs in live mode. The overview is
+not scored. If the script fails, put its one-line error under the
+heading instead and fix the cause: a connector whose tables cannot be
+listed in simulate mode also fails B9/B10.
 
 ---
 
@@ -259,6 +281,9 @@ with this layout:
 **Overall: 87 / 100 — ALMOST**
 
 Run at: 2026-05-06T15:32:00Z
+
+<output of `python tools/scripts/connector_overview.py {{source_name}}`:
+a "## Connector overview" heading, a Mermaid diagram and a table>
 
 ## Top recommendations
 

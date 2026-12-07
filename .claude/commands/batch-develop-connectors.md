@@ -105,6 +105,9 @@ Open PR via `gh pr create`:
 - Body:
 
 ```
+## Connector overview
+<paste the output of `python tools/scripts/connector_overview.py {source_name}`>
+
 ## What's included
 - API research doc, implementation, simulator spec, connector spec, documentation, prebuilt wheel (`wheelhouse/{source_name}/`)
 

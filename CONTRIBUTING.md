@@ -26,6 +26,21 @@ If anything looks off, do not label — ask the contributor to clean it up first
 
 Internal contributors pushing branches inside `databrickslabs/lakeflow-community-connectors` are not affected — their PRs run CI automatically on every push.
 
+## Connector PR descriptions
+
+A PR that adds or changes a connector starts its description with the connector overview: a
+diagram and table of every table with its sync mode (incremental, incremental with deletes,
+append or full refresh), primary key and cursor, plus the connection parameters, auth methods
+and allowed table options. Generate it from the connector itself and paste the output as is:
+
+```bash
+python tools/scripts/connector_overview.py <source_name>
+```
+
+It runs the connector against its source simulator, so it needs no credentials or network. The
+self-review report (`/self-review-connector`) includes the same overview, so the self-review
+comment on the PR carries it too.
+
 ## Prebuilt connector wheels (`wheelhouse/`)
 
 The Databricks managed ingestion wizard installs connectors from prebuilt wheels committed under `wheelhouse/`. When a pipeline is created, it sparse-checks out `wheelhouse/_framework/` and `wheelhouse/<source_name>/` and installs both wheels as pipeline dependencies, so they must stay in sync with the source.
