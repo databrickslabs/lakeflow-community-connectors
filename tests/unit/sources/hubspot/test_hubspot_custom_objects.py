@@ -285,6 +285,54 @@ def test_discovery_failure_does_not_disable_standard_tables():
 
 
 @pytest.mark.parametrize("generated", [False, True])
+def test_discovery_failure_fails_standard_reads_closed(generated):
+    """A degraded run must not read contacts with a smaller schema.
+
+    After a 500 on the schema route, get_table_schema("contacts") raises
+    instead of dropping the contacts.cars column a healthy discovery adds.
+    """
+    schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": [
+        {"fromObjectTypeId": "0-1", "toObjectTypeId": "2-100"},
+    ]}]
+
+    def get(url, **_kwargs):
+        if url.endswith("/schemas"):
+            return _Response(status_code=500)
+        return _Response({"results": []})
+
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    with mock.patch("requests.get", side_effect=get), pytest.warns(RuntimeWarning):
+        with pytest.raises(RuntimeError, match="custom-object discovery failed"):
+            conn.get_table_schema("contacts", {})
+        with pytest.raises(RuntimeError, match="custom-object discovery failed"):
+            conn.read_table("contacts", {}, {})
+
+    def ok_get(url, **_kwargs):
+        if url.endswith("/schemas"):
+            return _Response({"results": schemas})
+        return _Response({"results": []})
+
+    healthy = _connector_class(generated)({"access_token": "test-only-token"})
+    with mock.patch("requests.get", side_effect=ok_get):
+        assert "cars" in healthy.get_table_schema("contacts", {}).fieldNames()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_unsupported_custom_table_error_names_the_discovery_failure(generated):
+    """The pipeline error alone must explain why a custom table is missing."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    with mock.patch(
+        "requests.get", return_value=_Response(status_code=500)
+    ), pytest.warns(RuntimeWarning):
+        with pytest.raises(ValueError, match="Unsupported table: cars") as exc_info:
+            conn.read_table("cars", {}, {})
+    assert "discovery failed" in str(exc_info.value)
+    assert "status=500" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("failure", [
     requests.exceptions.ChunkedEncodingError("truncated"),
     ValueError("bad json"),

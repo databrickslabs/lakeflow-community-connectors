@@ -1475,6 +1475,37 @@ def register_lakeflow_source(spark):
                 self._custom_object_configs.get(table_name, self._default_object_config),
             )
 
+        def _validate_supported_table(self, table_name: str) -> None:
+            """Gate a table read on a complete, discovered view of the schema.
+
+            A failed custom-object discovery is cached for the connector instance.
+            Reading a standard table anyway would use only the built-in
+            association lists: columns a successful run adds (for example a
+            contacts.<custom_object> column) would go missing, rows written in
+            the degraded run would keep them empty, and a later healthy run only
+            repairs rows that change again. Fail the read instead, naming the
+            discovery failure so the pipeline error alone is debuggable.
+            """
+            supported_tables = self.list_tables()
+            if table_name not in supported_tables:
+                detail = (
+                    " Custom-object discovery failed earlier: "
+                    f"{self._custom_objects_failure}."
+                    if self._custom_objects_failure
+                    else ""
+                )
+                raise ValueError(
+                    f"Unsupported table: {table_name}. "
+                    f"Supported tables are: {supported_tables}.{detail}"
+                )
+            if self._custom_objects_failure is not None:
+                raise RuntimeError(
+                    "HubSpot custom-object discovery failed earlier: "
+                    f"{self._custom_objects_failure}. Refusing to read "
+                    f"{table_name} with a schema that is missing custom "
+                    "association columns."
+                )
+
         def _supports_deletes(self, table_name, table_options):
             enabled = self._get_object_config(table_name).get("supports_deletes", False)
             option = (table_options or {}).get("custom_object_deletes", "false")
@@ -1525,12 +1556,7 @@ def register_lakeflow_source(spark):
             Returns:
                 A StructType object representing the schema of the table.
             """
-            supported_tables = self.list_tables()
-            if table_name not in supported_tables:
-                raise ValueError(
-                    f"Unsupported table: {table_name}. "
-                    f"Supported tables are: {supported_tables}"
-                )
+            self._validate_supported_table(table_name)
 
             cache_key = self._association_cache_key(table_name, table_options)
             if cache_key in self._schema_cache:
@@ -1577,12 +1603,7 @@ def register_lakeflow_source(spark):
                         - "cdc": capture incremental changes
                         - "append": incremental append
             """
-            supported_tables = self.list_tables()
-            if table_name not in supported_tables:
-                raise ValueError(
-                    f"Unsupported table: {table_name}. "
-                    f"Supported tables are: {supported_tables}"
-                )
+            self._validate_supported_table(table_name)
 
             # Check cache first
             cache_key = self._association_cache_key(table_name, table_options)
@@ -1772,12 +1793,7 @@ def register_lakeflow_source(spark):
             Returns:
                 Tuple of (records, new_offset)
             """
-            supported_tables = self.list_tables()
-            if table_name not in supported_tables:
-                raise ValueError(
-                    f"Unsupported table: {table_name}. "
-                    f"Supported tables are: {supported_tables}"
-                )
+            self._validate_supported_table(table_name)
 
             # Determine if this is an incremental read
             is_incremental = (
@@ -1815,12 +1831,7 @@ def register_lakeflow_source(spark):
             Returns:
                 Tuple of (deleted_records, new_offset) where updatedAt contains archivedAt value
             """
-            supported_tables = self.list_tables()
-            if table_name not in supported_tables:
-                raise ValueError(
-                    f"Unsupported table: {table_name}. "
-                    f"Supported tables are: {supported_tables}"
-                )
+            self._validate_supported_table(table_name)
 
             # Short-circuit once the cursor has caught up to the init-time cap,
             # so Trigger.AvailableNow can terminate.
