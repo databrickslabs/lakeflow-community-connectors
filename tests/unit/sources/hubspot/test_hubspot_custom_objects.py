@@ -8,6 +8,7 @@ from unittest import mock
 
 import pytest
 import requests
+import yaml
 from pyspark.sql.types import ArrayType, StringType, StructType, _make_type_verifier
 
 from databricks.labs.community_connector.sources.hubspot import hubspot as hubspot_module
@@ -237,9 +238,18 @@ def test_custom_object_deletes_are_opt_in():
         )["ingestion_type"] == "cdc_with_deletes"
 
 
-def test_custom_delete_option_is_available_through_managed_ingestion():
-    spec = Path(hubspot_module.__file__).with_name("connector_spec.yaml").read_text()
-    assert "custom_object_deletes" in spec
+def test_table_options_are_available_through_managed_ingestion():
+    spec = yaml.safe_load(
+        Path(hubspot_module.__file__).with_name("connector_spec.yaml").read_text()
+    )
+    allowlist = spec["external_options_allowlist"].split(",")
+    for option in (
+        "associations",
+        "association_sync_mode",
+        "association_value_mode",
+        "custom_object_deletes",
+    ):
+        assert option in allowlist
 
 
 @pytest.mark.parametrize("generated", [False, True])
