@@ -747,12 +747,26 @@ def register_lakeflow_source(spark):
                     if (not isinstance(errors, list) or isinstance(error_count, bool)
                             or not isinstance(error_count, int) or error_count < 0):
                         raise RuntimeError("Malformed HubSpot association error envelope")
-                    # Error context has no universal parent-ID key. Do not commit
-                    # results from an errored batch without reliable attribution.
-                    has_errors = bool(errors) or error_count > 0
                     empty = (
                         self._empty_association_parents(data)
                         if data.get("status") == "COMPLETE" else set()
+                    )
+                    # NO_ASSOCIATIONS_FOUND errors name their parent in
+                    # context.fromObjectId, so this one error kind is reliably
+                    # attributable to a parent HubSpot explicitly answered. A
+                    # batch whose errors are all explained carries no real
+                    # failure; anything else still sends the batch's parents
+                    # through the retry branch.
+                    explained = [
+                        error
+                        for error in errors
+                        if isinstance(error, dict)
+                        and "NO_ASSOCIATIONS_FOUND" in str(error.get("subCategory") or "")
+                        and isinstance((error.get("context") or {}).get("fromObjectId"), list)
+                        and set(error["context"]["fromObjectId"]) <= empty
+                    ]
+                    has_errors = (
+                        len(errors) > len(explained) or error_count > len(explained)
                     )
                     unresolved = []
                     for parent in list(pending):

@@ -582,20 +582,20 @@ def test_no_associations_shortcut_requires_complete_batch(generated):
 
 @pytest.mark.parametrize("generated", [False, True])
 def test_mixed_response_resolves_populated_and_empty_parents_together(generated):
-    """Empty parents resolve immediately; populated ones survive the retry.
+    """A fully explained batch commits in one POST.
 
-    An error in a batch still makes the *other* parents retry, which is
-    deliberate conservatism, so the populated parent costs one extra round trip
-    rather than the O(parents) per-parent read it used to cost.
+    NO_ASSOCIATIONS_FOUND errors name their parent in context.fromObjectId, so
+    when every error is explained the batch carries no real failure: the empty
+    parent resolves and the populated parent commits without a retry, sleep,
+    or per-parent read.
     """
     helper, post, sleep = reader(
         batch(result("a", ["2", "3"]), errors=[no_links("b")], numErrors=1),
-        batch(result("a", ["2", "3"])),
         generated=generated,
     )
     assert helper.read("contacts", "companies", ["a", "b"]) == {"a": ["2", "3"], "b": []}
-    assert post.call_count == 2
-    assert inputs(post)[1] == [{"id": "a"}]
+    assert post.call_count == 1
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("generated", [False, True])
