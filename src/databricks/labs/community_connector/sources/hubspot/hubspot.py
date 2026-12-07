@@ -417,7 +417,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
     def _supports_deletes(self, table_name, table_options):
         enabled = self._get_object_config(table_name).get("supports_deletes", False)
-        option = (table_options or {}).get("custom_object_deletes", "false")
+        raw = (table_options or {}).get("custom_object_deletes", "false")
+        option = str(raw).strip().lower()
         if option not in {"true", "false"}:
             raise ValueError("custom_object_deletes must be true or false")
         if table_name not in self._custom_object_configs:

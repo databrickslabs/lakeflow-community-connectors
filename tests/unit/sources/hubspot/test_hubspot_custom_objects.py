@@ -366,6 +366,17 @@ def test_custom_delete_option_is_validated_for_standard_tables():
         conn._supports_deletes("contacts", {"custom_object_deletes": "yes"})
 
 
+@pytest.mark.parametrize("value", ["True", " true ", "FALSE", "false"])
+def test_custom_delete_option_parses_case_insensitively(value):
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
+    schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": []}]
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        conn.list_tables()
+    assert conn._supports_deletes("cars", {"custom_object_deletes": value}) == (
+        value.strip().lower() == "true"
+    )
+
+
 @pytest.mark.parametrize("generated", [False, True])
 def test_association_transport_retries_and_throttles(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
