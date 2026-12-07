@@ -67,6 +67,12 @@ cannot be read, and removals are reconciled only after the complete read succeed
 | `contact_list_memberships` | `listId`, `recordId` | Current membership for every discovered contact list |
 | `form_submissions` | `formId`, `submissionId` | Submissions for every discovered form |
 
+These names belong to the built-in tables unless a custom object already owns
+one; the custom object then keeps the name and the built-in table moves to its
+`custom_` alias (see Custom objects and associations). While a custom-schema
+discovery failure is cached for the process, these reads raise the cached error
+rather than publish a snapshot a hidden custom object may own.
+
 Resource snapshots ignore `max_records_per_batch`, because stopping early would
 publish an incomplete current set. `pipeline_object_types` may provide an
 explicit comma-separated set such as `0-3,0-5`; otherwise the connector reads
@@ -93,11 +99,16 @@ null. This preserves submissions whose responses omit a conversion ID.
 ### Custom objects and associations
 
 Custom tables keep their lowercase schema names while API requests use HubSpot's
-canonical `objectTypeId`. If that name collides with a built-in table, the custom
-table receives a deterministic `custom_` prefix, with an object-type suffix if the
-prefixed name is also occupied. **Migration note:** an existing pipeline whose custom
-object gains a built-in name collision must update its `tableName` and destination to
-the reported alias before upgrading. Directional definitions add columns
+canonical `objectTypeId`, and an existing custom table never loses its name to a
+built-in table. When a custom object owns the name of a resource snapshot table
+(`owners`, `pipelines`, `forms`, `contact_lists`, `contact_list_memberships`, or
+`form_submissions`), the custom table keeps it and the built-in table takes the
+deterministic `custom_` alias, such as `custom_forms` for the built-in marketing
+forms table; if a custom object owns that alias too, the built-in table stays
+hidden and a warning reports it. A custom object named after a standard CRM table
+could never be read before, so the standard table keeps its name and the custom
+table receives the `custom_` prefix, with an object-type suffix if the prefixed
+name is also occupied. Directional definitions add columns
 for standard, custom, and self relationships. Association batch reads page each
 parent independently and fail before checkpointing if a response is incomplete.
 When custom objects exist, their directional definitions can therefore add new
@@ -105,10 +116,13 @@ association columns to standard tables as well as custom tables.
 Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
 custom table to opt into `cdc_with_deletes` and remove archived records on later
 runs. A 403 schema response is cached as no custom-object access for the process.
-Other discovery failures leave standard tables readable with a warning;
+Other discovery failures leave standard CRM tables readable with a warning;
 the failure is cached for the process so standard reads do not repeat the retry
 budget. Use a new connector instance to retry discovery. Explicitly reading a
-custom table still fails closed.
+custom table still fails closed. While a discovery failure is cached, the
+resource snapshot reads raise the cached error instead of publishing a built-in
+resource that a hidden custom object may own; the default `pipelines` read
+raises rather than producing a snapshot without custom-object pipelines.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:

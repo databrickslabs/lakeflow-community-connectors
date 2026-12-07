@@ -58,6 +58,13 @@ discovery continues without custom association columns and emits a warning. If
 the date-versioned route reports 404 or 410, the connector falls back to
 `GET /crm/v3/schemas` for tenant compatibility.
 
+A custom object keeps the table name it already owns. When that name belongs
+to a resource snapshot table below, the built-in table is exposed under its
+`custom_` alias instead, or hidden when a custom object owns the alias too.
+While a discovery failure is cached for the process, the resource snapshot
+reads raise the cached error rather than publish a built-in resource that a
+hidden custom object may own.
+
 ### Resource snapshot tables
 
 | Table | Endpoint(s) | Primary key |
