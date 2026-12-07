@@ -290,6 +290,34 @@ def test_associations_hydrate_once_across_pages(generated):
     read.assert_called_once_with("deals", "contacts", [str(i) for i in range(5)])
 
 
+@pytest.mark.parametrize("generated", [False, True])
+def test_typed_association_values_flow_through_read_table(generated):
+    """association_value_mode=typed must reach the read, not only _hydrate."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    typed_options = {"associations": "contacts", "association_value_mode": "typed"}
+    stamp = "2024-03-01T00:00:00.000Z"
+    edge = {"id": "2", "typeId": 7, "category": "USER_DEFINED", "label": "Primary"}
+
+    def get(url, **_kwargs):
+        if url.endswith("/schemas"):
+            return _Response({"results": []})
+        if "/properties/" in url:
+            return _Response({"results": []})
+        return _Response(
+            {"results": [{"id": "1", "updatedAt": stamp, "properties": {}}]}
+        )
+
+    with mock.patch("requests.get", side_effect=get), mock.patch.object(
+        conn._associations, "read", return_value={"1": [edge]}
+    ) as read:
+        schema = conn.get_table_schema("deals", typed_options)
+        rows, _ = conn.read_table("deals", {}, typed_options)
+    read.assert_called_once_with("deals", "contacts", ["1"], with_types=True)
+    row = list(rows)[0]
+    _make_type_verifier(schema)(row)
+    assert row["contacts"] == [edge]
+
+
 @pytest.mark.parametrize("schemas", [
     [{"name": "Cars"}],
     [{"name": "Cars", "objectTypeId": "2-100"}, {"name": "cars", "objectTypeId": "2-200"}],
