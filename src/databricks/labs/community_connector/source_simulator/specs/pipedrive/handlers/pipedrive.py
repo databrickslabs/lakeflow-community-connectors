@@ -173,7 +173,9 @@ def _filter_updated(
     return out
 
 
-def _filter_deal_status(records: List[Dict[str, Any]], status: Optional[str]) -> List[Dict[str, Any]]:
+def _filter_deal_status(
+    records: List[Dict[str, Any]], status: Optional[str]
+) -> List[Dict[str, Any]]:
     wanted = {s.strip().lower() for s in (status or "").split(",") if s.strip()}
     want_deleted = "deleted" in wanted
     want_live = bool(wanted & _LIVE_DEAL_STATUSES) or not wanted
@@ -279,7 +281,9 @@ def _decode_cursor(raw: Optional[str]) -> int:
         return 0
 
 
-def _v2_page(prep: PreparedRequest, records: List[Dict[str, Any]], query: Dict[str, str]) -> Response:
+def _v2_page(
+    prep: PreparedRequest, records: List[Dict[str, Any]], query: Dict[str, str]
+) -> Response:
     limit = _int_param(query, "limit", _V2_DEFAULT_LIMIT, 1, _V2_MAX_LIMIT)
     offset = _decode_cursor(query.get("cursor"))
     page = records[offset : offset + limit]

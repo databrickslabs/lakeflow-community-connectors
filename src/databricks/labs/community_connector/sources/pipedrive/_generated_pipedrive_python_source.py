@@ -1997,6 +1997,9 @@ def register_lakeflow_source(spark):
             cur, at_cur, visits = cursor, set(ids), 0
             rows: list[dict] = []
             for rc, _, raw_id, out in merged:
+                # A v1 fallback restarts the scan after some rows were consumed.
+                if rc < cur:
+                    continue
                 if rc > until:
                     return rows, cur, at_cur, visits, False
                 if rc > cur:
@@ -2184,7 +2187,7 @@ def register_lakeflow_source(spark):
             ``flags["fallback"]`` is set when the server returns rows older than
             ``since``, which means it ignored ``updated_since`` (seen on
             ``/v1/leads/archived``).  The walk then restarts from the first row, and the
-            caller filters by cursor.  Detection happens before any row is yielded.
+            caller filters by cursor. Each page is checked against its current anchor.
             """
 
             def request(anchor: str, at: int) -> dict:
@@ -2199,10 +2202,6 @@ def register_lakeflow_source(spark):
                 )
 
             body = request(since, start)
-            if any(_older_than(raw, since) for raw in _page_data(body)):
-                flags["fallback"] = True
-                yield from self._v1_offset_scan(body, start, lambda at: request(since, at))
-                return
             # Every page is re-anchored on the last update_time read, with ``start``
             # counting only the rows already read at that instant.  A row that leaves
             # the list (archived, deleted, edited past the cap) can then shift rows
@@ -2210,6 +2209,10 @@ def register_lakeflow_source(spark):
             anchor, at = since, start
             while True:
                 data = _page_data(body)
+                if any(_older_than(raw, anchor) for raw in data):
+                    flags["fallback"] = True
+                    yield from self._v1_offset_scan(body, at, lambda offset: request(since, offset))
+                    return
                 yield from data
                 pagination = (body.get("additional_data") or {}).get("pagination") or {}
                 if not pagination.get("more_items_in_collection") or not data:

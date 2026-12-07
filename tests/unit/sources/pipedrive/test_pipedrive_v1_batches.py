@@ -272,3 +272,25 @@ def test_edit_of_a_read_row_inside_a_tie_group_between_batches_skips_nothing():
     notes[0]["update_time"] = "2024-05-01 00:00:00"
     rest, _ = drain(lambda off: _connector(client).read_table("notes", off, options), offset)
     assert first == [1] and {2, 3, 4} <= {r["id"] for r in rest}
+
+
+@pytest.mark.parametrize("table,deleted", [("notes", False), ("leads", False), ("leads", True)])
+@pytest.mark.parametrize("cap", [7, 100])
+def test_first_sync_ignoring_since_across_pages_terminates_without_duplicates(table, deleted, cap):
+    path = f"/v1/{table}" + ("/archived" if deleted else "")
+    source_rows = [(_note if table == "notes" else _lead)(i, _hour(i)) for i in range(30)]
+
+    def bounded_requests(fake, _path, _params):
+        assert len(fake.requests) < 300, "pagination did not converge"
+
+    client = V1Fake({path: source_rows}, ignore_since=[path], on_request=bounded_requests)
+    connector = _connector(client)
+    options = {**SETTLE, "page_size": "10", "max_records_per_batch": str(cap)}
+    read = connector.read_table_deletes if deleted else connector.read_table
+    rows, offset = drain(lambda off: read(table, off, options), None)
+    ids = [row["id"] for row in rows]
+    assert sorted(ids) == sorted(row["id"] for row in source_rows)
+    assert len(ids) == len(set(ids))
+    assert offset["cursor"] == "2024-02-02T05:00:00Z"
+    if deleted:
+        assert all(set(row) == {"id", "update_time"} for row in rows)
