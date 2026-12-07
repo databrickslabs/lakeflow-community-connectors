@@ -13,6 +13,7 @@ from databricks.labs.community_connector.source_simulator.interceptor import (
     response_from_record,
 )
 
+from databricks.labs.community_connector.sources.amplitude import amplitude as amplitude_module
 from databricks.labs.community_connector.sources.amplitude.amplitude import (
     AmplitudeLakeflowConnect,
 )
@@ -289,8 +290,16 @@ def test_read_events_retries_a_dropped_download():
     content = _make_export_zip(rows)
     responses = [_failing_export_response(content), _mock_export_response(content)]
 
+    bodies = []
+
+    class RecordingBody(amplitude_module._SpooledBody):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            bodies.append(self)
+
     with (
         patch.object(connector, "_request_with_retry", side_effect=responses) as request,
+        patch.object(amplitude_module, "_SpooledBody", RecordingBody),
         patch("databricks.labs.community_connector.sources.amplitude.amplitude.time.sleep"),
     ):
         records, _ = connector._read_events(
@@ -299,6 +308,10 @@ def test_read_events_retries_a_dropped_download():
 
     assert list(records) == rows
     assert request.call_count == 2
+    for resp in responses:
+        resp.close.assert_called_once()
+    assert len(bodies) == 2
+    assert bodies[0].closed
 
 
 def test_read_events_gives_up_on_repeated_dropped_downloads():
