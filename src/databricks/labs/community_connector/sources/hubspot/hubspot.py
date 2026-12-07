@@ -33,8 +33,6 @@ HUBSPOT_SCHEMA_ROUTES = (
     "/crm-object-schemas/2026-09/schemas",
     "/crm/v3/schemas",
 )
-HUBSPOT_SCHEMA_MAX_RETRIES = 5
-HUBSPOT_SCHEMA_MAX_BACKOFF_S = 30.0
 
 
 def _search_resume_boundary(records, after):
@@ -280,38 +278,20 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
         return standard_tables
 
-    @staticmethod
-    def _schema_retry_delay(response, attempt: int) -> float:
-        return HubspotHttpClient.retry_delay(response, attempt)
-
     def _get_custom_schemas(self):
         last_status = None
         for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
-            url = self.base_url + route
-            for attempt in range(HUBSPOT_SCHEMA_MAX_RETRIES + 1):
-                try:
-                    response = requests.get(
-                        url, headers=self.auth_header, timeout=60
-                    )
-                except requests.RequestException as error:
-                    if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
-                        time.sleep(self._schema_retry_delay(None, attempt))
-                        continue
-                    raise RuntimeError(
-                        "HubSpot schema discovery request failed"
-                    ) from error
-                last_status = response.status_code
-                if last_status in {200, 403}:
-                    return response
-                if last_status in {404, 410} and route_index == 0:
-                    break
-                if last_status == 429 or 500 <= last_status < 600:
-                    if attempt < HUBSPOT_SCHEMA_MAX_RETRIES:
-                        time.sleep(self._schema_retry_delay(response, attempt))
-                        continue
-                raise RuntimeError(
-                    f"HubSpot schema discovery failed: HTTP {last_status}"
-                )
+            response = self._http.get(
+                self.base_url + route, operation="schema discovery GET"
+            )
+            last_status = response.status_code
+            if last_status in {200, 403}:
+                return response
+            if last_status in {404, 410} and route_index == 0:
+                continue
+            raise RuntimeError(
+                f"HubSpot schema discovery failed: HTTP {last_status}"
+            )
         raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
 
     def _discover_custom_objects(self) -> List[str]:  # pylint: disable=too-many-statements
@@ -381,8 +361,31 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 for name in custom_types
             }
         )
+        discovered = self._collect_association_edges(
+            schemas, names_by_type, list(configs)
+        )
+        for name, targets in discovered.items():
+            configs[name]["associations"].extend(
+                sorted(targets - set(configs[name]["associations"]))
+            )
+
+        self._custom_object_types = custom_types
+        self._custom_object_configs = {
+            name: configs[name] for name in custom_types
+        }
+        self._object_config = {
+            name: configs[name] for name in self._object_config
+        }
+        self._custom_objects = list(custom_types)
+        return list(self._custom_objects)
+
+    @staticmethod
+    def _collect_association_edges(
+        schemas: List[Dict], names_by_type: Dict[str, str], tables: List[str]
+    ) -> Dict[str, set]:
+        """Map each discovered table to the association targets HubSpot declares."""
         reserved = {"id", "createdat", "updatedat", "archived", "properties"}
-        discovered = {name: set() for name in configs}
+        discovered = {name: set() for name in tables}
         for schema in schemas:
             definitions = schema.get("associations", [])
             if not isinstance(definitions, list):
@@ -418,20 +421,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                         "HubSpot association column conflicts with a base field"
                     )
                 discovered[source].add(target)
-        for name, targets in discovered.items():
-            configs[name]["associations"].extend(
-                sorted(targets - set(configs[name]["associations"]))
-            )
-
-        self._custom_object_types = custom_types
-        self._custom_object_configs = {
-            name: configs[name] for name in custom_types
-        }
-        self._object_config = {
-            name: configs[name] for name in self._object_config
-        }
-        self._custom_objects = list(custom_types)
-        return list(self._custom_objects)
+        return discovered
 
     def _get_api_object_type(self, table_name: str) -> str:
         """Address custom types by objectTypeId while preserving table aliases."""
@@ -446,6 +436,37 @@ class HubspotLakeflowConnect(LakeflowConnect):
             self._custom_object_configs.get(table_name, self._default_object_config),
         )
 
+    def _validate_supported_table(self, table_name: str) -> None:
+        """Gate a table read on a complete, discovered view of the schema.
+
+        A failed custom-object discovery is cached for the connector instance.
+        Reading a standard table anyway would use only the built-in
+        association lists: columns a successful run adds (for example a
+        contacts.<custom_object> column) would go missing, rows written in
+        the degraded run would keep them empty, and a later healthy run only
+        repairs rows that change again. Fail the read instead, naming the
+        discovery failure so the pipeline error alone is debuggable.
+        """
+        supported_tables = self.list_tables()
+        if table_name not in supported_tables:
+            detail = (
+                " Custom-object discovery failed earlier: "
+                f"{self._custom_objects_failure}."
+                if self._custom_objects_failure
+                else ""
+            )
+            raise ValueError(
+                f"Unsupported table: {table_name}. "
+                f"Supported tables are: {supported_tables}.{detail}"
+            )
+        if self._custom_objects_failure is not None:
+            raise RuntimeError(
+                "HubSpot custom-object discovery failed earlier: "
+                f"{self._custom_objects_failure}. Refusing to read "
+                f"{table_name} with a schema that is missing custom "
+                "association columns."
+            )
+
     def _supports_deletes(self, table_name, table_options):
         enabled = self._get_object_config(table_name).get("supports_deletes", False)
         if table_name == "calls":
@@ -453,7 +474,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
             if option not in {"true", "false"}:
                 raise ValueError("calls_deletes must be true or false")
             return option == "true"
-        option = (table_options or {}).get("custom_object_deletes", "false")
+        raw = (table_options or {}).get("custom_object_deletes", "false")
+        option = str(raw).strip().lower()
         if option not in {"true", "false"}:
             raise ValueError("custom_object_deletes must be true or false")
         if table_name not in self._custom_object_configs:
@@ -524,12 +546,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         Returns:
             A StructType object representing the schema of the table.
         """
-        supported_tables = self.list_tables()
-        if table_name not in supported_tables:
-            raise ValueError(
-                f"Unsupported table: {table_name}. "
-                f"Supported tables are: {supported_tables}"
-            )
+        self._validate_supported_table(table_name)
 
         cache_key = self._association_cache_key(table_name, table_options)
         if cache_key in self._schema_cache:
@@ -576,12 +593,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     - "cdc": capture incremental changes
                     - "append": incremental append
         """
-        supported_tables = self.list_tables()
-        if table_name not in supported_tables:
-            raise ValueError(
-                f"Unsupported table: {table_name}. "
-                f"Supported tables are: {supported_tables}"
-            )
+        self._validate_supported_table(table_name)
 
         # Check cache first
         cache_key = self._association_cache_key(table_name, table_options)
@@ -800,12 +812,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         Returns:
             Tuple of (records, new_offset)
         """
-        supported_tables = self.list_tables()
-        if table_name not in supported_tables:
-            raise ValueError(
-                f"Unsupported table: {table_name}. "
-                f"Supported tables are: {supported_tables}"
-            )
+        self._validate_supported_table(table_name)
 
         # Determine if this is an incremental read
         is_incremental = (
@@ -835,7 +842,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         return parsed.astimezone(timezone.utc)
 
     def read_table_deletes(self, table_name, start_offset, table_options):
-        """Drain the frozen archive window before advancing its checkpoint."""
+        """Drain the frozen archive window before advancing its checkpoint.
+
+        Args:
+            table_name: Name of the table to read deleted records from
+            start_offset: Dictionary containing cursor information for incremental reads
+                         (uses 'updatedAt' key, which stores archivedAt values)
+            table_options: Additional options for reading
+
+        Returns:
+            Tuple of (deleted_records, new_offset) where updatedAt contains archivedAt value
+        """
         start = start_offset or {}
         if table_name not in self.list_tables():
             raise ValueError(f"Unsupported table: {table_name}")
@@ -851,6 +868,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         if checkpoint is not None and checkpoint >= upper:
             return iter([]), start
 
+        # Get discovered properties (no associations needed for deletes)
         metadata = self.read_table_metadata(table_name, table_options)
         properties = metadata.get("property_names", [])
         numeric_mode = metadata.get("numeric_value_mode", "bigint")
@@ -959,7 +977,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         # to drain everything in a single call to keep the snapshot atomic.
         max_records = self._parse_max_records(table_options) if incremental else None
 
-        all_records = []
+        raw_records = []
         snapshot_ids, snapshot_cursors = set(), set()
         after = None
         incremental_boundary = None
@@ -1006,28 +1024,15 @@ class HubspotLakeflowConnect(LakeflowConnect):
             if (
                 incremental
                 and max_records is not None
-                and len(all_records) >= max_records
+                and len(raw_records) >= max_records
                 and latest_updated
                 and (records[0].get("updatedAt") or "") > latest_updated
             ):
                 break
 
-            self._hydrate_associations(
-                table_name, records, associations, association_value_mode
-            )
-            # Transform records
-            transformed_records = self._transform_records(
-                records,
-                table_name,
-                associations,
-                association_value_mode,
-                property_names,
-                numeric_value_mode,
-            )
-            all_records.extend(transformed_records)
-
+            raw_records.extend(records)
             # Update latest timestamp
-            for record in transformed_records:
+            for record in records:
                 updated_at = record.get("updatedAt")
                 if updated_at and (not latest_updated or updated_at > latest_updated):
                     latest_updated = updated_at
@@ -1040,8 +1045,30 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     incremental_boundary = resume_after_cap
                     after = None
 
+            # Stop if we've hit the per-microbatch record cap. The next
+            # microbatch resumes from latest_updated via the cursor filter.
+            if max_records is not None and len(raw_records) >= max_records:
+                break
+
             # Rate limiting
             time.sleep(0.1)
+
+        # Hydrate once per read, not once per page: the association batch-read
+        # API accepts 1000 inputs per POST, so collecting parents across
+        # 100-record pages cuts association POST volume by up to 10x. The
+        # association reader still chunks and reconciles per parent.
+        self._hydrate_associations(
+            table_name, raw_records, associations, association_value_mode
+        )
+        # Transform records
+        all_records = self._transform_records(
+            raw_records,
+            table_name,
+            associations,
+            association_value_mode,
+            property_names,
+            numeric_value_mode,
+        )
 
         # Cap the returned cursor at the init-time bound so the next call
         # eventually short-circuits.
@@ -1061,7 +1088,10 @@ class HubspotLakeflowConnect(LakeflowConnect):
         if not targets or not records:
             return
         from_type = self._get_api_object_type(table_name)
-        parent_ids = [str(record["id"]) for record in records]
+        # A page should not repeat a record, but hydrate unique parents so a
+        # duplicate cannot fail the whole batch read; every record still looks
+        # up its own links below.
+        parent_ids = list(dict.fromkeys(str(record["id"]) for record in records))
         with_types = association_value_mode == "typed"
         for target in targets:
             target_type = self._get_api_object_type(target)
