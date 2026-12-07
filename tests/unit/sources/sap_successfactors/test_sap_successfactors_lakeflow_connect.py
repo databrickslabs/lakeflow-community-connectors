@@ -23,9 +23,12 @@ _INCOMPATIBLE_SHADOW_TABLES = {
 class TestSapSuccessFactorsConnector(LakeflowConnectTests):
     connector_class = SapSuccessFactorsLakeflowConnect
     simulator_source = "sap_successfactors"
-    # Known: a full drain returns only part of corpus/<table>.json (possible
-    # truncation). Pending owner confirmation/fix; tracked in #307.
-    completeness_exempt_tables = frozenset({"calibration_session"})
+    # calibration_session: a full drain returns only part of its corpus
+    # (possible truncation), pending owner confirmation/fix.
+    # scim_group, scim_user: they read the Groups/Users entity sets, which the
+    # simulator spec also maps to another table's corpus and serves first, so
+    # no drained key can match corpus/scim_*.json. All tracked in #307.
+    completeness_exempt_tables = frozenset({"calibration_session", "scim_group", "scim_user"})
     replay_config = {
         "endpoint_url": "https://simulator.example.com",
         "username": "simulator-user",

@@ -13,6 +13,22 @@ class TestAzureDevopsConnector(LakeflowConnectTests):
     # managed incremental pipeline (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE).
     # Pending owner confirmation/fix; tracked in #307. Remove when fixed.
     offset_advance_exempt_tables = frozenset({"workitems", "workitem_revisions"})
+    # Completeness can't be checked for the git child tables and workitem_types:
+    # the connector stamps the repository/project it iterated into the primary
+    # key, while the corpus records carry their own made-up IDs, so no drained
+    # key can match corpus/<table>.json. Fixture shape, not data loss; tracked
+    # in #307.
+    completeness_exempt_tables = frozenset({
+        "commits",
+        "pullrequests",
+        "refs",
+        "pushes",
+        "pullrequest_threads",
+        "pullrequest_workitems",
+        "pullrequest_commits",
+        "pullrequest_reviewers",
+        "workitem_types",
+    })
     replay_config = {
         "organization": "simulator-org",
         "project": "simulator-project",
