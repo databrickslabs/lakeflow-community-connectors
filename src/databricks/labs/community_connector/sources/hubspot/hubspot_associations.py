@@ -122,6 +122,8 @@ class HubspotAssociations:
         Five additional attempts are allowed for each unresolved parent/page.
         Successful pages reset that budget, so legitimate page counts are unlimited.
         Non-COMPLETE batches are validated but their results are not committed.
+        A COMPLETE batch with errors still commits the parents it returned;
+        only parents missing from the response retry.
         """
         parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
         if len(set(parents)) != len(parents):
@@ -173,14 +175,17 @@ class HubspotAssociations:
                 )
                 unresolved = []
                 for parent in list(pending):
-                    if parent in empty and parent not in results:
+                    if parent in empty and parent not in results and not has_errors:
                         # HubSpot answers a parent with no links explicitly, so
                         # this is a result rather than a failure: record the
                         # empty set and move on instead of retrying and then
                         # asking for each parent again individually.
                         del pending[parent]
                         continue
-                    if has_errors or data.get("status") != "COMPLETE" or parent not in results:
+                    # A returned parent page is valid on its own: HubSpot
+                    # answered it. Keep it even when the same batch carries
+                    # errors, and retry only the parents that are missing.
+                    if data.get("status") != "COMPLETE" or parent not in results:
                         if retries[parent] >= ASSOCIATION_MAX_RETRIES:
                             if self._get is not None and self._can_reconcile_not_found(data):
                                 # GET and batch cursors are not interchangeable.

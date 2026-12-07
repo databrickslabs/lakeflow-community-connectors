@@ -286,15 +286,32 @@ def test_exhaustion_diagnostics_are_bounded_and_do_not_expose_payload(generated)
 
 
 @pytest.mark.parametrize("extra", [
-    {"errors": [{"message": "attributable context not guaranteed"}]},
+    {"errors": [{"message": "unattributed error text"}]},
     {"numErrors": 1},
 ])
 @pytest.mark.parametrize("generated", [False, True])
-def test_complete_with_errors_never_commits_explicit_empty(extra, generated):
-    helper, post, _ = reader(*([batch(result("a"), **extra)] * 6), generated=generated)
-    with pytest.raises(RuntimeError, match="exhausted retries"):
-        helper.read("deals", "tickets", ["a"])
-    assert post.call_count == 6
+def test_complete_batch_with_errors_keeps_returned_parents(extra, generated):
+    """A COMPLETE batch's returned pages stay valid when the batch errors."""
+    helper, post, sleep = reader(batch(result("a"), **extra), generated=generated)
+    assert helper.read("deals", "tickets", ["a"]) == {"a": []}
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_unexplained_errors_retry_only_parents_missing_from_the_batch(generated):
+    """One deleted parent must not re-read the parents HubSpot answered."""
+    post = Mock(side_effect=[
+        batch(result("a", ["2"]), errors=[{"category": "OBJECT_NOT_FOUND"}], numErrors=1),
+        *([missing_objects()] * ASSOCIATION_MAX_RETRIES),
+    ])
+    get = Mock(return_value=None)
+    helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+    assert helper.read("deals", "contacts", ["a", "b"]) == {"a": ["2"], "b": []}
+    assert post.call_count == ASSOCIATION_MAX_RETRIES + 1
+    assert inputs(post)[1:] == [[{"id": "b"}]] * ASSOCIATION_MAX_RETRIES
+    assert get.call_count == 2
+    assert all("/b" in call.args[1] for call in get.call_args_list)
 
 
 @pytest.mark.parametrize("extra", [{"errors": "bad"}, {"numErrors": -1},
