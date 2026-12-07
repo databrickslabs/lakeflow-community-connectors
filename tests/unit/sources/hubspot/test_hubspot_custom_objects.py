@@ -25,50 +25,58 @@ class _Response:
 
 
 @pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("status", [429, 500, 502, 503, 599])
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
 def test_schema_discovery_retries_transient_statuses(generated, status):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
     responses = [
         _Response(status_code=status, headers={"Retry-After": "0"}),
         _Response({"results": []}),
     ]
-    with mock.patch("requests.get", side_effect=responses) as get, mock.patch(
-        "time.sleep"
-    ) as sleep:
+    with mock.patch("requests.get", side_effect=responses) as get:
         assert conn.list_tables()[-1] == "notes"
     assert get.call_count == 2
-    sleep.assert_called_once_with(0.0)
+    conn._http._sleep.assert_called_once_with(0.0)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_schema_discovery_does_not_retry_unlisted_5xx(generated):
+    """The shared transport retries only its fixed status set (429/500/502/503)."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    with mock.patch("requests.get", return_value=_Response(status_code=599)) as get:
+        with pytest.raises(RuntimeError, match="HTTP 599"):
+            conn._discover_custom_objects()
+    get.assert_called_once()
 
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("error_type", [requests.ConnectionError, requests.Timeout])
 def test_schema_discovery_retries_transient_network_errors(generated, error_type):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
     responses = [
         error_type("transient schema discovery failure"),
         _Response({"results": []}),
     ]
-    with mock.patch("requests.get", side_effect=responses) as get, mock.patch(
-        "time.sleep"
-    ) as sleep:
+    with mock.patch("requests.get", side_effect=responses) as get:
         assert conn.list_tables()[-1] == "notes"
     assert get.call_count == 2
-    sleep.assert_called_once_with(1.0)
+    conn._http._sleep.assert_called_once_with(1.0)
 
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("error_type", [requests.ConnectionError, requests.Timeout])
 def test_schema_discovery_exhausts_network_error_retries(generated, error_type):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
     with mock.patch(
         "requests.get",
         side_effect=error_type("persistent schema discovery failure"),
-    ) as get, mock.patch("time.sleep") as sleep:
-        with pytest.raises(RuntimeError, match="request failed") as exc_info:
+    ) as get:
+        with pytest.raises(RuntimeError, match="request error"):
             conn._discover_custom_objects()
-    assert isinstance(exc_info.value.__cause__, error_type)
     assert get.call_count == 6
-    assert sleep.call_args_list == [
+    assert conn._http._sleep.call_args_list == [
         mock.call(1.0),
         mock.call(2.0),
         mock.call(4.0),
@@ -80,13 +88,14 @@ def test_schema_discovery_exhausts_network_error_retries(generated, error_type):
 @pytest.mark.parametrize("generated", [False, True])
 def test_schema_discovery_exhausts_retries_before_failing(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
     with mock.patch(
         "requests.get", return_value=_Response(status_code=500)
-    ) as get, mock.patch("time.sleep") as sleep:
-        with pytest.raises(RuntimeError, match="HTTP 500"):
+    ) as get:
+        with pytest.raises(RuntimeError, match="failed after retries"):
             conn._discover_custom_objects()
     assert get.call_count == 6
-    assert sleep.call_count == 5
+    assert conn._http._sleep.call_count == 5
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -267,9 +276,10 @@ def test_invalid_custom_schema_fails_instead_of_dropping_associations(schemas):
 
 def test_discovery_failure_does_not_disable_standard_tables():
     conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
-    with mock.patch("requests.get", return_value=_Response(status_code=500)), mock.patch(
-        "time.sleep"
-    ), pytest.warns(RuntimeWarning, match="standard tables only"):
+    conn._http._sleep = mock.Mock()
+    with mock.patch("requests.get", return_value=_Response(status_code=500)), pytest.warns(
+        RuntimeWarning, match="standard tables only"
+    ):
         tables = conn.list_tables()
     assert tables == list(conn._STANDARD_OBJECT_TYPES)
 
