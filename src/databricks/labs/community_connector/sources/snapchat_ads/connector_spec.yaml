@@ -1,0 +1,22 @@
+display_name: Snapchat Ads
+connection:
+  parameters:
+    - name: client_id
+      type: string
+      required: true
+      description: >
+        OAuth client ID of the Snapchat Marketing API app.
+    - name: client_secret
+      type: string
+      required: true
+      secret: true
+      description: >
+        OAuth client secret of the Snapchat Marketing API app.
+    - name: refresh_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        OAuth refresh token granted for the snapchat-marketing-api scope.
+
+external_options_allowlist: "limit,max_records_per_batch,start_date,lookback_days,swipe_up_attribution_window,view_attribution_window,action_report_time"
