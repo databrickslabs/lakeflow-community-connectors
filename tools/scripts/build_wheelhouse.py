@@ -33,6 +33,7 @@ mismatch would fail at install time.
 import argparse
 import io
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,7 +146,34 @@ def comparable_contents(wheel_bytes: bytes) -> Dict[str, bytes]:
     return contents
 
 
+def clean_build_artifacts(directory: Path) -> None:
+    """Remove setuptools' build/ and *.egg-info under `directory`.
+
+    setuptools reuses `build/lib` between builds and never prunes it, so a file
+    deleted from the source, or left there by a build of another branch, would
+    still be packaged.
+    """
+    candidates = [directory / "build", *directory.glob("*.egg-info")]
+    candidates += list((directory / "src").glob("*.egg-info"))
+    for path in candidates:
+        if path.is_dir():
+            shutil.rmtree(path)
+
+
+def members_without_source(wheel_bytes: bytes) -> List[str]:
+    """Wheel members (outside .dist-info) that have no file under src/.
+
+    The content comparison ignores docs, so it can't see a stale doc that a
+    dirty build shipped. Every packaged file must still exist in the source.
+    """
+    src = PROJECT_ROOT / "src"
+    with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as zf:
+        names = [n for n in zf.namelist() if not n.endswith("/") and ".dist-info/" not in n]
+    return sorted(n for n in names if not (src / n).is_file())
+
+
 def build_wheel(target: str, outdir: Path) -> Path:
+    clean_build_artifacts(package_dir(target))
     cmd = [
         sys.executable,
         "-m",
@@ -221,9 +249,11 @@ def process(target: str, check: bool, base: Optional[str]) -> List[str]:
             return [f"{target}: built {built.name}, expected {expected} from pyproject.toml"]
 
         existing = sorted(dest_dir.glob("*.whl")) if dest_dir.is_dir() else []
+        orphans = members_without_source(existing[0].read_bytes()) if len(existing) == 1 else []
         up_to_date = (
             len(existing) == 1
             and existing[0].name == expected
+            and not orphans
             and comparable_contents(existing[0].read_bytes())
             == comparable_contents(built.read_bytes())
         )
@@ -237,7 +267,9 @@ def process(target: str, check: bool, base: Optional[str]) -> List[str]:
             print(f"up to date  {target}: {expected}")
         elif check:
             found = [w.name for w in existing]
-            if found == [expected]:
+            if orphans:
+                problem = f"{found[0]} ships files with no source: {', '.join(orphans[:5])}"
+            elif found == [expected]:
                 problem = f"{expected} doesn't match the current source"
             else:
                 problem = f"found {', '.join(found) or 'no wheel'}, expected {expected}"
