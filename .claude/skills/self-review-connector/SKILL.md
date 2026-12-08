@@ -17,6 +17,9 @@ markdown report at
 - Top 3–5 prioritized recommendations.
 - Per-section findings with `path:line` citations so the developer
   can navigate to each spot in seconds.
+- The **connector overview** at the top (see
+  `tools/scripts/README.md`). The report is posted to the PR, so every
+  connector PR carries the overview.
 
 The skill **does not modify connector code or run agents**. Output is
 the input to a fix loop, not part of one.
@@ -75,6 +78,20 @@ check, record one line in the report:
 Cite a path on every finding except where genuinely none exists
 (e.g. "no record-mode run on file"). Citations are what make the
 report actionable.
+
+### Connector overview (before the checks)
+
+Generate the overview from the connector itself and paste it, unedited,
+into the report under its own heading (see the layout below):
+
+```bash
+python tools/scripts/connector_overview.py {{source_name}}
+```
+
+What it shows and how it is built: `tools/scripts/README.md`. The
+overview is not scored. If the script fails, put its one-line error
+under the heading instead and fix the cause: a connector whose tables
+cannot be listed in simulate mode also fails B9/B10.
 
 ---
 
@@ -260,6 +277,9 @@ with this layout:
 **Overall: 87 / 100 — ALMOST**
 
 Run at: 2026-05-06T15:32:00Z
+
+<output of `python tools/scripts/connector_overview.py {{source_name}}`:
+a "## Connector overview" heading, a Mermaid diagram and a table>
 
 ## Top recommendations
 

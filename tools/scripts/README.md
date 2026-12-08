@@ -20,6 +20,33 @@ Every run also checks each target's `version-change-log.md`: the newest entry mu
 
 A committed wheel is kept when nothing that affects pipelines changed (docs, the README text in `METADATA`, the build tool version, and the test-only source simulator are ignored), so rebuilding unchanged code doesn't churn binaries.
 
+## connector_overview.py
+
+Prints a Markdown overview of a connector for its PR: a Mermaid diagram of the source and its
+tables grouped by sync mode, a table with each table's sync mode, primary key, cursor, delete
+support and column count, and the connection parameters, auth methods and allowed table options.
+
+```bash
+python tools/scripts/connector_overview.py <source_name>                  # to stdout
+python tools/scripts/connector_overview.py <source_name> --output overview.md
+```
+
+Everything comes from the connector itself: `list_tables()`, `read_table_metadata()` and
+`get_table_schema()`, called on a connector created the way its test class creates it (against
+the source simulator, with the class's stand-in credentials), plus `connector_spec.yaml`. It
+makes no network calls and never runs in live mode, so a connector needs a simulator spec.
+`CONNECTOR_TEST_MODE`, `CONNECTOR_TEST_CONFIG_JSON` and `CONNECTOR_TEST_CONFIG_PATH` are
+ignored, so real credentials in your shell are never used. Anything the connector prints goes
+to stderr, so stdout is only the overview and can be pasted as is. A connector with more than
+40 tables shows a sample per sync mode in the diagram and folds the full table.
+
+On failure (no simulator spec, or a connector call that fails in simulate mode) it prints a
+one-line error to stderr and exits 1.
+
+Every connector PR carries the overview: it starts the PR description (see
+[CONTRIBUTING.md](../../CONTRIBUTING.md#connector-pr-descriptions)) and the
+`/self-review-connector` report.
+
 ## merge_python_source.py
 
 Merges multiple source files into a single deployable Python file. This is useful for creating standalone source connectors that can be deployed without the full project structure.

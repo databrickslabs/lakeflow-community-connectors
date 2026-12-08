@@ -113,6 +113,9 @@ Open a GitHub PR using `gh pr create`:
 - Body (use a HEREDOC):
 
 ```
+## Connector overview
+<paste the output of `python tools/scripts/connector_overview.py {source_name}`>
+
 ## What's included
 - API research doc: `{SRC}/{source_name}_api_doc.md`
 - Implementation: `{SRC}/{source_name}.py`
