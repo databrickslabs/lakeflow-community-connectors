@@ -1,6 +1,6 @@
 ---
 name: implement-partitioned-connector
-description: "Single step only: implement a partitioned connector that extends SupportsPartitionedStream (or SupportsPartition) alongside LakeflowConnect. Do NOT use for full connector creation — use the create-connector agent instead."
+description: "Single step only: implement a partitioned connector that extends SupportsPartitionedStream (or SupportsPartition) alongside LakeflowConnect. Use `/develop-connector` for the full flow."
 ---
 
 # Implement a Partitioned Connector

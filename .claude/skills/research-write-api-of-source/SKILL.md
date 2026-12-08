@@ -23,7 +23,7 @@ Append a `## Write-Back APIs (For Testing Only)` section to the existing `src/da
 
 1. **Identify tables** — Read the API doc and connector implementation to get the full list of supported tables.
 2. **Search official docs** — For each table, search for POST/PUT/create endpoints in the official API documentation.
-3. **Cross-reference** — Verify payload structure and required fields against at least two sources (official docs, Airbyte test utilities, Singer taps, SDK source code, etc.).
+3. **Cross-reference** — Verify payload structure and required fields against at least two sources (official docs, open-source test utilities, SDK source code, etc.).
 4. **Document** — For each table with a write endpoint, fill in the template below. Skip tables that are read-only.
 5. **Log sources** — Record every URL consulted in the Research Log.
 

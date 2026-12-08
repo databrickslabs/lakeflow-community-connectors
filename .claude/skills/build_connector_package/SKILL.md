@@ -28,13 +28,15 @@ version = "0.1.0"
 description = "{{source_name}} connector for Lakeflow Community Connectors"
 requires-python = ">=3.10"
 dependencies = [
-    "pyspark>=3.5.0",
     "pydantic>=2.0.0",
     "lakeflow-community-connectors>=0.1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+    # PySpark is provided by the Databricks runtime. Declaring it as a runtime
+    # dependency causes version conflicts on clusters, so keep it dev-only.
+    "pyspark>=4.2.0.dev0",
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
 ]
@@ -53,7 +55,6 @@ packages = ["databricks.labs.community_connector.sources.{{source_name}}"]
 
 1. **Dependencies**: Each source depends on:
    - `lakeflow-community-connectors>=0.1.0` - provides the `interface` and `libs` modules
-   - `pyspark>=3.5.0` - for Spark DataFrame types
    - `pydantic>=2.0.0` - for data validation
 
 2. **Package Naming**: Use `lakeflow-community-connectors-{{source_name}}` format (with hyphens, not underscores)

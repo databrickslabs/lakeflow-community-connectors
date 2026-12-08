@@ -24,7 +24,7 @@ Paths: `SRC=src/databricks/labs/community_connector/sources/{source_name}`, `TES
 
 Subagent: `source-api-researcher` → `{SRC}/{source_name}_api_doc.md`
 
-Prompt: source name, doc URL/path (if any), table scope (if provided). Tell it not to ask the user — if no table scope is provided, it should determine important tables automatically using Airbyte/Fivetran as references.
+Prompt: source name, doc URL/path (if any), table scope (if provided). Tell it not to ask the user — if no table scope is provided, it should determine important tables automatically, using the vendor's official API docs as the primary reference and existing open-source implementations as hints only.
 
 Verify: `{SRC}/{source_name}_api_doc.md` exists.
 
@@ -76,10 +76,11 @@ After the subagent returns, run a final synchronous verification yourself:
 
 ```bash
 source .venv/bin/activate
-pytest tests/unit/sources/{source_name}/ -v --tb=short
+env -u CONNECTOR_TEST_MODE pytest tests/unit/sources/{source_name}/ -v --tb=short
 ```
 
-If any test still fails, do NOT open a PR. Report the failures clearly so the developer can investigate and rerun. Stop here.
+If any test still fails, or any test is skipped for a reason outside the allowed list in
+`.claude/skills/test-and-fix-connector/SKILL.md` (section 4), do NOT open a PR. Report the failures clearly so the developer can investigate and rerun. Stop here.
 
 ---
 
@@ -97,13 +98,41 @@ Verify: `wheelhouse/{source_name}/lakeflow_community_connectors_{source_name}-0.
 
 ---
 
-## Step 7 — Commit and Open PR
+## Step 7 — Local CI Checks
 
-Commit all files under `SRC`, `TESTS` and `wheelhouse/{source_name}/`:
+Fork PRs get no CI until a maintainer applies the `safe-to-test` label (see `CONTRIBUTING.md`), so
+run the checks that CI runs here, before the PR is opened. Run each from the repo root, one command
+per call. Stop and report the first failure.
+
+1. **Merged source is current.** The `generate-merged-source-file` CI job fails on a stale file:
+   ```bash
+   python tools/scripts/merge_python_source.py {source_name}
+   ```
+2. **Pylint with the CI flags.** Lint every connector `.py` file, tracked and untracked, excluding
+   generated files. The flags match `.github/workflows/pylint.yml`:
+   ```bash
+   .venv/bin/pylint --max-line-length=100 --max-locals=25 --max-branches=20 --max-module-lines=1500 --disable=W,C0114,C0115,C0116,C0415,R0801,R0902,R0903,R0911,R0913,R0917,R1705 --ignore-long-lines='^\s*(#|f?".*"|f?'\''.*'\'')$' $(git ls-files --cached --others --exclude-standard "src/databricks/labs/community_connector/sources/{source_name}/*.py" | grep -v '_generated_')
+   ```
+3. **Wheel.** Step 6 built and checked the wheel. Run both Step 6 commands again after any edit.
+4. **Scope.** `git status --porcelain --untracked-files=all` must show only these paths:
+   - `src/databricks/labs/community_connector/sources/{source_name}/`
+   - `src/databricks/labs/community_connector/source_simulator/specs/{source_name}/`
+   - `tests/unit/sources/{source_name}/`
+   - `wheelhouse/{source_name}/`
+
+   Remove anything else, or leave it out of the commit. Do not change shared code such as `interface/`
+   or `libs/`.
+5. **Simulate-mode tests.** Step 5 passes with `CONNECTOR_TEST_MODE` unset.
+
+---
+
+## Step 8 — Commit and Open PR
+
+Commit all files under `SRC`, the simulator spec directory, `tests/unit/sources/{source_name}/` and `wheelhouse/{source_name}/`:
 
 ```bash
 git checkout -b feat/connector-{source_name}
-git add {SRC}/ {TESTS}/ wheelhouse/{source_name}/
+git add {SRC}/ src/databricks/labs/community_connector/source_simulator/specs/{source_name}/ tests/unit/sources/{source_name}/ wheelhouse/{source_name}/
 git commit -m "feat({source_name}): add {source_name} connector [needs-live-testing]"
 ```
 
@@ -133,6 +162,15 @@ Check out this branch and run:
 
 ---
 
+## Step 9 — Self-Review (last step)
+
+Run the `self-review-connector` skill for `{source_name}` on the open PR. It writes the report to `{TESTS}/SELF_REVIEW.md`, posts it as a sticky PR comment, and adds the `connector-self-reviewed` label when the verdict passes. CI requires that label for a new connector (`.github/workflows/connector-self-review.yml`), so the PR cannot merge without it.
+
+- If the verdict is READY or ALMOST and no BLOCKER check fails, the skill adds the label. Record the verdict.
+- If the verdict is NEEDS WORK or NOT READY, do not add the label. Report the top findings and stop.
+
+---
+
 ## Final Output
 
 ```
@@ -140,6 +178,7 @@ Connector: {source_name}
 Branch:    feat/connector-{source_name}
 PR:        <url>
 Simulate:  <N>/<N> passed
+Self-review: <verdict>
 Files:
   {SRC}/{source_name}_api_doc.md
   {SRC}/{source_name}.py
