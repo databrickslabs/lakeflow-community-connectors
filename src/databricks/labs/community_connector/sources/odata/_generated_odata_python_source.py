@@ -3422,7 +3422,12 @@ def register_lakeflow_source(spark):
                     next_url += f"&$orderby={lp_order}"
                 while next_url:
                     try:
-                        lp_rows, next_url = self._fetch_one_expand_page(next_url, lp_types)
+                        # Probe fetches skip ``retry_extra_errors`` (as do the
+                        # reference and probe-shape fetches below): a 4xx here is
+                        # capability evidence, not a page to retry.
+                        lp_rows, next_url = self._fetch_one_expand_page(
+                            next_url, lp_types, extra_retry=False
+                        )
                     except Exception as exc:  # enumeration fetch failed — no verdict
                         raise _CursorProbePreflightUnavailable(str(exc)) from exc
                     for lp_row in lp_rows:
@@ -3470,7 +3475,8 @@ def register_lakeflow_source(spark):
             # Trusted reference: direct-navigation ordering on the leaf collection.
             try:
                 direct_rows, _ = self._fetch_one_expand_page(
-                    f"{leaf_base}?$orderby={cursor_field} desc&$top=2&$select={cursor_field}"
+                    f"{leaf_base}?$orderby={cursor_field} desc&$top=2&$select={cursor_field}",
+                    extra_retry=False,
                 )
             except Exception as exc:  # reference fetch failed — no verdict either way
                 raise _CursorProbePreflightUnavailable(str(exc)) from exc
@@ -3494,7 +3500,11 @@ def register_lakeflow_source(spark):
                 f"&$expand={leaf_nav}($orderby={cursor_field} desc;$top=1;$select={cursor_field})"
             )
             try:
-                exp_rows, _ = self._fetch_one_expand_page(expand_url)
+                # ``extra_retry=False``: the 400 below IS the verdict. Under a
+                # bare ``retry_extra_errors="400"`` it would otherwise be retried
+                # into a RuntimeError, land in the no-verdict branch, and re-probe
+                # (with a full backoff) every batch.
+                exp_rows, _ = self._fetch_one_expand_page(expand_url, extra_retry=False)
             except requests.HTTPError:  # server REJECTED the nested-$expand probe shape
                 # e.g. Hexagon Smart API 400s on inner $orderby/$top/$select rather
                 # than accepting it (or silently mis-ordering). An immediate
@@ -5304,7 +5314,11 @@ def register_lakeflow_source(spark):
             return None
 
         def _fetch_one_expand_page(
-            self, url: str, edm_types: dict[str, str] | None = None
+            self,
+            url: str,
+            edm_types: dict[str, str] | None = None,
+            *,
+            extra_retry: bool = True,
         ) -> tuple[list[dict], str | None]:
             """One HTTP GET; returns ``(page_rows, next_url)``. Thin wrapper
             over :meth:`_fetch_pages_with_links` that consumes a single
@@ -5336,7 +5350,9 @@ def register_lakeflow_source(spark):
             — and a repeated row is deduped at the destination by ``apply_changes``'
             MERGE on the primary key (a harmless duplicate, vs. the data loss a
             short-page stop causes)."""
-            for page_rows, page_next_url in self._fetch_pages_with_links(url, edm_types):
+            for page_rows, page_next_url in self._fetch_pages_with_links(
+                url, edm_types, extra_retry=extra_retry
+            ):
                 return page_rows, (None if page_next_url == url else page_next_url)
             return [], None
 
@@ -7690,7 +7706,10 @@ def register_lakeflow_source(spark):
 
             def _first_value(extra_filter, use_order_by=order_by):
                 url = self._build_url(top_set, opts, extra_filter=extra_filter, order_by=use_order_by)
-                for row in self._fetch_pages(url):
+                # ``extra_retry=False``: ``_probe_max`` falls back on a 400 (a
+                # backend rejecting ``ne null``); ``retry_extra_errors`` must not
+                # turn that 400 into a RuntimeError the fallback can't catch.
+                for row in self._fetch_pages(url, extra_retry=False):
                     value = row.get(cursor_field)
                     if value is not None:
                         return value
@@ -7830,7 +7849,9 @@ def register_lakeflow_source(spark):
                 extra_filter=extra,
             )
             try:
-                return next(iter(self._fetch_pages(url)), None) is not None
+                # A probe: skip ``retry_extra_errors`` so a rejected ``eq null``
+                # fails open at once instead of after a full backoff each batch.
+                return next(iter(self._fetch_pages(url, extra_retry=False)), None) is not None
             except (requests.RequestException, RuntimeError):
                 return False
 
@@ -8359,6 +8380,18 @@ def register_lakeflow_source(spark):
     # upstream schema changes; per-trigger we still pay one fresh fetch.
     _METADATA_FILE_CACHE_TTL_SECONDS = 60
 
+    # Rotated OAuth2 refresh tokens, keyed by
+    # ``(token_url, client_id, ORIGINAL refresh token as supplied on the
+    # connection)``. Providers with single-use rotation revoke the old token
+    # on every refresh — but SDP constructs a FRESH connector from the
+    # connection's original options on every load/microbatch, so an
+    # instance-local write-back would replay the revoked original next batch
+    # and hard-fail the stream. Keying by the original supplied value lets
+    # every recreated instance find the latest rotation; chained rotations
+    # update the same entry. Plain dict ops (GIL-atomic) — worst race is two
+    # refreshes where one rotation wins, exactly the provider-side reality.
+    _ROTATED_REFRESH_TOKENS: dict[tuple[str, str, str], str] = {}
+
 
     # Network-level exceptions treated as transient by ``_http_get``'s retry
     # loop. ``ConnectionError`` covers TCP resets, DNS failures, and remote
@@ -8391,6 +8424,98 @@ def register_lakeflow_source(spark):
     # 500/502/504 fall back to pure exponential backoff (Retry-After is
     # rarely emitted on those, and we shouldn't trust it if it is).
     _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+    # Status codes the connector never lets ``retry_extra_errors`` retry: each
+    # has dedicated non-terminal handling elsewhere that an outer retry would
+    # defeat. 404/410 drive the contained-expand walk's vanished-parent recovery
+    # (``_recover_expand_item`` / ``_is_vanished_error``), which needs them to
+    # surface as an ``HTTPError`` rather than be retried-then-RuntimeError'd.
+    _RETRY_EXTRA_FORBIDDEN_CODES = frozenset({404, 410})
+
+
+    def _parse_retry_extra_errors(raw: str | None) -> list[tuple[int, str | None]]:
+        """Parse the ``retry_extra_errors`` connection option into
+        ``(status_code, signature_or_None)`` rules.
+
+        Some OData services (e.g. Hexagon SCApi under load) intermittently fail a
+        well-formed request with a spurious 4xx that succeeds on replay. This
+        option lets an operator opt specific such errors into the same
+        retry/backoff path the built-in transient statuses use, WITHOUT the
+        connector hard-coding any source-specific signatures. Two forms:
+
+        * **CSV of status codes** — ``"400,403"``: retry any response with one of
+          these statuses, whatever the body.
+        * **JSON** — an array (or single object) of ``{"code": <int>,
+          "signature": <optional substring>}``: retry when the status matches AND
+          (if given) the ``signature`` occurs case-insensitively in the response
+          body. A bare int in the array is a code with no signature. Rules are
+          OR-ed. Example (the two Hexagon 400 shapes, matched narrowly)::
+
+            [{"code": 400, "signature": "context uri"},
+             {"code": 400, "signature": "specified argument was out of the range"}]
+
+        Empty/unset → ``[]`` (no extra retries; 400/403 stay terminal). Codes
+        must be integers in 400–599 and not in
+        :data:`_RETRY_EXTRA_FORBIDDEN_CODES`. Any parse/validation problem raises
+        a ``ValueError`` naming the option, so a typo fails the read up front
+        rather than silently disabling the retry.
+        """
+        raw = (raw or "").strip()
+        if not raw:
+            return []
+
+        def _rule(code, signature) -> tuple[int, str | None]:
+            if isinstance(code, bool) or not isinstance(code, int):
+                raise ValueError(f"Invalid retry_extra_errors: status code {code!r} is not an integer.")
+            if not 400 <= code <= 599 or code in _RETRY_EXTRA_FORBIDDEN_CODES:
+                raise ValueError(
+                    f"Invalid retry_extra_errors: status code {code} is not retryable "
+                    f"(expected 400–599, excluding {sorted(_RETRY_EXTRA_FORBIDDEN_CODES)} "
+                    f"which drive contained-walk vanished-parent recovery)."
+                )
+            if signature is not None and not isinstance(signature, str):
+                raise ValueError(
+                    f"Invalid retry_extra_errors: signature {signature!r} for code "
+                    f"{code} is not a string."
+                )
+            sig = (
+                signature.strip().lower() if isinstance(signature, str) and signature.strip() else None
+            )
+            return code, sig
+
+        rules: list[tuple[int, str | None]] = []
+        if raw[0] in "[{":
+            try:
+                data = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid retry_extra_errors: not valid JSON ({exc}).") from None
+            entries = data if isinstance(data, list) else [data]
+            for entry in entries:
+                if isinstance(entry, int) and not isinstance(entry, bool):
+                    rules.append(_rule(entry, None))
+                elif isinstance(entry, dict):
+                    rules.append(_rule(entry.get("code"), entry.get("signature")))
+                else:
+                    raise ValueError(
+                        f"Invalid retry_extra_errors: entry {entry!r} is neither a status "
+                        f"code nor a {{'code', 'signature'}} object."
+                    )
+        else:
+            for tok in raw.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                try:
+                    code = int(tok)
+                except ValueError:
+                    raise ValueError(
+                        f"Invalid retry_extra_errors: {tok!r} is not a status code. Use a "
+                        f"comma-separated list of codes (e.g. '400,403') or a JSON array of "
+                        f"{{'code', 'signature'}} objects."
+                    ) from None
+                rules.append(_rule(code, None))
+        return rules
+
 
     # Cap on manually-followed same-origin redirects per request (redirect-loop
     # guard). Off-origin redirects never count — they raise immediately.
@@ -8856,6 +8981,13 @@ def register_lakeflow_source(spark):
             pass
 
 
+    def _clear_rotated_refresh_tokens() -> None:
+        """Clear the process-wide rotated-refresh-token stash. Tests use this
+        between cases that reuse the same token endpoint / client id with
+        different mocked rotation behaviours."""
+        _ROTATED_REFRESH_TOKENS.clear()
+
+
     @dataclass
     class _CsdlIndex:
         """One-time index of a parsed CSDL document.
@@ -9151,6 +9283,15 @@ def register_lakeflow_source(spark):
             # than this (some misbehaving servers emit hour-long values).
             self.max_retries = _parse_conn_int(options, "max_retries", "5", 0)
             self.retry_max_delay_seconds = _parse_conn_int(options, "retry_max_delay_seconds", "60", 0)
+            # Operator-configured extra retryable errors, for a source that
+            # spuriously fails a well-formed request under load (e.g. Hexagon
+            # SCApi). Empty by default: only the built-in transient statuses
+            # (408/429/5xx + network) are retried and 400/403 stay terminal. When
+            # set, each matching response joins the same backoff/retry path. See
+            # ``_parse_retry_extra_errors`` for the CSV / JSON forms; the parse is
+            # eager so a typo fails the read up front. 404/410 are rejected there
+            # (they drive contained-walk vanished-parent recovery).
+            self._retry_extra_rules = _parse_retry_extra_errors(options.get("retry_extra_errors"))
             # Per-request diagnostic logging. Off by default — when on,
             # writes one INFO line per HTTP request (URL + status + body
             # snippet) to the module logger. The body snippet is the
@@ -9174,10 +9315,14 @@ def register_lakeflow_source(spark):
             # Parsed CSDL bundle: root + lookup index + per-instance memos.
             # ``None`` until the first ``_metadata_root()`` call.
             self._metadata: _MetadataState | None = None
-            # Monotonic deadline (seconds) for the current OAuth access token.
-            # Set when the token endpoint returns ``expires_in``; `None` means we
-            # don't know the expiry (user-supplied access token without metadata)
-            # so we fall through to the 401-retry path only.
+            # Wall-clock deadline (seconds since epoch) for the current
+            # connector-minted OAuth access token (auth_type=oauth2). Set when
+            # the token endpoint returns ``expires_in``; ``None`` means we don't
+            # know the expiry (pre-supplied ``oauth2_access_token`` without a
+            # mint, or a provider that omits ``expires_in``) so we fall through
+            # to the lazy 401-refresh path only. Unused by the UC-injected
+            # ``access_token`` path, which the connection layer refreshes.
+            self._access_token_expires_at: float | None = None
             # Delta-tracking capability cache, keyed by (namespace_or_empty,
             # table_name). Populated lazily by ``_probe_delta_support`` on the
             # first metadata-resolution call for each table in ``auto`` mode.
@@ -11124,8 +11269,20 @@ def register_lakeflow_source(spark):
                 params.append(f"$orderby={order_by}")
             return "&".join(params)
 
-        def _fetch_pages(self, url: str, edm_types: dict[str, str] | None = None) -> Iterator[dict]:
+        def _fetch_pages(
+            self,
+            url: str,
+            edm_types: dict[str, str] | None = None,
+            *,
+            extra_retry: bool = True,
+        ) -> Iterator[dict]:
             """Walk a collection's pages, yielding raw JSON dicts (no coercion).
+
+            ``extra_retry`` (default on) lets operator-configured
+            ``retry_extra_errors`` apply to these page reads. A capability probe
+            that reads a 4xx as its verdict (e.g. "the server rejects this filter
+            shape") must pass ``extra_retry=False`` so that 4xx still surfaces as
+            an ``HTTPError`` instead of being retried into a ``RuntimeError``.
 
             Thin row-flattening wrapper over :meth:`_fetch_pages_with_links`,
             which handles the pagination strategy (nextlink / keyset / skip /
@@ -11135,7 +11292,7 @@ def register_lakeflow_source(spark):
             ``edm_types`` (the collection's declared property types, when the
             caller has them) types the keyset-seek boundary literals.
             """
-            for page_rows, _ in self._fetch_pages_with_links(url, edm_types):
+            for page_rows, _ in self._fetch_pages_with_links(url, edm_types, extra_retry=extra_retry):
                 yield from page_rows
 
         def _parse_pagination(self, table_options: dict[str, str] | None) -> str:
@@ -11205,7 +11362,11 @@ def register_lakeflow_source(spark):
             return False
 
         def _fetch_pages_with_links(
-            self, url: str, edm_types: dict[str, str] | None = None
+            self,
+            url: str,
+            edm_types: dict[str, str] | None = None,
+            *,
+            extra_retry: bool = True,
         ) -> Iterator[tuple[list[dict], str | None]]:
             """Page-aware fetch: yields ``(page_rows, next_url)`` per response,
             where ``next_url`` resumes the next page (``None`` at the end).
@@ -11229,7 +11390,9 @@ def register_lakeflow_source(spark):
             """
             mode = getattr(self, "_pagination", "nextlink")
             if mode != "nextlink":
-                yield from self._client_paginate_pages(url, mode, edm_types)
+                yield from self._client_paginate_pages(
+                    url, mode, edm_types, extra_retry=extra_retry
+                )
                 return
             session = self._get_session()
             next_url: str | None = url
@@ -11244,7 +11407,7 @@ def register_lakeflow_source(spark):
             while next_url:
                 if self._page_url_cycled(cycle, next_url, "nextlink"):
                     return
-                resp, payload = self._fetch_page_payload(session, next_url)
+                resp, payload = self._fetch_page_payload(session, next_url, extra_retry=extra_retry)
                 raw_items = payload.get("value") or []  # `or`: tolerate a spec-invalid null
                 page_rows = [
                     {k: v for k, v in item.items() if not k.startswith("@odata.")} for item in raw_items
@@ -11336,7 +11499,12 @@ def register_lakeflow_source(spark):
             return ok
 
         def _client_paginate_pages(
-            self, url: str, mode: str, edm_types: dict[str, str] | None = None
+            self,
+            url: str,
+            mode: str,
+            edm_types: dict[str, str] | None = None,
+            *,
+            extra_retry: bool = True,
         ) -> Iterator[tuple[list[dict], str | None]]:
             """Client-driven pagination for servers that don't (always) emit
             ``@odata.nextLink``. Yields ``(page_rows, next_url)`` like
@@ -11409,7 +11577,7 @@ def register_lakeflow_source(spark):
             while cur_url is not None:
                 if self._page_url_cycled(cycle, cur_url, mode):
                     return
-                resp, payload = self._fetch_page_payload(session, cur_url)
+                resp, payload = self._fetch_page_payload(session, cur_url, extra_retry=extra_retry)
                 raw_items = payload.get("value") or []  # `or`: tolerate a spec-invalid null
                 page_rows = [
                     {k: v for k, v in item.items() if not k.startswith("@odata.")} for item in raw_items
@@ -11567,7 +11735,7 @@ def register_lakeflow_source(spark):
             return urljoin(request_url, raw_next)
 
         def _fetch_page_payload(
-            self, session: requests.Session, url: str
+            self, session: requests.Session, url: str, *, extra_retry: bool = True
         ) -> tuple[requests.Response, dict]:
             """GET one page + decode JSON, retrying on truncated/malformed
             response bodies.
@@ -11590,7 +11758,11 @@ def register_lakeflow_source(spark):
             url = _pg_strip_query(url, "__pgbase")
             attempts = self.max_retries + 1
             for attempt in range(attempts):
-                resp = self._http_get(session, url)
+                # The page-read path is where ``retry_extra_errors`` applies;
+                # ``extra_retry`` is threaded down from ``_fetch_pages`` /
+                # ``_fetch_one_expand_page`` so a capability probe that reads a
+                # 4xx as its verdict can switch it off.
+                resp = self._http_get(session, url, extra_retry=extra_retry)
                 _raise_for_status_with_body(resp, url)
                 try:
                     return resp, _decode_json_with_body(resp, url)
@@ -11617,7 +11789,13 @@ def register_lakeflow_source(spark):
             )
 
         def _http_get(
-            self, session: requests.Session, url: str, method: str = "GET", **kwargs: Any
+            self,
+            session: requests.Session,
+            url: str,
+            method: str = "GET",
+            *,
+            extra_retry: bool = False,
+            **kwargs: Any,
         ) -> requests.Response:
             """GET (or other ``method``) with terminal auth handling and transient retries.
 
@@ -11656,7 +11834,9 @@ def register_lakeflow_source(spark):
             attempts = self.max_retries + 1
             for attempt in range(attempts):
                 try:
-                    resp = self._http_get_once(session, url, method=method, **kwargs)
+                    resp = self._http_get_once(
+                        session, url, method=method, extra_retry=extra_retry, **kwargs
+                    )
                 except _TRANSIENT_NETWORK_ERRORS as exc:
                     # Server closed the TCP connection / DNS failed / read
                     # timed out — no HTTP response, so no Retry-After to
@@ -11693,6 +11873,48 @@ def register_lakeflow_source(spark):
                         self.max_retries,
                     )
                     time.sleep(self._retry_after_delay(resp, attempt))
+                    continue
+                # Operator-configured extra retryable errors (``retry_extra_errors``
+                # — off unless set, so this is a no-op by default and the built-in
+                # transient handling above is unchanged). Applied ONLY when the
+                # caller opts in with ``extra_retry=True`` — the plain page-read
+                # path (``_fetch_page_payload``). Every other caller keeps the
+                # primitive's raw contract: the ``$batch`` envelope POST needs its
+                # "too many parts" 400 back to trigger the adaptive shrink, and the
+                # capability probes need a 401/403 raised (not returned) so a
+                # transient auth blip records no verdict. A 401/403 reaches here
+                # only because ``_http_get_once`` returned it under a matching
+                # rule with ``extra_retry`` set. No ``Retry-After`` on these, so
+                # pure exponential backoff; the identical request succeeds on a
+                # later attempt when the failure was a spurious under-load glitch.
+                if extra_retry and self._is_user_retryable(resp):
+                    if attempt >= self.max_retries:
+                        if resp.status_code in (401, 403):
+                            # Preserve the actionable auth remediation for an
+                            # auth error that never cleared (may be a genuine
+                            # permission gap the operator opted to retry).
+                            raise PermissionError(self._no_refresh_auth_error(resp, url))
+                        raise RuntimeError(
+                            f"OData service returned {resp.status_code} for {url!r} "
+                            f"on every attempt ({attempt + 1}). It matched a "
+                            f"'retry_extra_errors' rule (an operator-configured "
+                            f"transient error for a source that flakes under load) "
+                            f"but did not clear within the retry budget. Raise "
+                            f"'max_retries' (current: {self.max_retries}) or reduce "
+                            f"read concurrency via 'num_partitions' if the source "
+                            f"is overloaded; if it never clears, the error is not "
+                            f"actually transient — drop it from 'retry_extra_errors'. "
+                            f"Server response: {_truncate(resp.text, 300)}"
+                        )
+                    _LOG.warning(
+                        "OData %d on %s %s matched retry_extra_errors — retrying (%d/%d)",
+                        resp.status_code,
+                        method,
+                        url,
+                        attempt + 1,
+                        self.max_retries,
+                    )
+                    time.sleep(self._backoff_delay(attempt))
                     continue
                 return resp
             # Defensive: the loop always returns or raises before exiting.
@@ -11813,20 +12035,79 @@ def register_lakeflow_source(spark):
                 f"redirects starting from {url!r} — likely a redirect loop."
             )
 
+        def _is_user_retryable(self, resp: requests.Response) -> bool:
+            """True iff ``resp`` matches an operator-configured
+            ``retry_extra_errors`` rule (status, optionally + body signature).
+            Empty config → always ``False`` (built-in transient handling only)."""
+            if not self._retry_extra_rules:
+                return False
+            body: str | None = None
+            for code, sig in self._retry_extra_rules:
+                if resp.status_code != code:
+                    continue
+                if sig is None:
+                    return True
+                if body is None:
+                    body = (resp.text or "").lower()
+                if sig in body:
+                    return True
+            return False
+
         def _http_get_once(
-            self, session: requests.Session, url: str, method: str = "GET", **kwargs: Any
+            self,
+            session: requests.Session,
+            url: str,
+            method: str = "GET",
+            *,
+            extra_retry: bool = False,
+            **kwargs: Any,
         ) -> requests.Response:
             """One auth-aware request attempt; throttle handling lives in `_http_get`.
 
-            No token-refresh path lives here (or anywhere in the connector):
-            OAuth tokens are minted and refreshed by the Unity Catalog
-            COMMUNITY connection layer, which injects a fresh ``access_token``
-            at query time. A 401/403 is therefore always terminal for this
-            read and surfaces the per-auth-mode remediation."""
+            Token refresh happens here only for connector-side OAuth
+            (``auth_type=oauth2``): a known-expiry token is refreshed
+            pre-emptively before the request, and a 401 with a usable grant
+            triggers one re-mint + retry. Otherwise a 401/403 is terminal —
+            including the UC-injected ``access_token`` path, where the COMMUNITY
+            connection layer owns refresh — and surfaces the per-auth-mode
+            remediation, EXCEPT that when the caller passes ``extra_retry=True``
+            (only ``_http_get`` on the page-read path does) a 401/403 matching a
+            ``retry_extra_errors`` rule is returned so its backoff loop can retry
+            it. The capability probes call this directly WITHOUT the flag and
+            rely on the 401/403 raising: they swallow the ``PermissionError`` so
+            a transient auth blip records no ``batch_ok``/``expand_ok``/
+            ``or_filter_ok`` verdict."""
             self._require_same_origin(url)
+            if self._should_preemptively_refresh():
+                session.headers["Authorization"] = f"Bearer {self._oauth2_token()}"
             self._log_http_request(method, url)
             resp = self._request_same_origin(session, method, url, **kwargs)
+            if resp.status_code == 401 and self._has_oauth_refresh_path():
+                session.headers["Authorization"] = f"Bearer {self._oauth2_token()}"
+                self._log_http_request(method, url)
+                resp = self._request_same_origin(session, method, url, **kwargs)
+                if resp.status_code == 401:
+                    # We just minted a token straight from the OAuth provider
+                    # and the source still rejected it — the access token isn't
+                    # the problem. Most likely the principal lacks read access
+                    # to this entity set, the scope is insufficient, or the
+                    # tenant is mis-mapped. Surface that explicitly so the user
+                    # doesn't chase a non-existent token issue.
+                    raise PermissionError(
+                        f"OData service returned 401 for {url!r} even after "
+                        f"refreshing the OAuth2 access token. The new token "
+                        f"reached the server, so the access token itself is "
+                        f"not the problem. Check that the OAuth principal has "
+                        f"read access to this entity set, that 'oauth2_scope' "
+                        f"grants the right permissions, and that any "
+                        f"tenant/instance identifier in 'service_url' or "
+                        f"'extra_headers' matches the credentials. Server "
+                        f"response: {_truncate(resp.text, 300)}"
+                    )
+                return resp
             if resp.status_code in (401, 403):
+                if extra_retry and self._is_user_retryable(resp):
+                    return resp
                 raise PermissionError(self._no_refresh_auth_error(resp, url))
             return resp
 
@@ -11971,14 +12252,60 @@ def register_lakeflow_source(spark):
                     f"non-default header name). Confirm the key's scope "
                     f"includes this entity set. Server response: {body}"
                 )
+            if auth == "oauth2":
+                # Reached only when auth_type=oauth2 has NO usable grant
+                # (``_has_oauth_refresh_path`` was false), i.e. a pre-supplied
+                # ``oauth2_access_token`` without client id/secret or a refresh
+                # token — so the connector couldn't mint a replacement.
+                return (
+                    f"{prefix}"
+                    f"With auth_type=oauth2 but no refresh path available "
+                    f"(missing 'oauth2_client_id' / 'oauth2_client_secret' "
+                    f"for client-credentials, and no 'oauth2_refresh_token' "
+                    f"for user-flow refresh), the connector can't mint a "
+                    f"fresh access token. Provide one of those pairs, or "
+                    f"replace 'oauth2_access_token' with a fresh value. "
+                    f"Also confirm 'oauth2_scope' grants read on this entity "
+                    f"set. Server response: {body}"
+                )
             return (
                 f"{prefix}"
                 f"No authentication is configured on this connection but the "
                 f"OData service requires it. Set 'auth_type' to one of: "
-                f"bearer, basic, api_key (with the matching parameter set), "
-                f"or use a Unity Catalog COMMUNITY OAuth connection "
+                f"bearer, basic, api_key, oauth2 (with the matching parameter "
+                f"set), or use a Unity Catalog COMMUNITY OAuth connection "
                 f"(community_oauth_flow=m2m/u2m), which injects "
                 f"'access_token' at query time. Server response: {body}"
+            )
+
+        def _should_preemptively_refresh(self) -> bool:
+            """True iff a known-expiry token has hit its 60 s safety window."""
+            if self._access_token_expires_at is None:
+                return False
+            return time.time() >= self._access_token_expires_at
+
+        def _has_oauth_refresh_path(self) -> bool:
+            """True iff a 401 should be answered by minting a fresh OAuth2
+            access token: the session actually authenticates with our minted
+            bearer header (``auth_type=oauth2`` — the only branch that does),
+            AND ``_oauth2_token()`` has a grant to run (a refresh token for the
+            user flow, or client id + secret for client-credentials).
+
+            The ``auth_type`` gate matters: with ``auth_type=basic`` plus
+            leftover oauth2 options, minting a token sets an Authorization
+            header that ``session.auth`` overwrites at request-prepare time —
+            the retry re-sends the same rejected basic credentials and the
+            second 401 would blame "the refreshed OAuth2 token" for a basic
+            auth failure. It also matters for the UC-injected ``access_token``
+            path: that branch leaves ``auth_type`` empty, so a 401 there stays
+            terminal (the connection layer, not the connector, owns refresh).
+            """
+            if (self.options.get("auth_type") or "").lower().strip() != "oauth2":
+                return False
+            if self.options.get("oauth2_refresh_token"):
+                return True
+            return bool(
+                self.options.get("oauth2_client_id") and self.options.get("oauth2_client_secret")
             )
 
         # ------------------------------------------------------------------
@@ -12053,30 +12380,227 @@ def register_lakeflow_source(spark):
                     )
                 session.headers[header] = _require(self.options, "api_key")
             elif auth_type == "oauth2":
-                # Retired: connector-side OAuth (token minting + refresh) moved
-                # to the Unity Catalog COMMUNITY connection, which owns the flow
-                # and injects a fresh ``access_token`` at query time.
-                raise ValueError(
-                    "auth_type=oauth2 has been retired. OAuth is handled by the "
-                    "Unity Catalog COMMUNITY connection: create the connection "
-                    "with community_oauth_flow=m2m (client credentials) or u2m "
-                    "(authorization code), supplying 'client_id', "
-                    "'client_secret', 'token_endpoint' (and, for u2m, "
-                    "'authorization_endpoint'; optionally 'oauth_scope'). The "
-                    "connection layer runs the flow, refreshes the token "
-                    "server-side, and injects 'access_token' into the connector "
-                    "at query time — remove auth_type and the oauth2_* options."
-                )
+                # Connector-side OAuth2 (token minting + refresh). Distinct from
+                # the UC-injected ``access_token`` path above (which leaves
+                # ``auth_type`` empty and is opaque here): this branch runs the
+                # grant itself. Two sub-modes share it:
+                #  * **User flow** — ``oauth2_refresh_token`` is set. A
+                #    pre-supplied ``oauth2_access_token`` is used as-is if
+                #    present (avoids an unnecessary round-trip); otherwise
+                #    ``_oauth2_token()`` runs the refresh-token grant to mint
+                #    one. Expired tokens mid-run are caught in ``_http_get_once``
+                #    and refreshed once.
+                #  * **Client-credentials flow** — no refresh token; the
+                #    connector mints a fresh access token via
+                #    ``client_credentials`` at session start.
+                # Both prefer a UC COMMUNITY OAuth connection when the deployment
+                # can create one; auth_type=oauth2 is for connections that carry
+                # the client identity directly (self-managed / non-UC callers).
+                initial_token = self.options.get("oauth2_access_token") or self._oauth2_token()
+                session.headers["Authorization"] = f"Bearer {initial_token}"
             elif auth_type:
                 raise ValueError(
                     f"Unknown auth_type {auth_type!r}. Expected one of: bearer, "
-                    f"basic, api_key — or omit auth_type entirely and use a "
-                    f"Unity Catalog COMMUNITY OAuth connection, which injects "
-                    f"'access_token' at query time."
+                    f"basic, api_key, oauth2 — or omit auth_type entirely and "
+                    f"use a Unity Catalog COMMUNITY OAuth connection, which "
+                    f"injects 'access_token' at query time."
                 )
 
             self._session = session
             return session
+
+        def _oauth2_grant_payload(self) -> tuple[dict, tuple[str, str, str] | None]:
+            """The token-endpoint form body + the rotation-stash key.
+
+            ``oauth2_refresh_token`` present → ``refresh_token`` grant, with
+            the latest process-wide rotation substituted for the supplied
+            value; otherwise the ``client_credentials`` grant (no rotation,
+            key ``None``). The stash key anchors on the FIRST token this
+            instance ever saw — the connection's supplied value, which every
+            recreated instance derives identically."""
+            refresh_token = self.options.get("oauth2_refresh_token")
+            rotation_key: tuple[str, str, str] | None = None
+            if refresh_token:
+                original = self.__dict__.setdefault("_original_refresh_token", refresh_token)
+                rotation_key = (
+                    _require(self.options, "oauth2_token_url"),
+                    _require(self.options, "oauth2_client_id"),
+                    original,
+                )
+                refresh_token = _ROTATED_REFRESH_TOKENS.get(rotation_key, refresh_token)
+                data = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": _require(self.options, "oauth2_client_id"),
+                    "client_secret": _require(self.options, "oauth2_client_secret"),
+                }
+            else:
+                data = {
+                    "grant_type": "client_credentials",
+                    "client_id": _require(self.options, "oauth2_client_id"),
+                    "client_secret": _require(self.options, "oauth2_client_secret"),
+                }
+            scope = self.options.get("oauth2_scope")
+            if scope:
+                data["scope"] = scope
+            return data, rotation_key
+
+        def _oauth2_token(self) -> str:
+            """Mint an OAuth2 access token.
+
+            Picks the grant type from what's available in ``self.options``:
+              * ``oauth2_refresh_token`` present -> ``refresh_token`` grant
+                (user-flow refresh). Client id/secret are required so the
+                token endpoint can authenticate the client.
+              * Otherwise -> ``client_credentials`` grant (server-to-server).
+
+            Some providers issue a rotated refresh token in the response;
+            when that happens, the new value is written back into
+            ``self.options`` AND the process-wide rotation stash (see
+            :data:`_ROTATED_REFRESH_TOKENS`) so recreated instances use it.
+            """
+            data, rotation_key = self._oauth2_grant_payload()
+            token_url = _require(self.options, "oauth2_token_url")
+            # The token endpoint gets the same transient tolerance as the
+            # source itself: a 429/5xx or a network blip here would otherwise
+            # kill the whole read (including mid-read, via the 401-refresh and
+            # pre-emptive-refresh paths in ``_http_get_once``) while the source
+            # requests around it enjoy the full retry budget.
+            for attempt in range(self.max_retries + 1):
+                try:
+                    resp = requests.post(
+                        token_url,
+                        data=data,
+                        timeout=self.timeout,
+                        # No auto-redirect: a 3xx from the token endpoint would
+                        # otherwise re-POST the ``client_secret`` body to the
+                        # redirect target (``requests`` re-sends the body on a
+                        # 307/308). The token URL is operator-configured, so a
+                        # redirect here is unexpected — surface it, don't follow.
+                        allow_redirects=False,
+                    )
+                except _TRANSIENT_NETWORK_ERRORS as exc:
+                    if attempt >= self.max_retries:
+                        raise type(exc)(
+                            f"{exc} (token endpoint {token_url!r}, after {attempt + 1} attempts)"
+                        ) from exc
+                    time.sleep(self._backoff_delay(attempt))
+                    continue
+                if resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < self.max_retries:
+                    time.sleep(self._retry_after_delay(resp, attempt))
+                    continue
+                break
+            if 300 <= resp.status_code < 400:
+                # ``allow_redirects=False`` above surfaces the redirect here —
+                # following it would re-POST the ``client_secret`` body to the
+                # redirect target. Without this branch it falls past the >=400
+                # ladder into ``resp.json()`` on the (empty) redirect body and
+                # mis-diagnoses as "malformed JSON … escalate to the identity
+                # provider". The Location value is safe to print (a URL the
+                # provider chose to advertise; no credentials in it).
+                location = (resp.headers.get("Location") or "").strip()
+                raise ValueError(
+                    f"OAuth2 token endpoint {token_url!r} responded with a "
+                    f"redirect (HTTP {resp.status_code}"
+                    + (f" to {location!r}" if location else "")
+                    + "). The connector does not follow token-endpoint "
+                    "redirects — that would re-send the client credentials to "
+                    "the redirect target. Update 'oauth2_token_url' to the "
+                    "endpoint's canonical URL"
+                    + (f" (likely {location!r})" if location else "")
+                    + " and check for an http:// URL that the provider "
+                    "upgrades to https://."
+                )
+            # Surface a precise, actionable error when the token endpoint
+            # itself rejects the request. raise_for_status() would otherwise
+            # produce a terse "401 Client Error: Unauthorized for url ..."
+            # that doesn't tell the user *which* credential is the problem.
+            if resp.status_code in (400, 401):
+                grant = data["grant_type"]
+                hint = _extract_oauth_error_hint(resp)
+                if grant == "refresh_token":
+                    raise ValueError(
+                        f"OAuth2 token endpoint returned {resp.status_code} when "
+                        f"refreshing the access token. The refresh token may be "
+                        f"expired, revoked, or paired with a different OAuth "
+                        f"client. Check that 'oauth2_refresh_token' was issued by "
+                        f"the same 'oauth2_client_id' configured on this "
+                        f"connection, and re-run the authorization-code flow if "
+                        f"needed. If the provider ROTATES refresh tokens "
+                        f"(single-use, e.g. Azure AD B2C or Okta with rotation "
+                        f"on) and this connection uses partitioned/parallel "
+                        f"reads, a parallel reader process may have consumed the "
+                        f"rotation this process never saw — use the "
+                        f"client_credentials flow (no refresh token) or "
+                        f"num_partitions=1 with such providers. Server "
+                        f"response: {hint}"
+                    ) from None
+                raise ValueError(
+                    f"OAuth2 token endpoint returned {resp.status_code} for the "
+                    f"client_credentials grant. Check 'oauth2_client_id', "
+                    f"'oauth2_client_secret', 'oauth2_token_url', and "
+                    f"'oauth2_scope' on this connection. Server response: {hint}"
+                ) from None
+            if resp.status_code >= 400:
+                # 403 / retry-exhausted 5xx / anything else: same actionable shape
+                # as the 400/401 branches instead of raise_for_status()'s terse
+                # one-liner. The hint extractor is safe here — OAuth ERROR bodies
+                # carry error codes/descriptions, never live tokens (only 2xx
+                # bodies do, and those are handled below with the body withheld).
+                hint = _extract_oauth_error_hint(resp)
+                raise ValueError(
+                    f"OAuth2 token endpoint {token_url!r} returned "
+                    f"{resp.status_code}. Server response: {hint}"
+                ) from None
+            try:
+                payload = resp.json()
+            except ValueError:
+                # NEVER route this through ``_decode_json_with_body``: it bakes
+                # the response body into the exception message, and a truncated
+                # token response is exactly ``{"access_token": "<live secret>``
+                # cut mid-document — echoing it would put a working credential
+                # into pipeline logs. Diagnose with metadata only; ``from None``
+                # severs the chained decoder error, whose ``.doc`` attribute
+                # carries the full body.
+                raise RuntimeError(
+                    f"OAuth2 token endpoint returned malformed JSON "
+                    f"(HTTP {resp.status_code}, {len(resp.text or '')} chars) "
+                    f"from {token_url}. Response body withheld from this "
+                    f"message because token responses carry live credentials; "
+                    f"retry, and escalate to the identity provider if it "
+                    f"persists."
+                ) from None
+            token = payload.get("access_token")
+            if not token:
+                raise RuntimeError("OAuth2 token endpoint did not return access_token.")
+            rotated_refresh = payload.get("refresh_token")
+            if rotated_refresh:
+                # Instance-local for this run's requests AND process-wide so
+                # the fresh instance SDP builds for the next microbatch (from
+                # the connection's ORIGINAL options) finds the rotation
+                # instead of replaying a token the provider may have revoked.
+                self.options["oauth2_refresh_token"] = rotated_refresh
+                if rotation_key is not None:
+                    _ROTATED_REFRESH_TOKENS[rotation_key] = rotated_refresh
+            # Track wall-clock deadline so ``_http_get_once`` can refresh the
+            # token *before* the source returns 401. Subtract a 60 s safety
+            # margin to cover clock skew + in-flight request latency. Absent
+            # ``expires_in`` means the provider didn't tell us — fall back to
+            # the lazy 401-retry path.
+            expires_in = payload.get("expires_in")
+            if expires_in is not None:
+                try:
+                    # Wall clock, NOT ``time.monotonic()`` — the deadline
+                    # rides the pickled connector to executors, where the
+                    # monotonic epoch is a different arbitrary origin on a
+                    # different host; wall clocks are comparable across
+                    # hosts (the 60 s margin absorbs ordinary skew).
+                    self._access_token_expires_at = time.time() + int(expires_in) - 60
+                except (TypeError, ValueError):
+                    self._access_token_expires_at = None
+            else:
+                self._access_token_expires_at = None
+            return token
 
         # ------------------------------------------------------------------
         # $metadata caching + parsing
@@ -13082,6 +13606,30 @@ def register_lakeflow_source(spark):
         keys on the real PK)."""
         key = "\x1f".join(str(row.get(p)) for p in pk_names) if pk_names else repr(sorted(row.items()))
         return int(hashlib.sha1(key.encode("utf-8")).hexdigest()[:8], 16) % 1_000_000
+
+
+    def _extract_oauth_error_hint(resp: requests.Response) -> str:
+        """Pull the most informative error description out of an OAuth2 response.
+
+        Token endpoints conventionally return JSON with ``error`` (machine code,
+        e.g. ``invalid_grant``) and often ``error_description`` (human-readable).
+        Fall back to the raw body when the response isn't JSON, and truncate so
+        we never dump a 50 KB error page into a user-facing message.
+        """
+        try:
+            payload = resp.json()
+        except ValueError:
+            return _truncate(resp.text, 300) or "Unauthorized"
+        if isinstance(payload, dict):
+            description = payload.get("error_description")
+            code = payload.get("error")
+            if description and code:
+                return f"{code}: {description}"
+            if description:
+                return str(description)
+            if code:
+                return str(code)
+        return _truncate(resp.text, 300) or "Unauthorized"
 
 
     def _parse_retry_after(header: str) -> float | None:
