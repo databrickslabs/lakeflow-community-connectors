@@ -32,9 +32,18 @@ python tools/scripts/connector_overview.py <source_name> --output overview.md
 Everything comes from the connector itself: `list_tables()`, `read_table_metadata()` and
 `get_table_schema()`, called on a connector created the way its test class creates it (against
 the source simulator, with the class's stand-in credentials), plus `connector_spec.yaml`. It
-makes no network calls and never runs in live mode, so a connector needs a simulator spec. A
-connector with more than 40 tables shows a sample per sync mode in the diagram and folds the
-full table.
+makes no network calls and never runs in live mode, so a connector needs a simulator spec.
+`CONNECTOR_TEST_MODE`, `CONNECTOR_TEST_CONFIG_JSON` and `CONNECTOR_TEST_CONFIG_PATH` are
+ignored, so real credentials in your shell are never used. Anything the connector prints goes
+to stderr, so stdout is only the overview and can be pasted as is. A connector with more than
+40 tables shows a sample per sync mode in the diagram and folds the full table.
+
+On failure (no simulator spec, or a connector call that fails in simulate mode) it prints a
+one-line error to stderr and exits 1.
+
+Every connector PR carries the overview: it starts the PR description (see
+[CONTRIBUTING.md](../../CONTRIBUTING.md#connector-pr-descriptions)) and the
+`/self-review-connector` report.
 
 ## merge_python_source.py
 

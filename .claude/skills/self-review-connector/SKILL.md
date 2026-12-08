@@ -17,11 +17,9 @@ markdown report at
 - Top 3–5 prioritized recommendations.
 - Per-section findings with `path:line` citations so the developer
   can navigate to each spot in seconds.
-- A **connector overview** at the top: a diagram and table of every
-  table with its sync mode (incremental, incremental with deletes,
-  append, full refresh), primary key and cursor, plus the connection
-  parameters, auth methods and allowed table options. The report is
-  posted to the PR, so every connector PR carries the overview.
+- The **connector overview** at the top (see
+  `tools/scripts/README.md`). The report is posted to the PR, so every
+  connector PR carries the overview.
 
 The skill **does not modify connector code or run agents**. Output is
 the input to a fix loop, not part of one.
@@ -90,13 +88,10 @@ into the report under its own heading (see the layout below):
 python tools/scripts/connector_overview.py {{source_name}}
 ```
 
-The script creates the connector the way its test class does, against
-the source simulator with the class's stand-in credentials, and reads
-`list_tables()`, `read_table_metadata()` and `connector_spec.yaml`. It
-makes no network calls and never runs in live mode. The overview is
-not scored. If the script fails, put its one-line error under the
-heading instead and fix the cause: a connector whose tables cannot be
-listed in simulate mode also fails B9/B10.
+What it shows and how it is built: `tools/scripts/README.md`. The
+overview is not scored. If the script fails, put its one-line error
+under the heading instead and fix the cause: a connector whose tables
+cannot be listed in simulate mode also fails B9/B10.
 
 ---
 

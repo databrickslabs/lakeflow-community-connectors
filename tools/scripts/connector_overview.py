@@ -4,8 +4,10 @@ The overview is built from the connector itself, not from its docs: the tables c
 ``list_tables()`` and each table's sync mode, primary key and cursor from
 ``read_table_metadata()``. The connector is created the way its test class does it, against the
 source simulator with the class's stand-in credentials, so no network and no real credentials
-are used. Connection parameters, auth methods and table options come from
-``connector_spec.yaml``.
+are used: the credential overrides the test harness reads (``CONNECTOR_TEST_CONFIG_JSON`` and
+``CONNECTOR_TEST_CONFIG_PATH``) are cleared while it runs. Anything the connector prints goes to
+stderr, so stdout holds only the overview. Connection parameters, auth methods and table
+options come from ``connector_spec.yaml``.
 
 The output goes into the connector's PR (the self-review report and the PR description), so
 reviewers see the shape of the source at a glance.
@@ -16,6 +18,7 @@ Usage::
 """
 
 import argparse
+import contextlib
 import importlib.util
 import inspect
 import os
@@ -38,6 +41,8 @@ SYNC_MODES = {
     "snapshot": "Full refresh (snapshot)",
 }
 _NODE_ID = re.compile(r"[^A-Za-z0-9_]")
+# Credential overrides the harness's _load_config reads before replay_config, in every mode.
+CREDENTIAL_OVERRIDES = ("CONNECTOR_TEST_CONFIG_JSON", "CONNECTOR_TEST_CONFIG_PATH")
 # Above this many tables the diagram shows a sample per sync mode, and the table folds away.
 LARGE = 40
 SAMPLE_PER_MODE = 10
@@ -78,57 +83,67 @@ def load_test_class(source: str):
 
 
 def table_metadata(test_class) -> List[Dict[str, Any]]:
-    """One entry per table, read from the connector in simulate mode. Never live: a test class
-    without a simulator spec is refused, and the mode is set here whatever the shell says."""
+    """One entry per table, read from the connector in simulate mode with its stand-in
+    credentials. Never live: a test class without a simulator spec is refused, and the mode is
+    set here whatever the shell says."""
     if not getattr(test_class, "simulator_source", None):
         raise OverviewError(
             f"{test_class.__name__} has no simulator_source; "
             "the overview runs only in simulate mode"
         )
-    previous = os.environ.get("CONNECTOR_TEST_MODE")
+    saved = {k: os.environ.pop(k, None) for k in ("CONNECTOR_TEST_MODE", *CREDENTIAL_OVERRIDES)}
     os.environ["CONNECTOR_TEST_MODE"] = "simulate"
     try:
-        test_class.setup_class()
-    except Exception as err:  # pylint: disable=broad-except
-        raise OverviewError(
-            f"could not create the connector in simulate mode: {type(err).__name__}: {err}"
-        ) from err
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                test_class.setup_class()
+            except Exception as err:  # pylint: disable=broad-except
+                raise OverviewError(
+                    f"could not create the connector in simulate mode: {type(err).__name__}: {err}"
+                ) from err
+            try:
+                return _read_tables(test_class)
+            finally:
+                test_class.teardown_class()
     finally:
-        if previous is None:
-            os.environ.pop("CONNECTOR_TEST_MODE", None)
-        else:
-            os.environ["CONNECTOR_TEST_MODE"] = previous
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _read_tables(test_class) -> List[Dict[str, Any]]:
+    connector = test_class.connector
+    configs = test_class.table_configs or {}
+    # The harness's own rule for which tables use partitioned reads.
+    is_partitioned = test_class()._is_partitioned  # pylint: disable=protected-access
+    rows = []
+    for table in _call("list_tables()", connector.list_tables):
+        options = configs.get(table, {})
+        metadata = _call(
+            f"read_table_metadata({table!r})", connector.read_table_metadata, table, options
+        )
+        metadata = metadata or {}
+        rows.append(
+            {
+                "table": table,
+                "ingestion_type": metadata.get("ingestion_type", "unknown"),
+                "primary_keys": list(metadata.get("primary_keys") or []),
+                "cursor_field": metadata.get("cursor_field"),
+                "partitioned": bool(_call(f"is_partitioned({table!r})", is_partitioned, table)),
+                "columns": _column_count(connector, table, options),
+            }
+        )
+    return rows
+
+
+def _call(what: str, func, *args):
+    """func(*args), with any failure as a one-line OverviewError naming the call."""
     try:
-        connector = test_class.connector
-        configs = test_class.table_configs or {}
-        rows = []
-        for table in connector.list_tables():
-            options = configs.get(table, {})
-            metadata = connector.read_table_metadata(table, options) or {}
-            rows.append(
-                {
-                    "table": table,
-                    "ingestion_type": metadata.get("ingestion_type", "unknown"),
-                    "primary_keys": list(metadata.get("primary_keys") or []),
-                    "cursor_field": metadata.get("cursor_field"),
-                    "partitioned": _partitioned(connector, table),
-                    "columns": _column_count(connector, table, options),
-                }
-            )
-        return rows
-    finally:
-        test_class.teardown_class()
-
-
-def _partitioned(connector, table: str) -> bool:
-    from databricks.labs.community_connector.interface.supports_partition import (
-        SupportsPartition,
-        SupportsPartitionedStream,
-    )
-
-    if isinstance(connector, SupportsPartitionedStream):
-        return bool(connector.is_partitioned(table))
-    return isinstance(connector, SupportsPartition)
+        return func(*args)
+    except Exception as err:  # pylint: disable=broad-except
+        raise OverviewError(f"{what} failed in simulate mode: {type(err).__name__}: {err}") from err
 
 
 def _column_count(connector, table: str, options: dict) -> Optional[int]:
@@ -199,15 +214,34 @@ def auth_line(spec: Dict[str, Any]) -> str:
     return "credentials: " + (", ".join(secrets) if secrets else "none declared")
 
 
+def _modes_present(rows: List[Dict[str, Any]]) -> List[str]:
+    """Every ingestion type in rows: the known ones in SYNC_MODES order, then any others."""
+    present = {r["ingestion_type"] for r in rows}
+    return [m for m in SYNC_MODES if m in present] + sorted(present - set(SYNC_MODES))
+
+
+def _node_ids(rows: List[Dict[str, Any]]) -> Dict[str, str]:
+    """A distinct Mermaid node id per table; names that sanitize alike get a numeric suffix."""
+    ids: Dict[str, str] = {}
+    used = set()
+    for row in rows:
+        base = f"t_{_NODE_ID.sub('_', row['table'])}"
+        node, n = base, 1
+        while node in used:
+            n += 1
+            node = f"{base}_{n}"
+        used.add(node)
+        ids[row["table"]] = node
+    return ids
+
+
 def render_mermaid(source: str, rows: List[Dict[str, Any]], spec: Dict[str, Any]) -> str:
     lines = ["flowchart LR"]
+    node_ids = _node_ids(rows)
     title = f"{source}<br/>{len(rows)} table(s)<br/>{auth_line(spec)}"
     lines.append(f'  src_node["{_label(title).replace("#lt;br/#gt;", "<br/>")}"]')
-    known = list(SYNC_MODES) + sorted({r["ingestion_type"] for r in rows} - set(SYNC_MODES))
-    for mode in known:
+    for mode in _modes_present(rows):
         members = [r for r in rows if r["ingestion_type"] == mode]
-        if not members:
-            continue
         group = f"mode_{_NODE_ID.sub('_', mode)}"
         lines.append(f'  subgraph {group}["{_label(SYNC_MODES.get(mode, mode))}"]')
         shown = members if len(rows) <= LARGE else members[:SAMPLE_PER_MODE]
@@ -220,7 +254,7 @@ def render_mermaid(source: str, rows: List[Dict[str, Any]], spec: Dict[str, Any]
             if row["partitioned"]:
                 parts.append("partitioned reads")
             label = "<br/>".join(_label(p) for p in parts)
-            lines.append(f'    t_{_NODE_ID.sub("_", row["table"])}["{label}"]')
+            lines.append(f'    {node_ids[row["table"]]}["{label}"]')
         if len(shown) < len(members):
             lines.append(
                 f'    more_{group}["+ {len(members) - len(shown)} more {_label(mode)} table(s)"]'
@@ -240,9 +274,7 @@ def render_markdown(source: str, rows: List[Dict[str, Any]], spec: Dict[str, Any
         "",
     ]
     counts = ", ".join(
-        f"{sum(r['ingestion_type'] == m for r in rows)} {m}"
-        for m in SYNC_MODES
-        if any(r["ingestion_type"] == m for r in rows)
+        f"{sum(r['ingestion_type'] == m for r in rows)} {m}" for m in _modes_present(rows)
     )
     out += [f"**{len(rows)} table(s):** {counts}", ""]
     if len(rows) > LARGE:
@@ -290,7 +322,9 @@ def overview(source: str) -> str:
     if not SOURCES.joinpath(source).is_dir():
         raise OverviewError(f"no connector at {SOURCES.joinpath(source).relative_to(REPO_ROOT)}")
     try:
-        test_class = load_test_class(source)
+        # Importing the test module imports the connector, which may print.
+        with contextlib.redirect_stdout(sys.stderr):
+            test_class = load_test_class(source)
     except OverviewError:
         raise
     except Exception as err:  # pylint: disable=broad-except

@@ -28,18 +28,14 @@ Internal contributors pushing branches inside `databrickslabs/lakeflow-community
 
 ## Connector PR descriptions
 
-A PR that adds or changes a connector starts its description with the connector overview: a
-diagram and table of every table with its sync mode (incremental, incremental with deletes,
-append or full refresh), primary key and cursor, plus the connection parameters, auth methods
-and allowed table options. Generate it from the connector itself and paste the output as is:
+A PR that adds or changes a connector starts its description with the connector overview.
+Generate it and paste the output as is:
 
 ```bash
 python tools/scripts/connector_overview.py <source_name>
 ```
 
-It runs the connector against its source simulator, so it needs no credentials or network. The
-self-review report (`/self-review-connector`) includes the same overview, so the self-review
-comment on the PR carries it too.
+What it shows and how it is built: [tools/scripts/README.md](tools/scripts/README.md#connector_overviewpy).
 
 ## Prebuilt connector wheels (`wheelhouse/`)
 
