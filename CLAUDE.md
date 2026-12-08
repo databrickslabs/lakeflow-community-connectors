@@ -10,7 +10,15 @@ When developing a connector, only modify files under `src/databricks/labs/commun
 
 Whenever you change a connector's packaged files (`*.py`, `connector_spec.yaml`, `pyproject.toml` under `sources/{source}/`), in the same change:
 
-1. Bump `version` in `sources/{source}/pyproject.toml` using the rules in `CONTRIBUTING.md` (Versioning): MAJOR if any table needs a full refresh or the user must change their configuration, MINOR for new capability, PATCH for fixes. Docs-only edits don't bump. Add the matching entry at the top of `sources/{source}/version-change-log.md` (format in `CONTRIBUTING.md`, Change log).
+1. Bump `version` in `sources/{source}/pyproject.toml` using the rules in `CONTRIBUTING.md` (Versioning): MAJOR if any table needs a full refresh or the user must change their configuration, MINOR for new capability, PATCH for fixes. No bump for anything that can't change a wheel (tests, CI, docs — the list in `CONTRIBUTING.md`, Prebuilt connector wheels). Add the matching entry at the top of `sources/{source}/version-change-log.md` (format in `CONTRIBUTING.md`, Change log).
+
+Gate before requesting review — the same command the Check Wheelhouse CI runs (after `pip install -r requirements/build.txt`):
+
+```bash
+python3 tools/scripts/build_wheelhouse.py all --dry-run --base origin/master
+```
+
+Exit 0 means every wheel CI would build is fine. A "bump `version`" error means the source changed under a version `master` already publishes; a change log error means the entry is missing or out of date. Never commit `wheelhouse/` to fix one: the Build Wheelhouse workflow rebuilds it after merge.
 
 The Build Wheelhouse workflow rebuilds `wheelhouse/` after merge. Framework changes (outside `sources/`, when explicitly asked) follow the same step with the root `pyproject.toml` and `version-change-log.md`. Full workflow: `.claude/skills/build_connector_package/SKILL.md`.
 

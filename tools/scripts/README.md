@@ -7,15 +7,20 @@ This directory contains utility scripts for the Lakeflow Community Connectors pr
 Builds the prebuilt wheels under `wheelhouse/` that the Databricks managed ingestion wizard installs, and checks them against the source. CI runs it: the Check Wheelhouse workflow on every PR, and the Build Wheelhouse workflow after merge, which opens a PR with the rebuilt wheels. See `CONTRIBUTING.md` (Prebuilt connector wheels, Versioning).
 
 ```bash
-# The Check Wheelhouse PR check: build without writing; fail if a wheel changed under a
-# version master already publishes, or a change log is out of date
+# The Check Wheelhouse PR check — CI runs exactly this: build every wheel without
+# writing; fail if a wheel changed under a version master already publishes, or a
+# change log is out of date
+python3 tools/scripts/build_wheelhouse.py all --dry-run --base origin/master
+
+# The same gate locally for one connector, against its PR base:
 python3 tools/scripts/build_wheelhouse.py <source_name> --dry-run --base origin/master
 
 python3 tools/scripts/build_wheelhouse.py <source_name>     # write wheelhouse/<source_name>/
 python3 tools/scripts/build_wheelhouse.py --framework       # write wheelhouse/_framework/
 python3 tools/scripts/build_wheelhouse.py all               # every connector and the framework
 
-# Don't write; also fail if a committed wheel is missing or stale (for reviewing a bot PR)
+# Don't write; also fail if a committed wheel is missing or stale
+# (for reviewing the bot/update-wheelhouse PR only)
 python3 tools/scripts/build_wheelhouse.py all --check
 ```
 

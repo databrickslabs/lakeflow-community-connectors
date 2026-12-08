@@ -15,13 +15,33 @@ on:
     # Default types plus `labeled` so a maintainer's `safe-to-test` add fires CI
     # on the exact labeled SHA.
     types: [opened, synchronize, reopened, labeled]
+    # Only what can change a wheel or the check itself. `wheelhouse/**` stays
+    # listed so the Reject step below fires on a PR that commits wheels —
+    # only the bot PR may change wheelhouse/.
+    paths:
+      - 'src/databricks/labs/community_connector/**'
+      - 'pyproject.toml'
+      - 'requirements/build.txt'
+      - 'tools/scripts/build_wheelhouse.py'
+      - '.github/workflows/check-wheelhouse.yml'
+      - 'wheelhouse/**'
 
 permissions:
   contents: read
   id-token: write  # JFrog OIDC token exchange (see .github/actions/configure-jfrog-pypi)
 
+# Superseded pushes (and label re-adds) on one PR cancel the earlier run instead
+# of racing it side by side.
+concurrency:
+  group: check-wheelhouse-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   check-wheelhouse:
+    # Any other label would rerun the full check on an unchanged commit; only
+    # `safe-to-test` (fork-PR authorization) needs a run. This workflow is
+    # advisory, so a `skipped` conclusion is fine.
+    if: github.event.action != 'labeled' || github.event.label.name == 'safe-to-test'
     runs-on:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest
@@ -56,6 +76,25 @@ jobs:
           # above is what gates fork code.
           allow-unsafe-pr-checkout: true
 
+      # Contributors don't commit wheels: the Build Wheelhouse bot PR does. A
+      # hand-committed wheel would never be rebuilt by CI (the post-merge build
+      # keeps a wheel whose contents already match), so master's wheels could
+      # drift from master's source.
+      - name: Reject wheelhouse/ changes outside the bot PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_BRANCH" = "bot/update-wheelhouse" ]; then
+            echo "OK: bot wheelhouse PR."
+            exit 0
+          fi
+          if git diff --name-only "$(git merge-base "$BASE_SHA" HEAD)" HEAD -- wheelhouse/ | grep -q .; then
+            echo "::error title=wheelhouse/ changed::Only the bot/update-wheelhouse PR may change wheelhouse/. Revert the wheelhouse/ files in this PR; the Build Wheelhouse workflow builds the wheels after merge. See CONTRIBUTING.md (Prebuilt connector wheels)."
+            exit 1
+          fi
+          echo "OK: no wheelhouse/ changes."
+
       # setup-uv instead of actions/setup-python: on runners with no cached Python,
       # setup-python upgrades pip from pypi.org, which the protected runners can't reach.
       - name: Setup uv
@@ -81,4 +120,9 @@ jobs:
       - name: Check versions and change logs
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python tools/scripts/build_wheelhouse.py all --dry-run --base "$BASE_SHA" --no-isolation
+        run: |
+          # Diff from the merge base, not the event's base.sha: a branch behind
+          # master would otherwise be flagged for packages master changed since
+          # the branch point.
+          MERGE_BASE=$(git merge-base "$BASE_SHA" HEAD)
+          python tools/scripts/build_wheelhouse.py all --dry-run --base "$MERGE_BASE" --no-isolation

@@ -72,10 +72,11 @@ Skip this section for a new connector. Otherwise, compare the change with `maste
    - **MAJOR** (`x.y.z` → `x+1.0.0`) if any table needs a full refresh or user action
    - **MINOR** (`x.y.z` → `x.y+1.0`) if nothing is needed and the change adds capability (table, nullable column, optional parameter, auth method, new dependency)
    - **PATCH** (`x.y.z` → `x.y.z+1`) for fixes, performance, logging and refactors
-   - **No bump** if only tests, `README.md` or `{{source_name}}_api_doc.md` changed. Stop here.
+   - **No bump** for anything that doesn't change a wheel (tests, CI, docs — the list in `CONTRIBUTING.md`, Prebuilt connector wheels). Stop here.
 3. If `master` already has a higher version than your branch's base, bump from `master`'s version.
 4. Add an entry at the top of `src/databricks/labs/community_connector/sources/{{source_name}}/version-change-log.md` with the new version, today's date and the bump type, filling in Changes, Compatibility, Upgrade instructions, Rollback and References (format in `CONTRIBUTING.md`, Change log). For MAJOR, Upgrade instructions must say what users must do, per table.
 5. Record the bump in the commit message and PR description too: `{{source_name}} 0.1.0 → 0.2.0 (MINOR): add the cohorts table`.
+6. Run the gate CI runs — after `pip install -r requirements/build.txt`, `python3 tools/scripts/build_wheelhouse.py all --dry-run --base origin/master` must exit 0. Never commit `wheelhouse/` to fix a failure: the Build Wheelhouse workflow rebuilds it after merge.
 
 If the change also touches framework code (outside `sources/`), bump the root `pyproject.toml`, add an entry to the root `version-change-log.md`, by the framework rules in `CONTRIBUTING.md` (Versioning → Framework: MAJOR if any connector must change, MINOR for new capability, PATCH for fixes; `source_simulator/` changes don't bump). The new framework version must satisfy every connector's `lakeflow-community-connectors` range: check each connector's `pyproject.toml`, and if a range excludes the new version, update those connectors in the same change (raise the cap and bump each one) or don't release the framework change.
 

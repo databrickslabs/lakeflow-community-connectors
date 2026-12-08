@@ -17,23 +17,26 @@ Usage:
     python tools/scripts/build_wheelhouse.py --framework
     python tools/scripts/build_wheelhouse.py all          # every connector + framework
 
-    # Exit 1 instead of writing if any wheel is missing or stale:
-    python tools/scripts/build_wheelhouse.py <source_name> --check
+    # Review a bot PR: exit 1 instead of writing if any committed wheel is
+    # missing or stale. Contributors don't commit wheels, so on a feature PR
+    # this always reports staleness — use --dry-run instead:
+    python tools/scripts/build_wheelhouse.py all --check
 
-    # Also fail if a wheel's contents changed since <ref> but its version is one
-    # <ref> already publishes in wheelhouse/:
-    python tools/scripts/build_wheelhouse.py <source_name> --check --base origin/master
-
-    # PR CI: run every check without writing wheelhouse/. Stale wheels are fine:
-    # the Build Wheelhouse workflow rebuilds them after merge.
+    # PR check: run every check without writing wheelhouse/. Also fail if a
+    # wheel's contents changed since <ref> but its version is one <ref> already
+    # publishes. Stale wheels are fine: the Build Wheelhouse workflow rebuilds
+    # them after merge.
     python tools/scripts/build_wheelhouse.py all --dry-run --base origin/master
 
-    # Build Wheelhouse after merge: rebuild changed wheels. A wheel whose contents
-    # changed under a version HEAD already publishes is kept, with a warning:
-    python tools/scripts/build_wheelhouse.py all --base HEAD
+    # Build Wheelhouse after merge: rebuild changed wheels. A wheel whose
+    # contents changed under a version the previous master commit already
+    # publishes is kept, with a warning:
+    python tools/scripts/build_wheelhouse.py all --base HEAD^
 
 Every run also checks each target's version-change-log.md: the newest entry must be for
-the version in pyproject.toml, and versions must decrease down the file.
+the version in pyproject.toml, and versions must decrease down the file. When the
+framework is a target, every connector's declared `lakeflow-community-connectors`
+range must contain the framework version.
 
 With --check or --dry-run, a missing bump or change log problem is an error; with
 --base as well, only for packages whose source changed since <ref>. When writing, it's
@@ -43,6 +46,7 @@ packages from building.
 
 import argparse
 import io
+import os
 import re
 import subprocess
 import sys
@@ -101,6 +105,45 @@ def expected_wheel_name(pyproject_text: str) -> str:
     name = re.sub(r"[-_.]+", "_", read_project_field(pyproject_text, "name")).lower()
     version = read_project_field(pyproject_text, "version")
     return f"{name}-{version}-py3-none-any.whl"
+
+
+def framework_requirement(pyproject_text: str) -> Optional[str]:
+    """Return the specifier a connector declares on the framework, e.g. `>=0.1.0,<1.0`."""
+    match = re.search(r'"lakeflow-community-connectors(?![-\w])\s*([^";]*)', pyproject_text)
+    return match.group(1).strip() if match else None
+
+
+def check_framework_compatibility(sources: List[str]) -> List[str]:
+    """Return errors for connectors whose declared framework range excludes the framework."""
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+    from packaging.version import Version
+
+    framework_version = Version(
+        read_project_field(pyproject_path(FRAMEWORK).read_text(), "version")
+    )
+    errors = []
+    uncapped = []
+    for source in sources:
+        spec = framework_requirement(pyproject_path(source).read_text())
+        if spec is None:
+            errors.append(f"{source}: doesn't declare a lakeflow-community-connectors dependency")
+            continue
+        try:
+            specifiers = SpecifierSet(spec)
+        except InvalidSpecifier:
+            errors.append(f"{source}: invalid framework range `{spec}`")
+            continue
+        if framework_version not in specifiers:
+            errors.append(
+                f"{source}: requires lakeflow-community-connectors{spec}, but the framework is "
+                f"{framework_version}; update the connector in the same PR or defer the framework "
+                "release (see CONTRIBUTING.md, Versioning)"
+            )
+        if not any(s.operator in ("<", "<=", "==", "~=") for s in specifiers):
+            uncapped.append(source)
+    if uncapped:
+        print("note        no framework upper cap (add `,<{next major}`): " + ", ".join(uncapped))
+    return errors
 
 
 def check_change_log(target: str) -> List[str]:
@@ -224,7 +267,27 @@ def check_version_bump(target: str, built: Path, base: str) -> Optional[str]:
     adding more code to that unpublished version is fine.
     """
     base_dir = WHEELHOUSE_DIR / target
-    if git_ls(base, base_dir) != [built.name]:
+    published = git_ls(base, base_dir)
+    if published != [built.name]:
+        # A version is never reused (CONTRIBUTING.md, Versioning), so a built wheel
+        # older than the one `base` publishes is a downgrade, not a new version.
+        if len(published) == 1:
+            from packaging.version import InvalidVersion, Version
+
+            def wheel_version(name: str) -> Version:
+                # `{name}-{version}-py3-none-any.whl`; version never contains `-`.
+                return Version(name[: -len(".whl")].split("-")[1])
+
+            try:
+                if wheel_version(built.name) < wheel_version(published[0]):
+                    version = read_project_field(pyproject_path(target).read_text(), "version")
+                    return (
+                        f"{target}: built {built.name} is older than the published {published[0]}; "
+                        f"a version is never reused or downgraded (pyproject.toml is {version}; "
+                        "see CONTRIBUTING.md, Versioning)"
+                    )
+            except InvalidVersion:
+                return None
         return None  # New connector, or a version `base` doesn't publish.
     base_bytes = git_show(base, base_dir / built.name)
     if base_bytes is None or comparable_contents(base_bytes) == comparable_contents(
@@ -240,7 +303,15 @@ def check_version_bump(target: str, built: Path, base: str) -> Optional[str]:
 
 
 def warn(message: str) -> None:
-    print(f"WARNING  {message}", file=sys.stderr)
+    """Print a warning: a GitHub annotation plus a step-summary line in Actions."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{message}", file=sys.stderr)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as step_summary:
+                step_summary.write(f"- {message}\n")
+    else:
+        print(f"WARNING  {message}", file=sys.stderr)
 
 
 def process(target: str, args: argparse.Namespace) -> List[str]:
@@ -250,6 +321,9 @@ def process(target: str, args: argparse.Namespace) -> List[str]:
     # A PR check only flags packages the PR changes: a package merged earlier without a
     # bump would otherwise flag every later PR.
     flag = not (checking and args.base) or changed_since(target, args.base)
+    if checking and args.base and not flag:
+        print(f"unchanged   {target}: not changed since {args.base}; skipping")
+        return []
     dest_dir = WHEELHOUSE_DIR / target
     expected = expected_wheel_name(pyproject_path(target).read_text())
     with tempfile.TemporaryDirectory() as tmp:
@@ -343,16 +417,30 @@ def main() -> int:
         parser.error(f"unknown source(s): {', '.join(unknown)}")
 
     errors = []
+    checking = args.check or args.dry_run
+    framework_errors = []
+    if FRAMEWORK in targets:
+        framework_errors = check_framework_compatibility(list_sources())
+        if checking:
+            errors += framework_errors
     for target in targets:
+        if target == FRAMEWORK and framework_errors and not checking:
+            # Don't publish a framework wheel the connectors can't resolve with.
+            errors += framework_errors
+            continue
         try:
             errors += process(target, args)
         except (RuntimeError, ValueError) as exc:
             errors.append(f"{target}: {exc}")
-    checking = args.check or args.dry_run
     for target in targets:
         if checking and args.base and not changed_since(target, args.base):
             continue
-        for problem in check_change_log(target):
+        try:
+            problems = check_change_log(target)
+        except (RuntimeError, ValueError) as exc:
+            errors.append(f"{target}: {exc}")
+            continue
+        for problem in problems:
             if checking:
                 errors.append(problem)
             else:
