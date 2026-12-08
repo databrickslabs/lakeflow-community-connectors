@@ -1319,8 +1319,9 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         """Read per-build timeline records (pipeline stages, jobs and steps).
 
         Incremental by completed-build finish time, like ``builds``. With
-        ``build_id`` (and a project) only that build's timeline is read and
-        the offset stays stable, as for a snapshot. ``max_records_per_batch``
+        ``build_id`` (and a project) only that build's timeline is read once
+        (using the build's finishTime), the offset advances to that build,
+        and subsequent calls return an empty batch. ``max_records_per_batch``
         caps the number of builds whose timelines are read per call.
         """
         build_id = table_options.get("build_id")
@@ -1331,8 +1332,30 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                     "build_timeline with 'build_id' also requires a "
                     "'project' (table option or connection parameter)"
                 )
-            rows = self._timeline_rows(project, {"id": int(build_id), "finishTime": None})
-            return iter(rows), start_offset or {}
+            build_id = int(build_id)
+            if (start_offset or {}).get("build_id") == build_id:
+                return iter([]), start_offset
+            response = request_with_retry(
+                self._session,
+                f"{self.base_url}/{project}/_apis/build/builds/{build_id}",
+                {"api-version": "7.1"},
+            )
+            if response.status_code == 404:
+                return iter([]), start_offset or {}
+            if response.status_code != 200:
+                raise RuntimeError(
+                    "Azure DevOps API error for build_timeline: "
+                    f"{response.status_code} {response.text}"
+                )
+            build = response.json()
+            rows = self._timeline_rows(project, build)
+            if not rows:
+                return iter([]), start_offset or {}
+            # Advance the offset
+            return iter(rows), {
+                "build_id": build_id,
+                "finishTime": build.get("finishTime"),
+            }
 
         offset = start_offset or {}
         while True:

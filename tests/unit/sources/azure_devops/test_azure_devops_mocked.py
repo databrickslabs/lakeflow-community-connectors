@@ -706,15 +706,22 @@ def test_build_timeline_raises_on_server_error(conn, monkeypatch):
         conn._read_build_timeline({}, {})
 
 
-def test_build_timeline_single_build_keeps_offset_stable(conn):
-    conn._session.get.return_value = _response(
-        json_body={"records": [{"id": "a", "type": "Job"}]}
-    )
+def test_build_timeline_single_build_advances_offset_then_empty(conn):
+    conn._session.get.side_effect = [
+        _response(json_body={"id": 42, "finishTime": "2024-01-02T00:00:00Z"}),
+        _response(json_body={"records": [{"id": "a", "type": "Job"}]}),
+    ]
 
     rows, end = conn._read_build_timeline({}, {"build_id": "42"})
+    rows = list(rows)
 
     assert [r["build_id"] for r in rows] == [42]
-    assert end == {}
+    assert rows[0]["build_finish_time"] == "2024-01-02T00:00:00Z"
+    assert end == {"build_id": 42, "finishTime": "2024-01-02T00:00:00Z"}
+
+    rows2, end2 = conn._read_build_timeline(end, {"build_id": "42"})
+    assert list(rows2) == []
+    assert end2 == end
 
 
 def test_pipelines_and_builds_raise_on_auth_error(conn):
