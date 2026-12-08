@@ -1,0 +1,19 @@
+# Jack Henry jXchange: one SOAP endpoint (POST) serves both tables, selected by
+# the SOAPAction header; a second endpoint is the OAuth token exchange.
+# The replay config uses soap_url=https://jx.example.test/soap and
+# token_url=https://jx.example.test/oauth/token.
+
+endpoints:
+  - path: "/oauth/token"
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.jack_henry_jxchange.handlers.soap:serve_token
+
+  - path: "/soap"
+    method: POST
+    corpus: gl_account_history
+    handler: databricks.labs.community_connector.source_simulator.specs.jack_henry_jxchange.handlers.soap:serve_soap
+    # Clone history rows with a PostDt after today so simulate-mode
+    # termination tests prove the connector caps EndDt at its init date.
+    synthesize_future_records:
+      cursor_field: PostDt
+      count: 3
