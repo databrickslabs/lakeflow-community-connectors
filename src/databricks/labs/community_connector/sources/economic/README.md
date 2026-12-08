@@ -41,8 +41,8 @@ Provide the following **connection-level** options when you create the connectio
 
 | Name | Type | Required | Description | Example |
 |---|---|---|---|---|
-| `app_secret_token` | string (secret) | yes | e-conomic app secret token. The connector sends it in the `X-AppSecretToken` header on every request. Store it as a Databricks secret, not inline. Use `demo` (together with `agreement_grant_token = demo`) to read the public demo agreement. | `<your-app-secret-token>` or `demo` |
-| `agreement_grant_token` | string (secret) | yes | e-conomic agreement grant token for the agreement you want to read. The connector sends it in the `X-AgreementGrantToken` header. The grant must include the roles for the tables you read, as listed under [Prerequisites](#prerequisites). Store it as a Databricks secret. | `<your-agreement-grant-token>` or `demo` |
+| `app_secret_token` | string (secret) | yes | e-conomic app secret token. The connector sends it in the `X-AppSecretToken` header on every request. It is stored encrypted and masked as a connection option; see the note on secrets below the table. Use `demo` (together with `agreement_grant_token = demo`) to read the public demo agreement. | `<your-app-secret-token>` or `demo` |
+| `agreement_grant_token` | string (secret) | yes | e-conomic agreement grant token for the agreement you want to read. The connector sends it in the `X-AgreementGrantToken` header. The grant must include the roles for the tables you read, as listed under [Prerequisites](#prerequisites). Stored encrypted and masked, like `app_secret_token`. | `<your-agreement-grant-token>` or `demo` |
 | `base_url` | string | no | Base URL for the e-conomic resource APIs. Defaults to `https://apis.e-conomic.com`. Override it only if e-conomic gives you a different host for your environment. | `https://apis.e-conomic.com` |
 | `projects_api_version` | string | no | Version of the Projects resource API, used by the 13 tables `employees`, `employee_groups`, `projects`, `project_time_entries`, `activities`, `activity_groups`, `project_groups`, `project_statuses`, `mileages`, `project_employees`, `project_customers`, `time_entry_prices` and `cost_types`. Accepts the version with or without a leading `v`. Defaults to `1.1.0`. | `1.1.0` |
 | `customers_api_version` | string | no | Version of the Customers resource API, used by the 3 tables `customers`, `customer_contacts` and `customer_delivery_locations`. Accepts the version with or without a leading `v`. Defaults to `3.1.0`. | `3.1.0` |
@@ -54,6 +54,8 @@ The full list of supported table-specific options for `externalOptionsAllowList`
 > **Note**: Table-specific options are **not** connection parameters. You set them per table under `table_configuration` in the pipeline spec. The connection only lets them through if their names are in `externalOptionsAllowList`.
 
 There is no OAuth flow. Both tokens are long-lived static values, and the connector sends them as headers on every request.
+
+> **Note on secrets**: Unity Catalog connections store option values encrypted, and the two token options are masked in the UI and API. Referencing a Unity Catalog secret from a connection instead of an inline value is only possible when your workspace has UC secrets in connections enabled; if it doesn't, enter the token values directly when you create the connection, and never put them in notebooks, pipeline specs or source control.
 
 ### Obtaining the Required Parameters
 

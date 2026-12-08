@@ -1,3 +1,7 @@
+from unittest.mock import patch
+
+import pytest
+
 from databricks.labs.community_connector.sources.economic.economic import (
     EconomicLakeflowConnect,
 )
@@ -36,3 +40,39 @@ class TestEconomicConnector(LakeflowConnectTests):
         "projects": {"max_records_per_batch": "8"},
         "project_time_entries": {"max_records_per_batch": "7"},
     }
+
+    # ------------------------------------------------------------------
+    # PR #302 review: the ``number$gt`` resume relies on ascending PK order,
+    # so a PK lower than an earlier one must fail the read, not skip rows.
+    # (A repeated PK is allowed: it is the same record, and the simulator's
+    # ``synthesize_future_records`` clones reuse the template row's PK.)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _entry(number):
+        return {"number": number, "lastUpdated": "2026-10-30T10:32:00"}
+
+    def test_cdc_scan_rejects_out_of_order_pks(self):
+        pages = [[self._entry(1), self._entry(3)], [self._entry(2)]]
+        with patch.object(self.connector, "_iter_pages", return_value=iter(pages)):
+            with pytest.raises(RuntimeError, match="not in ascending 'number' order"):
+                self.connector.read_table("project_time_entries", {}, {})
+
+    def test_cdc_resume_rejects_pk_below_after_pk(self):
+        offset = {
+            "phase": "scanning",
+            "cursor": "",
+            "scan_since": "",
+            "after_pk": 5,
+            "scan_max": "",
+        }
+        pages = [[self._entry(4)]]
+        with patch.object(self.connector, "_iter_pages", return_value=iter(pages)):
+            with pytest.raises(RuntimeError, match=r"\(4 after 5\)"):
+                self.connector.read_table("project_time_entries", offset, {})
+
+    def test_cdc_scan_accepts_ascending_and_repeated_pks(self):
+        pages = [[self._entry(1), self._entry(2)], [self._entry(2), self._entry(9)]]
+        with patch.object(self.connector, "_iter_pages", return_value=iter(pages)):
+            records, _ = self.connector.read_table("project_time_entries", {}, {})
+        assert [r["number"] for r in records] == [1, 2, 2, 9]

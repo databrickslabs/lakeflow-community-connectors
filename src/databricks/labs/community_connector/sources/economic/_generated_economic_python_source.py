@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import (
     Any,
+    Iterable,
     Iterator,
     Optional,
     Sequence,
@@ -1197,16 +1198,14 @@ def register_lakeflow_source(spark):
 
             records: list[dict] = []
             truncated = False
-            for page in self._iter_pages(api, resource, filter_expr=filter_expr):
-                for record in page:
-                    records.append(record)
-                    value = _normalize_ts(record.get(cursor_field))
-                    if value and value > scan_max:
-                        scan_max = value
-                    if len(records) >= max_records:
-                        truncated = True
-                        break
-                if truncated:
+            pages = self._iter_pages(api, resource, filter_expr=filter_expr)
+            for record in _in_pk_order(pages, table_name, pk, after_pk):
+                records.append(record)
+                value = _normalize_ts(record.get(cursor_field))
+                if value and value > scan_max:
+                    scan_max = value
+                if len(records) >= max_records:
+                    truncated = True
                     break
 
             if truncated:
@@ -1380,6 +1379,31 @@ def register_lakeflow_source(spark):
         if parsed.tzinfo is not None:
             parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
         return parsed.strftime(CURSOR_FORMAT)
+
+
+    def _in_pk_order(
+        pages: Iterable[list[dict]], table_name: str, pk: str, after_pk: Any
+    ) -> Iterator[dict]:
+        """Yield the records of ``pages``, raising if the PK ever decreases.
+
+        The cdc scan resumes with ``<pk>$gt:<last pk>``, which is only lossless
+        if items arrive in ascending PK order: a lower PK after a higher one
+        means rows below the resume point could be skipped by the next call,
+        so fail the read loudly instead. A repeated PK is the same record
+        (upserted on the PK) and loses nothing, so only a decrease is rejected.
+        """
+        prev = int(after_pk) if after_pk is not None else None
+        for page in pages:
+            for record in page:
+                current = int(record[pk])
+                if prev is not None and current < prev:
+                    raise RuntimeError(
+                        f"e-conomic {table_name}: items are not in ascending '{pk}' "
+                        f"order ({current} after {prev}); the resumable scan "
+                        "depends on it, so stopping instead of skipping rows."
+                    )
+                prev = current
+                yield record
 
 
     def _positive_int(options: dict[str, str], key: str, default: int) -> int:
