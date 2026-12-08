@@ -22,9 +22,6 @@ name: Connector Self-Review
 #
 # Add this workflow's check to ``master``'s required status checks to
 # turn it into a real merge gate.
-#
-# Pattern adapted from databricks-eng/plugin-marketplace's
-# ``auto-request-reviewers.yml`` / ``/plugin-self-review`` skill.
 
 on:
   pull_request:
