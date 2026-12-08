@@ -38,6 +38,7 @@ jobs:
       pipeline: ${{ steps.check.outputs.pipeline }}
       example: ${{ steps.check.outputs.example }}
       community_connector: ${{ steps.check.outputs.community_connector }}
+      tools: ${{ steps.check.outputs.tools }}
       sources: ${{ steps.check.outputs.sources }}
     steps:
       # First step (runs before any fork-controlled code is on disk).
@@ -137,6 +138,13 @@ jobs:
             echo "community_connector=true" >> $GITHUB_OUTPUT
           else
             echo "community_connector=false" >> $GITHUB_OUTPUT
+          fi
+
+          # Check tools scripts (and their tests)
+          if echo "$CHANGED_FILES" | grep -qE '^(tools/scripts/|tests/unit/tools/)'; then
+            echo "tools=true" >> $GITHUB_OUTPUT
+          else
+            echo "tools=false" >> $GITHUB_OUTPUT
           fi
 
           # Detect per-source connector changes
@@ -252,6 +260,55 @@ jobs:
       - name: Run libs tests
         run: |
           pytest tests/unit/libs/ -v
+
+  # Test tools scripts
+  test-tools:
+    needs: changes
+    if: ${{ needs.changes.outputs.tools == 'true' }}
+    runs-on:
+      group: databrickslabs-protected-runner-group
+      labels: linux-ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Opt-in required by actions/checkout >= v6.0.3 to check out a fork
+          # head from pull_request_target. See the rationale on the checkout
+          # step in .github/workflows/pylint.yml.
+          allow-unsafe-pr-checkout: true
+      # setup-uv instead of actions/setup-python: on runners with no cached Python,
+      # setup-python upgrades pip from pypi.org, which the protected runners can't reach.
+      - name: Setup uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.11.7"
+          checksum: "6681d691eb7f9c00ac6a3af54252f7ab29ae72f0c8f95bdc7f9d1401c23ea868"
+          # Fork code runs in this job; it must not write a cache that trusted runs reuse.
+          enable-cache: false
+      - name: Configure pip via JFrog proxy
+        uses: ./.github/actions/configure-jfrog-pypi
+      - name: Set up Python ${{ matrix.python-version }}
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          # --seed installs pip (fetched through JFrog) so the pip commands below run unchanged.
+          UV_INDEX_URL="$PIP_INDEX_URL" uv venv --python "$PYTHON_VERSION" --seed "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: |
+          LOCK="requirements/root.txt"
+          if [ ! -f "$LOCK" ]; then
+            echo "::error title=Missing lock::$LOCK is required. Run tools/scripts/regenerate-locks.sh and commit requirements/."
+            exit 1
+          fi
+          pip install -r "$LOCK"
+      - name: Run tools tests
+        run: |
+          pytest tests/unit/tools/ -v
 
   # Test pipeline
   test-pipeline:
@@ -493,6 +550,7 @@ jobs:
       - test-pipeline
       - test-example
       - test-community-connector
+      - test-tools
       - test-source
     runs-on:
       group: databrickslabs-protected-runner-group
