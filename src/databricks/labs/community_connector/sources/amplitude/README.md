@@ -130,7 +130,7 @@ These settings are **optional** — all tables work without them. To use them, a
 
 | Option | Applies to | Default | Description |
 |--------|-----------|---------|-------------|
-| `window_hours` | `events` | `24` | Width (in hours) of each Export API request. Reduce to `1`–`6` for high-volume projects that hit Export API timeouts or the 4 GB per-window limit. |
+| `window_hours` | `events` | `24` | Width (in hours) of each Export API request. Reduce to `1`–`6` for high-volume projects that hit Export API timeouts, the 4 GB per-window limit, or serverless memory limits. |
 | `lookback_hours` | `events` | `2` | How far back from "now" to stop reading, so the connector never queries hours whose data has not been published yet. Amplitude's Export API makes an hour's data available ~2 hours after the server receives it, so the default `2` avoids silently skipping not-yet-available events. Increase if you still see gaps; set `0` to read right up to the current hour. |
 | `window_days` | `active_users_counts`, `average_session_length`, `sessions_per_user`, `session_length_distribution` | `30` | Width (in days) of each date window. |
 | `m` | `active_users_counts` | `active` | User metric — `active` or `new`. |
@@ -222,6 +222,9 @@ These settings are **optional** — all tables work without them. To use them, a
 ### Export API timeouts (`504`) or size errors (`400`)
 - Reduce `window_hours` so each request covers a smaller time range.
 - For extremely high-volume projects, consider Amplitude's native S3 Export as an alternative.
+
+### Out of memory (`MEMORY_LIMIT_SERVERLESS`)
+- A run failing with `UDF_PYSPARK_USER_CODE_ERROR.MEMORY_LIMIT_SERVERLESS` read too many events in one window. Reduce `window_hours` for `events`.
 
 ### Rate limiting (`429`)
 - The connector retries `429`, `500`, `502`, `503`, and `504` responses with exponential backoff.
