@@ -167,6 +167,13 @@ class LakeflowConnectTests:
     # drain returns, or that are pending a fix. Same strict-xfail rule as above.
     completeness_exempt_tables: frozenset = frozenset()
 
+    # Per-table key fields for ``test_read_drains_full_corpus``, for connectors
+    # that overwrite part of the primary key on read (e.g. stamping the parent
+    # ID they iterated), so the full key can never match the corpus. List only
+    # fields the connector passes through unchanged: the check then still
+    # catches truncation, unlike an exemption. Format: {"table": ["field", ...]}.
+    completeness_key_fields: Dict[str, List[str]] = {}
+
     # ------------------------------------------------------------------
     # Setup
     # ------------------------------------------------------------------
@@ -850,9 +857,12 @@ class LakeflowConnectTests:
         Delete flows use the same reader (``read_table_deletes``), so
         ``cdc_with_deletes`` tables are checked through both read functions.
         Incremental tables only (snapshot tables are read in batch and may
-        return the same offset every time). Runs in every mode: the read_table
+        return the same offset every time). Runs in every mode. The read_table
         result is recorded by ``test_read_terminates`` from the calls it
-        already makes, so a live run doesn't repeat them.
+        already makes, so a live run doesn't repeat them; it is re-read only
+        when that result is missing (e.g. ``test_read_terminates`` was
+        deselected). For ``cdc_with_deletes`` tables, ``read_table_deletes`` is
+        always drained here, so a live run makes those calls.
         """
         tables = [
             t for t in self._non_partitioned_tables()
@@ -946,6 +956,12 @@ class LakeflowConnectTests:
             "completeness_exempt_tables", "the completeness check",
             lambda t: self._validate_full_drain(t, corpus_dir / f"{t}.json"),
         )
+        unknown = sorted(set(self.completeness_key_fields) - set(tables))
+        if unknown:
+            errors.append(
+                f"completeness_key_fields names tables the completeness check doesn't "
+                f"run on: {unknown}.\n  Fix: correct or remove those entries."
+            )
         if errors:
             pytest.fail("\n\n".join(errors))
 
@@ -955,7 +971,18 @@ class LakeflowConnectTests:
         if not isinstance(corpus, list) or not corpus:
             return None
         meta = self.connector.read_table_metadata(table, self._opts(table)) or {}
-        pks = meta.get("primary_keys") or []
+        override = self.completeness_key_fields.get(table)
+        pks = list(override) if override else (meta.get("primary_keys") or [])
+        if override and not all(
+            isinstance(r, dict) and all(k in r for k in override) for r in corpus
+        ):
+            # Never fall back to counts for an explicit override: that would
+            # quietly turn the key comparison off.
+            return (
+                f"[{table}] completeness_key_fields lists {override}, but not every "
+                f"record in corpus/{table}.json has those fields.\n"
+                "  Fix: list fields present in every corpus record."
+            )
 
         def _as_dict(rec):
             return rec if isinstance(rec, dict) else rec.asDict(recursive=True)

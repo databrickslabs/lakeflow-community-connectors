@@ -20,6 +20,7 @@ class _Fake:
     """A one-table connector; subclasses override ``read_table``."""
 
     ingestion_type = "cdc"
+    primary_keys = ["id"]
 
     def __init__(self, table="items"):
         self.table = table
@@ -29,7 +30,7 @@ class _Fake:
         return [self.table]
 
     def read_table_metadata(self, table, options):
-        return {"primary_keys": ["id"], "cursor_field": "n", "ingestion_type": self.ingestion_type}
+        return {"primary_keys": self.primary_keys, "cursor_field": "n", "ingestion_type": self.ingestion_type}
 
 
 class Good(_Fake):
@@ -95,6 +96,23 @@ class SnapshotFirstPageOnly(_Fake):
         if start is None:
             return iter(ROWS[:2]), None
         return iter(ROWS), None
+
+
+class Restamping(_Fake):
+    """Overwrites the ``parent`` part of the key with the parent it iterated."""
+
+    primary_keys = ["id", "parent"]
+    drop_last = False
+
+    def read_table(self, table, start, options):
+        if start:
+            return iter([]), dict(start)
+        rows = ROWS[:-1] if self.drop_last else ROWS
+        return iter({**r, "parent": "iterated"} for r in rows), {"n": len(rows)}
+
+
+class RestampingTruncated(Restamping):
+    drop_last = True
 
 
 class _Harness(LakeflowConnectTests):
@@ -225,3 +243,38 @@ def test_drain_cap_is_an_error_not_a_partial_pass(harness):
     h = harness(NeverConverges())
     _fails(h.test_read_terminates, "did not converge in 10 iterations")
     _fails(h.test_read_drains_full_corpus, "did not converge in 10 iterations")
+
+
+# ------------------------------------------------------- key field overrides
+
+
+def _corpus_with_parent(tmp_path):
+    rows = [{**r, "parent": "corpus"} for r in ROWS]
+    (tmp_path / "items.json").write_text(json.dumps(rows))
+
+
+def test_restamped_key_fails_without_an_override(harness, tmp_path):
+    _corpus_with_parent(tmp_path)
+    _fails(harness(Restamping()).test_read_drains_full_corpus, "none of them among")
+
+
+def test_key_override_compares_on_the_unchanged_field(harness, tmp_path):
+    _corpus_with_parent(tmp_path)
+    harness(Restamping(), completeness_key_fields={"items": ["id"]}).test_read_drains_full_corpus()
+
+
+def test_key_override_still_catches_truncation(harness, tmp_path):
+    _corpus_with_parent(tmp_path)
+    h = harness(RestampingTruncated(), completeness_key_fields={"items": ["id"]})
+    _fails(h.test_read_drains_full_corpus, r"returned 2 of the 3 distinct keys")
+
+
+def test_key_override_naming_a_missing_field_fails_instead_of_counting(harness, tmp_path):
+    _corpus_with_parent(tmp_path)
+    h = harness(Restamping(), completeness_key_fields={"items": ["nope"]})
+    _fails(h.test_read_drains_full_corpus, r"not every record in corpus/items.json has those fields")
+
+
+def test_key_override_for_an_unknown_table_is_reported(harness):
+    h = harness(Good(), completeness_key_fields={"ghost": ["id"]})
+    _fails(h.test_read_drains_full_corpus, r"doesn't run on: \['ghost'\]")
