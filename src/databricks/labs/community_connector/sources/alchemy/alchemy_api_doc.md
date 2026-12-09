@@ -438,7 +438,7 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/assets/nfts/contracts/by-address
 
 **Pagination:** `pageKey` cursor; also supports `pageSize`.
 
-**Primary key:** `(address, network, contract.address)`
+**Primary key:** `(address, network, contract_address)`. The connector copies `contract.address` into a flat top-level `contract_address` column, because the framework cannot use dotted-path primary keys.
 
 **Ingestion type:** `snapshot`
 
@@ -551,7 +551,7 @@ GET https://api.g.alchemy.com/prices/v1/YOUR_API_KEY/tokens/by-symbol?symbols=ET
 
 **Pagination:** No pagination — single response for all requested symbols.
 
-**Primary key:** `(symbol, currency)` for a point-in-time snapshot. For time-series use, add `lastUpdatedAt` to the key.
+**Primary key:** `(symbol)`. The connector emits one row per symbol, with that symbol's per-currency quotes nested in the `prices` array, so `currency` / `lastUpdatedAt` are not row-level keys. The table is a snapshot, replaced on every run.
 
 **Ingestion type:** `snapshot` — always returns the latest price. Run on a schedule to build a price history.
 
@@ -620,7 +620,7 @@ POST https://api.g.alchemy.com/prices/v1/{apiKey}/tokens/by-address
 
 **Pagination:** No pagination.
 
-**Primary key:** `(network, address, currency)`
+**Primary key:** `(network, address)`. As with `token_prices_by_symbol`, each row nests its per-currency quotes in `prices`.
 
 **Ingestion type:** `snapshot`
 
@@ -725,7 +725,7 @@ POST https://api.g.alchemy.com/prices/v1/{apiKey}/tokens/historical
 
 **Pagination:** No pagination — all data points for the requested range returned in one response. For large historical loads, batch requests by date range.
 
-**Primary key:** `(symbol OR (network, address), currency, timestamp)`
+**Primary key:** `(symbol, network, address, timestamp)`. Requests select by `symbol` or by `contract_address` on the connection network, so either `symbol` or (`network`, `address`) is null on a given row. `currency` is a column, not a key: one request returns one currency. The table is `append`, written through `append_flow`, which does not key rows, so the nullable key columns do not drop data.
 
 **Cursor field:** `timestamp` — for incremental sync, store the last `endTime` and use it as `startTime` for the next batch.
 
@@ -881,7 +881,7 @@ GET https://eth-mainnet.g.alchemy.com/nft/v3/YOUR_API_KEY/getNFTsForOwner?owner=
 
 **Pagination:** `pageKey` cursor; pass in `pageKey` query param. Max 100 per page.
 
-**Primary key:** `(owner, network, contract.address, tokenId)` — `owner` must be tracked by the connector since it is not in the response body.
+**Primary key:** `(owner, network, contract_address, tokenId)`. `owner` is stamped by the connector, since it is not in the response body. The connector copies `contract.address` into a flat top-level `contract_address` column, because the framework cannot use dotted-path primary keys.
 
 **Ingestion type:** `snapshot` — reflects current ownership. `acquiredAt.blockNumber` can serve as a loose cursor, but ownership changes (transfers out) are not reflected without a full re-snapshot.
 
@@ -951,7 +951,7 @@ Same structure as a single item from `nfts_by_wallet.ownedNfts[]` — see that t
 
 **Pagination:** No pagination — single token per request.
 
-**Primary key:** `(contract.address, tokenId, network)` — `network` tracked externally.
+**Primary key:** `(network, contract_address, tokenId)`. `network` is stamped by the connector. The connector copies `contract.address` into a flat top-level `contract_address` column, because the framework cannot use dotted-path primary keys.
 
 **Ingestion type:** `snapshot` — metadata can change if the NFT creator updates the URI. Recommended: re-sync periodically or on-demand. Use `refreshCache: true` only when freshness is critical (incurs extra latency).
 
@@ -1025,7 +1025,7 @@ GET https://eth-mainnet.g.alchemy.com/nft/v3/YOUR_API_KEY/getContractMetadata?co
 
 **Pagination:** No pagination — single contract per request.
 
-**Primary key:** `(address, network)` — `network` tracked externally.
+**Primary key:** `(network, address)`. `network` is stamped by the connector.
 
 **Ingestion type:** `snapshot` — contract metadata (name, symbol, total supply) can change via contract upgrades. Periodic re-sync recommended.
 
@@ -1093,7 +1093,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 **Pagination:** No pagination — single contract per request.
 
-**Primary key:** `(contractAddress, marketplace)` for a point-in-time snapshot. Add `retrievedAt` for a time-series.
+**Primary key:** `(network, contractAddress, marketplace)`. The table is a snapshot replaced on every run, so `retrievedAt` is a column, not a key.
 
 **Ingestion type:** `snapshot` — poll on schedule (no finer than 5-minute intervals due to cache). ETH-only limitation means this is not useful for Polygon/Base NFT collections.
 
@@ -1107,17 +1107,17 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 |-------|-------------|
 | `tokens_by_wallet` | `(address, network, tokenAddress)` — use `"NATIVE"` for null `tokenAddress` |
 | `token_balances_by_wallet` | `(address, network, tokenAddress)` |
-| `nft_collections_by_wallet` | `(address, network, contract.address)` |
+| `nft_collections_by_wallet` | `(address, network, contract_address)` |
 | `wallet_transfers` | `(network, uniqueId)` |
-| `token_prices_by_symbol` | `(symbol, currency, lastUpdatedAt)` |
-| `token_prices_by_address` | `(network, address, currency)` |
-| `token_prices_historical` | `(symbol OR (network, address), currency, timestamp)` |
-| `nfts_by_wallet` | `(owner, network, contract.address, tokenId)` |
-| `nft_metadata` | `(contract.address, tokenId, network)` |
-| `nft_contract_metadata` | `(address, network)` |
-| `nft_floor_prices` | `(contractAddress, marketplace, retrievedAt)` |
+| `token_prices_by_symbol` | `(symbol)` — per-currency quotes nested in `prices` |
+| `token_prices_by_address` | `(network, address)` — per-currency quotes nested in `prices` |
+| `token_prices_historical` | `(symbol, network, address, timestamp)` — `symbol` or (`network`, `address`) is null depending on the selector |
+| `nfts_by_wallet` | `(owner, network, contract_address, tokenId)` |
+| `nft_metadata` | `(network, contract_address, tokenId)` |
+| `nft_contract_metadata` | `(network, address)` |
+| `nft_floor_prices` | `(network, contractAddress, marketplace)` |
 
-**Note:** `owner` and `network` context for NFT v3 tables must be tracked by the connector since they do not appear in response bodies.
+**Note:** `owner` and `network` context for NFT v3 tables must be tracked by the connector since they do not appear in response bodies. The keys above are the connector's `TABLE_METADATA` (`alchemy_schemas.py`); `contract_address` is the flattened copy of `contract.address`.
 
 ---
 
