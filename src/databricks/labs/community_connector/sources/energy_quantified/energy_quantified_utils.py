@@ -37,6 +37,9 @@ _LOG = logging.getLogger(__name__)
 
 _TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
 
+# Statuses that mean the API key is wrong or lacks access.
+AUTH_ERROR_STATUS_CODES: frozenset[int] = frozenset({401, 403})
+
 
 # --------------------------------------------------------------------------- #
 # URL encoding
@@ -182,6 +185,12 @@ def api_get(
     response headers, not the envelope).
     """
     resp = request_with_retry(session, "GET", url, rate_limiter=rate_limiter, params=params)
+    if resp.status_code in AUTH_ERROR_STATUS_CODES:
+        raise RuntimeError(
+            f"Energy Quantified rejected the credentials for {label} ({resp.status_code}). "
+            "Check the 'api_key' connection option, and that the key's subscription "
+            f"covers this curve. Response: {resp.text[:500]}"
+        )
     if resp.status_code >= 400:
         raise RuntimeError(
             f"Energy Quantified API error for {label}: {resp.status_code} {resp.text[:500]}"

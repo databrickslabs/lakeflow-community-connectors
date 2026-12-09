@@ -1,0 +1,527 @@
+"""Focused tests for Energy Quantified paging, capping, and key handling.
+
+The simulator-backed suite in ``test_energy_quantified_lakeflow_connect.py``
+uses a tiny corpus (two instances, one window per range table), so the
+``max_records_per_batch`` cap, the ``instances`` page walk, and the
+curves header pagination are never exercised there.  These tests swap
+``api_get`` for a deterministic fake so each path runs end to end.
+"""
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import requests
+
+from databricks.labs.community_connector.sources.energy_quantified import (
+    energy_quantified as eq_module,
+)
+from databricks.labs.community_connector.sources.energy_quantified import (
+    energy_quantified_utils as eq_utils,
+)
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified import (
+    EnergyQuantifiedLakeflowConnect,
+)
+
+# pylint: disable-next=line-too-long
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
+    TABLE_METADATA,
+)
+
+INIT_TS = "2026-05-20 00:00:00+00:00"
+INIT_DATE = "2026-05-20"
+CURVE = "Test Curve MWh/h H Forecast"
+MAX_BATCHES = 100
+# Guards against a non-terminating page walk hanging the suite.
+MAX_API_CALLS = 500
+
+
+def _parse_eq(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _make_connector() -> EnergyQuantifiedLakeflowConnect:
+    connector = EnergyQuantifiedLakeflowConnect({"api_key": "test-key"})
+    # Pin the init-time cap so tests don't depend on the wall clock.
+    connector._init_ts = INIT_TS  # pylint: disable=protected-access
+    connector._init_date = INIT_DATE  # pylint: disable=protected-access
+    return connector
+
+
+def _instance(issued: str, tag: str = "", rows: int = 2) -> dict:
+    return {
+        "curve": {"name": CURVE},
+        "instance": {"issued": issued, "tag": tag},
+        "resolution": {"frequency": "PT1H", "timezone": "UTC"},
+        "data": [
+            {"d": f"2026-06-01 {hour:02d}:00:00+00:00", "v": float(hour)} for hour in range(rows)
+        ],
+    }
+
+
+class FakeInstancesApi:
+    """Mimics ``/instances/{curve}/``: newest first, inclusive bounds, ``limit``."""
+
+    def __init__(self, instances: list[dict]) -> None:
+        self._instances = sorted(
+            instances, key=lambda obj: _parse_eq(obj["instance"]["issued"]), reverse=True
+        )
+        self.calls: list[dict] = []
+
+    def __call__(self, _session, _url, _label, *, rate_limiter, params=None, return_headers=False):
+        del rate_limiter, return_headers
+        params = dict(params or {})
+        self.calls.append(params)
+        if len(self.calls) > MAX_API_CALLS:
+            raise AssertionError("instances page walk is not making progress")
+        latest = params.get("issued-at-latest")
+        earliest = params.get("issued-at-earliest")
+        selected = []
+        for obj in self._instances:
+            issued = _parse_eq(obj["instance"]["issued"])
+            if latest and issued > _parse_eq(latest):
+                continue
+            if earliest and issued < _parse_eq(earliest):
+                continue
+            selected.append(obj)
+        return selected[: int(params.get("limit", 5))]
+
+
+def _drain(connector, table_name: str, table_options: dict, start_offset: dict | None = None):
+    """Call ``read_table`` until the offset stops moving; return rows + final offset."""
+    rows: list[dict] = []
+    offset = start_offset or {}
+    for _ in range(MAX_BATCHES):
+        records, next_offset = connector.read_table(table_name, offset, table_options)
+        rows.extend(records)
+        if next_offset == offset:
+            return rows, offset
+        offset = next_offset
+    pytest.fail(f"read_table({table_name!r}) did not converge in {MAX_BATCHES} batches")
+    return rows, offset
+
+
+def _instance_keys(rows: list[dict]) -> list[tuple]:
+    return [(_parse_eq(r["issued"]), r["tag"], r["datetime"]) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# instances
+# --------------------------------------------------------------------------- #
+
+
+def _seven_hourly_instances() -> list[dict]:
+    return [_instance(f"2026-05-1{day} 06:00:00+00:00") for day in range(1, 8)]
+
+
+def test_instances_capped_batches_read_every_instance_exactly_once(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi(_seven_hourly_instances())
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    connector = _make_connector()
+    options = {
+        "curve_name": CURVE,
+        "start_date": "2026-05-01",
+        "limit": "2",
+        "max_records_per_batch": "3",
+    }
+
+    # Act
+    rows, _ = _drain(connector, "instances", options)
+
+    # Assert
+    keys = _instance_keys(rows)
+    assert len(keys) == len(set(keys)), "an instance was emitted more than once"
+    assert len(keys) == 7 * 2, "an instance was skipped"
+
+
+def test_instances_capped_batch_cuts_only_between_instances(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(_seven_hourly_instances()))
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "max_records_per_batch": "3"}
+
+    # Act
+    records, offset = connector.read_table("instances", {}, options)
+    rows = list(records)
+
+    # Assert: 3 rows requested, instances have 2 rows each -> 2 whole instances.
+    assert len(rows) == 4
+    assert offset != {}
+
+
+def test_instances_capped_offset_keeps_window_and_resume_point(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(_seven_hourly_instances()))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "max_records_per_batch": "3"}
+
+    # Act
+    _, offset = _make_connector().read_table("instances", {}, options)
+
+    # Assert: kept the 17th and 16th; resume strictly below the 16th.
+    assert offset == {
+        "issued": "2026-04-30 23:59:59+00:00",
+        "window_top": INIT_TS,
+        "next_upper": "2026-05-16 05:59:59+00:00",
+    }
+
+
+def test_instances_capped_walk_resumed_by_new_trigger_keeps_its_window(monkeypatch):
+    # Arrange: first trigger caps; a later trigger has a newer init cap
+    # and a new instance appears in between.
+    instances = _seven_hourly_instances()
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "max_records_per_batch": "3"}
+    first_rows, offset = _make_connector().read_table("instances", {}, options)
+    instances.append(_instance("2026-05-25 06:00:00+00:00"))
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    later = _make_connector()
+    later._init_ts = "2026-05-30 00:00:00+00:00"  # pylint: disable=protected-access
+
+    # Act
+    rest, _ = _drain(later, "instances", options, start_offset=offset)
+
+    # Assert: every instance exactly once, including the new one.
+    keys = _instance_keys(list(first_rows) + rest)
+    assert len(keys) == len(set(keys)) == 8 * 2
+
+
+def test_instances_issued_exactly_at_floor_and_cap_are_included_once(monkeypatch):
+    # Arrange
+    instances = [_instance("2026-05-01 00:00:00+00:00"), _instance(INIT_TS)]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+
+    # Act
+    rows, final_offset = _drain(connector, "instances", options)
+    again, _ = connector.read_table("instances", final_offset, options)
+
+    # Assert
+    assert {r["issued"] for r in rows} == {"2026-05-01 00:00:00+00:00", INIT_TS}
+    assert len(rows) == 2 * 2
+    assert not list(again)
+
+
+def test_instances_limit_one_terminates_without_duplicates(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi(_seven_hourly_instances())
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "1"}
+
+    # Act
+    rows, _ = _drain(connector, "instances", options)
+
+    # Assert
+    keys = _instance_keys(rows)
+    assert len(keys) == len(set(keys)) == 7 * 2
+    assert len(fake.calls) < 20, "page walk did not make progress"
+
+
+def test_instances_same_issued_different_tags_across_pages_are_all_read(monkeypatch):
+    # Arrange: two tags share one issue time and the page edge (limit=2)
+    # falls between them.  Stepping the bound back past that time would
+    # lose tag "b"; re-requesting it without dedup would repeat tag "a".
+    issued = "2026-05-15 06:00:00+00:00"
+    instances = [
+        _instance("2026-05-16 06:00:00+00:00"),
+        _instance(issued, tag="a"),
+        _instance(issued, tag="b"),
+        _instance("2026-05-14 06:00:00+00:00"),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
+
+    # Act
+    rows, _ = _drain(connector, "instances", options)
+
+    # Assert
+    keys = _instance_keys(rows)
+    assert len(keys) == len(set(keys)) == 4 * 2
+
+
+def test_instances_walk_stops_when_server_ignores_upper_bound(monkeypatch):
+    # Arrange: a full page that ignores issued-at-latest on every call.
+    page = [_instance("2026-05-12 06:00:00+00:00"), _instance("2026-05-11 06:00:00+00:00")]
+    calls: list[dict] = []
+
+    def ignoring_api_get(
+        _session, _url, _label, *, rate_limiter, params=None, return_headers=False
+    ):
+        del rate_limiter, return_headers
+        calls.append(params)
+        if len(calls) > MAX_API_CALLS:
+            raise AssertionError("instances page walk is not making progress")
+        return page
+
+    monkeypatch.setattr(eq_module, "api_get", ignoring_api_get)
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
+
+    # Act
+    rows, _ = _drain(_make_connector(), "instances", options)
+
+    # Assert
+    assert len(rows) == 2 * 2
+    assert len(calls) <= 5
+
+
+def test_instances_compares_issued_as_datetimes_not_text(monkeypatch):
+    # Arrange: 12:00+02:00 is 10:00Z, before the 10:30Z init cap, but
+    # sorts after it as text.
+    monkeypatch.setattr(
+        eq_module, "api_get", FakeInstancesApi([_instance("2026-05-11 12:00:00+02:00")])
+    )
+    connector = _make_connector()
+    connector._init_ts = "2026-05-11 10:30:00+00:00"  # pylint: disable=protected-access
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+
+    # Act
+    rows, _ = _drain(connector, "instances", options)
+
+    # Assert
+    assert len(rows) == 2
+
+
+def test_instances_incremental_sync_returns_only_newer_instances(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(_seven_hourly_instances()))
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+    start = {"issued": "2026-05-15 06:00:00+00:00"}
+
+    # Act
+    rows, _ = _drain(connector, "instances", options, start_offset=start)
+
+    # Assert: 16th and 17th only.
+    issued = sorted({r["issued"] for r in rows})
+    assert issued == ["2026-05-16 06:00:00+00:00", "2026-05-17 06:00:00+00:00"]
+
+
+def test_instances_first_sync_sends_default_lower_bound(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi([])
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    # Real init-time cap: the default floor is relative to the wall clock.
+    connector = EnergyQuantifiedLakeflowConnect({"api_key": "test-key"})
+
+    # Act
+    connector.read_table("instances", {}, {"curve_name": CURVE})
+
+    # Assert
+    earliest = fake.calls[0].get("issued-at-earliest")
+    assert earliest, "first sync must bound the walk"
+    floor = datetime.now(timezone.utc) - timedelta(days=31)
+    assert _parse_eq(earliest) >= floor
+
+
+def test_instances_first_sync_honours_start_date(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi([])
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    connector = _make_connector()
+
+    # Act
+    connector.read_table("instances", {}, {"curve_name": CURVE, "start_date": "2026-05-01"})
+
+    # Assert
+    assert _parse_eq(fake.calls[0]["issued-at-earliest"]) == datetime(
+        2026, 5, 1, tzinfo=timezone.utc
+    )
+
+
+def test_instances_excludes_instances_after_init_cap(monkeypatch):
+    # Arrange
+    instances = [_instance("2026-05-19 06:00:00+00:00"), _instance("2026-05-21 06:00:00+00:00")]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    connector = _make_connector()
+
+    # Act
+    rows, _ = _drain(connector, "instances", {"curve_name": CURVE, "start_date": "2026-05-01"})
+
+    # Assert
+    assert {r["issued"] for r in rows} == {"2026-05-19 06:00:00+00:00"}
+
+
+# --------------------------------------------------------------------------- #
+# Range tables (single-driver path)
+# --------------------------------------------------------------------------- #
+
+
+def _daily_rows(begin: str, end: str) -> list[dict]:
+    day = datetime.fromisoformat(begin)
+    stop = datetime.fromisoformat(end)
+    rows = []
+    while day < stop:
+        rows.append({"curve_name": CURVE, "datetime": day.date().isoformat(), "value": 1.0})
+        day += timedelta(days=1)
+    return rows
+
+
+@pytest.mark.parametrize("table_name", ["timeseries", "ohlc", "srmc"])
+def test_range_table_cap_does_not_skip_rest_of_window(monkeypatch, table_name):
+    # Arrange: 10-day windows, cap of 3 rows -> the cap lands mid-window.
+    cursor_field = TABLE_METADATA[table_name]["cursor_field"]
+
+    def fake_fetch(_self, _options, begin, end):
+        return [{**row, cursor_field: row["datetime"]} for row in _daily_rows(begin, end)]
+
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect, f"_fetch_{table_name}", fake_fetch, raising=True
+    )
+    connector = _make_connector()
+    options = {
+        "curve_name": CURVE,
+        "period": "month",
+        "front": "1",
+        "start_date": "2026-04-20",
+        "end_date": "2026-05-20",
+        "partition_days": "10",
+        "max_records_per_batch": "3",
+    }
+
+    # Act
+    rows, final_offset = _drain(connector, table_name, options)
+
+    # Assert
+    days = [r[cursor_field] for r in rows]
+    assert len(days) == len(set(days)) == 30
+    assert final_offset == {"cursor": INIT_DATE}
+
+
+def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
+    # Arrange: lookback (7d) wider than a window (5d) — a cut inside the
+    # lookback zone would hand back a cursor behind the one we resumed from.
+    def fake_fetch(_self, _options, begin, end):
+        return [{**row, "begin": row["datetime"]} for row in _daily_rows(begin, end)]
+
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_periods", fake_fetch)
+    connector = _make_connector()
+    options = {
+        "curve_name": CURVE,
+        "start_date": "2026-04-01",
+        "partition_days": "5",
+        "lookback_days": "7",
+        "max_records_per_batch": "3",
+    }
+    offset = {"cursor": "2026-05-01"}
+
+    # Act / Assert
+    for _ in range(MAX_BATCHES):
+        _, next_offset = connector.read_table("periods", offset, options)
+        if next_offset == offset:
+            break
+        assert next_offset["cursor"] > offset["cursor"], "periods cursor did not advance"
+        offset = next_offset
+    assert offset == {"cursor": INIT_DATE}
+
+
+# --------------------------------------------------------------------------- #
+# srmc primary key
+# --------------------------------------------------------------------------- #
+
+
+def test_srmc_delivery_only_rows_have_non_null_primary_key():
+    # Arrange
+    body = {
+        "contract": {"period": "month", "front": None, "delivery": "2026-07-01"},
+        "timeseries": {"curve": {"name": CURVE}, "data": [{"d": "2026-05-01", "v": 10.0}]},
+    }
+    options = {"period": "month", "delivery": "2026-07-01"}
+
+    # Act
+    rows = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+        CURVE, body, options
+    )
+
+    # Assert
+    primary_keys = TABLE_METADATA["srmc"]["primary_keys"]
+    assert rows and all(rows[0][key] is not None for key in primary_keys)
+
+
+def test_srmc_front_and_delivery_contracts_get_distinct_keys():
+    # Arrange
+    front_body = {"contract": {"period": "month", "front": 1}, "data": [{"d": "2026-05-01"}]}
+    delivery_body = {
+        "contract": {"period": "month", "delivery": "2026-07-01"},
+        "data": [{"d": "2026-05-01"}],
+    }
+
+    # Act
+    front_row = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+        CURVE, front_body, {"period": "month", "front": "1"}
+    )[0]
+    delivery_row = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+        CURVE, delivery_body, {"period": "month", "delivery": "2026-07-01"}
+    )[0]
+
+    # Assert
+    primary_keys = TABLE_METADATA["srmc"]["primary_keys"]
+    assert tuple(front_row[k] for k in primary_keys) != tuple(delivery_row[k] for k in primary_keys)
+
+
+# --------------------------------------------------------------------------- #
+# curves pagination
+# --------------------------------------------------------------------------- #
+
+
+def test_curves_follows_last_page_header(monkeypatch):
+    # Arrange: full pages of 2 on pages 1-2, short page 3, X-Last-Page=3.
+    pages = {1: ["a", "b"], 2: ["c", "d"], 3: ["e"]}
+    seen_pages: list[int] = []
+
+    def fake_api_get(_session, _url, _label, *, rate_limiter, params=None, return_headers=False):
+        del rate_limiter
+        assert return_headers
+        page = params["page"]
+        seen_pages.append(page)
+        body = [{"name": name} for name in pages.get(page, [])]
+        return body, {"x-last-page": "3"}
+
+    monkeypatch.setattr(eq_module, "api_get", fake_api_get)
+    connector = _make_connector()
+
+    # Act
+    records, _ = connector.read_table("curves", {}, {"page_size": "2"})
+
+    # Assert
+    assert [r["name"] for r in records] == ["a", "b", "c", "d", "e"]
+    assert seen_pages == [1, 2, 3]
+
+
+def test_curves_without_headers_stops_on_short_page(monkeypatch):
+    # Arrange
+    pages = {1: ["a", "b"], 2: ["c"]}
+    seen_pages: list[int] = []
+
+    def fake_api_get(_session, _url, _label, *, rate_limiter, params=None, return_headers=False):
+        del rate_limiter, return_headers
+        seen_pages.append(params["page"])
+        return [{"name": n} for n in pages.get(params["page"], [])], {}
+
+    monkeypatch.setattr(eq_module, "api_get", fake_api_get)
+
+    # Act
+    records, _ = _make_connector().read_table("curves", {}, {"page_size": "2"})
+
+    # Assert
+    assert [r["name"] for r in records] == ["a", "b", "c"]
+    assert seen_pages == [1, 2]
+
+
+# --------------------------------------------------------------------------- #
+# Auth error hint
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_error_names_api_key_option(monkeypatch, status):
+    # Arrange
+    response = requests.Response()
+    response.status_code = status
+    response._content = b'{"message": "Invalid API key"}'  # pylint: disable=protected-access
+    monkeypatch.setattr(eq_utils, "request_with_retry", lambda *a, **k: response)
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="api_key"):
+        eq_utils.api_get(requests.Session(), "https://example.invalid", "curves", rate_limiter=None)

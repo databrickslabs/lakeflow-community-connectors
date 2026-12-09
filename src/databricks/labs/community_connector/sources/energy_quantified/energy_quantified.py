@@ -71,6 +71,25 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
 
 _LOG = logging.getLogger(__name__)
 
+# EQ issue times have one-second resolution; used to turn inclusive
+# ``issued-at-*`` bounds into exclusive ones.
+_ISSUED_STEP = timedelta(seconds=1)
+
+
+def _parse_issued(value: str | None) -> datetime | None:
+    """Parse an EQ ``issued`` value to an aware UTC datetime.
+
+    EQ may return ``issued`` with a local offset (``+02:00``), so
+    values must be compared as datetimes, never as text.  Naive values
+    are taken as UTC.
+    """
+    parsed = parse_iso_date_or_datetime(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
 
 class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     """LakeflowConnect implementation for Energy Quantified.
@@ -97,7 +116,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             Timezone for returned datetimes.  Defaults to ``UTC``.
         start_date / end_date (optional)
             Date range for range-query tables.  Falls back to
-            ``now() - 30d`` and ``now()`` respectively.
+            ``now() - 30d`` and ``now()`` respectively.  ``start_date``
+            also bounds the first ``instances`` sync by issue date.
         lookback_days (optional)
             Cursor lookback for the ``periods`` CDC table (default 7).
             Re-scans recently-opened intervals each microbatch to
@@ -107,7 +127,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             30 days; tune to balance executor parallelism against
             request count.
         max_records_per_batch (optional)
-            Admission-control cap on records returned per call.
+            Admission-control cap on records returned per call, for
+            ``instances`` and for range tables on the single-driver
+            path (``read_table``).  Batches are cut only between whole
+            instances / windows.  Partitioned reads ignore it; their
+            batch size is set by ``partition_days``.
     """
 
     def __init__(self, options: dict[str, str]) -> None:
@@ -136,9 +160,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         # ``_init_ts`` uses Energy Quantified's space-separated datetime
         # form (e.g. ``2026-05-11 12:00:00+00:00``) because EQ's query
         # parser rejects the canonical ``T``-separated ISO 8601 form on
-        # ``issued-at-latest`` / ``issued-at-earliest``.  Records returned
-        # by the API use the same shape, so string comparisons between
-        # ``_init_ts`` and a record's ``issued`` line up.
+        # ``issued-at-latest`` / ``issued-at-earliest``.  Records may
+        # carry ``issued`` with a local offset, so the connector
+        # compares them as datetimes (``_parse_issued``), never as text.
         now = datetime.now(timezone.utc)
         self._init_ts = to_eq_datetime(now)
         self._init_date = to_iso_date(now)
@@ -244,6 +268,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         per-task proxy falls back to ``read_table`` (it treats any
         exception from ``get_partitions`` as "this table isn't
         partitionable").
+
+        ``max_records_per_batch`` deliberately does not apply here:
+        each partition is one whole window, and truncating it would
+        drop rows the offset has already moved past.  Batch size on
+        this path is set by ``partition_days`` (documented in README).
         """
         if table_name not in PARTITIONED_TABLES:
             raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
@@ -389,7 +418,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     # instances — cursor walk-backward (append)
     # ================================================================== #
 
-    def _read_instances(  # pylint: disable=too-many-branches,too-many-statements
+    def _read_instances(
         self,
         start_offset: dict,
         table_options: dict[str, str],
@@ -397,112 +426,155 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         """Read forecast instances for one curve.
 
         ``/instances/{curve}/`` returns full timeseries data per
-        instance.  EQ's list is reverse-chronological (newest first)
-        and the cursor walks backward via ``issued-at-latest``.
-        Incremental sync uses ``issued-at-earliest`` advanced to the
-        max ``issued`` seen so far.
+        instance, newest first, and pages backward via the inclusive
+        ``issued-at-latest`` bound.  Each sync reads the window
+        ``(issued, window_top]``: ``issued`` is the exclusive
+        high-water mark of earlier syncs (or the ``start_date`` floor on
+        a first sync) and ``window_top`` is the init-time cap.
+
+        When ``max_records_per_batch`` cuts the walk short, the offset
+        keeps the same window and records ``next_upper`` — the point
+        to resume the backward walk from — so older instances are read
+        by the following calls.  The offset only advances to
+        ``window_top`` once the whole window has been returned.
         """
         curve_name = require_option(table_options, "curve_name", "instances")
-        since: str | None = start_offset.get("issued")
-        if since and since >= self._init_ts:
+        since = start_offset.get("issued") or self._instances_floor(table_options)
+        window_top = start_offset.get("window_top") or self._init_ts
+        resume_upper = start_offset.get("next_upper")
+        since_dt = _parse_issued(since)
+        top_dt = _parse_issued(window_top)
+        if since_dt is None or top_dt is None:
+            raise ValueError(f"Invalid instances offset: {start_offset!r}")
+        if resume_upper is None and since_dt >= top_dt:
             return iter([]), start_offset
 
-        max_records = parse_max_records(table_options)
-        limit = parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT)
-        # EQ caps at 25 (10 with ensembles); enforce so a misconfigured
-        # option doesn't trigger a 400 from the server.
-        limit = max(1, min(limit, 25))
+        limit = max(1, min(parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT), 25))
+        records, cut_at = self._walk_instances(
+            curve_name,
+            self._instances_params(table_options, since_dt, limit),
+            window=(since_dt, top_dt),
+            upper=resume_upper or window_top,
+            max_records=parse_max_records(table_options),
+        )
+        if cut_at is not None:
+            resume = to_eq_datetime(cut_at - _ISSUED_STEP)
+            return iter(records), {"issued": since, "window_top": window_top, "next_upper": resume}
+        return iter(records), {"issued": window_top}
 
-        # Walk backward from the upper bound (init_ts).  On subsequent
-        # microbatches we constrain the lower bound to ``since`` so we
-        # only fetch newly-issued forecasts.
+    def _instances_floor(self, table_options: dict[str, str]) -> str:
+        """Return the exclusive lower bound for a first ``instances`` sync.
+
+        Bounds the first walk the same way the range tables are bounded
+        (``start_date``, else ``DEFAULT_INITIAL_LOOKBACK_DAYS``) so a
+        curve with years of forecasts is not read into memory at once.
+        """
+        start = parse_iso_date_or_datetime(self._resolve_start_date(table_options))
+        if start is None:
+            raise ValueError(
+                f"Table 'instances' has an invalid start_date: {table_options.get('start_date')!r}"
+            )
+        return to_eq_datetime(start - _ISSUED_STEP)
+
+    @staticmethod
+    def _instances_params(
+        table_options: dict[str, str], since_dt: datetime, limit: int
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "limit": limit,
-            "issued-at-latest": self._init_ts,
+            # ``issued-at-earliest`` is inclusive; the offset is exclusive.
+            "issued-at-earliest": to_eq_datetime(since_dt + _ISSUED_STEP),
+            "timezone": table_options.get("timezone", "UTC"),
         }
-        if since:
-            params["issued-at-earliest"] = since
+        for opt_key, http_key in (
+            ("tags", "tags"),
+            ("exclude_tags", "exclude-tags"),
+            ("frequency", "frequency"),
+        ):
+            if opt_key in table_options:
+                params[http_key] = table_options[opt_key]
+        return params
 
-        # Optional tag filters.
-        if "tags" in table_options:
-            params["tags"] = table_options["tags"]
-        if "exclude_tags" in table_options:
-            params["exclude-tags"] = table_options["exclude_tags"]
-        if "frequency" in table_options:
-            params["frequency"] = table_options["frequency"]
-        params["timezone"] = table_options.get("timezone", "UTC")
+    def _walk_instances(
+        self,
+        curve_name: str,
+        params: dict[str, Any],
+        *,
+        window: tuple[datetime, datetime],
+        upper: str,
+        max_records: int | None,
+    ) -> tuple[list[dict], datetime | None]:
+        """Page backward through ``window`` (exclusive low, inclusive high).
 
+        Returns the rows plus ``cut_at`` — the oldest issue time that
+        was fully read when the cap stopped the walk, or ``None`` when
+        the window was drained.  Batches are cut only between distinct
+        issue times so every instance sharing an issue time (one per
+        tag) lands in the same batch.
+        """
         url = f"{API_BASE_URL}/instances/{encode_curve_name(curve_name)}/"
-
+        since_dt, top_dt = window
         records: list[dict] = []
-        max_issued: str | None = since
-        cap_hit = False
-        cursor_upper = self._init_ts
-
+        seen: set[tuple[datetime, str]] = set()
+        cut_at: datetime | None = None
         while True:
-            params["issued-at-latest"] = cursor_upper
             body = api_get(
                 self._session,
                 url,
                 "instances",
                 rate_limiter=self._rate_limiter,
-                params=params,
+                params={**params, "issued-at-latest": upper},
             )
-            # EQ returns a JSON array of timeseries objects for the
-            # full-load endpoint.
-            batch = body if isinstance(body, list) else []
-            if not batch:
-                break
+            page = body if isinstance(body, list) else []
+            oldest: datetime | None = None
+            new_in_page = 0
+            for ts_obj in page:
+                instance = ts_obj.get("instance") or {}
+                issued_dt = _parse_issued(instance.get("issued"))
+                if issued_dt is None:
+                    _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
+                    continue
+                if cut_at is not None and issued_dt < cut_at:
+                    return records, cut_at
+                oldest = issued_dt if oldest is None else min(oldest, issued_dt)
+                key = (issued_dt, instance.get("tag") or "")
+                if key in seen or not since_dt < issued_dt <= top_dt:
+                    continue
+                seen.add(key)
+                new_in_page += 1
+                records.extend(_explode_instance_response(curve_name, ts_obj))
+                if cut_at is None and max_records is not None and len(records) >= max_records:
+                    cut_at = issued_dt
+            if len(page) < params["limit"] or oldest is None or oldest <= since_dt:
+                return records, None
+            next_upper = self._next_instances_upper(oldest, new_in_page)
+            if not new_in_page and next_upper >= _parse_issued(upper):
+                # The bound did not move: the server is ignoring
+                # ``issued-at-latest``.  Stop rather than loop forever.
+                _LOG.warning(
+                    "Energy Quantified ignored issued-at-latest=%s; stopping the instances walk",
+                    upper,
+                )
+                return records, None
+            upper = to_eq_datetime(next_upper)
 
-            oldest_in_batch: str | None = None
-            for ts_obj in batch:
-                for rec in _explode_instance_response(curve_name, ts_obj):
-                    issued = rec.get("issued")
-                    if since and issued and issued <= since:
-                        continue
-                    if issued and issued > self._init_ts:
-                        # Defensive — should be filtered server-side
-                        # via ``issued-at-latest=_init_ts``.
-                        continue
-                    records.append(rec)
-                    if issued and (max_issued is None or issued > max_issued):
-                        max_issued = issued
-                    if max_records is not None and len(records) >= max_records:
-                        cap_hit = True
-                        break
-                if cap_hit:
-                    break
-                instance_issued = (ts_obj.get("instance") or {}).get("issued")
-                if instance_issued and (
-                    oldest_in_batch is None or instance_issued < oldest_in_batch
-                ):
-                    oldest_in_batch = instance_issued
-            if cap_hit:
-                break
+    @staticmethod
+    def _next_instances_upper(oldest: datetime, new_in_page: int) -> datetime:
+        """Return the next inclusive ``issued-at-latest`` bound.
 
-            # EQ returns up to ``limit`` instances per call; stop when
-            # the page is short or we've walked all the way back to
-            # ``since``.
-            if len(batch) < limit:
-                break
-            if oldest_in_batch is None:
-                break
-            if since and oldest_in_batch <= since:
-                break
-            # Advance the upper cursor backward to one tick before
-            # the oldest issue we just saw to avoid re-fetching it.
-            cursor_upper = oldest_in_batch
-
-        if cap_hit:
-            return iter(records), {"issued": max_issued or self._init_ts}
-
-        # Window fully drained — anchor at init_ts so subsequent calls
-        # short-circuit via the early-exit at the top of this method.
-        end_cursor = max_issued if max_issued and max_issued >= self._init_ts else self._init_ts
-        end_offset = {"issued": end_cursor}
-        if start_offset and start_offset == end_offset:
-            return iter([]), start_offset
-        return iter(records), end_offset
+        Re-requesting ``oldest`` keeps other tags issued at that same
+        time that fell past the page edge; ``seen`` drops the repeats.
+        A page with nothing new holds only already-seen instances, so
+        step one second back to guarantee progress.
+        """
+        if new_in_page:
+            return oldest
+        _LOG.warning(
+            "At least 'limit' instances share issue time %s; any past the page edge are skipped. "
+            "Raise the 'limit' table option (max 25) to read them all.",
+            oldest,
+        )
+        return oldest - _ISSUED_STEP
 
     # ================================================================== #
     # Range-query readers (timeseries / ohlc / srmc / periods)
@@ -611,27 +683,34 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         records: list[dict] = []
         last_window_end = start
         cap_hit = False
+        # With a lookback the walk starts behind ``since``; a cut there
+        # would return a cursor at or behind the one we resumed from, so
+        # the cap may only stop the walk at a window ending past it.
+        resume_dt = parse_iso_date_or_datetime(since)
 
         for window in _split_date_range_into_partitions(start, end, partition_days):
             batch = fetcher(table_options, window["begin"], window["end"])
-            for rec in batch:
-                cursor_val = rec.get(cursor_field)
-                if cursor_val and cursor_val > self._init_date:
-                    # Defensive — outside the window we requested.
-                    continue
-                records.append(rec)
-                if max_records is not None and len(records) >= max_records:
-                    cap_hit = True
-                    break
+            records.extend(
+                rec
+                for rec in batch
+                # Defensive — drop anything past the init-time cap.
+                if not (rec.get(cursor_field) and rec.get(cursor_field) > self._init_date)
+            )
             last_window_end = window["end"]
-            if cap_hit:
+            # Check the cap only after the whole window is kept: the
+            # cursor moves window by window, so stopping mid-window
+            # would move it past rows that were never returned.
+            past_resume = (
+                resume_dt is None or parse_iso_date_or_datetime(last_window_end) > resume_dt
+            )
+            if max_records is not None and len(records) >= max_records and past_resume:
+                cap_hit = True
                 break
 
         if cap_hit:
-            # Resume at the last completed window's end on the next
-            # call so we don't lose data inside a partially-emitted
-            # window (the underlying fetch is for the whole window,
-            # so progress is window-granular not record-granular).
+            # Resume at the end of the last fully returned window.  A
+            # batch can exceed the cap by up to one window's rows;
+            # lower ``partition_days`` for a tighter bound.
             return iter(records), {cursor_key: last_window_end}
 
         terminal = {cursor_key: self._init_date}
@@ -1080,6 +1159,7 @@ def _explode_srmc_response(
         except (TypeError, ValueError):
             front = None
     delivery = contract.get("delivery") or table_options.get("delivery")
+    contract_key = _srmc_contract_key(front, delivery)
 
     rows: list[dict[str, Any]] = []
     for item in data_items:
@@ -1091,6 +1171,7 @@ def _explode_srmc_response(
                 "date": item.get("d"),
                 "value": item.get("v"),
                 "period": period,
+                "contract_key": contract_key,
                 "front": front,
                 "delivery": delivery,
                 "efficiency": options.get("efficiency"),
@@ -1104,6 +1185,20 @@ def _explode_srmc_response(
             }
         )
     return rows
+
+
+def _srmc_contract_key(front: int | None, delivery: str | None) -> str:
+    """Return the always-populated contract identifier used in the srmc PK.
+
+    A request names its contract by ``front`` or by ``delivery``, so
+    exactly one of the two is set on every row (``_fetch_srmc``
+    rejects requests with neither).
+    """
+    if front is not None:
+        return f"front:{front}"
+    if delivery:
+        return f"delivery:{delivery}"
+    raise ValueError("SRMC response has neither a front nor a delivery contract")
 
 
 def _slim_srmc_options(value: Any) -> dict[str, Any] | None:

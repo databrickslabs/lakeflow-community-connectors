@@ -130,19 +130,18 @@ GET https://app.energyquantified.com/api/metadata/curves/
 **Note on HTTP query parameter names:** The SDK translates Python underscore params (`page_size`) to hyphen form (`page-size`) in the actual HTTP request. The REST API expects hyphens.
 
 ### Pagination
-Page-based. The response envelope contains:
+Page-based. On the wire the body is a top-level JSON **array** of curve objects; the pagination metadata is carried in response **headers**:
 
-```json
-{
-  "total_items": 607,
-  "total_pages": 61,
-  "page": 1,
-  "page_size": 10,
-  "data": [ ... ]
-}
-```
+| Header | Meaning |
+|--------|---------|
+| `X-Current-Page` | Page number of this response (1-indexed) |
+| `X-Last-Page` | Number of the last page |
+| `X-Page-Size` | Page size in effect |
+| `X-Total-Items` | Total matching curves |
 
-Iterate pages until `page >= total_pages`. Use `page-size=500` to reduce round-trips (max page size is not explicitly documented; 500 has been used in practice).
+Iterate pages until `page >= X-Last-Page`; if the headers are absent, stop at the first empty or short page. Use `page-size=500` to reduce round-trips (max page size is not explicitly documented; 500 has been used in practice).
+
+The Python SDK wraps this in a list object exposing `total_items` / `total_pages` / `page` / `page_size` attributes — that is the SDK's presentation, not the HTTP response shape.
 
 ### Response Fields (per curve object)
 
@@ -330,7 +329,7 @@ Forecast instances — each row represents one time-stamped value from one forec
 For `/list/` the response contains metadata only (no timeseries data). For `load`, the response contains full timeseries data per instance.
 
 ### Pagination
-**Cursor-based, not offset.** Walk backward through time: set `issued_at_latest` to the oldest `issued` datetime seen in the last response. Continue until fewer than `limit` instances are returned or `issued_at_earliest` is reached.
+**Cursor-based, not offset.** Walk backward through time: set `issued-at-latest` to the oldest `issued` datetime seen in the last response. Both bounds are **inclusive**, so the next page repeats the instances issued at that time — de-duplicate on `(issued, tag)`, and step the bound back one second when a page brings nothing new. Continue until fewer than `limit` instances are returned or `issued-at-earliest` is reached. Compare `issued` values as datetimes: the API may return them with a local UTC offset (e.g. `+02:00`).
 
 ### Response JSON Structure (`/list/`)
 
@@ -385,7 +384,7 @@ Returns an array of timeseries objects. Each is the same structure as the `/time
 `(curve_name, issued, tag, datetime)`
 
 ### Cursor Field
-`issued` — walk backward with `issued_at_latest` cursor. For incremental sync from a Lakeflow perspective, record the latest `issued` seen and use `issued_at_earliest=<last_seen>` on the next run.
+`issued` — walk backward with the `issued-at-latest` cursor. For incremental sync from a Lakeflow perspective, record the latest `issued` seen and use `issued-at-earliest=<last_seen + 1s>` on the next run (the bound is inclusive). Bound the first sync with a `start_date`-derived `issued-at-earliest` so a long forecast history is not read in one pass.
 
 ### Ingestion Type
 `append` — once a forecast is issued it does not change. New instances are added over time.
@@ -395,7 +394,7 @@ Returns an array of timeseries objects. Each is the same structure as the `/time
 
 ### Example Request
 ```
-GET https://app.energyquantified.com/api/instances/DE%20Wind%20Power%20Production%20GWh%20H%20Forecast/list/?limit=20&issued_at_latest=2024-02-01T00:00:00
+GET https://app.energyquantified.com/api/instances/DE%20Wind%20Power%20Production%20GWh%20H%20Forecast/list/?limit=20&issued-at-latest=2024-02-01%2000:00:00
 X-API-Key: <key>
 ```
 

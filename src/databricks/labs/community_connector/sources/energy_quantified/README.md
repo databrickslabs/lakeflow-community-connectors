@@ -49,7 +49,7 @@ The Energy Quantified connector exposes **6 tables** that map onto Energy Quanti
 | `instances` | Forecast instances for `INSTANCE` curves. Each row is one (issue, delivery) tuple — useful for forecast accuracy analysis where multiple issues coexist for the same delivery. | `(curve_name, issued, tag, datetime)` | `issued` | `append` | `curve_name` |
 | `periods` | Open-interval data for `PERIOD` curves — installed capacity, plant outages (REMIT), reservoir levels, maintenance windows. One row per interval. | `(curve_name, begin)` | `begin` | `cdc` | `curve_name` |
 | `ohlc` | Open/High/Low/Close market data for tradable energy contracts (power, gas, coal futures) on `OHLC` curves. One row per trading day per contract. | `(curve_name, traded_at, period, front, delivery)` | `traded_at` | `append` | `curve_name` |
-| `srmc` | Short-Run Marginal Cost derived from coal / gas OHLC curves. Daily series in EUR/MWh, parameterised by efficiency, carbon factors, and a specific contract. | `(curve_name, date, period, front)` | `date` | `append` | `curve_name`, `period`, and either `front` or `delivery` |
+| `srmc` | Short-Run Marginal Cost derived from coal / gas OHLC curves. Daily series in EUR/MWh, parameterised by efficiency, carbon factors, and a specific contract. | `(curve_name, date, period, contract_key)` | `date` | `append` | `curve_name`, `period`, and either `front` or `delivery` |
 
 ### Partitioned reads
 
@@ -62,6 +62,7 @@ The Energy Quantified connector exposes **6 tables** that map onto Energy Quanti
 - **Scenarios preserved** — `timeseries` rows for `SCENARIO_TIMESERIES` curves keep the 40 weather-year ensemble values in a nullable `scenarios` array column.
 - **Nullable `value`** — Energy Quantified represents missing data points as `{"d": "...", "v": null}` rather than omitting the row. The connector preserves these gaps; filter `WHERE value IS NOT NULL` downstream if needed.
 - **OHLC product fields hoisted** — `traded_at`, `period`, `front`, `delivery` are top-level columns (not nested under a `product` struct) so they can participate in the composite primary key.
+- **SRMC contract key** — an SRMC request names its contract by `front` or by `delivery`, and the other column comes back null. `contract_key` is always set (`front:1`, `delivery:2026-07-01`, …) so the primary key never has a null column whichever way you query.
 - **SRMC audit trail** — `srmc` rows carry both flat `efficiency` / `carbon_emissions` columns and a full `options` struct (efficiency, carbon emissions, conversion factors, carbon tax area) reflecting the exact factors Energy Quantified used for the calculation.
 
 ## Table Options
@@ -78,12 +79,12 @@ All curve-scoped tables (`timeseries`, `instances`, `periods`, `ohlc`, `srmc`) r
 
 | Option | Applies to | Default | Description |
 |--------|------------|---------|-------------|
-| `start_date` | `timeseries`, `periods`, `ohlc`, `srmc` | `now() - 30d` | Inclusive start date (ISO 8601 `YYYY-MM-DD` or datetime). |
+| `start_date` | `timeseries`, `instances`, `periods`, `ohlc`, `srmc` | `now() - 30d` | Inclusive start date (ISO 8601 `YYYY-MM-DD` or datetime). For `instances` it bounds the issue dates read on the first sync. |
 | `end_date` | `timeseries`, `periods`, `ohlc`, `srmc` | `now()` | Exclusive end date. |
 | `timezone` | `timeseries`, `instances`, `periods` | `UTC` | Timezone for returned datetimes (`UTC`, `CET`, `Europe/Gas_Day`, …). |
 | `partition_days` | `timeseries`, `periods`, `ohlc`, `srmc` | `30` | Per-partition window size for parallel reads. Tune to balance executor parallelism against request count. |
 | `lookback_days` | `periods` | `7` | CDC re-scan window. The connector widens the read backward by this many days each microbatch to catch revisions to recently opened intervals (notably outage revisions). |
-| `max_records_per_batch` | all curve-scoped tables | unlimited | Admission-control cap on records per microbatch. The connector clamps and resumes at the last completed window. |
+| `max_records_per_batch` | `instances`; range tables on the single-driver path only | unlimited | Admission-control cap on records per microbatch. Batches are cut only at whole-instance or whole-window boundaries, so a batch can exceed the cap by up to one instance issue time or one `partition_days` window; the next batch resumes exactly where the last one stopped. Partitioned reads (the default for `timeseries`, `periods`, `ohlc`, `srmc`) ignore this option — size their batches with `partition_days` instead. |
 
 ### Catalog filters (`curves` only)
 
@@ -122,7 +123,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 | `tags` | Filter by instance tag (e.g. `ec` for ECMWF). |
 | `exclude_tags` | Exclude specific tags. |
 | `frequency` | Aggregation frequency override. |
-| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). |
+| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). Keep it at least as large as the number of tags issued at the same time: the API cannot page within one issue time, so instances past the page edge at a shared issue time are skipped (the connector logs a warning when this can happen). |
 
 ### Contract specifiers (`ohlc`, `srmc`)
 

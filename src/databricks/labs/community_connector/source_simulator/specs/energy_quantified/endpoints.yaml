@@ -121,16 +121,17 @@ endpoints:
   #
   # Response is a JSON ARRAY of full-load instance objects, each with
   # its own {resolution, curve, instance: {issued, tag}, data: [...]}
-  # block.  `single_entity: true` tells the simulator to return the
-  # corpus as a top-level list rather than wrapping it in an envelope,
-  # which matches what the SDK and the connector expect.
+  # block.  `pagination_style: none` with no wrapper returns the
+  # corpus as a top-level list, matching what the SDK and the connector
+  # expect.  (Do not use `single_entity: true` here: it returns the
+  # corpus verbatim and skips the issued-at-* filters, `limit`, and
+  # `synthesize_future_records`.)
 
   - path: "/api/instances/{curve_name}/"
     method: GET
     corpus: instances
     response:
       pagination_style: none
-      single_entity: true
     params:
       issued-at-latest:   {role: filter, field: instance.issued, op: lte}
       issued-at-earliest: {role: filter, field: instance.issued, op: gte}

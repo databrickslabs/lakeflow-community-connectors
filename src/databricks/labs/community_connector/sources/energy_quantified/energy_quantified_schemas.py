@@ -189,16 +189,18 @@ TABLE_SCHEMAS: dict[str, StructType] = {
     ),
     # ---- /srmc/{curve_name}/timeseries/ ----
     # Daily SRMC values for the configured contract.  All PK columns
-    # (curve_name / date / period / front / delivery) are flat.
-    # ``efficiency`` and ``carbon_emissions`` are hoisted out of the
-    # response ``options`` block for auditability while the full
-    # struct is retained too.
+    # (curve_name / date / period / contract_key) are flat.
+    # ``contract_key`` is ``front:<n>`` or ``delivery:<date>`` — see
+    # ``TABLE_METADATA["srmc"]``.  ``efficiency`` and
+    # ``carbon_emissions`` are hoisted out of the response ``options``
+    # block for auditability while the full struct is retained too.
     "srmc": StructType(
         [
             StructField("curve_name", StringType(), False),
             StructField("date", StringType(), False),
             StructField("value", DoubleType(), True),
             StructField("period", StringType(), False),
+            StructField("contract_key", StringType(), False),
             StructField("front", LongType(), True),
             StructField("delivery", StringType(), True),
             StructField("efficiency", DoubleType(), True),
@@ -248,16 +250,14 @@ TABLE_METADATA: dict[str, dict] = {
         "ingestion_type": "append",
     },
     "srmc": {
-        # `delivery` is intentionally NOT in the PK. The SRMC API's
-        # `contract` block only includes whichever of `front` or
-        # `delivery` the caller queried with; the other is null. With
-        # both in the PK, DLT's append_flow drops every row as null-PK
-        # invalid. The (curve_name, date, period, front) tuple is
-        # already unique per request. Callers who only have `delivery`
-        # should set `table_options.delivery` so it flows into the
-        # record's `delivery` column (still useful as a non-PK column
-        # for filtering downstream).
-        "primary_keys": ["curve_name", "date", "period", "front"],
+        # Neither `front` nor `delivery` can be a PK column. The SRMC
+        # API's `contract` block only includes whichever of the two the
+        # caller queried with; the other is null, and the framework
+        # drops every row with a null PK column. `contract_key` is
+        # always populated (`front:<n>` when queried by front,
+        # `delivery:<date>` when queried by delivery), so both query
+        # styles produce valid, distinct keys.
+        "primary_keys": ["curve_name", "date", "period", "contract_key"],
         "cursor_field": "date",
         "ingestion_type": "append",
     },

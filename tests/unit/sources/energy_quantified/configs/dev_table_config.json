@@ -10,6 +10,7 @@
   },
   "instances": {
     "curve_name": "AL>XK Exchange Day-Ahead Schedule MWh/h H Forecast",
+    "start_date": "2026-05-01",
     "limit": "5",
     "max_records_per_batch": "50"
   },
