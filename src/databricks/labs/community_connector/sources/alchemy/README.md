@@ -54,7 +54,7 @@ The connector exposes **11 tables** grouped by API family. Every table requires 
 |-------|-------------|-------------|--------|-----------|
 | `tokens_by_wallet` | Fungible token balances (native + ERC-20 + SPL) enriched with metadata and current USD prices per wallet. | `(address, network, tokenAddress)` | — | snapshot |
 | `token_balances_by_wallet` | Raw on-chain fungible token balances per wallet. No metadata or price enrichment — cheaper than `tokens_by_wallet`. | `(address, network, tokenAddress)` | — | snapshot |
-| `nft_collections_by_wallet` | NFT collections (contracts) held per wallet, with OpenSea metadata. One row per (wallet, network, contract). | `(address, network, contract.address)` | — | snapshot |
+| `nft_collections_by_wallet` | NFT collections (contracts) held per wallet, with OpenSea metadata. One row per (wallet, network, contract). | `(address, network, contract_address)` | — | snapshot |
 | `wallet_transactions` | Full transaction history (external + internal) per wallet. **Beta — ETH mainnet and Base mainnet only.** | `(hash, network)` | `timeStamp` | append |
 
 Notes:
@@ -73,8 +73,8 @@ Notes:
 
 | Table | Description | Primary key | Cursor | Ingestion |
 |-------|-------------|-------------|--------|-----------|
-| `nfts_by_wallet` | All individual NFTs (ERC-721 + ERC-1155) owned by a wallet, with full token metadata. | `(owner, network, contract.address, tokenId)` | — | snapshot |
-| `nft_metadata` | Metadata for one specific NFT — name, description, image, traits. | `(network, contract.address, tokenId)` | — | snapshot |
+| `nfts_by_wallet` | All individual NFTs (ERC-721 + ERC-1155) owned by a wallet, with full token metadata. | `(owner, network, contract_address, tokenId)` | — | snapshot |
+| `nft_metadata` | Metadata for one specific NFT — name, description, image, traits. | `(network, contract_address, tokenId)` | — | snapshot |
 | `nft_contract_metadata` | Collection-level metadata for an NFT contract — name, symbol, total supply, deployer, OpenSea metadata. | `(network, address)` | — | snapshot |
 | `nft_floor_prices` | Current floor prices for an NFT collection by marketplace (OpenSea, LooksRare). **`eth-mainnet` only.** | `(network, contractAddress, marketplace)` | — | snapshot |
 
@@ -103,10 +103,10 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 | `interval` | string | `token_prices_historical` | `5m` (max 7-day window), `1h` (max 30-day window), or `1d` (max 365-day window). Default `1d`. |
 | `with_market_data` | string | `token_prices_historical` | `true` or `false`. When `true`, includes `marketCap` and `totalVolume` columns. Default `false`. |
 | `partition_days` | string | `token_prices_historical` | Override the per-partition window size (default = the interval's maximum window). Use smaller values for higher executor parallelism at the cost of more API calls. |
-| `limit` | string | `wallet_transactions` | Page size, max 50, default 25. |
+| `limit` | string | `wallet_transactions` | Page size, max 50, default 50 (each page costs 1,000 CU). |
 | `page_size` | string | `nfts_by_wallet` | Page size, max 100, default 100. |
 | `collection_slug` | string | `nft_floor_prices` | Optional OpenSea collection slug to refine the lookup. |
-| `max_records_per_batch` | string | append tables (`wallet_transactions`, `token_prices_historical`) | Admission cap honoured per microbatch; the connector returns a resumable cursor when the cap is hit. |
+| `max_records_per_batch` | string | append tables (`wallet_transactions`, `token_prices_historical`) | Admission cap per microbatch. `wallet_transactions` emits the oldest N new transactions and the next batch continues right after them; `token_prices_historical` (single-driver path) stops after the window that reaches the cap and the next batch reads the remaining windows. |
 
 ## Quick start
 
@@ -219,7 +219,7 @@ Per-request CU cost varies dramatically by endpoint. Use this table when sizing 
 Practical implications:
 - **Prices endpoints are cheap.** A daily historical price load across many tokens is essentially free on the 30M-CU tier.
 - **Portfolio / NFT-by-wallet endpoints are expensive.** A single high-NFT-count wallet may require many `nfts_by_wallet` pages at 480 CU each. Throttle pipeline frequency accordingly.
-- **`wallet_transactions` is the most expensive endpoint.** 1,000 CU per page. Use the `limit` (max 50) and `max_records_per_batch` options to bound per-run cost.
+- **`wallet_transactions` is the most expensive endpoint.** 1,000 CU per page. Alchemy does not document the page order of this endpoint, so each sync walks the wallet's history pages and keeps only transactions newer than the last `(blockNumber, transactionIndex)` it emitted; if the pages turn out to be newest-first the walk stops as soon as it reaches already-ingested transactions. Leave `limit` at its default of 50 to minimise pages per walk; `max_records_per_batch` bounds rows per batch, not pages walked.
 - **`nft_floor_prices` is cached for ~5 minutes** server-side — polling more frequently wastes CUs without returning fresher data.
 
 The connector retries 429 / 500 / 503 responses with exponential backoff (initial 1s, doubled per retry, up to 5 attempts) and honours `Retry-After` when present. 400 / 401 / 403 / 404 are non-retriable and propagate as errors.
@@ -256,7 +256,7 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 **Causes:**
 - The requested time range is in the future relative to the connector's init timestamp (the connector caps at "now" to make streaming converge).
-- Neither `symbol` nor (`network` + `contract_address`) was provided.
+- Neither `symbol` nor `contract_address` was provided. The connector raises `ValueError` when both are missing; `contract_address` is looked up on the connection-level `network`.
 - The token is not tracked by Alchemy's price feed.
 
 **Fix:** Confirm the time range is in the past, ensure exactly one selector is set, and try a known-tracked token (e.g. `ETH`, `BTC`) to isolate.

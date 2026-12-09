@@ -432,6 +432,11 @@ ETH_MAINNET_ONLY_TABLES = frozenset({"nft_floor_prices"})
 # validate user-supplied networks before issuing a doomed request.
 WALLET_TX_ALLOWED_NETWORKS = frozenset({"eth-mainnet", "base-mainnet"})
 
+# ``transactions/history/by-address`` page size: Alchemy's maximum is 50
+# (alchemy_api_doc.md); defaulting to it halves requests at 1,000 CU each.
+WALLET_TX_MAX_LIMIT = 50
+WALLET_TX_DEFAULT_LIMIT = WALLET_TX_MAX_LIMIT
+
 
 # Per-endpoint URL fragments.  Kept here so alchemy.py stays declarative.
 PORTFOLIO_PATHS: dict[str, str] = {
@@ -459,8 +464,10 @@ NFT_V3_PATHS: dict[str, str] = {
 # Retry & request constants
 # =============================================================================
 
-RETRIABLE_STATUS_CODES = frozenset({429, 500, 503})
+RETRIABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 MAX_RETRIES = 5
+# Upper bound on a single retry wait, per Alchemy's retry guidance.
+MAX_RETRY_WAIT_SECONDS = 64.0
 INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
 REQUEST_CONNECT_TIMEOUT = 5
 REQUEST_READ_TIMEOUT = 30

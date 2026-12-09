@@ -549,7 +549,7 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/transactions/history/by-address
 | `transactions[].internalTxns[].to` | string | Callee address |
 | `transactions[].internalTxns[].value` | string | ETH value of internal call |
 
-**Pagination:** Dual-cursor model. Pass the `after` cursor from the previous response as `after` in the next request to advance. `before` can be used for reverse pagination.
+**Pagination:** Dual-cursor model. Pass the `after` cursor from the previous response as `after` in the next request to advance. `before` can be used for reverse pagination. Alchemy does not document the order transactions are returned in, and the endpoint has no order or `fromBlock` parameter (Alchemy's guidance is to sort client-side by `blockNumber`, then `transactionIndex`). The connector therefore tracks the last emitted `(blockNumber, transactionIndex)` per network rather than relying on `after` across syncs.
 
 **Primary key:** `(hash, network)` — transaction hashes are unique per network.
 
