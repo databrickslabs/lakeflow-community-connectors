@@ -113,7 +113,7 @@ Verify these exist:
 
 ```bash
 source .venv/bin/activate
-CONNECTOR_TEST_MODE=record \
+CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
   pytest tests/unit/sources/{source_name}/ -v
 ```

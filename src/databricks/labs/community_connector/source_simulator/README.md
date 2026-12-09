@@ -31,7 +31,7 @@ Set `CONNECTOR_TEST_MODE` to one of:
 
 ```bash
 # record a cassette once against a live instance
-CONNECTOR_TEST_MODE=record pytest tests/unit/sources/qualtrics/
+CONNECTOR_TEST_MODE=live pytest tests/unit/sources/qualtrics/
 
 # run offline from cassettes — no credentials needed
 CONNECTOR_TEST_MODE=replay pytest tests/unit/sources/qualtrics/
@@ -233,7 +233,7 @@ mode until that lands.
 ## Re-recording after a source-API change
 
 1. Delete the old cassette: `rm tests/unit/sources/{source}/cassettes/*.json`
-2. Re-run in record mode with live creds: `CONNECTOR_TEST_MODE=record pytest tests/unit/sources/{source}/`
+2. Re-run in record mode with live creds: `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/`
 3. Inspect the diff in the cassette JSON — it should reflect the API change
 4. Commit the new cassette alongside the connector change
 
