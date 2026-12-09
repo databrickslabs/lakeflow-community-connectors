@@ -1,12 +1,15 @@
 """HTTP client, pagination and record-normalisation helpers for Pipedrive."""
 
 import json
+import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Optional
 
 import requests
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.pipedrive.com"
 DEFAULT_START_DATE = "2010-01-01T00:00:00Z"
@@ -248,16 +251,28 @@ class PipedriveClient:
             self._throttle()
             try:
                 resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-            except (requests.ConnectionError, requests.Timeout):
+            except (requests.ConnectionError, requests.Timeout) as exc:
                 if attempt == MAX_RETRIES - 1:
                     raise
+                _LOG.warning(
+                    "Pipedrive GET %s failed with %s on attempt %d of %d; retrying in %.1fs",
+                    path, type(exc).__name__, attempt + 1, MAX_RETRIES, backoff,
+                )
                 time.sleep(backoff)
                 backoff = min(MAX_BACKOFF_SECONDS, backoff * 2)
                 continue
             if resp.status_code not in RETRIABLE_STATUS_CODES:
                 return resp
             if attempt < MAX_RETRIES - 1:
-                time.sleep(self._retry_delay(resp, backoff))
+                delay = self._retry_delay(resp, backoff)
+                # The daily budget header tells a spent quota apart from a burst limit.
+                _LOG.warning(
+                    "Pipedrive GET %s returned HTTP %s on attempt %d of %d; retrying in %.1fs "
+                    "(x-daily-requests-left: %s)",
+                    path, resp.status_code, attempt + 1, MAX_RETRIES, delay,
+                    resp.headers.get("x-daily-requests-left", "not sent"),
+                )
+                time.sleep(delay)
                 backoff = min(MAX_BACKOFF_SECONDS, backoff * 2)
         return resp
 
@@ -268,8 +283,12 @@ class PipedriveClient:
         is_json = "json" in content_type.lower()
         if resp.status_code != 200:
             snippet = resp.text[:300] if is_json else f"<{content_type or 'non-JSON'} body>"
+            # A wrong token is the usual cause of 401, so the message says where to look.
+            hint = ""
+            if resp.status_code == 401:
+                hint = " Check `api_token` and its access in Pipedrive settings."
             raise PipedriveAPIError(
-                f"Pipedrive API GET {path} failed with HTTP {resp.status_code}: {snippet}",
+                f"Pipedrive API GET {path} failed with HTTP {resp.status_code}: {snippet}{hint}",
                 status_code=resp.status_code,
                 is_json=is_json,
             )
@@ -328,5 +347,8 @@ class PipedriveClient:
             if next_start is None:
                 next_start = current_start + len(data)
             if int(next_start) <= current_start:
-                return  # defensive: never loop on a non-advancing offset
+                # Returning here would end the table early with fewer rows and no error.
+                raise PipedriveAPIError(
+                    f"Pipedrive API GET {path} returned a next_start that did not advance"
+                )
             query["start"] = next_start

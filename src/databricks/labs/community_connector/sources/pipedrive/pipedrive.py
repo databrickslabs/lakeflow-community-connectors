@@ -645,7 +645,9 @@ class PipedriveLakeflowConnect(LakeflowConnect):
             if next_start is None:
                 next_start = offset + len(data)
             if int(next_start) <= offset:
-                return  # defensive: never loop on a non-advancing offset
+                raise PipedriveAPIError(
+                    f"Pipedrive API GET {path} returned a next_start that did not advance"
+                )
             offset = int(next_start)
 
     # ------------------------------------------------------------------ #
@@ -710,25 +712,35 @@ class PipedriveLakeflowConnect(LakeflowConnect):
     # Deal children
     # ------------------------------------------------------------------ #
 
-    def _iter_deal_ids(self) -> list:
-        """All (non-deleted) deal IDs from /deals and /deals/archived, deduped."""
-        ids: dict = {}
-        for path in DEAL_PARENT_PATHS:
-            for page in self._client.iter_v2_pages(path, {"limit": V2_PAGE_MAX}):
-                for deal in page:
-                    if deal.get("id") is not None:
-                        ids[deal["id"]] = None
-        return list(ids)
-
     def _read_deal_products(self) -> Iterator[dict]:
-        deal_ids = self._iter_deal_ids()
+        """Products of every deal in /deals and /deals/archived.
+
+        Deal ids are sent as each parent page arrives, in chunks of
+        ``DEAL_PRODUCTS_BATCH``, so no full id list is built before the first
+        request.  The set of ids seen so far dedupes across the two parent lists.
+        """
         path = TABLE_CONFIG["deal_products"]["path"]
-        for i in range(0, len(deal_ids), DEAL_PRODUCTS_BATCH):
-            chunk = deal_ids[i : i + DEAL_PRODUCTS_BATCH]
-            params = {"deal_ids": ",".join(str(d) for d in chunk), "limit": V2_PAGE_MAX}
-            for page in self._client.iter_v2_pages(path, params):
-                for raw in page:
-                    yield self._normalize("deal_products", raw)
+        seen: set = set()
+        chunk: list = []
+        for parent in DEAL_PARENT_PATHS:
+            for page in self._client.iter_v2_pages(parent, {"limit": V2_PAGE_MAX}):
+                for deal in page:
+                    deal_id = deal.get("id")
+                    if deal_id is None or deal_id in seen:
+                        continue
+                    seen.add(deal_id)
+                    chunk.append(deal_id)
+                    if len(chunk) == DEAL_PRODUCTS_BATCH:
+                        yield from self._deal_products_chunk(path, chunk)
+                        chunk = []
+        if chunk:
+            yield from self._deal_products_chunk(path, chunk)
+
+    def _deal_products_chunk(self, path: str, deal_ids: list) -> Iterator[dict]:
+        params = {"deal_ids": ",".join(str(d) for d in deal_ids), "limit": V2_PAGE_MAX}
+        for page in self._client.iter_v2_pages(path, params):
+            for raw in page:
+                yield self._normalize("deal_products", raw)
 
     def _read_deal_flow(
         self, start_offset: Optional[dict], table_options: dict
@@ -894,6 +906,11 @@ class PipedriveLakeflowConnect(LakeflowConnect):
         except PipedriveAPIError as exc:
             # Deal deleted / hidden between the parent read and this call.
             if exc.status_code in CHILD_SKIP_CODES and exc.is_json:
+                _LOG.warning(
+                    "deal_flow: skipped deal %s, HTTP %s (deleted, hidden, or no access)",
+                    deal_id,
+                    exc.status_code,
+                )
                 return out, 1
             raise
         return out, 0

@@ -1382,6 +1382,8 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/pipedrive/pipedrive_utils.py
     ########################################################
 
+    _LOG = logging.getLogger(__name__)
+
     DEFAULT_BASE_URL = "https://api.pipedrive.com"
     DEFAULT_START_DATE = "2010-01-01T00:00:00Z"
     REQUEST_TIMEOUT_SECONDS = 60
@@ -1622,16 +1624,28 @@ def register_lakeflow_source(spark):
                 self._throttle()
                 try:
                     resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-                except (requests.ConnectionError, requests.Timeout):
+                except (requests.ConnectionError, requests.Timeout) as exc:
                     if attempt == MAX_RETRIES - 1:
                         raise
+                    _LOG.warning(
+                        "Pipedrive GET %s failed with %s on attempt %d of %d; retrying in %.1fs",
+                        path, type(exc).__name__, attempt + 1, MAX_RETRIES, backoff,
+                    )
                     time.sleep(backoff)
                     backoff = min(MAX_BACKOFF_SECONDS, backoff * 2)
                     continue
                 if resp.status_code not in RETRIABLE_STATUS_CODES:
                     return resp
                 if attempt < MAX_RETRIES - 1:
-                    time.sleep(self._retry_delay(resp, backoff))
+                    delay = self._retry_delay(resp, backoff)
+                    # The daily budget header tells a spent quota apart from a burst limit.
+                    _LOG.warning(
+                        "Pipedrive GET %s returned HTTP %s on attempt %d of %d; retrying in %.1fs "
+                        "(x-daily-requests-left: %s)",
+                        path, resp.status_code, attempt + 1, MAX_RETRIES, delay,
+                        resp.headers.get("x-daily-requests-left", "not sent"),
+                    )
+                    time.sleep(delay)
                     backoff = min(MAX_BACKOFF_SECONDS, backoff * 2)
             return resp
 
@@ -1642,8 +1656,12 @@ def register_lakeflow_source(spark):
             is_json = "json" in content_type.lower()
             if resp.status_code != 200:
                 snippet = resp.text[:300] if is_json else f"<{content_type or 'non-JSON'} body>"
+                # A wrong token is the usual cause of 401, so the message says where to look.
+                hint = ""
+                if resp.status_code == 401:
+                    hint = " Check `api_token` and its access in Pipedrive settings."
                 raise PipedriveAPIError(
-                    f"Pipedrive API GET {path} failed with HTTP {resp.status_code}: {snippet}",
+                    f"Pipedrive API GET {path} failed with HTTP {resp.status_code}: {snippet}{hint}",
                     status_code=resp.status_code,
                     is_json=is_json,
                 )
@@ -1702,7 +1720,10 @@ def register_lakeflow_source(spark):
                 if next_start is None:
                     next_start = current_start + len(data)
                 if int(next_start) <= current_start:
-                    return  # defensive: never loop on a non-advancing offset
+                    # Returning here would end the table early with fewer rows and no error.
+                    raise PipedriveAPIError(
+                        f"Pipedrive API GET {path} returned a next_start that did not advance"
+                    )
                 query["start"] = next_start
 
 
@@ -2268,7 +2289,9 @@ def register_lakeflow_source(spark):
                 if next_start is None:
                     next_start = offset + len(data)
                 if int(next_start) <= offset:
-                    return  # defensive: never loop on a non-advancing offset
+                    raise PipedriveAPIError(
+                        f"Pipedrive API GET {path} returned a next_start that did not advance"
+                    )
                 offset = int(next_start)
 
         # ------------------------------------------------------------------ #
@@ -2333,25 +2356,35 @@ def register_lakeflow_source(spark):
         # Deal children
         # ------------------------------------------------------------------ #
 
-        def _iter_deal_ids(self) -> list:
-            """All (non-deleted) deal IDs from /deals and /deals/archived, deduped."""
-            ids: dict = {}
-            for path in DEAL_PARENT_PATHS:
-                for page in self._client.iter_v2_pages(path, {"limit": V2_PAGE_MAX}):
-                    for deal in page:
-                        if deal.get("id") is not None:
-                            ids[deal["id"]] = None
-            return list(ids)
-
         def _read_deal_products(self) -> Iterator[dict]:
-            deal_ids = self._iter_deal_ids()
+            """Products of every deal in /deals and /deals/archived.
+
+            Deal ids are sent as each parent page arrives, in chunks of
+            ``DEAL_PRODUCTS_BATCH``, so no full id list is built before the first
+            request.  The set of ids seen so far dedupes across the two parent lists.
+            """
             path = TABLE_CONFIG["deal_products"]["path"]
-            for i in range(0, len(deal_ids), DEAL_PRODUCTS_BATCH):
-                chunk = deal_ids[i : i + DEAL_PRODUCTS_BATCH]
-                params = {"deal_ids": ",".join(str(d) for d in chunk), "limit": V2_PAGE_MAX}
-                for page in self._client.iter_v2_pages(path, params):
-                    for raw in page:
-                        yield self._normalize("deal_products", raw)
+            seen: set = set()
+            chunk: list = []
+            for parent in DEAL_PARENT_PATHS:
+                for page in self._client.iter_v2_pages(parent, {"limit": V2_PAGE_MAX}):
+                    for deal in page:
+                        deal_id = deal.get("id")
+                        if deal_id is None or deal_id in seen:
+                            continue
+                        seen.add(deal_id)
+                        chunk.append(deal_id)
+                        if len(chunk) == DEAL_PRODUCTS_BATCH:
+                            yield from self._deal_products_chunk(path, chunk)
+                            chunk = []
+            if chunk:
+                yield from self._deal_products_chunk(path, chunk)
+
+        def _deal_products_chunk(self, path: str, deal_ids: list) -> Iterator[dict]:
+            params = {"deal_ids": ",".join(str(d) for d in deal_ids), "limit": V2_PAGE_MAX}
+            for page in self._client.iter_v2_pages(path, params):
+                for raw in page:
+                    yield self._normalize("deal_products", raw)
 
         def _read_deal_flow(
             self, start_offset: Optional[dict], table_options: dict
@@ -2517,6 +2550,11 @@ def register_lakeflow_source(spark):
             except PipedriveAPIError as exc:
                 # Deal deleted / hidden between the parent read and this call.
                 if exc.status_code in CHILD_SKIP_CODES and exc.is_json:
+                    _LOG.warning(
+                        "deal_flow: skipped deal %s, HTTP %s (deleted, hidden, or no access)",
+                        deal_id,
+                        exc.status_code,
+                    )
                     return out, 1
                 raise
             return out, 0

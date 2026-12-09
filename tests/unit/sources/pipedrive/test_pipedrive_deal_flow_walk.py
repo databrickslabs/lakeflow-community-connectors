@@ -1,15 +1,15 @@
-"""deal_flow parent walk: deals edited / archived / unarchived mid-walk.
+"""deal_flow parent walk: deals edited, archived or unarchived mid-walk.
 
-Regression for review finding R1-01: the parent query used to be capped at
-``updated_until=<init time>``, so a deal edited (or archived) after the trigger
-started but before the walk reached it fell out of every remaining page and
-phase, and its window entries were lost for good.
+Invariant: a deal that changes while the walk runs is still visited, so its
+window entries are not lost.  Deals that share one update_time are walked as a
+group, never split by the batch cap.
 """
 
 from databricks.labs.community_connector.sources.pipedrive.pipedrive import (
     PipedriveLakeflowConnect,
 )
 from databricks.labs.community_connector.sources.pipedrive.pipedrive_utils import (
+    PipedriveAPIError,
     normalize_ts,
     now_utc,
 )
@@ -187,3 +187,60 @@ def test_lookback_widens_the_entry_window_not_only_the_parent_walk():
 
     assert run(3600) == {101, 103}
     assert run(0) == {103}
+
+
+def test_deals_tied_on_update_time_are_each_visited_once_under_a_one_record_cap():
+    """The walk must not stop inside a group of deals that share one update_time.
+
+    Deals 1 to 3 share a timestamp; a batch cap of one must still read all of them
+    before the batch ends, so every entry is emitted exactly once.
+    """
+    tied = "2024-02-01T00:00:00Z"
+    deals = {i: {"id": i, "update_time": tied, "archived": False} for i in (1, 2, 3)}
+    deals[4] = {"id": 4, "update_time": "2024-03-01T00:00:00Z", "archived": False}
+    flows = {i: [_entry(100 + i, i, "2024-02-01 00:00:00")] for i in (1, 2, 3)}
+    flows[4] = [_entry(104, 4, "2024-03-01 00:00:00")]
+
+    connector = PipedriveLakeflowConnect({"api_token": "fake", "start_date": LOWER})
+    connector._client = _FakeClient(deals, flows, {})  # pylint: disable=protected-access
+    connector._init_time = UNTIL  # pylint: disable=protected-access
+
+    rows, final = _run_to_completion(
+        connector,
+        {"max_records_per_batch": "1", "lookback_seconds": "0"},
+        start={"cursor": LOWER},
+    )
+
+    assert final == {"cursor": UNTIL}
+    assert sorted(r["id"] for r in rows) == [101, 102, 103, 104]
+
+
+def test_skipped_flow_call_logs_the_deal_id_and_the_rest_still_load(caplog):
+    """A 404 on one deal's flow is skipped with a log line naming that deal."""
+    deals = {
+        7: {"id": 7, "update_time": "2024-02-01T00:00:00Z", "archived": False},
+        8: {"id": 8, "update_time": "2024-02-02T00:00:00Z", "archived": False},
+    }
+    flows = {8: [_entry(801, 8, "2024-02-02 00:00:00")]}
+    client = _FakeClient(deals, flows, {})
+    flow_of = client.iter_v1_pages
+
+    def flow_gone_for_7(path, params):
+        if path.split("/")[-2] == "7":
+            raise PipedriveAPIError("deal gone", status_code=404, is_json=True)
+        return flow_of(path, params)
+
+    client.iter_v1_pages = flow_gone_for_7
+    connector = PipedriveLakeflowConnect({"api_token": "fake", "start_date": LOWER})
+    connector._client = client  # pylint: disable=protected-access
+    connector._init_time = UNTIL  # pylint: disable=protected-access
+
+    with caplog.at_level("WARNING"):
+        rows, _ = _run_to_completion(
+            connector, {"max_records_per_batch": "5000", "lookback_seconds": "0"}
+        )
+
+    assert [r["id"] for r in rows] == [801]
+    skipped = [r.getMessage() for r in caplog.records if "skipped deal" in r.getMessage()]
+    assert skipped and all("deal 7" in message and "404" in message for message in skipped)
+

@@ -12,6 +12,9 @@ import pytest
 from databricks.labs.community_connector.sources.pipedrive.pipedrive import (
     PipedriveLakeflowConnect,
 )
+from databricks.labs.community_connector.sources.pipedrive.pipedrive_utils import (
+    PipedriveAPIError,
+)
 from tests.unit.sources.pipedrive.fakes import V1Fake, drain
 
 START = "2024-01-01T00:00:00Z"
@@ -339,3 +342,23 @@ def test_ignored_updated_since_resumes_at_saved_row_and_warns_once_per_batch(cap
     ids = [row["id"] for row in rows]
     assert sorted(ids) == list(range(1, 31))
     assert len(ids) == len(set(ids))
+
+
+def test_stale_next_start_on_a_saved_position_resume_raises_instead_of_dropping_rows():
+    """A resume whose server reports a next_start that does not advance must fail."""
+    notes = [_note(i, _hour(i)) for i in range(1, 6)]
+    client = V1Fake({"/v1/notes": notes})
+    fetch = client.get_json
+
+    def stuck_next_start(path, params):
+        body = fetch(path, params)
+        pagination = body["additional_data"]["pagination"]
+        if pagination["more_items_in_collection"]:
+            pagination["next_start"] = int(params.get("start", 0))
+        return body
+
+    client.get_json = stuck_next_start
+    options = {**SETTLE, "page_size": "2", "max_records_per_batch": "5000"}
+    with pytest.raises(PipedriveAPIError, match="next_start that did not advance"):
+        _connector(client).read_table("notes", {"cursor": "2024-01-01T00:00:00Z", "start": 1}, options)
+
