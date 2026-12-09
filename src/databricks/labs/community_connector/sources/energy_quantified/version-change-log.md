@@ -12,7 +12,7 @@ Newest releases first. Versions match `version` in `sources/energy_quantified/py
 - **Ingestion types:** `append` (4), `cdc` (1), `snapshot` (1).
 
 ### Compatibility
-- Requires framework `lakeflow-community-connectors>=0.1.0`.
+- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 
 ### Upgrade instructions
 - None.

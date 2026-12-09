@@ -648,13 +648,14 @@ The `options` block reflects the factors used in the SRMC calculation (useful fo
 | `unit` | string | `"EUR"` |
 | `denominator` | string | `"MWh"` |
 | `period` | string | Contract period type |
+| `contract_key` | string | Connector-derived, never null: `front:<n>` when queried by `front`, else `delivery:<date>` |
 | `front` | integer / null | Front number |
 | `delivery` | date / null | Specific delivery date |
 | `efficiency` | double | From `options.efficiency` |
 | `carbon_emissions` | double | From `options.carbon_emissions` |
 
 ### Primary Key
-`(curve_name, date, period, front)` — `delivery` is deliberately excluded. The SRMC API's `contract` block only includes whichever of `front` or `delivery` the caller queried with; the other is always null. Including a perpetually-null column in the PK would cause DLT's `append_flow` to drop every row as null-PK invalid (see commit `537b4ff` and the explanatory comment in `energy_quantified_schemas.py:251-260`). The `(curve_name, date, period, front)` tuple is already unique per request. Callers who only have `delivery` should set `table_configuration.delivery` so it flows into the record's `delivery` column (still useful as a non-PK column for filtering downstream).
+`(curve_name, date, period, contract_key)`. Neither `front` nor `delivery` can be a PK column: the SRMC API's `contract` block only includes whichever of the two the caller queried with, and the other is always null. The framework drops every row with a null PK column, so a delivery-only request keyed on `front` would lose all its rows. `contract_key` is always populated (`front:<n>` or `delivery:<date>`; see `_srmc_contract_key` in `energy_quantified.py` and `TABLE_METADATA["srmc"]` in `energy_quantified_schemas.py`), so both query styles produce valid, distinct keys. `front` and `delivery` are still emitted as non-PK columns for filtering downstream.
 
 ### Cursor Field
 `date` — append by advancing `begin`.
