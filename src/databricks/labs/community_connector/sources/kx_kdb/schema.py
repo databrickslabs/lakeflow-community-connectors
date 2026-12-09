@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import List
 
 from databricks.labs.community_connector.sources.kx_kdb.conversion import to_python
@@ -16,8 +15,6 @@ from databricks.labs.community_connector.sources.kx_kdb.runtime import (
     prepare_pykx,
 )
 from databricks.labs.community_connector.sources.kx_kdb.sym_reader import _ensure_sym_domain
-
-logger = logging.getLogger(__name__)
 
 # Reads one splayed partition directly. Loading the whole HDB would also run
 # any q scripts stored in the HDB root.
@@ -46,24 +43,30 @@ Q_META_TYPE_TO_SPARK = {
 }
 
 
-def _dedupe_column_defs(columns: List[dict]) -> List[dict]:
-    """Return column definitions with unique case-insensitive names."""
-    deduped: List[dict] = []
-    seen = set()
+def _unique_column_defs(columns: List[dict]) -> List[dict]:
+    """Return column definitions, failing on names that differ only by case.
+
+    q column names are case-sensitive but Spark's are not, so ``Price`` and
+    ``price`` cannot both become columns of the target table.
+    """
+    unique: List[dict] = []
+    seen: dict[str, str] = {}
     for column in columns:
         name = str(column.get("name", "")).strip()
         if not name:
             continue
         lowered = name.lower()
         if lowered in seen:
-            logger.warning("Dropping duplicate inferred column: %s", name)
-            continue
-        seen.add(lowered)
+            raise ValueError(
+                f"KDB columns {seen[lowered]!r} and {name!r} differ only by case, and "
+                "Spark column names are case-insensitive. Rename one of them in the HDB."
+            )
+        seen[lowered] = name
         column_def = {"name": name, "spark_type": str(column.get("spark_type", "StringType"))}
         if column.get("q_type") is not None:
             column_def["q_type"] = column["q_type"]
-        deduped.append(column_def)
-    return deduped
+        unique.append(column_def)
+    return unique
 
 
 def _clean_type_char(type_char) -> str:
@@ -152,7 +155,7 @@ def _with_date_column(columns: List[dict]) -> List[dict]:
     if not has_date:
         result.append({"name": "date", "spark_type": "StringType"})
     result.extend(columns)
-    return _dedupe_column_defs(result)
+    return _unique_column_defs(result)
 
 
 def columns_to_spark_schema(columns: List[dict]):
@@ -180,7 +183,7 @@ def columns_to_spark_schema(columns: List[dict]):
     }
 
     fields = []
-    for column in _dedupe_column_defs(columns):
+    for column in _unique_column_defs(columns):
         fields.append(
             StructField(
                 column["name"],

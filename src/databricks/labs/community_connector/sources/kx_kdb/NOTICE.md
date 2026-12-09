@@ -19,16 +19,13 @@ lifetime of the node. It does not upload or re-serve the bundle to another
 customer or workspace. The connector contains no shared or Databricks-held KX
 credential or license.
 
-When a process on such a node cannot import PyKX (managed-ingestion analysis
-workers do not receive the pipeline environment), the connector installs
-exactly `pykx==4.0.0b5` from the package index configured for the workspace,
-once per node, into the same owner-only directory.
+The connector never installs PyKX; it comes from the pipeline environment,
+which installs the connector's declared dependencies.
 
 ## Declared dependencies
 
 | Dependency | Connector constraint | License / terms | Project |
 | --- | --- | --- | --- |
-| pandas | `>=2.0.0,<3.0` | BSD-3-Clause | <https://pandas.pydata.org/> |
 | PyKX | `==4.0.0b5` | Dual licensed: Apache-2.0 Python components and KX Software License terms for `q.so`/KDB-X | <https://code.kx.com/pykx/4.0/license.html> |
 | lakeflow-community-connectors | `>=0.1.0,<1.0` | Part of this repository; governed by the repository `LICENSE` | <https://github.com/databrickslabs/lakeflow-community-connectors> |
 
@@ -39,7 +36,7 @@ licenses are not supported for this deployment.
 
 ## Mandatory open-source transitive dependencies
 
-The following packages are introduced by pandas, PyKX, or the
+The following packages are introduced by PyKX (including pandas) or the
 lakeflow-community-connectors framework under their standard mandatory
 dependency sets:
 
@@ -53,6 +50,7 @@ dependency sets:
 | dill | BSD-3-Clause |
 | idna | BSD-3-Clause |
 | numpy | BSD-3-Clause |
+| pandas | BSD-3-Clause |
 | pydantic | MIT |
 | pydantic-core | MIT |
 | pycparser | BSD-3-Clause |

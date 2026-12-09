@@ -8,11 +8,14 @@ import os
 import stat
 import time
 from dataclasses import dataclass
+from datetime import date, datetime
+from datetime import time as time_of_day
+from decimal import Decimal
 from typing import Iterable, Iterator, List
 
 from databricks.labs.community_connector.sources.kx_kdb.conversion import (
+    is_pandas_null,
     iter_records,
-    normalize_partition_frame,
     to_python,
 )
 from databricks.labs.community_connector.sources.kx_kdb.filesystem import (
@@ -48,6 +51,12 @@ _READ_ROWS_Q = (
     "{[columns; off; m] idx: off + til m; {[idx; c] v: c idx; "
     "$[16h=type v; `long$v; (type v) in 13 14 17 18 19h; "
     "{$[null x; (::); string x]} each v; v]}[idx] each columns}"
+)
+# ``sym`` count and, for each picked enumerated column, its largest index in
+# the row range (-1 for a column that is not enumerated).
+_SYMBOL_INDEX_RANGE_Q = (
+    "{[columns; pick; off; m] (count sym; {[off; m; c] $[(type c) within 20 76h; "
+    "max `long$(off; m) sublist c; -1]}[off; m] each columns pick)}"
 )
 
 # Layout that q writes for a symbol list such as .d: an 8-byte header, then
@@ -94,7 +103,8 @@ class PartitionShape:
     be read safely; ``reason`` then says why, and ``recent`` is True when the
     only problem is that a file changed within the configured minimum age.
     ``missing_columns`` lists ``.d`` columns without a file that were allowed
-    to be read as nulls.
+    to be read as nulls, and ``columns`` lists every ``.d`` column of a
+    complete partition.
     """
 
     present: bool
@@ -103,6 +113,7 @@ class PartitionShape:
     reason: str = ""
     recent: bool = False
     missing_columns: tuple[str, ...] = ()
+    columns: tuple[str, ...] = ()
 
 
 def _sym_file_path(hdb_root_path: str) -> str:
@@ -198,9 +209,7 @@ def read_partition_shape(
     try:
         columns = _text_list(kx.q(_READ_DOT_D_Q, hdb_child_path(partition_path, ".d")))
     except Exception as exc:
-        return _incomplete(
-            partition_path, f"has a .d file that q cannot read ({type(exc).__name__})"
-        )
+        return _q_read_failure(partition_path, "has a .d file that q cannot read", exc)
     missing, readable, shape = _check_columns(
         entries, partition_path, columns, allow_missing_columns
     )
@@ -216,9 +225,7 @@ def read_partition_shape(
             )
         )
     except Exception as exc:
-        return _incomplete(
-            partition_path, f"has column files that q cannot read ({type(exc).__name__})"
-        )
+        return _q_read_failure(partition_path, "has column files that q cannot read", exc)
     if len(counts) != len(counted):
         return _incomplete(
             partition_path, f"returned {len(counts)} counts for {len(counted)} columns"
@@ -227,7 +234,11 @@ def read_partition_shape(
         lengths = dict(zip(counted, counts))
         return _incomplete(partition_path, f"has columns of different lengths {lengths}")
     return PartitionShape(
-        present=True, complete=True, row_count=counts[0], missing_columns=tuple(missing)
+        present=True,
+        complete=True,
+        row_count=counts[0],
+        missing_columns=tuple(missing),
+        columns=tuple(columns),
     )
 
 
@@ -264,13 +275,25 @@ def probe_partition_shape(
         count = _simple_vector_length(hdb_child_path(partition_path, column), entries[column])
         if count is not None:
             return PartitionShape(
-                present=True, complete=True, row_count=count, missing_columns=tuple(missing)
+                present=True,
+                complete=True,
+                row_count=count,
+                missing_columns=tuple(missing),
+                columns=tuple(columns),
             )
     return None
 
 
 def _incomplete(partition_path: str, reason: str) -> PartitionShape:
     return PartitionShape(present=True, complete=False, reason=f"{partition_path} {reason}")
+
+
+def _q_read_failure(partition_path: str, reason: str, exc: Exception) -> PartitionShape:
+    detail = f"{type(exc).__name__}: {exc}"
+    # A q error (such as 'nyi on a compressed column) can look like a date that
+    # is still being written, so it is logged above info level.
+    logger.warning("KX KDB q could not read %s: %s", partition_path, detail)
+    return _incomplete(partition_path, f"{reason} ({detail})")
 
 
 def _shape_prelude(
@@ -444,45 +467,82 @@ def read_kdb_row_range(
         _MAP_COLUMNS_Q,
         [hdb_child_path(partition_path, column) for column in physical_columns],
     )
-    counts = dict(zip(physical_columns, _int_list(kx.q(_MAPPED_COUNTS_Q, columns))))
-    if len(counts) != len(physical_columns) or any(
-        count != total_rows for count in counts.values()
-    ):
-        raise RuntimeError(
-            f"Table partition {partition_path} has column lengths {counts} but was "
-            f"planned with {total_rows} rows; it changed after the batch was planned."
-        )
-    symbol_columns = [
-        column["name"]
-        for column in column_defs
-        if column.get("q_type") == "s" and column["name"] in physical_columns
-    ]
-
     try:
+        counts = dict(zip(physical_columns, _int_list(kx.q(_MAPPED_COUNTS_Q, columns))))
+        if len(counts) != len(physical_columns) or any(
+            count != total_rows for count in counts.values()
+        ):
+            raise RuntimeError(
+                f"Table partition {partition_path} has column lengths {counts} but was "
+                f"planned with {total_rows} rows; it changed after the batch was planned."
+            )
+        symbol_columns = [
+            column["name"]
+            for column in column_defs
+            if column.get("q_type") == "s" and column["name"] in physical_columns
+        ]
+        _check_symbol_indexes(
+            kx,
+            partition_path,
+            columns,
+            [physical_columns.index(name) for name in symbol_columns],
+            symbol_columns,
+            row_offset,
+            row_count,
+        )
+
         for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
             vectors = kx.q(_READ_ROWS_Q, columns, int(row_offset + offset), int(size))
-            frame = _column_vectors_to_frame(physical_columns, vectors, expected_rows=size)
+            values_by_name = _column_values(physical_columns, vectors, expected_rows=size)
             for column in symbol_columns:
-                frame[column] = frame[column].map(_symbol_text)
-            normalized = normalize_partition_frame(
-                frame=frame,
+                values_by_name[column] = [_symbol_text(value) for value in values_by_name[column]]
+            yield from iter_records(
+                values_by_name,
+                row_count=size,
                 date_partition=date_partition,
                 column_names=column_names,
                 column_defs=column_defs,
             )
-            yield from iter_records(normalized)
-
-            del frame, normalized
-            gc.collect()
     finally:
         # Unmaps the column files before the next task in this worker.
         del columns
         gc.collect()
 
 
-def _column_vectors_to_frame(columns: list[str], vectors, expected_rows: int | None = None):
-    import pandas as pd
+def _check_symbol_indexes(
+    kx,
+    partition_path: str,
+    columns,
+    positions: list[int],
+    names: list[str],
+    row_offset: int,
+    row_count: int,
+) -> None:
+    """Fail when an enumerated column points past the end of the loaded ``sym``.
 
+    q decodes such an index as a null symbol, which would be committed as an
+    empty string. Failing the batch lets it be retried once ``sym`` has caught
+    up with the partition.
+    """
+    if not positions:
+        return
+    sym_count, highest = to_python(
+        kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset), int(row_count))
+    )
+    sym_count = int(to_python(sym_count))
+    for name, index in zip(names, _int_list(highest)):
+        if index >= sym_count:
+            raise RuntimeError(
+                f"Table partition {partition_path} column {name!r} has symbol index "
+                f"{index}, but the HDB sym file has {sym_count} symbols. The sym file "
+                "is behind this partition; retry once it is fully written."
+            )
+
+
+def _column_values(
+    columns: list[str], vectors, expected_rows: int | None = None
+) -> dict[str, list]:
+    """Return one list of plain Python values per column, in ``columns`` order."""
     if vectors is None:
         items = []
     else:
@@ -501,23 +561,15 @@ def _column_vectors_to_frame(columns: list[str], vectors, expected_rows: int | N
         raise RuntimeError(
             f"KDB returned {len(items)} column vectors for {len(columns)} requested columns."
         )
-    if not items:
-        return pd.DataFrame()
-
     values_by_name = {
         column_name: _vector_to_values(vector) for column_name, vector in zip(columns, items)
     }
-    if expected_rows is not None:
-        lengths = {name: len(values) for name, values in values_by_name.items()}
-        if any(length != expected_rows for length in lengths.values()):
-            raise RuntimeError(
-                f"KDB returned column lengths {lengths} for a {expected_rows}-row range."
-            )
-    # Object dtype stops pandas from turning ints with nulls into float64,
-    # which would round longs above 2**53; conversion applies schema types.
-    return pd.DataFrame(
-        {name: pd.Series(values, dtype=object) for name, values in values_by_name.items()}
-    )
+    lengths = {name: len(values) for name, values in values_by_name.items()}
+    expected = {expected_rows} if expected_rows is not None else set()
+    if len(set(lengths.values()) | expected) > 1:
+        range_text = f"a {expected_rows}-row range" if expected_rows is not None else "one read"
+        raise RuntimeError(f"KDB returned column lengths {lengths} for {range_text}.")
+    return values_by_name
 
 
 _Q_INTEGER_NULLS = {5: -(2**15), 6: -(2**31), 7: -(2**63)}
@@ -558,18 +610,12 @@ def _vector_to_values(vector):
 
 
 def _plain_python_value(value):
-    from datetime import date, datetime
-    from datetime import time as time_of_day
-    from decimal import Decimal
-
-    import pandas as pd
-
     value = to_python(value)
     if isinstance(value, list):
         return [_plain_python_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(_plain_python_value(item) for item in value)
-    if value is None or value is pd.NaT or value is pd.NA:
+    if value is None or is_pandas_null(value):
         return None
     if isinstance(value, (bytes, bytearray)):
         # q strings (nested char columns) arrive as bytes; the schema maps them to strings.
@@ -580,6 +626,5 @@ def _plain_python_value(value):
         raise TypeError(
             f"KDB column data contains an unconverted PyKX {type(value).__name__} value."
         )
-    # Do not let pandas see foreign wrapper objects. Pandas may call their
-    # __array__ implementation and recurse indefinitely.
+    # Other wrapper objects become text so every record stays parseable.
     return str(value)

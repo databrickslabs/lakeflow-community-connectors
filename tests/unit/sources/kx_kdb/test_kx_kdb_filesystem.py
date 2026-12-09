@@ -13,6 +13,7 @@ from databricks.labs.community_connector.sources.kx_kdb.filesystem import (
     normalize_partition_date,
     resolve_table_directory_name,
 )
+from databricks.labs.community_connector.sources.kx_kdb.kx_kdb import KxKdbLakeflowConnect
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +43,23 @@ def test_discover_tables_returns_logical_lowercase_names(tmp_path):
     assert discover_tables(str(hdb_root)) == ["quotes", "trades"]
 
 
+def test_discovery_sample_dates_misses_a_table_that_starts_after_the_window(tmp_path):
+    (tmp_path / "2024.01.01" / "TRADES").mkdir(parents=True)
+    (tmp_path / "2024.01.02" / "TRADES").mkdir(parents=True)
+    (tmp_path / "2024.01.03" / "QUOTES").mkdir(parents=True)
+
+    assert discover_tables(str(tmp_path), sample_dates=2) == ["trades"]
+    assert discover_tables(str(tmp_path), sample_dates=0) == ["quotes", "trades"]
+    connector = KxKdbLakeflowConnect(
+        {
+            "hdb_root_path": str(tmp_path),
+            "license_volume_path": "/Volumes/main/default/keys",
+            "discovery_sample_dates": "2",
+        }
+    )
+    assert connector.list_tables() == ["trades"]
+
+
 def test_resolve_table_directory_name_is_case_insensitive(tmp_path):
     hdb_root = _build_hdb(tmp_path)
     assert resolve_table_directory_name(str(hdb_root), "trades") == "TRADES"
@@ -64,6 +82,7 @@ def test_discovery_uses_strict_date_names_and_listing_entry_types(tmp_path):
     hdb_root = _build_hdb(tmp_path)
     (hdb_root / "2024.01.04").write_text("date-like marker")
     (hdb_root / "2024.13.45").mkdir()
+    (hdb_root / "2024-01-05" / "TRADES").mkdir(parents=True)
     (hdb_root / "not-a-date" / "TRADES").mkdir(parents=True)
 
     assert filesystem._scan_date_partitions(str(hdb_root)) == [

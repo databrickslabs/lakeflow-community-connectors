@@ -45,8 +45,11 @@ during discovery.
 `get_table_schema()` reads `meta` of the first selected splayed partition
 with PyKX. The HDB root is never loaded as a q database. KDB types are mapped
 to Spark scalar types. A string `date` column is added when the physical table
-does not already contain one. Duplicate column names are removed
-case-insensitively. Column names must be single path components.
+does not already contain one. q column names are case-sensitive and Spark's
+are not, so two columns that differ only by case (`Price`, `price`) fail
+schema inference with an error naming both. Column names must be single path
+components. Columns that appear only in later dates are not read; the driver
+logs a warning that names them once per table.
 
 Common mappings include:
 
@@ -148,10 +151,14 @@ column does not have `total_rows` rows, or is missing (unless
 `missing_columns` is `null`, which reads it as nulls). It reads rows
 `row_offset + til row_count` of every column in chunks of at most 10,000 rows,
 so a task touches only its own rows and does not need the whole date in
-Python memory. Each task maps its column files once. Rows keep their on-disk order. Every row of the date is read
-exactly once, including rows whose symbol index is null or beyond the root
-`sym` file; those symbols are ingested as an empty string. Copy or sync the
-root `sym` file before the date directories that use it.
+Python memory. Each task maps its column files once. Rows keep their on-disk
+order, and every row of the date is read exactly once. Null symbols are
+ingested as an empty string. Before reading, each task compares the largest
+index of every enumerated column in its range with `count sym` and fails if
+an index is past the end of the loaded `sym`, so the batch is retried once
+`sym` is complete instead of committing empty symbols. Copy or sync the root
+`sym` file before the date directories that use it. Each column is converted
+once to its schema type, without pandas.
 `read_partition()` yields one Python `dict` per row, keyed by the schema
 column names.
 
@@ -164,7 +171,7 @@ nested-column companion files), and `sym`.
 | Parameter | Required | Purpose |
 | --- | --- | --- |
 | `hdb_root_path` | Yes | Absolute FUSE path containing `sym` and date directories |
-| `license_volume_path` | Yes | Directory holding `kc.lic` or `k4.lic`; bounds every bootstrap file to its Unity Catalog Volume |
+| `license_volume_path` | Yes | Directory (or license file) holding `kc.lic` or `k4.lic`; bounds every bootstrap file to its Unity Catalog Volume, which must be `/Volumes/<catalog>/<schema>/<volume>` |
 | `kdbx_offline_bundle_path` | No | KDB-X offline bundle in the license Volume: `l64arm-bundle.zip` for current serverless ARM64, `l64-bundle.zip` for x86_64; defaults to a bundle in `license_volume_path` or its sibling `kdbx` directory |
 | `kdbx_offline_bundle_sha256` | No | Recommended SHA-256 of the offline bundle |
 | `kdbx_license_file_path` | No | KX license file or directory in the license Volume; defaults to `license_volume_path`; `k4.lic` selects a commercial k4 license |
@@ -175,7 +182,9 @@ On managed ingestion, pipeline table configuration can supply connection keys
 that the connection leaves unset, and the connector cannot tell where a key
 came from. The bootstrap options above can therefore only select files inside
 the Volume of `license_volume_path`, which is always set on the connection.
-These options of earlier builds are rejected: `kdbx_install_mode`,
+When `license_volume_path` is not inside a Unity Catalog Volume,
+`kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
+bundle is looked for. These options are rejected: `kdbx_install_mode`,
 `kdbx_install_bearer_token`, `kdbx_license_b64`, `kdbx_secret_scope`,
 `kdbx_install_bearer_secret_key`, `kdbx_license_b64_secret_key`, and
 `pykx_install_spec`. The `tableConfigs` payload passed to the metadata reader
@@ -183,11 +192,14 @@ is not parsed into connection options.
 
 ## Runtime setup
 
-The connector never downloads KDB-X. Either:
+The connector never downloads KDB-X and never installs PyKX. PyKX comes from
+the pipeline environment on the driver and every worker; the connector wheel
+declares `pykx==4.0.0b5`, and a process that cannot import it fails with an
+error naming that requirement. KDB-X either:
 
-- PyKX and KDB-X are already in the pipeline environment, and `QLIC` points
+- is already in the pipeline environment, and `QLIC` points
   at `license_volume_path`; or
-- a KDB-X offline bundle is staged in the license Volume. The driver records
+- comes from a KDB-X offline bundle staged in the license Volume. The driver records
   the bundle's size and modification time. On each node, the first Python
   process takes a file lock in an owner-only directory under the temporary
   directory, copies the bundle to local disk, checks it against the recorded
@@ -196,19 +208,9 @@ The connector never downloads KDB-X. Either:
   install. A directory that is not owner-only, or is a symbolic link, is not
   reused; a private directory is used instead.
 
-Managed-ingestion analysis workers do not receive the pipeline environment.
-With an offline bundle, a process that cannot import PyKX therefore runs
-`python -I -m pip install --target <dir> --pre pykx==4.0.0b5` into the same
-owner-only directory, under the same lock, once per node. The requirement is
-fixed in the connector; no option changes it. Pip does not inherit
-`PYTHONPATH`, `PYTHONHOME`, KDB license variables, or the license value.
-
 PyKX is imported after setup. Setup sets only `QLIC`, `QHOME` (the install's
 `.kx` directory), `PYKX_LICENSED`, and adds the install's `bin` directory to
-`PATH` once. The PyKX fallback directory is appended once to `sys.path`, so
-the runtime's own packages keep precedence, and to `PYTHONPATH`, because PyKX
-imports itself in a child process while it initializes embedded q. With an
-offline bundle, `HOME` points at the install only while PyKX is imported,
+`PATH` once. With an offline bundle, `HOME` points at the install only while PyKX is imported,
 because embedded q reads `$HOME/.kx/config` at startup and the process `HOME`
 may not be readable (`/root` on serverless workers); it is restored
 afterwards. The working directory is not changed. Processes wait at most 25 minutes for another process's
@@ -216,9 +218,9 @@ install on the same node.
 
 Secret handling:
 
-- `install_kdb.sh` accepts the license only as an argument, so the base64
-  license is visible to other processes in the container while the installer
-  runs. A preinstalled runtime avoids this exposure. The installer receives
+- `install_kdb.sh` accepts the license only as an argument, so while the
+  installer runs, other users and processes on the node can read the base64
+  license in the process list. A preinstalled runtime avoids this exposure. The installer receives
   only locale, proxy, and certificate environment variables, and its standard
   input is closed.
 - A materialized license file is `0600` inside a `0700` directory. The license
@@ -240,13 +242,11 @@ Secret handling:
 | `min_partition_age_minutes` | `0` | Minimum time since a date's last file change before it is admitted |
 | `missing_columns` | `fail` | `fail` or `null`; how an older date's `.d` column without a file is handled |
 
-`partition_strategy` and `sym_column` from earlier builds are rejected.
 
 ## Runtime requirements
 
 - A Lakeflow runtime with Unity Catalog Volume FUSE access.
-- `pykx==4.0.0b5` in the pipeline environment, or package-index access for
-  the once-per-node fallback when an offline bundle is used.
+- `pykx==4.0.0b5` in the pipeline environment on the driver and every worker.
 - A customer-provided commercial KX license that permits third-party-cloud use.
 - `READ VOLUME` on the HDB, license, and optional offline-bundle locations.
 

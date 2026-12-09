@@ -8,12 +8,13 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as time_of_day
 from decimal import Decimal
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import (
     Any,
+    Callable,
     Iterable,
     Iterator,
     List,
@@ -621,69 +622,74 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/kx_kdb/conversion.py
     ########################################################
 
-    def normalize_partition_frame(
-        frame,
+    _PANDAS_NULL_TYPES = frozenset({"NaTType", "NAType"})
+
+
+    def iter_records(
+        values_by_name: dict[str, list],
+        *,
+        row_count: int,
         date_partition: str,
         column_names: List[str],
         column_defs: List[dict],
-    ):
-        """Align a column slice with the inferred schema and coerce value types."""
-        import pandas as pd
+    ) -> Iterator[dict]:
+        """Yield one ``{column: value}`` dict per row, as the framework parser expects.
 
+        Each column is converted once with the coercer for its schema type. The
+        ``date`` column and columns absent from ``values_by_name`` are filled in.
+        """
         spark_types = {column["name"]: column.get("spark_type", "") for column in column_defs}
-        aligned = pd.DataFrame(index=frame.index)
+        columns = []
         for column_name in column_names:
-            if column_name in frame.columns:
-                aligned[column_name] = _coerce_to_expected_type(
-                    frame[column_name], spark_types.get(column_name, "")
-                )
+            if column_name in values_by_name:
+                coerce = column_coercer(spark_types.get(column_name, ""))
+                columns.append([coerce(value) for value in values_by_name[column_name]])
             elif column_name == "date":
-                aligned[column_name] = date_partition
+                columns.append([date_partition] * row_count)
             else:
-                aligned[column_name] = None
-        return aligned
+                columns.append([None] * row_count)
+        for row in zip(*columns):
+            yield dict(zip(column_names, row))
 
 
-    def iter_records(frame) -> Iterator[dict]:
-        """Yield one ``{column: value}`` dict per row, as the framework parser expects."""
-        columns = list(frame.columns)
-        for row in frame.itertuples(index=False, name=None):
-            yield {columns[col_index]: _to_python(value) for col_index, value in enumerate(row)}
-
-
-    def _coerce_to_expected_type(series, spark_type: str):
-        import pandas as pd
-
+    def column_coercer(spark_type: str) -> Callable[[object], object]:
+        """Return the function that converts one plain Python value to ``spark_type``."""
         normalized_type = str(spark_type or "").lower()
         if "string" in normalized_type:
-            return series.map(_to_text).astype(object)
+            return _to_text
         if "timestamp" in normalized_type:
-            return pd.to_datetime(series, errors="coerce").dt.floor("us")
+            return _to_timestamp
         if "boolean" in normalized_type:
-            return series.map(_to_bool).astype(object)
+            return _to_bool
         if any(type_name in normalized_type for type_name in ("short", "integer", "long")):
-            return pd.Series(
-                pd.array([_to_int(value) for value in series], dtype="Int64"),
-                index=series.index,
-            )
+            return _to_int
         if any(type_name in normalized_type for type_name in ("float", "double")):
-            return pd.to_numeric(series, errors="coerce").astype("float64")
-        return series
+            return _to_float
+        return _to_plain
 
 
-    def _is_null(value) -> bool:
-        import pandas as pd
-
+    def is_null(value) -> bool:
+        """Return True for None, NaN, and pandas NaT/NA; containers are never null."""
         if value is None:
             return True
-        try:
-            return bool(pd.isna(value))
-        except (TypeError, ValueError):
-            return False
+        if isinstance(value, float):
+            return math.isnan(value)
+        if isinstance(value, Decimal):
+            return value.is_nan()
+        return is_pandas_null(value)
+
+
+    def is_pandas_null(value) -> bool:
+        """Return True for pandas NaT and NA."""
+        return type(value).__name__ in _PANDAS_NULL_TYPES
+
+
+    def _to_plain(value):
+        return None if is_null(value) else value
 
 
     def _to_text(value):
-        if _is_null(value):
+        if is_null(value):
             return None
         if isinstance(value, (bytes, bytearray)):
             return bytes(value).decode("utf-8", "replace")
@@ -691,23 +697,48 @@ def register_lakeflow_source(spark):
 
 
     def _to_int(value):
-        if _is_null(value):
+        if is_null(value):
             return None
         if isinstance(value, float):
             return int(value) if math.isfinite(value) and value.is_integer() else None
         return int(value)
 
 
-    def _to_bool(value):
-        import numpy as np
-
-        if _is_null(value):
+    def _to_float(value):
+        if is_null(value):
             return None
-        if isinstance(value, (bool, np.bool_)):
-            return bool(value)
-        if isinstance(value, (int, float, np.number)):
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return None
+        return None if math.isnan(result) else result
+
+
+    def _to_bool(value):
+        if is_null(value):
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float, Decimal)):
             return value != 0
         return str(value).strip().lower() in {"1", "1.0", "true", "t", "yes", "y"}
+
+
+    def _to_timestamp(value):
+        if is_null(value):
+            return None
+        if isinstance(value, datetime):
+            # A pandas Timestamp keeps nanoseconds; Spark timestamps hold microseconds.
+            floor = getattr(value, "floor", None)
+            return floor("us").to_pydatetime() if callable(floor) else value
+        if isinstance(value, date):
+            return datetime.combine(value, time_of_day())
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value)
+            except ValueError:
+                return None
+        raise TypeError(f"Cannot convert {type(value).__name__} value to a timestamp.")
 
 
     def to_python(value, *, raw: bool = False):
@@ -733,14 +764,6 @@ def register_lakeflow_source(spark):
                     value = converted
                 break
         return value
-
-
-    def _to_python(value):
-        if _is_null(value):
-            return None
-        if hasattr(value, "to_pydatetime"):
-            return value.to_pydatetime()
-        return to_python(value)
 
 
     ########################################################
@@ -783,7 +806,6 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/kx_kdb/filesystem.py
     ########################################################
 
-    DATE_PARTITION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}$")
     _DATE_INPUT_PATTERNS = (
         re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})$"),
         re.compile(r"^(\d{4})-(\d{2})-(\d{2})$"),
@@ -861,9 +883,6 @@ def register_lakeflow_source(spark):
                     len(date_partitions),
                 )
                 return self._roots[normalized_root]
-
-        def date_partitions(self, root_path: str) -> tuple[str, ...]:
-            return self.root(root_path).date_partitions
 
         def table(self, root_path: str, table_name: str) -> _TableDiscovery:
             normalized_root = str(root_path).rstrip("/")
@@ -1002,7 +1021,9 @@ def register_lakeflow_source(spark):
 
 
     def _is_partition_name(name: str) -> bool:
-        return bool(DATE_PARTITION_RE.match(name)) and _parse_date(name) == name
+        # _parse_date also accepts dashes and slashes; a partition name must already
+        # be in q's dotted form.
+        return _parse_date(name) == name
 
 
     def _reject_symlink(entry: os.DirEntry, label: str) -> None:
@@ -1191,10 +1212,10 @@ def register_lakeflow_source(spark):
     KDBX_LICENSE_KIND_OPTION = "kdbx_license_kind"
     KDBX_OFFLINE_BUNDLE_PATH_OPTION = "kdbx_offline_bundle_path"
     KDBX_OFFLINE_BUNDLE_SHA256_OPTION = "kdbx_offline_bundle_sha256"
-    # Options of the removed online installer and secret-scope paths. A pipeline
-    # could fill them when the connection leaves them unset, so they are rejected
-    # instead of ignored.
-    REMOVED_BOOTSTRAP_OPTIONS = (
+    # Online-install and secret-scope options that this connector does not support.
+    # A pipeline could fill them when the connection leaves them unset, so they are
+    # rejected instead of ignored.
+    UNSUPPORTED_BOOTSTRAP_OPTIONS = (
         "kdbx_install_mode",
         "kdbx_install_bearer_token",
         "kdbx_license_b64",
@@ -1209,7 +1230,6 @@ def register_lakeflow_source(spark):
     _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
     _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
     _INSTALL_MARKER = ".kdbx-installed"
-    _PYKX_MARKER = ".pykx-installed"
     _INSTALL_WORKDIR = ".install-work"
     _SUBPROCESS_TIMEOUT_SECONDS = 1200
     # Longer than one install, so a waiting process fails only if the installing
@@ -1222,6 +1242,8 @@ def register_lakeflow_source(spark):
     _INSTALLER_LICENSE_FLAGS = {"kc.lic": "--b64lic", "k4.lic": "--k4b64lic"}
     _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
     _REDACTED = "[REDACTED]"
+    # Unity Catalog Volumes are mounted at /Volumes/<catalog>/<schema>/<volume>.
+    _VOLUMES_MOUNT = PurePosixPath("/Volumes")
     # install_kdb.sh is third-party code; it gets only what it needs.
     _INSTALLER_ENV_ALLOWLIST = frozenset(
         {
@@ -1273,8 +1295,11 @@ def register_lakeflow_source(spark):
     def normalize_license_directory(value: str) -> str:
         """Normalize a file-or-directory license path to the containing directory."""
         candidate = Path(str(value).strip())
-        normalized = candidate if candidate.suffix == "" else candidate.parent
-        return str(normalized)
+        try:
+            is_file = candidate.is_file()
+        except OSError:
+            is_file = False
+        return str(candidate.parent if is_file else candidate)
 
 
     def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
@@ -1283,17 +1308,15 @@ def register_lakeflow_source(spark):
         KDB-X is installed only from an offline bundle inside the Unity Catalog
         Volume of ``license_volume_path``: ``kdbx_offline_bundle_path``, or a
         bundle found next to the license directory. The license is read from
-        ``kdbx_license_file_path`` or the license directory in that Volume. With a
-        bundle, a process that cannot import PyKX installs the pinned
-        ``PYKX_REQUIREMENT`` once per node. Without a bundle, PyKX and KDB-X must
-        already be in the pipeline environment, and ``QLIC`` points at the
-        license directory.
+        ``kdbx_license_file_path`` or the license directory in that Volume. PyKX
+        always comes from the pipeline environment. Without a bundle, KDB-X must
+        be there too, and ``QLIC`` points at the license directory.
         """
-        present = [key for key in REMOVED_BOOTSTRAP_OPTIONS if key in options]
+        present = [key for key in UNSUPPORTED_BOOTSTRAP_OPTIONS if key in options]
         if present:
             raise ValueError(
-                f"KX KDB options {present} are no longer supported. KDB-X is installed "
-                "only from an offline bundle in the license_volume_path Volume, or must "
+                f"KX KDB options {present} are not supported. KDB-X is installed only "
+                "from an offline bundle in the license_volume_path Volume, or must "
                 "already be in the pipeline environment."
             )
 
@@ -1345,10 +1368,14 @@ def register_lakeflow_source(spark):
         if not path:
             return path
         root = _license_volume_root(license_directory)
-        if root is None or not _volume_contains(root, path):
+        if root is None:
             raise ValueError(
-                f"{option} must be inside {root or 'the license_volume_path Volume'}, the "
-                "Unity Catalog Volume of license_volume_path."
+                f"{option} needs license_volume_path inside a Unity Catalog Volume "
+                "(/Volumes/<catalog>/<schema>/<volume>/...)."
+            )
+        if not _volume_contains(root, path):
+            raise ValueError(
+                f"{option} must be inside {root}, the Unity Catalog Volume of license_volume_path."
             )
         return path
 
@@ -1369,10 +1396,16 @@ def register_lakeflow_source(spark):
     def _license_volume_root(license_directory: str) -> PurePosixPath | None:
         if not license_directory or license_directory == ".":
             return None
-        directory = PurePosixPath(license_directory)
-        if len(directory.parts) >= 5 and directory.parts[1] == "Volumes":
-            return PurePosixPath(*directory.parts[:5])
-        return directory.parent
+        directory = PurePosixPath(_fuse_path(license_directory))
+        if ".." in directory.parts:
+            return None
+        try:
+            relative = directory.relative_to(_VOLUMES_MOUNT)
+        except ValueError:
+            return None
+        if len(relative.parts) < 3:
+            return None
+        return _VOLUMES_MOUNT.joinpath(*relative.parts[:3])
 
 
     def _license_kind(options: dict[str, str]) -> str | None:
@@ -1536,83 +1569,17 @@ def register_lakeflow_source(spark):
         except ModuleNotFoundError as exc:
             if exc.name != "pykx":
                 raise
-            if not config.uses_offline_bundle:
-                raise RuntimeError(
-                    f"PyKX is not installed. Add {PYKX_REQUIREMENT!r} to the pipeline "
-                    "environment dependencies, or stage a KDB-X offline bundle."
-                ) from exc
-        # Managed-ingestion analysis workers do not receive the pipeline
-        # environment, so the pinned PyKX is installed once per node instead.
-        _ensure_pykx_package(config, _runtime_home(config))
-        importlib.invalidate_caches()
-        return importlib.import_module("pykx")
-
-
-    def _ensure_pykx_package(config: PyKxRuntimeConfig, home: Path) -> None:
-        """Install the pinned PyKX into ``home`` unless a process on the node already did."""
-        target = home / "pykx_pkgs"
-        marker = home / _PYKX_MARKER
-        with _node_lock(home):
-            if marker.is_file():
-                logger.info("PYKX_INSTALL event=reuse home=%s", home)
-            else:
-                if target.exists():
-                    # Left by an install that did not finish.
-                    shutil.rmtree(target)
-                started = time.perf_counter()
-                _run_pip_install(config, target)
-                marker.write_text("installed\n", encoding="utf-8")
-                logger.info(
-                    "PYKX_INSTALL event=install home=%s duration_ms=%s",
-                    home,
-                    round((time.perf_counter() - started) * 1000),
-                )
-        # Appended, so the runtime's own numpy and pandas keep precedence over the
-        # copies pip resolves for PyKX.
-        if str(target) not in sys.path:
-            sys.path.append(str(target))
-        # PyKX initializes embedded q by importing itself in a child Python
-        # process, which sees only PYTHONPATH, not this process's sys.path.
-        current = os.environ.get("PYTHONPATH", "")
-        entries = current.split(os.pathsep) if current else []
-        if str(target) not in entries:
-            os.environ["PYTHONPATH"] = os.pathsep.join([*entries, str(target)])
-
-
-    def _run_pip_install(config: PyKxRuntimeConfig, target: Path) -> None:
-        command = [
-            sys.executable,
-            "-I",
-            "-m",
-            "pip",
-            "install",
-            "--quiet",
-            "--ignore-installed",
-            "--target",
-            str(target),
-            "--pre",
-            PYKX_REQUIREMENT,
-        ]
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in _LICENSE_ENV_VARS and value not in config.secrets
-        }
-        # Spark workers inherit a PYTHONPATH of JAR paths. Pip scans every entry
-        # as a possible distribution and can fail with PermissionError on
-        # protected Databricks JARs.
-        env.pop("PYTHONPATH", None)
-        env.pop("PYTHONHOME", None)
-        label = f"PyKX package install {PYKX_REQUIREMENT!r}"
-        result = _run_subprocess(
-            command, config=config, label=label, timeout=_SUBPROCESS_TIMEOUT_SECONDS, env=env
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Failed to install PyKX package {PYKX_REQUIREMENT!r}. stdout tail: "
-                f"{_command_tail(result.stdout, secrets=config.secrets)}. stderr tail: "
-                f"{_command_tail(result.stderr, secrets=config.secrets)}"
+            setup = (
+                "The KDB-X offline bundle is staged, but PyKX itself must come from the "
+                "pipeline environment."
+                if config.uses_offline_bundle
+                else "PyKX and KDB-X must both come from the pipeline environment."
             )
+            raise RuntimeError(
+                f"PyKX is not installed in this Python process ({sys.executable}). The "
+                f"connector wheel depends on {PYKX_REQUIREMENT!r}; install it with the "
+                f"connector on the driver and on every worker. {setup}"
+            ) from exc
 
 
     def _runtime_home(config: PyKxRuntimeConfig) -> Path:
@@ -1944,24 +1911,11 @@ def register_lakeflow_source(spark):
         try:
             from pyspark.dbutils import DBUtils  # pylint: disable=import-error,no-name-in-module
             from pyspark.sql import SparkSession
+
+            spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+            return DBUtils(spark)
         except Exception as exc:
             raise RuntimeError("dbutils is not available in this Python process.") from exc
-
-        spark = SparkSession.getActiveSession()
-        if spark is None:
-            get_default_session = getattr(SparkSession, "getDefaultSession", None)
-            if callable(get_default_session):
-                spark = get_default_session()  # pylint: disable=not-callable
-        if spark is None:
-            spark = getattr(SparkSession, "_instantiatedSession", None)
-        if spark is None:
-            try:
-                spark = SparkSession.builder.getOrCreate()  # pylint: disable=no-member
-            except Exception as exc:
-                raise RuntimeError("A SparkSession is required to use dbutils.") from exc
-        if spark is None:
-            raise RuntimeError("A SparkSession is required to use dbutils.")
-        return DBUtils(spark)
 
 
     def _apply_pykx_environment(config: PyKxRuntimeConfig, home: Path | None) -> None:
@@ -2055,6 +2009,12 @@ def register_lakeflow_source(spark):
         "$[16h=type v; `long$v; (type v) in 13 14 17 18 19h; "
         "{$[null x; (::); string x]} each v; v]}[idx] each columns}"
     )
+    # ``sym`` count and, for each picked enumerated column, its largest index in
+    # the row range (-1 for a column that is not enumerated).
+    _SYMBOL_INDEX_RANGE_Q = (
+        "{[columns; pick; off; m] (count sym; {[off; m; c] $[(type c) within 20 76h; "
+        "max `long$(off; m) sublist c; -1]}[off; m] each columns pick)}"
+    )
 
     # Layout that q writes for a symbol list such as .d: an 8-byte header, then
     # null-terminated names.
@@ -2100,7 +2060,8 @@ def register_lakeflow_source(spark):
         be read safely; ``reason`` then says why, and ``recent`` is True when the
         only problem is that a file changed within the configured minimum age.
         ``missing_columns`` lists ``.d`` columns without a file that were allowed
-        to be read as nulls.
+        to be read as nulls, and ``columns`` lists every ``.d`` column of a
+        complete partition.
         """
 
         present: bool
@@ -2109,6 +2070,7 @@ def register_lakeflow_source(spark):
         reason: str = ""
         recent: bool = False
         missing_columns: tuple[str, ...] = ()
+        columns: tuple[str, ...] = ()
 
 
     def _sym_file_path(hdb_root_path: str) -> str:
@@ -2204,9 +2166,7 @@ def register_lakeflow_source(spark):
         try:
             columns = _text_list(kx.q(_READ_DOT_D_Q, hdb_child_path(partition_path, ".d")))
         except Exception as exc:
-            return _incomplete(
-                partition_path, f"has a .d file that q cannot read ({type(exc).__name__})"
-            )
+            return _q_read_failure(partition_path, "has a .d file that q cannot read", exc)
         missing, readable, shape = _check_columns(
             entries, partition_path, columns, allow_missing_columns
         )
@@ -2222,9 +2182,7 @@ def register_lakeflow_source(spark):
                 )
             )
         except Exception as exc:
-            return _incomplete(
-                partition_path, f"has column files that q cannot read ({type(exc).__name__})"
-            )
+            return _q_read_failure(partition_path, "has column files that q cannot read", exc)
         if len(counts) != len(counted):
             return _incomplete(
                 partition_path, f"returned {len(counts)} counts for {len(counted)} columns"
@@ -2233,7 +2191,11 @@ def register_lakeflow_source(spark):
             lengths = dict(zip(counted, counts))
             return _incomplete(partition_path, f"has columns of different lengths {lengths}")
         return PartitionShape(
-            present=True, complete=True, row_count=counts[0], missing_columns=tuple(missing)
+            present=True,
+            complete=True,
+            row_count=counts[0],
+            missing_columns=tuple(missing),
+            columns=tuple(columns),
         )
 
 
@@ -2270,13 +2232,25 @@ def register_lakeflow_source(spark):
             count = _simple_vector_length(hdb_child_path(partition_path, column), entries[column])
             if count is not None:
                 return PartitionShape(
-                    present=True, complete=True, row_count=count, missing_columns=tuple(missing)
+                    present=True,
+                    complete=True,
+                    row_count=count,
+                    missing_columns=tuple(missing),
+                    columns=tuple(columns),
                 )
         return None
 
 
     def _incomplete(partition_path: str, reason: str) -> PartitionShape:
         return PartitionShape(present=True, complete=False, reason=f"{partition_path} {reason}")
+
+
+    def _q_read_failure(partition_path: str, reason: str, exc: Exception) -> PartitionShape:
+        detail = f"{type(exc).__name__}: {exc}"
+        # A q error (such as 'nyi on a compressed column) can look like a date that
+        # is still being written, so it is logged above info level.
+        logger.warning("KX KDB q could not read %s: %s", partition_path, detail)
+        return _incomplete(partition_path, f"{reason} ({detail})")
 
 
     def _shape_prelude(
@@ -2450,45 +2424,82 @@ def register_lakeflow_source(spark):
             _MAP_COLUMNS_Q,
             [hdb_child_path(partition_path, column) for column in physical_columns],
         )
-        counts = dict(zip(physical_columns, _int_list(kx.q(_MAPPED_COUNTS_Q, columns))))
-        if len(counts) != len(physical_columns) or any(
-            count != total_rows for count in counts.values()
-        ):
-            raise RuntimeError(
-                f"Table partition {partition_path} has column lengths {counts} but was "
-                f"planned with {total_rows} rows; it changed after the batch was planned."
-            )
-        symbol_columns = [
-            column["name"]
-            for column in column_defs
-            if column.get("q_type") == "s" and column["name"] in physical_columns
-        ]
-
         try:
+            counts = dict(zip(physical_columns, _int_list(kx.q(_MAPPED_COUNTS_Q, columns))))
+            if len(counts) != len(physical_columns) or any(
+                count != total_rows for count in counts.values()
+            ):
+                raise RuntimeError(
+                    f"Table partition {partition_path} has column lengths {counts} but was "
+                    f"planned with {total_rows} rows; it changed after the batch was planned."
+                )
+            symbol_columns = [
+                column["name"]
+                for column in column_defs
+                if column.get("q_type") == "s" and column["name"] in physical_columns
+            ]
+            _check_symbol_indexes(
+                kx,
+                partition_path,
+                columns,
+                [physical_columns.index(name) for name in symbol_columns],
+                symbol_columns,
+                row_offset,
+                row_count,
+            )
+
             for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
                 vectors = kx.q(_READ_ROWS_Q, columns, int(row_offset + offset), int(size))
-                frame = _column_vectors_to_frame(physical_columns, vectors, expected_rows=size)
+                values_by_name = _column_values(physical_columns, vectors, expected_rows=size)
                 for column in symbol_columns:
-                    frame[column] = frame[column].map(_symbol_text)
-                normalized = normalize_partition_frame(
-                    frame=frame,
+                    values_by_name[column] = [_symbol_text(value) for value in values_by_name[column]]
+                yield from iter_records(
+                    values_by_name,
+                    row_count=size,
                     date_partition=date_partition,
                     column_names=column_names,
                     column_defs=column_defs,
                 )
-                yield from iter_records(normalized)
-
-                del frame, normalized
-                gc.collect()
         finally:
             # Unmaps the column files before the next task in this worker.
             del columns
             gc.collect()
 
 
-    def _column_vectors_to_frame(columns: list[str], vectors, expected_rows: int | None = None):
-        import pandas as pd
+    def _check_symbol_indexes(
+        kx,
+        partition_path: str,
+        columns,
+        positions: list[int],
+        names: list[str],
+        row_offset: int,
+        row_count: int,
+    ) -> None:
+        """Fail when an enumerated column points past the end of the loaded ``sym``.
 
+        q decodes such an index as a null symbol, which would be committed as an
+        empty string. Failing the batch lets it be retried once ``sym`` has caught
+        up with the partition.
+        """
+        if not positions:
+            return
+        sym_count, highest = to_python(
+            kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset), int(row_count))
+        )
+        sym_count = int(to_python(sym_count))
+        for name, index in zip(names, _int_list(highest)):
+            if index >= sym_count:
+                raise RuntimeError(
+                    f"Table partition {partition_path} column {name!r} has symbol index "
+                    f"{index}, but the HDB sym file has {sym_count} symbols. The sym file "
+                    "is behind this partition; retry once it is fully written."
+                )
+
+
+    def _column_values(
+        columns: list[str], vectors, expected_rows: int | None = None
+    ) -> dict[str, list]:
+        """Return one list of plain Python values per column, in ``columns`` order."""
         if vectors is None:
             items = []
         else:
@@ -2507,23 +2518,15 @@ def register_lakeflow_source(spark):
             raise RuntimeError(
                 f"KDB returned {len(items)} column vectors for {len(columns)} requested columns."
             )
-        if not items:
-            return pd.DataFrame()
-
         values_by_name = {
             column_name: _vector_to_values(vector) for column_name, vector in zip(columns, items)
         }
-        if expected_rows is not None:
-            lengths = {name: len(values) for name, values in values_by_name.items()}
-            if any(length != expected_rows for length in lengths.values()):
-                raise RuntimeError(
-                    f"KDB returned column lengths {lengths} for a {expected_rows}-row range."
-                )
-        # Object dtype stops pandas from turning ints with nulls into float64,
-        # which would round longs above 2**53; conversion applies schema types.
-        return pd.DataFrame(
-            {name: pd.Series(values, dtype=object) for name, values in values_by_name.items()}
-        )
+        lengths = {name: len(values) for name, values in values_by_name.items()}
+        expected = {expected_rows} if expected_rows is not None else set()
+        if len(set(lengths.values()) | expected) > 1:
+            range_text = f"a {expected_rows}-row range" if expected_rows is not None else "one read"
+            raise RuntimeError(f"KDB returned column lengths {lengths} for {range_text}.")
+        return values_by_name
 
 
     _Q_INTEGER_NULLS = {5: -(2**15), 6: -(2**31), 7: -(2**63)}
@@ -2564,18 +2567,12 @@ def register_lakeflow_source(spark):
 
 
     def _plain_python_value(value):
-        from datetime import date, datetime
-        from datetime import time as time_of_day
-        from decimal import Decimal
-
-        import pandas as pd
-
         value = to_python(value)
         if isinstance(value, list):
             return [_plain_python_value(item) for item in value]
         if isinstance(value, tuple):
             return tuple(_plain_python_value(item) for item in value)
-        if value is None or value is pd.NaT or value is pd.NA:
+        if value is None or is_pandas_null(value):
             return None
         if isinstance(value, (bytes, bytearray)):
             # q strings (nested char columns) arrive as bytes; the schema maps them to strings.
@@ -2586,8 +2583,7 @@ def register_lakeflow_source(spark):
             raise TypeError(
                 f"KDB column data contains an unconverted PyKX {type(value).__name__} value."
             )
-        # Do not let pandas see foreign wrapper objects. Pandas may call their
-        # __array__ implementation and recurse indefinitely.
+        # Other wrapper objects become text so every record stays parseable.
         return str(value)
 
 
@@ -2595,10 +2591,6 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/kx_kdb/schema.py
     ########################################################
 
-    logger = logging.getLogger(__name__)
-
-    # Reads one splayed partition directly. Loading the whole HDB would also run
-    # any q scripts stored in the HDB root.
     _SPLAYED_META_Q = "{[p] m:0!meta get hsym p; (string m`c; m`t)}"
 
     # The framework record parser has no ShortType, so bytes and shorts widen to int.
@@ -2624,24 +2616,30 @@ def register_lakeflow_source(spark):
     }
 
 
-    def _dedupe_column_defs(columns: List[dict]) -> List[dict]:
-        """Return column definitions with unique case-insensitive names."""
-        deduped: List[dict] = []
-        seen = set()
+    def _unique_column_defs(columns: List[dict]) -> List[dict]:
+        """Return column definitions, failing on names that differ only by case.
+
+        q column names are case-sensitive but Spark's are not, so ``Price`` and
+        ``price`` cannot both become columns of the target table.
+        """
+        unique: List[dict] = []
+        seen: dict[str, str] = {}
         for column in columns:
             name = str(column.get("name", "")).strip()
             if not name:
                 continue
             lowered = name.lower()
             if lowered in seen:
-                logger.warning("Dropping duplicate inferred column: %s", name)
-                continue
-            seen.add(lowered)
+                raise ValueError(
+                    f"KDB columns {seen[lowered]!r} and {name!r} differ only by case, and "
+                    "Spark column names are case-insensitive. Rename one of them in the HDB."
+                )
+            seen[lowered] = name
             column_def = {"name": name, "spark_type": str(column.get("spark_type", "StringType"))}
             if column.get("q_type") is not None:
                 column_def["q_type"] = column["q_type"]
-            deduped.append(column_def)
-        return deduped
+            unique.append(column_def)
+        return unique
 
 
     def _clean_type_char(type_char) -> str:
@@ -2730,7 +2728,7 @@ def register_lakeflow_source(spark):
         if not has_date:
             result.append({"name": "date", "spark_type": "StringType"})
         result.extend(columns)
-        return _dedupe_column_defs(result)
+        return _unique_column_defs(result)
 
 
     def columns_to_spark_schema(columns: List[dict]):
@@ -2758,7 +2756,7 @@ def register_lakeflow_source(spark):
         }
 
         fields = []
-        for column in _dedupe_column_defs(columns):
+        for column in _unique_column_defs(columns):
             fields.append(
                 StructField(
                     column["name"],
@@ -2781,7 +2779,6 @@ def register_lakeflow_source(spark):
     # Each date probe is a few FUSE round trips; threads overlap them.
     _PROBE_THREADS = 16
     _MISSING_COLUMN_POLICIES = ("fail", "null")
-    _REMOVED_TABLE_OPTIONS = ("partition_strategy", "sym_column")
 
 
     class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -2792,7 +2789,7 @@ def register_lakeflow_source(spark):
         the connector cannot tell where a key came from. Keys set on the connection
         take precedence, and the two required paths are always set there. KDB-X
         setup therefore reads only files inside the Unity Catalog Volume of
-        ``license_volume_path`` and rejects the removed bootstrap keys (see
+        ``license_volume_path`` and rejects unsupported bootstrap keys (see
         ``build_runtime_config``). Table options are the keys in
         ``external_options_allowlist``.
         """
@@ -2809,6 +2806,7 @@ def register_lakeflow_source(spark):
             self._column_cache: dict[tuple[str, str], list[dict]] = {}
             self._table_dir_cache: dict[str, str] = {}
             self._shape_cache: dict[tuple[str, str], PartitionShape] = {}
+            self._unread_columns_logged: set[str] = set()
 
         def list_tables(self) -> list[str]:
             return discover_tables(self.hdb_root_path, self.discovery_sample_dates)
@@ -3021,6 +3019,7 @@ def register_lakeflow_source(spark):
                         partition,
                         list(shape.missing_columns),
                     )
+                self._warn_unread_columns(table_name, table_options, partition, shape)
                 date_tasks = math.ceil(shape.row_count / max_rows)
                 if capped and admitted and tasks + date_tasks > max_tasks:
                     break
@@ -3047,6 +3046,28 @@ def register_lakeflow_source(spark):
                     tasks,
                 )
             return admitted
+
+        def _warn_unread_columns(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            partition: str,
+            shape: PartitionShape,
+        ) -> None:
+            """Log once per table when a date lists ``.d`` columns that the schema lacks."""
+            if not shape.columns or table_name.lower() in self._unread_columns_logged:
+                return
+            schema_names = {column["name"] for column in self._column_defs(table_name, table_options)}
+            unread = [column for column in shape.columns if column not in schema_names]
+            if unread:
+                self._unread_columns_logged.add(table_name.lower())
+                logger.warning(
+                    "KX KDB table=%s date %s has columns %s that are not in the schema "
+                    "inferred from the table's oldest date; they are not read.",
+                    table_name,
+                    partition,
+                    unread,
+                )
 
         def _partition_shapes(
             self,
@@ -3206,12 +3227,6 @@ def register_lakeflow_source(spark):
             return policy == "null"
 
         def _validate_table_options(self, table_options: dict[str, str]) -> None:
-            removed = [key for key in _REMOVED_TABLE_OPTIONS if key in table_options]
-            if removed:
-                raise ValueError(
-                    f"KX KDB table options {removed} are no longer supported. Each date is "
-                    "split into row ranges; use max_rows_per_task to size them."
-                )
             self._ingestion_mode(table_options)
             self._allow_missing_columns(table_options)
 

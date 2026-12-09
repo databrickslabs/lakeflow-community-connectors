@@ -12,7 +12,6 @@ from datetime import date
 
 from databricks.labs.community_connector.sources.kx_kdb.process_local import ProcessLocal
 
-DATE_PARTITION_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}$")
 _DATE_INPUT_PATTERNS = (
     re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})$"),
     re.compile(r"^(\d{4})-(\d{2})-(\d{2})$"),
@@ -90,9 +89,6 @@ class _DiscoveryCache(ProcessLocal):
                 len(date_partitions),
             )
             return self._roots[normalized_root]
-
-    def date_partitions(self, root_path: str) -> tuple[str, ...]:
-        return self.root(root_path).date_partitions
 
     def table(self, root_path: str, table_name: str) -> _TableDiscovery:
         normalized_root = str(root_path).rstrip("/")
@@ -231,7 +227,9 @@ def _parse_date(value: str) -> str | None:
 
 
 def _is_partition_name(name: str) -> bool:
-    return bool(DATE_PARTITION_RE.match(name)) and _parse_date(name) == name
+    # _parse_date also accepts dashes and slashes; a partition name must already
+    # be in q's dotted form.
+    return _parse_date(name) == name
 
 
 def _reject_symlink(entry: os.DirEntry, label: str) -> None:

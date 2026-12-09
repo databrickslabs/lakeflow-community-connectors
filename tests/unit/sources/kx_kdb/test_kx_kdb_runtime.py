@@ -10,7 +10,7 @@ import subprocess
 import sys
 import types
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -22,7 +22,7 @@ from databricks.labs.community_connector.sources.kx_kdb.runtime import (
     KDBX_OFFLINE_BUNDLE_PATH_OPTION,
     KDBX_OFFLINE_BUNDLE_SHA256_OPTION,
     PYKX_REQUIREMENT,
-    REMOVED_BOOTSTRAP_OPTIONS,
+    UNSUPPORTED_BOOTSTRAP_OPTIONS,
     PyKxRuntimeConfig,
     build_runtime_config,
     normalize_license_directory,
@@ -42,6 +42,7 @@ def _reset_runtime_state(monkeypatch, tmp_path):
     runtime_mod._PREPARED_RUNTIME_KEYS.clear()
     runtime_mod._RUNTIME_HOMES.clear()
     monkeypatch.setenv(runtime_mod._RUNTIME_ROOT_ENV, str(tmp_path / "runtime-root"))
+    monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath(tmp_path / "Volumes"))
     for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH"):
         if name in os.environ:
             monkeypatch.setenv(name, os.environ[name])
@@ -65,9 +66,14 @@ class _SubprocessRecorder:
         return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
 
 
+def _volume_root(tmp_path) -> Path:
+    """Return the root of the test's UC Volume under the patched mount."""
+    return tmp_path / "Volumes" / "main" / "kx" / "files"
+
+
 def _volume(tmp_path) -> Path:
-    """Return a license directory whose Volume root is ``tmp_path / 'vol'``."""
-    keys = tmp_path / "vol" / "keys"
+    """Return a license directory inside the test's UC Volume."""
+    keys = _volume_root(tmp_path) / "keys"
     keys.mkdir(parents=True, exist_ok=True)
     return keys
 
@@ -82,7 +88,7 @@ def _make_bundle(path: Path, *, with_installer: bool = True) -> Path:
 
 
 def _offline_config(tmp_path, **overrides) -> PyKxRuntimeConfig:
-    bundle = _make_bundle(tmp_path / "vol" / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
+    bundle = _make_bundle(_volume_root(tmp_path) / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
     info = bundle.stat()
     values = {
         "license_directory": str(_volume(tmp_path)),
@@ -99,13 +105,26 @@ def _offline_config(tmp_path, **overrides) -> PyKxRuntimeConfig:
 # ---------------------------------------------------------------------------
 
 
-def test_normalize_license_directory_accepts_folder_or_file_path():
-    assert normalize_license_directory("/Volumes/main/kx/files/keys/") == (
-        "/Volumes/main/kx/files/keys"
-    )
-    assert normalize_license_directory("/Volumes/main/kx/files/keys/kc.lic") == (
-        "/Volumes/main/kx/files/keys"
-    )
+def test_normalize_license_directory_accepts_folder_or_file_path(tmp_path):
+    keys = _volume(tmp_path)
+    (keys / "kc.lic").write_bytes(_LICENSE)
+    dotted = _volume_root(tmp_path) / "keys.prod"
+    dotted.mkdir()
+
+    assert normalize_license_directory(f"{keys}/") == str(keys)
+    assert normalize_license_directory(str(keys / "kc.lic")) == str(keys)
+    assert normalize_license_directory(str(dotted)) == str(dotted)
+
+
+def test_bundle_probe_is_off_when_the_license_path_is_not_in_a_uc_volume(tmp_path):
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "kc.lic").write_bytes(_LICENSE)
+    _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
+
+    config = build_runtime_config({"license_volume_path": str(keys)})
+
+    assert config.offline_bundle_path is None and config.uses_offline_bundle is False
 
 
 def test_without_a_bundle_the_runtime_must_be_preinstalled():
@@ -117,9 +136,9 @@ def test_without_a_bundle_the_runtime_must_be_preinstalled():
     assert config.offline_bundle_path is None
 
 
-@pytest.mark.parametrize("option", REMOVED_BOOTSTRAP_OPTIONS)
+@pytest.mark.parametrize("option", UNSUPPORTED_BOOTSTRAP_OPTIONS)
 def test_removed_bootstrap_options_are_rejected_without_echoing_values(option):
-    with pytest.raises(ValueError, match="no longer supported") as excinfo:
+    with pytest.raises(ValueError, match="are not supported") as excinfo:
         build_runtime_config(
             {"license_volume_path": "/Volumes/main/kx/files/keys", option: "SENTINEL-VALUE"}
         )
@@ -158,7 +177,7 @@ def test_missing_explicit_license_file_is_an_error(tmp_path):
 def test_explicit_bundle_pins_its_identity_and_reads_the_license_directory(tmp_path):
     keys = _volume(tmp_path)
     (keys / "kc.lic").write_bytes(_LICENSE)
-    bundle = _make_bundle(tmp_path / "vol" / "bundles" / "custom.zip")
+    bundle = _make_bundle(_volume_root(tmp_path) / "bundles" / "custom.zip")
 
     config = build_runtime_config(
         {
@@ -195,14 +214,15 @@ def test_bundle_is_probed_next_to_the_license_directory(tmp_path):
 def test_bundle_is_probed_in_the_sibling_kdbx_directory(tmp_path):
     keys = _volume(tmp_path)
     (keys / "kc.lic").write_bytes(_LICENSE)
-    bundle = _make_bundle(tmp_path / "vol" / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
+    bundle = _make_bundle(_volume_root(tmp_path) / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
 
     config = build_runtime_config({"license_volume_path": str(keys)})
 
     assert config.offline_bundle_path == str(bundle)
 
 
-def test_bundle_probe_stays_inside_the_license_volume():
+def test_bundle_probe_stays_inside_the_license_volume(monkeypatch):
+    monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath("/Volumes"))
     candidates = runtime_mod._offline_bundle_candidates(Path("/Volumes/main/kx/files"))
     root = runtime_mod._license_volume_root("/Volumes/main/kx/files")
 
@@ -214,8 +234,8 @@ def test_bundle_probe_stays_inside_the_license_volume():
 
 def test_probe_prefers_the_arm_bundle_on_arm64(monkeypatch, tmp_path):
     keys = _volume(tmp_path)
-    _make_bundle(tmp_path / "vol" / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
-    arm_bundle = _make_bundle(tmp_path / "vol" / "kdbx" / ARM_OFFLINE_BUNDLE_NAME)
+    _make_bundle(_volume_root(tmp_path) / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
+    arm_bundle = _make_bundle(_volume_root(tmp_path) / "kdbx" / ARM_OFFLINE_BUNDLE_NAME)
     monkeypatch.setattr(runtime_mod.platform, "machine", lambda: "aarch64")
 
     assert runtime_mod._probe_offline_bundle(str(keys)) == str(arm_bundle)
@@ -378,70 +398,15 @@ def test_missing_pykx_names_the_pipeline_requirement(monkeypatch, tmp_path):
         runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(_volume(tmp_path))))
 
 
-def _stub_import_missing_until_installed(monkeypatch):
-    fake_pykx = types.SimpleNamespace(__name__="pykx")
-    monkeypatch.delitem(sys.modules, "pykx", raising=False)
-    monkeypatch.setattr(sys, "path", list(sys.path))
-
-    def _import_module(name):
-        if not any(entry.endswith("pykx_pkgs") for entry in sys.path):
-            error = ModuleNotFoundError("No module named 'pykx'")
-            error.name = "pykx"
-            raise error
-        return fake_pykx
-
-    monkeypatch.setattr(runtime_mod.importlib, "import_module", _import_module)
-    return fake_pykx
-
-
-def test_offline_runtime_installs_the_pinned_pykx_once_per_node(monkeypatch, tmp_path):
-    fake_pykx = _stub_import_missing_until_installed(monkeypatch)
+def test_a_staged_bundle_does_not_install_pykx_at_read_time(monkeypatch, tmp_path):
+    _stub_import(monkeypatch, missing=True)
     monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: None)
-    monkeypatch.setenv("PYTHONPATH", "/databricks/jars/protected.jar")
-    monkeypatch.setenv("PYTHONHOME", "/databricks/python")
-    monkeypatch.setenv("KDB_LICENSE_B64", _LICENSE_B64)
-    recorder = _SubprocessRecorder([(0, "Successfully installed pykx", "")])
+    recorder = _SubprocessRecorder([])
     monkeypatch.setattr(runtime_mod.subprocess, "run", recorder)
-    config = _offline_config(tmp_path)
 
-    assert runtime_mod.prepare_pykx(config) is fake_pykx
-    # A second Python worker on the same node.
-    runtime_mod._PREPARED_RUNTIME_KEYS.clear()
-    runtime_mod._RUNTIME_HOMES.clear()
-    monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.endswith("pykx_pkgs")])
-    assert runtime_mod.prepare_pykx(config) is fake_pykx
-
-    assert len(recorder.calls) == 1
-    call = recorder.calls[0]
-    target = runtime_mod._runtime_home(config) / "pykx_pkgs"
-    assert call["args"][:4] == [sys.executable, "-I", "-m", "pip"]
-    assert call["args"][-2:] == ["--pre", PYKX_REQUIREMENT]
-    assert call["args"][call["args"].index("--target") + 1] == str(target)
-    assert "--ignore-installed" in call["args"]
-    assert "PYTHONPATH" not in call["env"]
-    assert "PYTHONHOME" not in call["env"]
-    assert "KDB_LICENSE_B64" not in call["env"]
-    assert _LICENSE_B64 not in call["env"].values()
-    assert call["stdin"] is subprocess.DEVNULL
-    assert sys.path[-1] == str(target)
-    # PyKX imports itself in a child process while it initializes embedded q.
-    assert os.environ["PYTHONPATH"] == f"/databricks/jars/protected.jar{os.pathsep}{target}"
-    runtime_mod._ensure_pykx_package(config, runtime_mod._runtime_home(config))
-    assert os.environ["PYTHONPATH"].split(os.pathsep).count(str(target)) == 1
-
-
-def test_pykx_install_failure_is_reported_and_retried(monkeypatch, tmp_path):
-    _stub_import_missing_until_installed(monkeypatch)
-    monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: None)
-    recorder = _SubprocessRecorder([(1, "no candidate", "wheel error"), (0, "", "")])
-    monkeypatch.setattr(runtime_mod.subprocess, "run", recorder)
-    config = _offline_config(tmp_path)
-
-    with pytest.raises(RuntimeError, match="Failed to install PyKX.*wheel error"):
-        runtime_mod.prepare_pykx(config)
-    runtime_mod.prepare_pykx(config)
-
-    assert len(recorder.calls) == 2
+    with pytest.raises(RuntimeError, match="PyKX itself must come from the pipeline environment"):
+        runtime_mod.prepare_pykx(_offline_config(tmp_path))
+    assert recorder.calls == []
 
 
 def test_failed_install_is_retried_on_the_next_call(monkeypatch, tmp_path):
@@ -523,6 +488,39 @@ def test_install_once_installs_once_per_node(monkeypatch, tmp_path):
     assert installs == [home]
     assert (home / runtime_mod._INSTALL_MARKER).is_file()
     assert (home / ".install.lock").is_file()
+
+
+def test_a_process_waiting_on_the_lock_sees_the_marker_written_meanwhile(monkeypatch, tmp_path):
+    import fcntl
+    import threading
+
+    installs = []
+    monkeypatch.setattr(
+        runtime_mod, "_install_kdbx_offline", lambda _config, home: installs.append(home)
+    )
+    waiting = threading.Event()
+    real_sleep = runtime_mod.time.sleep
+
+    def _sleep(_seconds):
+        waiting.set()
+        real_sleep(0.01)
+
+    monkeypatch.setattr(runtime_mod.time, "sleep", _sleep)
+    config = _offline_config(tmp_path)
+    home = runtime_mod._runtime_home(config)
+    holder = os.open(home / ".install.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    worker = threading.Thread(target=runtime_mod._install_once, args=(config, home))
+    try:
+        worker.start()
+        assert waiting.wait(timeout=10), "the worker never waited on the node lock"
+        (home / runtime_mod._INSTALL_MARKER).write_text("installed\n", encoding="utf-8")
+    finally:
+        os.close(holder)
+    worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert installs == []
 
 
 def test_install_once_discards_a_partial_install(monkeypatch, tmp_path):
@@ -648,7 +646,9 @@ def test_offline_install_reports_installer_failures(monkeypatch, tmp_path):
 
 
 def test_offline_install_requires_the_installer_in_the_bundle(tmp_path):
-    bundle = _make_bundle(tmp_path / "vol" / "kdbx" / "no-installer.zip", with_installer=False)
+    bundle = _make_bundle(
+        _volume_root(tmp_path) / "kdbx" / "no-installer.zip", with_installer=False
+    )
     config = _offline_config(
         tmp_path, offline_bundle_path=str(bundle), offline_bundle_identity=None
     )
@@ -658,7 +658,7 @@ def test_offline_install_requires_the_installer_in_the_bundle(tmp_path):
 
 
 def test_offline_install_rejects_an_invalid_zip(tmp_path):
-    bogus = tmp_path / "vol" / "kdbx" / "bogus.zip"
+    bogus = _volume_root(tmp_path) / "kdbx" / "bogus.zip"
     bogus.parent.mkdir(parents=True)
     bogus.write_text("not a zip")
     config = _offline_config(tmp_path, offline_bundle_path=str(bogus), offline_bundle_identity=None)
@@ -673,7 +673,7 @@ def test_missing_bundle_cannot_be_localized(monkeypatch, tmp_path):
     )
     config = _offline_config(
         tmp_path,
-        offline_bundle_path=str(tmp_path / "vol" / "missing.zip"),
+        offline_bundle_path=str(_volume_root(tmp_path) / "missing.zip"),
         offline_bundle_identity=None,
     )
 
@@ -785,7 +785,7 @@ def test_dbutils_prefers_the_databricks_runtime(monkeypatch):
     assert runtime_mod._dbutils() is runtime_dbutils
 
 
-@pytest.mark.parametrize("session_lookup", ["active", "default", "instantiated", "builder"])
+@pytest.mark.parametrize("session_lookup", ["active", "builder"])
 def test_dbutils_falls_back_to_the_spark_session(monkeypatch, session_lookup):
     monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", None)
     spark = object()
@@ -801,15 +801,10 @@ def test_dbutils_falls_back_to_the_spark_session(monkeypatch, session_lookup):
 
     class _FakeSparkSession:
         builder = _Builder()
-        _instantiatedSession = spark if session_lookup == "instantiated" else None
 
         @staticmethod
         def getActiveSession():
             return spark if session_lookup == "active" else None
-
-        @staticmethod
-        def getDefaultSession():
-            return spark if session_lookup == "default" else None
 
     monkeypatch.setitem(sys.modules, "pyspark.dbutils", types.SimpleNamespace(DBUtils=_FakeDBUtils))
     monkeypatch.setitem(
@@ -827,38 +822,29 @@ def test_dbutils_raises_when_no_helper_is_available(monkeypatch):
         runtime_mod._dbutils()
 
 
-@pytest.mark.parametrize("builder_result", ["raises", "none"])
-def test_dbutils_requires_a_spark_session(monkeypatch, builder_result):
+def test_dbutils_raises_when_no_spark_session_can_start(monkeypatch):
     monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", None)
 
     class _Builder:
         @staticmethod
         def getOrCreate():
-            if builder_result == "raises":
-                raise RuntimeError("no cluster")
-            return None
+            raise RuntimeError("no cluster")
 
     class _FakeSparkSession:
         builder = _Builder()
-        _instantiatedSession = None
 
         @staticmethod
         def getActiveSession():
             return None
 
-    class _UnusedDBUtils:
-        def __init__(self, _spark):
-            raise AssertionError("DBUtils must not be built without a SparkSession")
-
-    monkeypatch.setitem(
-        sys.modules, "pyspark.dbutils", types.SimpleNamespace(DBUtils=_UnusedDBUtils)
-    )
+    monkeypatch.setitem(sys.modules, "pyspark.dbutils", types.SimpleNamespace(DBUtils=object))
     monkeypatch.setitem(
         sys.modules, "pyspark.sql", types.SimpleNamespace(SparkSession=_FakeSparkSession)
     )
 
-    with pytest.raises(RuntimeError, match="SparkSession is required"):
+    with pytest.raises(RuntimeError, match="dbutils is not available") as excinfo:
         runtime_mod._dbutils()
+    assert "no cluster" in str(excinfo.value.__cause__)
 
 
 # ---------------------------------------------------------------------------

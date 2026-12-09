@@ -26,11 +26,11 @@ supported.
 
 - A Unity Catalog Volume containing the HDB.
 - `READ VOLUME` for the Lakeflow pipeline identity.
-- PyKX (`pykx==4.0.0b5`). The connector package declares it; a merged-source
-  deployment adds it to the pipeline environment dependencies. Managed
-  ingestion analysis workers do not receive that environment, so with an
-  offline bundle a process that cannot import PyKX installs exactly
-  `pykx==4.0.0b5` from the configured package index, once per node.
+- PyKX (`pykx==4.0.0b5`) in the pipeline environment on the driver and every
+  worker. The connector package declares it, so installing the connector
+  installs it; a merged-source deployment adds it to the pipeline environment
+  dependencies. The connector never installs PyKX itself: a Python process
+  that cannot import it fails with an error that names the requirement.
 - A customer-provided commercial KX license that permits third-party-cloud use.
 - KDB-X either already in the pipeline environment, or staged as a KDB-X
   offline bundle in the same Unity Catalog Volume as the license. The
@@ -112,9 +112,7 @@ When a bundle is configured, the first Python worker on each node:
 
 Other Python workers on the node wait for the install and reuse it. A bundle
 that is replaced while an update runs fails that update, so all workers use
-the same KDB-X build. A worker that cannot import PyKX installs the pinned
-`pykx==4.0.0b5` into the same directory under the same lock, also once per
-node.
+the same KDB-X build.
 
 ## Security boundaries
 
@@ -122,10 +120,16 @@ node.
   the connection leaves unset; the connector cannot tell where a key came
   from. Set every bootstrap option you use on the connection. A pipeline can
   only point bootstrap options at files in the Volume of `license_volume_path`,
-  which the connection owner controls. No option downloads software, chooses
-  a package to install, or reads a Databricks secret; the removed options (`kdbx_install_mode`, `kdbx_install_bearer_token`,
+  which the connection owner controls. Bootstrap files need
+  `license_volume_path` inside a Unity Catalog Volume
+  (`/Volumes/<catalog>/<schema>/<volume>/...`); for any other path,
+  `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
+  bundle is looked for.
+- No option downloads software, chooses a package to install, or reads a
+  Databricks secret, and the connector never runs `pip`. Options that the
+  connector rejects: `kdbx_install_mode`, `kdbx_install_bearer_token`,
   `kdbx_license_b64`, `kdbx_secret_scope`, `kdbx_install_bearer_secret_key`,
-  `kdbx_license_b64_secret_key`, `pykx_install_spec`) are rejected.
+  `kdbx_license_b64_secret_key`, and `pykx_install_spec`.
 - Table, column, and date names from the HDB are passed to q as arguments,
   never as q source. The connector opens individual splayed partitions and
   never loads the HDB root as a q database, so q scripts stored in the HDB are
@@ -139,26 +143,22 @@ node.
   exported as an environment variable. The installer receives only locale,
   proxy, and certificate environment variables, and its errors are redacted.
 - `install_kdb.sh` accepts the license only as a command-line argument
-  (`--b64lic`/`--k4b64lic`), so the base64 license is visible to other
-  processes in the same container while the installer runs. Use a
-  preinstalled runtime to avoid this exposure.
+  (`--b64lic`/`--k4b64lic`), so while the installer runs, other users and
+  processes on the same node can read the base64 license in the process list.
+  Use a preinstalled runtime to avoid this exposure.
 - Offline bundle members with absolute paths, `..` components, or symbolic
   links are rejected before extraction.
 - Setup changes only `QLIC`, `QHOME`, `PYKX_LICENSED`, and, once, `PATH` in
-  the Python process. When the PyKX fallback is used, its directory is also
-  appended once to `sys.path` and `PYTHONPATH` (PyKX imports itself in a child
-  process while it starts). With an offline bundle, `HOME` points at the
-  install only while PyKX is imported, because embedded q reads
-  `$HOME/.kx/config` at startup, and is then restored. The working directory
-  is not changed.
-- The PyKX fallback is pinned by version, not by wheel hash.
+  the Python process. With an offline bundle, `HOME` points at the install
+  only while PyKX is imported, because embedded q reads `$HOME/.kx/config` at
+  startup, and is then restored. The working directory is not changed.
 
 ## Connection parameters
 
 | Parameter | Required | Description |
 | --- | --- | --- |
 | `hdb_root_path` | Yes | HDB root containing `sym` and date directories |
-| `license_volume_path` | Yes | Directory holding `kc.lic` or `k4.lic`; every bootstrap file must be in its Volume |
+| `license_volume_path` | Yes | Directory (or license file) holding `kc.lic` or `k4.lic`. Must be inside a Unity Catalog Volume to use an offline bundle or `kdbx_license_file_path`; every bootstrap file must be in that Volume |
 | `kdbx_offline_bundle_path` | No | KDB-X offline bundle in the license Volume; use `l64arm-bundle.zip` on current serverless ARM64 and `l64-bundle.zip` on x86_64. Defaults to a bundle in `license_volume_path` or its sibling `kdbx` directory |
 | `kdbx_offline_bundle_sha256` | No | Recommended SHA-256 of the offline bundle, checked on every node before installing |
 | `kdbx_license_file_path` | No | License file or directory in the license Volume; defaults to `license_volume_path`. `k4.lic` selects a commercial k4 license |
@@ -227,24 +227,30 @@ Example table selection:
    most `max_rows_per_task` rows.
 4. Each executor loads the root `sym` domain, checks that every schema column
    exists and has `total_rows` rows, and reads only its rows, in slices of at
-   most 10,000 rows. Records are emitted as Python dictionaries. Null symbols,
-   and symbols whose index is beyond the root `sym` file, are ingested as
-   empty strings.
+   most 10,000 rows. Records are emitted as Python dictionaries, and null
+   symbols are ingested as empty strings. A task whose symbol columns hold an
+   index past the end of the loaded root `sym` file fails instead, so the
+   batch is retried once `sym` is complete.
 5. The committed date offset prevents completed HDB dates from being read
    again.
 
 ## Limitations
 
 - The schema comes from the first selected date partition. Columns that exist
-  only in later partitions are not ingested, and a later partition without a
-  schema column fails the read.
+  only in later partitions are not ingested; the driver logs a warning that
+  names them once per table. A later partition without a schema column fails
+  the read.
+- q column names are case-sensitive and Spark column names are not, so a
+  table with columns such as `Price` and `price` fails schema inference with an
+  error naming both. Rename one of them in the HDB.
 - Dates written earlier than the committed offset (backfills) are not read.
 - Completeness relies on the writer creating `.d` after the column files, as
   `.Q.dpft` does. A writer that creates `.d` first or rewrites columns in
   place is detected only with `min_partition_age_minutes`, or when a column
   length differs from the planned row count.
-- Copy or sync the root `sym` file before the date directories that use it;
-  rows enumerated past the end of `sym` are ingested with an empty symbol.
+- Copy or sync the root `sym` file before the date directories that use it.
+  A batch that reads symbol indexes past the end of `sym` fails and is
+  retried; it does not commit empty symbols.
 - An older date whose `.d` lists a column without a file (q cannot select
   that partition either) stops ingestion until the partition is repaired, for
   example with dbmaint's `addcol`, or `missing_columns` is set to `null`.

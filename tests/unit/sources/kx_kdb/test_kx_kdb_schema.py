@@ -5,8 +5,8 @@ import pytest
 from databricks.labs.community_connector.sources.kx_kdb import sym_reader
 from databricks.labs.community_connector.sources.kx_kdb.runtime import PyKxRuntimeConfig
 from databricks.labs.community_connector.sources.kx_kdb.schema import (
-    _dedupe_column_defs,
     _map_meta_type_char,
+    _unique_column_defs,
     columns_to_spark_schema,
     infer_schema_from_partition,
 )
@@ -30,16 +30,27 @@ def test_map_meta_type_char_uses_connector_safe_mappings():
     assert _map_meta_type_char(" ") == "StringType"
 
 
-def test_dedupe_column_defs_is_case_insensitive():
-    assert _dedupe_column_defs(
+def test_columns_that_differ_only_by_case_fail_and_name_both():
+    with pytest.raises(ValueError, match=r"'Price' and 'price' differ only by case"):
+        _unique_column_defs(
+            [
+                {"name": "sym", "spark_type": "StringType"},
+                {"name": "Price", "spark_type": "DoubleType"},
+                {"name": "price", "spark_type": "DoubleType"},
+            ]
+        )
+
+
+def test_unique_column_defs_keep_order_and_q_types():
+    assert _unique_column_defs(
         [
             {"name": "date", "spark_type": "StringType"},
-            {"name": "DATE", "spark_type": "StringType"},
-            {"name": "sym", "spark_type": "StringType"},
+            {"name": "sym", "spark_type": "StringType", "q_type": "s"},
+            {"name": " ", "spark_type": "StringType"},
         ]
     ) == [
         {"name": "date", "spark_type": "StringType"},
-        {"name": "sym", "spark_type": "StringType"},
+        {"name": "sym", "spark_type": "StringType", "q_type": "s"},
     ]
 
 

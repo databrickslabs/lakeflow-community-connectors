@@ -33,10 +33,15 @@ def _reset_sym_domain():
 class _FakeKx:
     """Fake q session over in-memory columns of one partition."""
 
-    def __init__(self, columns: dict[str, list], dot_d=None, fail_on=()):
+    def __init__(
+        self, columns: dict[str, list], dot_d=None, fail_on=(), sym_count=100, highest=None
+    ):
         self.columns = columns
         self.dot_d = list(columns) if dot_d is None else dot_d
         self.fail_on = set(fail_on)
+        self.sym_count = sym_count
+        self.highest = highest or {}
+        self.mapped_names: list[str] = []
         self.calls: list[tuple[str, tuple]] = []
 
     def q(self, query, *args):
@@ -51,7 +56,11 @@ class _FakeKx:
         if query == sym_reader._COLUMN_COUNTS_Q:
             return [len(self.columns[path.rsplit("/", 1)[-1]]) for path in args[0]]
         if query == sym_reader._MAP_COLUMNS_Q:
-            return [self.columns[path.rsplit("/", 1)[-1]] for path in args[0]]
+            self.mapped_names = [path.rsplit("/", 1)[-1] for path in args[0]]
+            return [self.columns[name] for name in self.mapped_names]
+        if query == sym_reader._SYMBOL_INDEX_RANGE_Q:
+            _mapped, pick, _offset, _size = args
+            return [self.sym_count, [self.highest.get(self.mapped_names[p], 0) for p in pick]]
         if query == sym_reader._MAPPED_COUNTS_Q:
             return [len(column) for column in args[0]]
         if query == sym_reader._READ_ROWS_Q:
@@ -524,6 +533,28 @@ def test_invalid_row_ranges_are_rejected(tmp_path, offset, count, total):
         _rows(tmp_path, row_offset=offset, row_count=count, total_rows=total)
 
 
+def test_row_range_fails_when_a_symbol_index_is_past_the_loaded_sym(monkeypatch, tmp_path):
+    _partition(tmp_path)
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, highest={"sym": 2}))
+
+    with pytest.raises(RuntimeError, match=r"'sym' has symbol index 2, but the HDB sym file has 2"):
+        _rows(tmp_path)
+    assert not any(query == sym_reader._READ_ROWS_Q for query, _ in fake_kx.calls)
+
+
+def test_symbol_indexes_are_checked_once_over_the_task_range(monkeypatch, tmp_path):
+    _partition(tmp_path)
+    monkeypatch.setattr(sym_reader, "_ROW_CHUNK_SIZE", 1)
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, highest={"sym": 1}))
+
+    assert len(_rows(tmp_path, row_offset=1, row_count=2)) == 2
+
+    checks = [
+        args[1:] for query, args in fake_kx.calls if query == sym_reader._SYMBOL_INDEX_RANGE_Q
+    ]
+    assert checks == [([0], 1, 2)]
+
+
 def test_null_symbols_become_empty_strings(monkeypatch, tmp_path):
     _partition(tmp_path)
     columns = _three_rows()
@@ -550,13 +581,13 @@ def test_only_the_minimum_age_check_reports_a_recent_partition(monkeypatch, tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_column_vectors_to_frame_wraps_single_row_scalars():
-    frame = sym_reader._column_vectors_to_frame(
+def test_column_values_wrap_single_row_scalars():
+    values = sym_reader._column_values(
         ["sym", "time", "type", "price"],
         ["AAPL", "09:30:00.000", "T", 1.23],
     )
 
-    assert frame.to_dict(orient="list") == {
+    assert values == {
         "sym": ["AAPL"],
         "time": ["09:30:00.000"],
         "type": ["T"],
@@ -564,7 +595,7 @@ def test_column_vectors_to_frame_wraps_single_row_scalars():
     }
 
 
-def test_column_vectors_to_frame_unwraps_pykx_atom_wrappers():
+def test_column_values_unwrap_pykx_atom_wrappers():
     class _PyKxAtom:
         def __init__(self, value):
             self._value = value
@@ -572,30 +603,43 @@ def test_column_vectors_to_frame_unwraps_pykx_atom_wrappers():
         def py(self):
             return self._value
 
-    frame = sym_reader._column_vectors_to_frame(
+    values = sym_reader._column_values(
         ["sym", "type"],
         [[_PyKxAtom("AAPL")], [_PyKxAtom("T")]],
     )
 
-    assert frame.to_dict(orient="list") == {"sym": ["AAPL"], "type": ["T"]}
+    assert values == {"sym": ["AAPL"], "type": ["T"]}
 
 
-def test_column_vectors_to_frame_stringifies_unconverted_foreign_wrappers():
+def test_column_values_stringify_unconverted_foreign_wrappers():
     class _ForeignWrapper:
         def py(self):
             return self
 
-        def __array__(self, *_):
-            raise RecursionError("simulated recursive __array__")
-
         def __str__(self):
             return "wrapped"
 
-    frame = sym_reader._column_vectors_to_frame(["type"], [[_ForeignWrapper()]])
+    values = sym_reader._column_values(["type"], [[_ForeignWrapper()]])
 
-    assert frame.to_dict(orient="list") == {"type": ["wrapped"]}
+    assert values == {"type": ["wrapped"]}
 
 
-def test_column_vectors_to_frame_rejects_a_column_count_mismatch():
+def test_column_values_reject_a_column_count_mismatch():
     with pytest.raises(RuntimeError, match="1 column vectors for 2 requested columns"):
-        sym_reader._column_vectors_to_frame(["sym", "price"], [["AAPL"]])
+        sym_reader._column_values(["sym", "price"], [["AAPL"]])
+
+
+def test_column_values_reject_columns_of_different_lengths():
+    with pytest.raises(RuntimeError, match="column lengths"):
+        sym_reader._column_values(["sym", "price"], [["A", "B"], [1.0]])
+
+
+def test_q_read_errors_keep_the_q_message_and_log_a_warning(monkeypatch, tmp_path, caplog):
+    _partition(tmp_path)
+    _use(monkeypatch, _FakeKx(_three_rows(), fail_on={sym_reader._COLUMN_COUNTS_Q}))
+
+    with caplog.at_level("WARNING"):
+        shape = _shape(tmp_path)
+
+    assert "cannot read (RuntimeError: q error)" in shape.reason
+    assert "q could not read" in caplog.text

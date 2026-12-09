@@ -38,10 +38,10 @@ KDBX_LICENSE_FILE_PATH_OPTION = "kdbx_license_file_path"
 KDBX_LICENSE_KIND_OPTION = "kdbx_license_kind"
 KDBX_OFFLINE_BUNDLE_PATH_OPTION = "kdbx_offline_bundle_path"
 KDBX_OFFLINE_BUNDLE_SHA256_OPTION = "kdbx_offline_bundle_sha256"
-# Options of the removed online installer and secret-scope paths. A pipeline
-# could fill them when the connection leaves them unset, so they are rejected
-# instead of ignored.
-REMOVED_BOOTSTRAP_OPTIONS = (
+# Online-install and secret-scope options that this connector does not support.
+# A pipeline could fill them when the connection leaves them unset, so they are
+# rejected instead of ignored.
+UNSUPPORTED_BOOTSTRAP_OPTIONS = (
     "kdbx_install_mode",
     "kdbx_install_bearer_token",
     "kdbx_license_b64",
@@ -56,7 +56,6 @@ _PREPARED_RUNTIME_KEYS: set[str] = ProcessLocalSet()
 _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
 _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
 _INSTALL_MARKER = ".kdbx-installed"
-_PYKX_MARKER = ".pykx-installed"
 _INSTALL_WORKDIR = ".install-work"
 _SUBPROCESS_TIMEOUT_SECONDS = 1200
 # Longer than one install, so a waiting process fails only if the installing
@@ -69,6 +68,8 @@ _LICENSE_KIND_FILE_NAMES = {"kc": "kc.lic", "k4": "k4.lic"}
 _INSTALLER_LICENSE_FLAGS = {"kc.lic": "--b64lic", "k4.lic": "--k4b64lic"}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REDACTED = "[REDACTED]"
+# Unity Catalog Volumes are mounted at /Volumes/<catalog>/<schema>/<volume>.
+_VOLUMES_MOUNT = PurePosixPath("/Volumes")
 # install_kdb.sh is third-party code; it gets only what it needs.
 _INSTALLER_ENV_ALLOWLIST = frozenset(
     {
@@ -120,8 +121,11 @@ class PyKxRuntimeConfig:
 def normalize_license_directory(value: str) -> str:
     """Normalize a file-or-directory license path to the containing directory."""
     candidate = Path(str(value).strip())
-    normalized = candidate if candidate.suffix == "" else candidate.parent
-    return str(normalized)
+    try:
+        is_file = candidate.is_file()
+    except OSError:
+        is_file = False
+    return str(candidate.parent if is_file else candidate)
 
 
 def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
@@ -130,17 +134,15 @@ def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
     KDB-X is installed only from an offline bundle inside the Unity Catalog
     Volume of ``license_volume_path``: ``kdbx_offline_bundle_path``, or a
     bundle found next to the license directory. The license is read from
-    ``kdbx_license_file_path`` or the license directory in that Volume. With a
-    bundle, a process that cannot import PyKX installs the pinned
-    ``PYKX_REQUIREMENT`` once per node. Without a bundle, PyKX and KDB-X must
-    already be in the pipeline environment, and ``QLIC`` points at the
-    license directory.
+    ``kdbx_license_file_path`` or the license directory in that Volume. PyKX
+    always comes from the pipeline environment. Without a bundle, KDB-X must
+    be there too, and ``QLIC`` points at the license directory.
     """
-    present = [key for key in REMOVED_BOOTSTRAP_OPTIONS if key in options]
+    present = [key for key in UNSUPPORTED_BOOTSTRAP_OPTIONS if key in options]
     if present:
         raise ValueError(
-            f"KX KDB options {present} are no longer supported. KDB-X is installed "
-            "only from an offline bundle in the license_volume_path Volume, or must "
+            f"KX KDB options {present} are not supported. KDB-X is installed only "
+            "from an offline bundle in the license_volume_path Volume, or must "
             "already be in the pipeline environment."
         )
 
@@ -192,10 +194,14 @@ def _within_license_volume(path: str, license_directory: str, option: str) -> st
     if not path:
         return path
     root = _license_volume_root(license_directory)
-    if root is None or not _volume_contains(root, path):
+    if root is None:
         raise ValueError(
-            f"{option} must be inside {root or 'the license_volume_path Volume'}, the "
-            "Unity Catalog Volume of license_volume_path."
+            f"{option} needs license_volume_path inside a Unity Catalog Volume "
+            "(/Volumes/<catalog>/<schema>/<volume>/...)."
+        )
+    if not _volume_contains(root, path):
+        raise ValueError(
+            f"{option} must be inside {root}, the Unity Catalog Volume of license_volume_path."
         )
     return path
 
@@ -216,10 +222,16 @@ def _fuse_path(path: str) -> str:
 def _license_volume_root(license_directory: str) -> PurePosixPath | None:
     if not license_directory or license_directory == ".":
         return None
-    directory = PurePosixPath(license_directory)
-    if len(directory.parts) >= 5 and directory.parts[1] == "Volumes":
-        return PurePosixPath(*directory.parts[:5])
-    return directory.parent
+    directory = PurePosixPath(_fuse_path(license_directory))
+    if ".." in directory.parts:
+        return None
+    try:
+        relative = directory.relative_to(_VOLUMES_MOUNT)
+    except ValueError:
+        return None
+    if len(relative.parts) < 3:
+        return None
+    return _VOLUMES_MOUNT.joinpath(*relative.parts[:3])
 
 
 def _license_kind(options: dict[str, str]) -> str | None:
@@ -383,83 +395,17 @@ def _import_pykx(config: PyKxRuntimeConfig):
     except ModuleNotFoundError as exc:
         if exc.name != "pykx":
             raise
-        if not config.uses_offline_bundle:
-            raise RuntimeError(
-                f"PyKX is not installed. Add {PYKX_REQUIREMENT!r} to the pipeline "
-                "environment dependencies, or stage a KDB-X offline bundle."
-            ) from exc
-    # Managed-ingestion analysis workers do not receive the pipeline
-    # environment, so the pinned PyKX is installed once per node instead.
-    _ensure_pykx_package(config, _runtime_home(config))
-    importlib.invalidate_caches()
-    return importlib.import_module("pykx")
-
-
-def _ensure_pykx_package(config: PyKxRuntimeConfig, home: Path) -> None:
-    """Install the pinned PyKX into ``home`` unless a process on the node already did."""
-    target = home / "pykx_pkgs"
-    marker = home / _PYKX_MARKER
-    with _node_lock(home):
-        if marker.is_file():
-            logger.info("PYKX_INSTALL event=reuse home=%s", home)
-        else:
-            if target.exists():
-                # Left by an install that did not finish.
-                shutil.rmtree(target)
-            started = time.perf_counter()
-            _run_pip_install(config, target)
-            marker.write_text("installed\n", encoding="utf-8")
-            logger.info(
-                "PYKX_INSTALL event=install home=%s duration_ms=%s",
-                home,
-                round((time.perf_counter() - started) * 1000),
-            )
-    # Appended, so the runtime's own numpy and pandas keep precedence over the
-    # copies pip resolves for PyKX.
-    if str(target) not in sys.path:
-        sys.path.append(str(target))
-    # PyKX initializes embedded q by importing itself in a child Python
-    # process, which sees only PYTHONPATH, not this process's sys.path.
-    current = os.environ.get("PYTHONPATH", "")
-    entries = current.split(os.pathsep) if current else []
-    if str(target) not in entries:
-        os.environ["PYTHONPATH"] = os.pathsep.join([*entries, str(target)])
-
-
-def _run_pip_install(config: PyKxRuntimeConfig, target: Path) -> None:
-    command = [
-        sys.executable,
-        "-I",
-        "-m",
-        "pip",
-        "install",
-        "--quiet",
-        "--ignore-installed",
-        "--target",
-        str(target),
-        "--pre",
-        PYKX_REQUIREMENT,
-    ]
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in _LICENSE_ENV_VARS and value not in config.secrets
-    }
-    # Spark workers inherit a PYTHONPATH of JAR paths. Pip scans every entry
-    # as a possible distribution and can fail with PermissionError on
-    # protected Databricks JARs.
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
-    label = f"PyKX package install {PYKX_REQUIREMENT!r}"
-    result = _run_subprocess(
-        command, config=config, label=label, timeout=_SUBPROCESS_TIMEOUT_SECONDS, env=env
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Failed to install PyKX package {PYKX_REQUIREMENT!r}. stdout tail: "
-            f"{_command_tail(result.stdout, secrets=config.secrets)}. stderr tail: "
-            f"{_command_tail(result.stderr, secrets=config.secrets)}"
+        setup = (
+            "The KDB-X offline bundle is staged, but PyKX itself must come from the "
+            "pipeline environment."
+            if config.uses_offline_bundle
+            else "PyKX and KDB-X must both come from the pipeline environment."
         )
+        raise RuntimeError(
+            f"PyKX is not installed in this Python process ({sys.executable}). The "
+            f"connector wheel depends on {PYKX_REQUIREMENT!r}; install it with the "
+            f"connector on the driver and on every worker. {setup}"
+        ) from exc
 
 
 def _runtime_home(config: PyKxRuntimeConfig) -> Path:
@@ -791,24 +737,11 @@ def _dbutils():
     try:
         from pyspark.dbutils import DBUtils  # pylint: disable=import-error,no-name-in-module
         from pyspark.sql import SparkSession
+
+        spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+        return DBUtils(spark)
     except Exception as exc:
         raise RuntimeError("dbutils is not available in this Python process.") from exc
-
-    spark = SparkSession.getActiveSession()
-    if spark is None:
-        get_default_session = getattr(SparkSession, "getDefaultSession", None)
-        if callable(get_default_session):
-            spark = get_default_session()  # pylint: disable=not-callable
-    if spark is None:
-        spark = getattr(SparkSession, "_instantiatedSession", None)
-    if spark is None:
-        try:
-            spark = SparkSession.builder.getOrCreate()  # pylint: disable=no-member
-        except Exception as exc:
-            raise RuntimeError("A SparkSession is required to use dbutils.") from exc
-    if spark is None:
-        raise RuntimeError("A SparkSession is required to use dbutils.")
-    return DBUtils(spark)
 
 
 def _apply_pykx_environment(config: PyKxRuntimeConfig, home: Path | None) -> None:

@@ -1,74 +1,83 @@
-"""Normalize PyKX column slices into Spark-compatible Python records."""
+"""Convert PyKX column values into Spark-compatible Python records."""
 
 from __future__ import annotations
 
 import math
-from typing import Iterator, List
+from datetime import date, datetime
+from datetime import time as time_of_day
+from decimal import Decimal
+from typing import Callable, Iterator, List
+
+# pandas missing-value singletons; matched by type name so the connector does
+# not import pandas. PyKX's ``.pd()`` fallback can return them.
+_PANDAS_NULL_TYPES = frozenset({"NaTType", "NAType"})
 
 
-def normalize_partition_frame(
-    frame,
+def iter_records(
+    values_by_name: dict[str, list],
+    *,
+    row_count: int,
     date_partition: str,
     column_names: List[str],
     column_defs: List[dict],
-):
-    """Align a column slice with the inferred schema and coerce value types."""
-    import pandas as pd
+) -> Iterator[dict]:
+    """Yield one ``{column: value}`` dict per row, as the framework parser expects.
 
+    Each column is converted once with the coercer for its schema type. The
+    ``date`` column and columns absent from ``values_by_name`` are filled in.
+    """
     spark_types = {column["name"]: column.get("spark_type", "") for column in column_defs}
-    aligned = pd.DataFrame(index=frame.index)
+    columns = []
     for column_name in column_names:
-        if column_name in frame.columns:
-            aligned[column_name] = _coerce_to_expected_type(
-                frame[column_name], spark_types.get(column_name, "")
-            )
+        if column_name in values_by_name:
+            coerce = column_coercer(spark_types.get(column_name, ""))
+            columns.append([coerce(value) for value in values_by_name[column_name]])
         elif column_name == "date":
-            aligned[column_name] = date_partition
+            columns.append([date_partition] * row_count)
         else:
-            aligned[column_name] = None
-    return aligned
+            columns.append([None] * row_count)
+    for row in zip(*columns):
+        yield dict(zip(column_names, row))
 
 
-def iter_records(frame) -> Iterator[dict]:
-    """Yield one ``{column: value}`` dict per row, as the framework parser expects."""
-    columns = list(frame.columns)
-    for row in frame.itertuples(index=False, name=None):
-        yield {columns[col_index]: _to_python(value) for col_index, value in enumerate(row)}
-
-
-def _coerce_to_expected_type(series, spark_type: str):
-    import pandas as pd
-
+def column_coercer(spark_type: str) -> Callable[[object], object]:
+    """Return the function that converts one plain Python value to ``spark_type``."""
     normalized_type = str(spark_type or "").lower()
     if "string" in normalized_type:
-        return series.map(_to_text).astype(object)
+        return _to_text
     if "timestamp" in normalized_type:
-        return pd.to_datetime(series, errors="coerce").dt.floor("us")
+        return _to_timestamp
     if "boolean" in normalized_type:
-        return series.map(_to_bool).astype(object)
+        return _to_bool
     if any(type_name in normalized_type for type_name in ("short", "integer", "long")):
-        return pd.Series(
-            pd.array([_to_int(value) for value in series], dtype="Int64"),
-            index=series.index,
-        )
+        return _to_int
     if any(type_name in normalized_type for type_name in ("float", "double")):
-        return pd.to_numeric(series, errors="coerce").astype("float64")
-    return series
+        return _to_float
+    return _to_plain
 
 
-def _is_null(value) -> bool:
-    import pandas as pd
-
+def is_null(value) -> bool:
+    """Return True for None, NaN, and pandas NaT/NA; containers are never null."""
     if value is None:
         return True
-    try:
-        return bool(pd.isna(value))
-    except (TypeError, ValueError):
-        return False
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    return is_pandas_null(value)
+
+
+def is_pandas_null(value) -> bool:
+    """Return True for pandas NaT and NA."""
+    return type(value).__name__ in _PANDAS_NULL_TYPES
+
+
+def _to_plain(value):
+    return None if is_null(value) else value
 
 
 def _to_text(value):
-    if _is_null(value):
+    if is_null(value):
         return None
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).decode("utf-8", "replace")
@@ -76,23 +85,48 @@ def _to_text(value):
 
 
 def _to_int(value):
-    if _is_null(value):
+    if is_null(value):
         return None
     if isinstance(value, float):
         return int(value) if math.isfinite(value) and value.is_integer() else None
     return int(value)
 
 
-def _to_bool(value):
-    import numpy as np
-
-    if _is_null(value):
+def _to_float(value):
+    if is_null(value):
         return None
-    if isinstance(value, (bool, np.bool_)):
-        return bool(value)
-    if isinstance(value, (int, float, np.number)):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(result) else result
+
+
+def _to_bool(value):
+    if is_null(value):
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
         return value != 0
     return str(value).strip().lower() in {"1", "1.0", "true", "t", "yes", "y"}
+
+
+def _to_timestamp(value):
+    if is_null(value):
+        return None
+    if isinstance(value, datetime):
+        # A pandas Timestamp keeps nanoseconds; Spark timestamps hold microseconds.
+        floor = getattr(value, "floor", None)
+        return floor("us").to_pydatetime() if callable(floor) else value
+    if isinstance(value, date):
+        return datetime.combine(value, time_of_day())
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    raise TypeError(f"Cannot convert {type(value).__name__} value to a timestamp.")
 
 
 def to_python(value, *, raw: bool = False):
@@ -118,11 +152,3 @@ def to_python(value, *, raw: bool = False):
                 value = converted
             break
     return value
-
-
-def _to_python(value):
-    if _is_null(value):
-        return None
-    if hasattr(value, "to_pydatetime"):
-        return value.to_pydatetime()
-    return to_python(value)

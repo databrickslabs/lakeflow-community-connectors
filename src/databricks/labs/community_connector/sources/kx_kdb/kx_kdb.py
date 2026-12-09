@@ -45,7 +45,6 @@ DEFAULT_MAX_ROWS_PER_TASK = 1_000_000
 # Each date probe is a few FUSE round trips; threads overlap them.
 _PROBE_THREADS = 16
 _MISSING_COLUMN_POLICIES = ("fail", "null")
-_REMOVED_TABLE_OPTIONS = ("partition_strategy", "sym_column")
 
 
 class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -56,7 +55,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     the connector cannot tell where a key came from. Keys set on the connection
     take precedence, and the two required paths are always set there. KDB-X
     setup therefore reads only files inside the Unity Catalog Volume of
-    ``license_volume_path`` and rejects the removed bootstrap keys (see
+    ``license_volume_path`` and rejects unsupported bootstrap keys (see
     ``build_runtime_config``). Table options are the keys in
     ``external_options_allowlist``.
     """
@@ -73,6 +72,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self._column_cache: dict[tuple[str, str], list[dict]] = {}
         self._table_dir_cache: dict[str, str] = {}
         self._shape_cache: dict[tuple[str, str], PartitionShape] = {}
+        self._unread_columns_logged: set[str] = set()
 
     def list_tables(self) -> list[str]:
         return discover_tables(self.hdb_root_path, self.discovery_sample_dates)
@@ -285,6 +285,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                     partition,
                     list(shape.missing_columns),
                 )
+            self._warn_unread_columns(table_name, table_options, partition, shape)
             date_tasks = math.ceil(shape.row_count / max_rows)
             if capped and admitted and tasks + date_tasks > max_tasks:
                 break
@@ -311,6 +312,28 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 tasks,
             )
         return admitted
+
+    def _warn_unread_columns(
+        self,
+        table_name: str,
+        table_options: dict[str, str],
+        partition: str,
+        shape: PartitionShape,
+    ) -> None:
+        """Log once per table when a date lists ``.d`` columns that the schema lacks."""
+        if not shape.columns or table_name.lower() in self._unread_columns_logged:
+            return
+        schema_names = {column["name"] for column in self._column_defs(table_name, table_options)}
+        unread = [column for column in shape.columns if column not in schema_names]
+        if unread:
+            self._unread_columns_logged.add(table_name.lower())
+            logger.warning(
+                "KX KDB table=%s date %s has columns %s that are not in the schema "
+                "inferred from the table's oldest date; they are not read.",
+                table_name,
+                partition,
+                unread,
+            )
 
     def _partition_shapes(
         self,
@@ -470,12 +493,6 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return policy == "null"
 
     def _validate_table_options(self, table_options: dict[str, str]) -> None:
-        removed = [key for key in _REMOVED_TABLE_OPTIONS if key in table_options]
-        if removed:
-            raise ValueError(
-                f"KX KDB table options {removed} are no longer supported. Each date is "
-                "split into row ranges; use max_rows_per_task to size them."
-            )
         self._ingestion_mode(table_options)
         self._allow_missing_columns(table_options)
 

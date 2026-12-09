@@ -10,7 +10,7 @@ import stat
 import subprocess
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -31,7 +31,7 @@ from databricks.labs.community_connector.sources.kx_kdb import conversion, files
 from databricks.labs.community_connector.sources.kx_kdb import runtime as runtime_mod
 from databricks.labs.community_connector.sources.kx_kdb.kx_kdb import KxKdbLakeflowConnect
 from databricks.labs.community_connector.sources.kx_kdb.runtime import (
-    REMOVED_BOOTSTRAP_OPTIONS,
+    UNSUPPORTED_BOOTSTRAP_OPTIONS,
     PyKxRuntimeConfig,
     build_runtime_config,
 )
@@ -61,6 +61,7 @@ def _reset_caches(monkeypatch, tmp_path):
     sym_reader._LOADED_SYM_DOMAIN.clear()
     filesystem.clear_discovery_cache()
     monkeypatch.setenv(runtime_mod._RUNTIME_ROOT_ENV, str(tmp_path / "runtime-root"))
+    monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath(tmp_path / "Volumes"))
     for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH"):
         monkeypatch.setenv(name, os.environ.get(name, ""))
     yield
@@ -68,6 +69,13 @@ def _reset_caches(monkeypatch, tmp_path):
     runtime_mod._RUNTIME_HOMES.clear()
     sym_reader._LOADED_SYM_DOMAIN.clear()
     filesystem.clear_discovery_cache()
+
+
+def _keys_dir(tmp_path) -> Path:
+    """Return a license directory inside the test's UC Volume mount."""
+    keys = tmp_path / "Volumes" / "main" / "kx" / "files" / "keys"
+    keys.mkdir(parents=True, exist_ok=True)
+    return keys
 
 
 def _make_partition(root: Path, date: str, table: str, columns=("sym", "price")) -> Path:
@@ -94,6 +102,8 @@ class _RangeKx:
             return [f"mapped:{path}" for path in args[0]]
         if query == sym_reader._MAPPED_COUNTS_Q:
             return [self.row_count] * len(args[0])
+        if query == sym_reader._SYMBOL_INDEX_RANGE_Q:
+            return [10, [0] * len(args[1])]
         if query == sym_reader._READ_ROWS_Q:
             _mapped, offset, size = args
             self.range_requests.append((offset, size))
@@ -160,12 +170,12 @@ def test_row_read_projects_row_indices_into_the_per_column_lambda():
 
 
 def test_q_string_and_char_columns_decode_to_text():
-    frame = sym_reader._column_vectors_to_frame(
+    values = sym_reader._column_values(
         ["note", "side", "size"],
         [[b"alpha", b"", "caf\u00e9".encode()], b"BSB", [1, 2, 3]],
     )
 
-    assert frame.to_dict(orient="list") == {
+    assert values == {
         "note": ["alpha", "", "caf\u00e9"],
         "side": ["B", "S", "B"],
         "size": [1, 2, 3],
@@ -288,17 +298,14 @@ def test_every_q_type_reaches_spark_with_its_schema_type():
     }
     schema = StructType([StructField(name, spark_types[spark]) for name, spark, _ in columns])
 
-    frame = sym_reader._column_vectors_to_frame(
-        names, [vector for _, _, vector in columns], expected_rows=2
-    )
+    values = sym_reader._column_values(names, [vector for _, _, vector in columns], expected_rows=2)
     records = list(
         conversion.iter_records(
-            conversion.normalize_partition_frame(
-                frame=frame,
-                date_partition="2024.01.01",
-                column_names=names,
-                column_defs=column_defs,
-            )
+            values,
+            row_count=2,
+            date_partition="2024.01.01",
+            column_names=names,
+            column_defs=column_defs,
         )
     )
     rows = [parse_value(record, schema).asDict() for record in records]
@@ -348,7 +355,7 @@ def test_spec_declares_no_removed_bootstrap_option():
     spec = yaml.safe_load(_SPEC_PATH.read_text(encoding="utf-8"))
     names = {parameter["name"] for parameter in spec["connection"]["parameters"]}
 
-    assert names.isdisjoint(REMOVED_BOOTSTRAP_OPTIONS)
+    assert names.isdisjoint(UNSUPPORTED_BOOTSTRAP_OPTIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -359,8 +366,7 @@ def test_spec_declares_no_removed_bootstrap_option():
 def _merged_options(tmp_path, **table_options):
     """Connection options plus flat table options, as managed ingestion merges them."""
     (tmp_path / "hdb" / "2024.01.01" / "TRADES").mkdir(parents=True, exist_ok=True)
-    keys = tmp_path / "vol" / "keys"
-    keys.mkdir(parents=True, exist_ok=True)
+    keys = _keys_dir(tmp_path)
     (keys / "kc.lic").write_bytes(b"connection-license")
     with zipfile.ZipFile(keys / "l64-bundle.zip", "w") as archive:
         archive.writestr("install_kdb.sh", "#!/bin/bash\n")
@@ -371,9 +377,9 @@ def _merged_options(tmp_path, **table_options):
     }
 
 
-@pytest.mark.parametrize("option", REMOVED_BOOTSTRAP_OPTIONS)
+@pytest.mark.parametrize("option", UNSUPPORTED_BOOTSTRAP_OPTIONS)
 def test_flat_pipeline_options_cannot_reach_removed_bootstrap_paths(tmp_path, option):
-    with pytest.raises(ValueError, match="no longer supported"):
+    with pytest.raises(ValueError, match="are not supported"):
         KxKdbLakeflowConnect(_merged_options(tmp_path, **{option: "online"}))
 
 
@@ -382,7 +388,7 @@ def test_flat_pipeline_options_keep_the_connection_license_and_bundle(monkeypatc
     connector = KxKdbLakeflowConnect(
         _merged_options(tmp_path, start_date="2024.01.01", max_rows_per_task="10")
     )
-    keys = tmp_path / "vol" / "keys"
+    keys = _keys_dir(tmp_path)
 
     config = connector.runtime_config
     assert config.license_directory == str(keys)
@@ -410,13 +416,24 @@ def test_pipeline_supplied_bootstrap_files_outside_license_volume_are_rejected(t
         ("relative/bundle.zip", False),
     ],
 )
-def test_bootstrap_files_must_share_the_license_volume(path, allowed):
+def test_bootstrap_files_must_share_the_license_volume(monkeypatch, path, allowed):
+    monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath("/Volumes"))
     license_directory = "/Volumes/main/kx/files/keys"
     if allowed:
         assert runtime_mod._within_license_volume(path, license_directory, "opt") == path
     else:
         with pytest.raises(ValueError, match="opt"):
             runtime_mod._within_license_volume(path, license_directory, "opt")
+
+
+@pytest.mark.parametrize("license_path", ["/keys", "/Volumes/main/keys", "/Volumes/../keys/a/b"])
+@pytest.mark.parametrize("option", ["kdbx_offline_bundle_path", "kdbx_license_file_path"])
+def test_bootstrap_files_need_a_license_path_inside_a_uc_volume(monkeypatch, license_path, option):
+    monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath("/Volumes"))
+
+    assert runtime_mod._license_volume_root(license_path) is None
+    with pytest.raises(ValueError, match=f"{option} needs license_volume_path inside a Unity"):
+        build_runtime_config({"license_volume_path": license_path, option: "/tmp/x/l64-bundle.zip"})
 
 
 def test_table_configs_json_is_not_parsed_into_connection_options(tmp_path):
@@ -711,15 +728,14 @@ def test_q_integer_nulls_and_infinities_keep_exact_values():
             assert raw is True
             return [1, -(2**63), 2**63 - 1, 2**53 + 1]
 
-    frame = sym_reader._column_vectors_to_frame(["size"], [_LongVector()])
+    values = sym_reader._column_values(["size"], [_LongVector()])
     records = list(
         conversion.iter_records(
-            conversion.normalize_partition_frame(
-                frame=frame,
-                date_partition="2024.01.01",
-                column_names=["size"],
-                column_defs=[{"name": "size", "spark_type": "LongType"}],
-            )
+            values,
+            row_count=4,
+            date_partition="2024.01.01",
+            column_names=["size"],
+            column_defs=[{"name": "size", "spark_type": "LongType"}],
         )
     )
 
@@ -740,15 +756,16 @@ def test_column_vectors_are_converted_one_by_one_to_keep_q_types():
         def py(self):
             raise AssertionError("the outer q list must not be converted as a whole")
 
-    frame = sym_reader._column_vectors_to_frame(["big"], _QList())
+    values = sym_reader._column_values(["big"], _QList())
 
-    assert frame["big"].tolist() == [2**63 - 1]
+    assert values["big"] == [2**63 - 1]
 
 
-def test_pandas_na_becomes_none_not_text():
-    import pandas as pd
+def test_pandas_missing_values_become_none_not_text():
+    pd = pytest.importorskip("pandas")
 
     assert sym_reader._plain_python_value(pd.NA) is None
+    assert sym_reader._plain_python_value(pd.NaT) is None
 
 
 # ---------------------------------------------------------------------------
@@ -904,10 +921,9 @@ def test_offline_bundle_rejects_symlink_members(monkeypatch, tmp_path):
 
 
 def test_commercial_k4_license_file_uses_k4_installer_flag(monkeypatch, tmp_path):
-    license_dir = tmp_path / "lic"
-    license_dir.mkdir()
+    license_dir = _keys_dir(tmp_path)
     (license_dir / "k4.lic").write_bytes(b"commercial-license")
-    bundle = _bundle(tmp_path / "bundle.zip")
+    bundle = _bundle(license_dir.parent / "kdbx" / "bundle.zip")
     config = build_runtime_config(
         {
             "license_volume_path": str(license_dir),
@@ -927,8 +943,7 @@ def test_commercial_k4_license_file_uses_k4_installer_flag(monkeypatch, tmp_path
 
 
 def test_explicit_k4_license_kind_materializes_k4_file(tmp_path):
-    license_dir = tmp_path / "lic"
-    license_dir.mkdir()
+    license_dir = _keys_dir(tmp_path)
     (license_dir / "license.txt").write_bytes(b"commercial-license")
     config = build_runtime_config(
         {

@@ -138,13 +138,17 @@ def test_connector_rejects_relative_hdb_path():
 
 
 def test_connector_normalizes_license_file_path(tmp_path):
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "kc.lic").write_bytes(b"license")
+    (tmp_path / "hdb").mkdir()
     connector = KxKdbLakeflowConnect(
         {
-            "hdb_root_path": str(_build_hdb(tmp_path)),
-            "license_volume_path": "/Volumes/main/kx/files/keys/kc.lic",
+            "hdb_root_path": str(_build_hdb(tmp_path / "hdb")),
+            "license_volume_path": str(keys / "kc.lic"),
         }
     )
-    assert connector.runtime_config.license_directory == "/Volumes/main/kx/files/keys"
+    assert connector.runtime_config.license_directory == str(keys)
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +292,21 @@ def test_minimum_age_is_validated_even_when_the_newest_date_is_excluded(tmp_path
         connector.latest_offset(
             "trades", {"end_date": "2024.01.01", "min_partition_age_minutes": "soon"}
         )
+
+
+def test_columns_that_later_dates_add_are_logged_once_per_table(monkeypatch, tmp_path, caplog):
+    connector = _connector(_build_hdb(tmp_path))
+    monkeypatch.setattr(connector, "_column_defs", lambda *_: [{"name": "date"}, {"name": "sym"}])
+    wider = PartitionShape(present=True, complete=True, row_count=3, columns=("sym", "venue"))
+    _Shapes(monkeypatch, **{"2024_01_02": wider, "2024_01_03": wider})
+
+    with caplog.at_level("WARNING"):
+        connector.latest_offset("trades", {})
+        connector.latest_offset("trades", {})
+
+    warnings = [r.getMessage() for r in caplog.records if "not in the schema" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "date 2024.01.02" in warnings[0] and "['venue']" in warnings[0]
 
 
 def test_older_dates_use_the_header_reader_and_the_newest_uses_q(monkeypatch, tmp_path):
@@ -536,14 +555,6 @@ def test_read_table_metadata_rejects_snapshot(tmp_path):
 
     with pytest.raises(ValueError, match="append only"):
         connector.read_table_metadata("trades", {"ingestion_mode": "snapshot"})
-
-
-@pytest.mark.parametrize("option", ["partition_strategy", "sym_column"])
-def test_removed_sym_planning_options_are_rejected(tmp_path, option):
-    connector = _connector(_build_hdb(tmp_path))
-
-    with pytest.raises(ValueError, match="no longer supported"):
-        connector.read_table_metadata("trades", {option: "date_sym"})
 
 
 def test_get_table_schema_rejects_snapshot(monkeypatch, tmp_path):
