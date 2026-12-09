@@ -37,7 +37,7 @@ records, end_offset = resumable_cdc_read(
 
 The watermark advances **only after a provably complete pass**, so truncation never skips a record and a fresh pass's strict `> watermark` filter can't miss one. Cursor values are compared with plain ordering, so any consistent, JSON-serialisable type works (int epoch ms, ISO-8601 strings, …). See the Collibra `assets` reader for a reference use.
 
-Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py`, list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py), and add `libs/<name>.py` to the shared-file triggers in `.github/workflows/generate-merged-source-file.yml`. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
+Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py`, list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py), and add `libs/<name>.py` in three places in `.github/workflows/generate-merged-source-file.yml`: the `push:` `paths:` filter (so a change to the lib alone starts the workflow), the changed-files pattern, and the shared-file check in the job (so every connector's merged source is regenerated). Import it only as `from databricks.labs.community_connector.libs.<name> import ...`; the merge stops on any other form. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
 
 ## Develop a New Connector
 

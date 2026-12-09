@@ -14,6 +14,7 @@ on:
     paths:
       - 'src/databricks/labs/community_connector/sources/**/*.py'
       - 'src/databricks/labs/community_connector/libs/utils.py'
+      - 'src/databricks/labs/community_connector/libs/resumable.py'
       - 'src/databricks/labs/community_connector/interface/lakeflow_connect.py'
       - 'src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py'
       - '!src/databricks/labs/community_connector/sources/**/test/**'

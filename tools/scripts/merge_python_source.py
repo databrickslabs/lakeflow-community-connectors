@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import ast
 import fnmatch
 import json
 import re
@@ -45,36 +46,48 @@ EXCLUDE_CONFIG_PATH = SCRIPT_DIR / "merge_exclude_config.json"
 OPTIONAL_SHARED_LIBS = ("resumable",)
 
 
+_LIBS_PACKAGE = "databricks.labs.community_connector.libs"
+
+
 def get_referenced_shared_libs(file_contents: List[str]) -> List[str]:
-    """Return the OPTIONAL_SHARED_LIBS a source (transitively) imports.
+    """Return the OPTIONAL_SHARED_LIBS that a source's files import.
 
-    Scans the given file contents (the main source plus its library files) for
-    ``from ...libs.<name> import`` of any optional shared lib, then follows
-    shared-lib -> shared-lib imports so that a lib which itself imports another
-    shared lib pulls that dependency in too (otherwise the dependency's code
-    would be referenced but never inlined -> NameError at SDP runtime). Only
-    libs a source actually uses get inlined into its merged file.
+    Imports are found with ``ast``, so formatting can't hide one. The only
+    supported form is ``from databricks.labs.community_connector.libs.<name>
+    import ...``: the merge strips exactly that line and inlines the module,
+    so its names resolve in the merged file. Any other form that reaches an
+    optional shared lib (``from ...libs import <name>``, ``import
+    ...libs.<name>``) would leave a package import SDP can't load, so the merge
+    stops with an error naming the supported form.
 
-    The result is ordered by OPTIONAL_SHARED_LIBS declaration order, so declare
-    a shared lib before any other that depends on it to keep the inlined
-    definitions in dependency order.
+    No shared lib imports another today, so a single pass is enough. The result
+    keeps OPTIONAL_SHARED_LIBS order.
     """
-    libs_dir = PROJECT_ROOT / "src" / "databricks" / "labs" / "community_connector" / "libs"
     referenced = set()
-    pending = list(file_contents)
-    while pending:
-        content = pending.pop()
-        for lib in OPTIONAL_SHARED_LIBS:
-            if lib in referenced:
-                continue
-            needle = f"from databricks.labs.community_connector.libs.{lib} import"
-            if needle in content:
-                referenced.add(lib)
-                # Follow this lib's own imports to catch transitive shared libs.
-                lib_path = libs_dir / f"{lib}.py"
-                if lib_path.exists():
-                    pending.append(read_file_content(lib_path))
+    for content in file_contents:
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for lib in OPTIONAL_SHARED_LIBS:
+                    if node.module == f"{_LIBS_PACKAGE}.{lib}":
+                        referenced.add(lib)
+                    elif node.module == _LIBS_PACKAGE and any(
+                        alias.name == lib for alias in node.names
+                    ):
+                        _unsupported_shared_lib_import(lib, f"from {_LIBS_PACKAGE} import {lib}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for lib in OPTIONAL_SHARED_LIBS:
+                        if alias.name == f"{_LIBS_PACKAGE}.{lib}":
+                            _unsupported_shared_lib_import(lib, f"import {alias.name}")
     return [lib for lib in OPTIONAL_SHARED_LIBS if lib in referenced]
+
+
+def _unsupported_shared_lib_import(lib: str, found: str) -> None:
+    raise SystemExit(
+        f"Error: unsupported import of shared lib '{lib}': `{found}`.\n"
+        f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` so the merge can "
+        "inline it; other forms leave a package import that SDP cannot load."
+    )
 
 
 def load_exclude_config() -> Dict:

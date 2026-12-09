@@ -46,9 +46,9 @@ from pyspark.sql.types import StructType
 
 from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.libs.resumable import (
-    RESUME_TOKEN,
-    SNAPSHOT_TS,
-    WATERMARK,
+    _RESUMABLE_RESUME_TOKEN,
+    _RESUMABLE_SNAPSHOT_TS,
+    _RESUMABLE_WATERMARK,
     resumable_cdc_read,
 )
 from databricks.labs.community_connector.sources.collibra.collibra_schemas import (
@@ -475,11 +475,11 @@ class CollibraLakeflowConnect(LakeflowConnect):
         generic_start: dict[str, Any] = {}
         committed = self._as_cursor(start_offset.get("cursor"))
         if committed is not None:
-            generic_start[WATERMARK] = committed
+            generic_start[_RESUMABLE_WATERMARK] = committed
         if start_offset.get("page_token"):
-            generic_start[RESUME_TOKEN] = start_offset["page_token"]
+            generic_start[_RESUMABLE_RESUME_TOKEN] = start_offset["page_token"]
         if start_offset.get("pass_ts") is not None:
-            generic_start[SNAPSHOT_TS] = int(start_offset["pass_ts"])
+            generic_start[_RESUMABLE_SNAPSHOT_TS] = int(start_offset["pass_ts"])
 
         url = f"{self.base_url}/assets"
         records, end_offset = resumable_cdc_read(
@@ -502,14 +502,14 @@ class CollibraLakeflowConnect(LakeflowConnect):
         with ``cursor`` defaulting to ``0`` when no floor has been committed yet.
         Pass-complete / caught-up → ``{cursor}``.
         """
-        if RESUME_TOKEN in end_offset:
-            watermark = end_offset.get(WATERMARK)
+        if _RESUMABLE_RESUME_TOKEN in end_offset:
+            watermark = end_offset.get(_RESUMABLE_WATERMARK)
             return {
                 "cursor": watermark if watermark is not None else 0,
-                "page_token": end_offset[RESUME_TOKEN],
-                "pass_ts": end_offset[SNAPSHOT_TS],
+                "page_token": end_offset[_RESUMABLE_RESUME_TOKEN],
+                "pass_ts": end_offset[_RESUMABLE_SNAPSHOT_TS],
             }
-        return {"cursor": end_offset[WATERMARK]}
+        return {"cursor": end_offset[_RESUMABLE_WATERMARK]}
 
     # ------------------------------------------------------------------ #
     # Record shaping

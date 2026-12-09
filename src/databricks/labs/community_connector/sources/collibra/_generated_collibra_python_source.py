@@ -245,12 +245,14 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/libs/resumable.py
     ########################################################
 
-    WATERMARK = "watermark"
-    RESUME_TOKEN = "resume_token"
-    SNAPSHOT_TS = "snapshot_ts"
+    _RESUMABLE_WATERMARK = "watermark"
+    _RESUMABLE_RESUME_TOKEN = "resume_token"
+    _RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
 
-    # A page iterator yields (batch, next_token) per page; next_token is None on the
-    # last page (no resume point after it).
+    _RESUMABLE_LOG = logging.getLogger(__name__)
+
+    # A page iterator yields (batch, next_token) per page; a falsy next_token marks
+    # the last page (no resume point after it).
     PageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
 
 
@@ -273,13 +275,16 @@ def register_lakeflow_source(spark):
                 timestamp, so a Trigger.AvailableNow microbatch only drains data
                 that existed when the connector started and therefore terminates.
             paginate: ``resume_token -> Iterator[(batch, next_token)]``. Begins
-                paging from ``resume_token`` (``""`` = first page).
+                paging from ``resume_token`` (``""`` = first page). The token must
+                stay valid across triggers.
             cursor_of: ``raw -> cursor`` (or ``None`` when a record has no
                 comparable cursor; such records are always emitted and never move
                 the watermark).
             shape: ``raw -> output row``.
             max_records: Page-granular batch cap, or ``None`` to drain the whole
-                pass in one batch.
+                pass in one batch. With ``None`` the whole pass is held in memory,
+                so large collections need a bounded cap (as Collibra does with
+                ``_parse_max_records``).
 
         Returns:
             ``(records, end_offset)``. On a completed pass the offset carries only
@@ -288,9 +293,9 @@ def register_lakeflow_source(spark):
             ``end_offset`` echoes the committed watermark so the trigger converges.
         """
         start_offset = start_offset or {}
-        watermark = start_offset.get(WATERMARK)
-        resume_token = start_offset.get(RESUME_TOKEN) or ""
-        pass_ts = start_offset.get(SNAPSHOT_TS)
+        watermark = start_offset.get(_RESUMABLE_WATERMARK)
+        resume_token = start_offset.get(_RESUMABLE_RESUME_TOKEN) or ""
+        pass_ts = start_offset.get(_RESUMABLE_SNAPSHOT_TS)
 
         # Fresh pass whenever no pass is in flight (no resume token, or no frozen
         # snapshot bound to resume under). Freeze the bound at the pass start.
@@ -301,7 +306,7 @@ def register_lakeflow_source(spark):
         # Already caught up: the floor reached the snapshot bound and no pass is in
         # flight — nothing new can be emitted, so converge (echo the watermark).
         if not resume_token and watermark is not None and watermark >= pass_ts:
-            return iter([]), {WATERMARK: watermark}
+            return iter([]), {_RESUMABLE_WATERMARK: watermark}
 
         records: list[dict[str, Any]] = []
         next_resume: Optional[str] = None
@@ -317,12 +322,14 @@ def register_lakeflow_source(spark):
                 records.append(shape(raw))
 
             # Page-granular cap: stop at this boundary and resume here next run.
-            # Only a page with a real next_token is a resume point; next_token None
-            # means this was the last page, so the pass has actually completed.
+            # Only a page with a real next_token is a resume point; a falsy token
+            # (None, or "" passed through from an API's last page) means this was
+            # the last page, so the pass has actually completed. Treating "" as a
+            # resume point would restart the pass from page 1 on every trigger.
             if (
                 max_records is not None
                 and len(records) >= max_records
-                and next_token is not None
+                and next_token
             ):
                 next_resume = next_token
                 pass_complete = False
@@ -332,13 +339,21 @@ def register_lakeflow_source(spark):
             # Whole key-space scanned under one snapshot: advance the committed
             # watermark to the snapshot bound and clear the pass state.
             new_watermark = pass_ts if watermark is None else max(watermark, pass_ts)
-            return iter(records), {WATERMARK: new_watermark}
+            _RESUMABLE_LOG.info(
+                "resumable_cdc_read: pass complete, watermark %s -> %s (snapshot %s), "
+                "%d records", watermark, new_watermark, pass_ts, len(records),
+            )
+            return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
 
         # Mid-pass: hold the watermark, persist the resume point + frozen bound.
+        _RESUMABLE_LOG.info(
+            "resumable_cdc_read: mid-pass, watermark held at %s (snapshot %s), "
+            "%d records, resuming next trigger", watermark, pass_ts, len(records),
+        )
         return iter(records), {
-            WATERMARK: watermark,
-            RESUME_TOKEN: next_resume,
-            SNAPSHOT_TS: pass_ts,
+            _RESUMABLE_WATERMARK: watermark,
+            _RESUMABLE_RESUME_TOKEN: next_resume,
+            _RESUMABLE_SNAPSHOT_TS: pass_ts,
         }
 
 
@@ -1428,11 +1443,11 @@ def register_lakeflow_source(spark):
             generic_start: dict[str, Any] = {}
             committed = self._as_cursor(start_offset.get("cursor"))
             if committed is not None:
-                generic_start[WATERMARK] = committed
+                generic_start[_RESUMABLE_WATERMARK] = committed
             if start_offset.get("page_token"):
-                generic_start[RESUME_TOKEN] = start_offset["page_token"]
+                generic_start[_RESUMABLE_RESUME_TOKEN] = start_offset["page_token"]
             if start_offset.get("pass_ts") is not None:
-                generic_start[SNAPSHOT_TS] = int(start_offset["pass_ts"])
+                generic_start[_RESUMABLE_SNAPSHOT_TS] = int(start_offset["pass_ts"])
 
             url = f"{self.base_url}/assets"
             records, end_offset = resumable_cdc_read(
@@ -1455,14 +1470,14 @@ def register_lakeflow_source(spark):
             with ``cursor`` defaulting to ``0`` when no floor has been committed yet.
             Pass-complete / caught-up → ``{cursor}``.
             """
-            if RESUME_TOKEN in end_offset:
-                watermark = end_offset.get(WATERMARK)
+            if _RESUMABLE_RESUME_TOKEN in end_offset:
+                watermark = end_offset.get(_RESUMABLE_WATERMARK)
                 return {
                     "cursor": watermark if watermark is not None else 0,
-                    "page_token": end_offset[RESUME_TOKEN],
-                    "pass_ts": end_offset[SNAPSHOT_TS],
+                    "page_token": end_offset[_RESUMABLE_RESUME_TOKEN],
+                    "pass_ts": end_offset[_RESUMABLE_SNAPSHOT_TS],
                 }
-            return {"cursor": end_offset[WATERMARK]}
+            return {"cursor": end_offset[_RESUMABLE_WATERMARK]}
 
         # ------------------------------------------------------------------ #
         # Record shaping

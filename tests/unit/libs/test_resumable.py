@@ -8,9 +8,9 @@ type-agnostic — covered here with both int and ISO-string cursors.
 """
 
 from databricks.labs.community_connector.libs.resumable import (
-    RESUME_TOKEN,
-    SNAPSHOT_TS,
-    WATERMARK,
+    _RESUMABLE_RESUME_TOKEN as RESUME_TOKEN,
+    _RESUMABLE_SNAPSHOT_TS as SNAPSHOT_TS,
+    _RESUMABLE_WATERMARK as WATERMARK,
     resumable_cdc_read,
 )
 
@@ -197,3 +197,54 @@ def test_iso_string_cursors_are_supported():
     )
     assert ids == ["b"]
     assert off == {WATERMARK: "2026-12-31T23:59:59+00:00"}
+
+
+# --------------------------------------------------------------------------- #
+# Resumed pass: the committed floor and the frozen bound still apply
+# --------------------------------------------------------------------------- #
+
+
+def test_resumed_pass_holds_the_committed_watermark_floor():
+    """A capped pass must keep filtering at the committed watermark when it
+    resumes; dropping it mid-pass would re-emit everything at or below it."""
+    pages = [
+        ([_rec("a", 150)], "t1"),
+        ([_rec("old", 50), _rec("b", 160)], None),
+    ]
+    paginate = _paginator(pages)
+
+    ids1, off1 = _run(paginate, {WATERMARK: 100}, snapshot_ts=200, max_records=1)
+    assert ids1 == ["a"]
+    assert off1 == {WATERMARK: 100, RESUME_TOKEN: "t1", SNAPSHOT_TS: 200}
+
+    ids2, off2 = _run(paginate, off1, snapshot_ts=999, max_records=1)
+    assert ids2 == ["b"]  # "old" (50) is at or below the floor
+    assert off2 == {WATERMARK: 200}
+
+
+def test_resumed_pass_skips_records_above_the_frozen_bound():
+    pages = [
+        ([_rec("a", 150)], "t1"),
+        ([_rec("future", 250), _rec("b", 160)], None),
+    ]
+    paginate = _paginator(pages)
+
+    _, off1 = _run(paginate, {WATERMARK: 100}, snapshot_ts=200, max_records=1)
+    ids2, off2 = _run(paginate, off1, snapshot_ts=999, max_records=1)
+    assert ids2 == ["b"]  # 250 is above the bound frozen at pass start (200)
+    assert off2 == {WATERMARK: 200}
+
+
+def test_empty_string_next_token_marks_the_last_page():
+    """An API that returns "" (not None) on its last page must complete the
+    pass; treating "" as a resume point would restart from page 1 forever."""
+    pages = [
+        ([_rec("a", 10)], "t1"),
+        ([_rec("b", 20)], ""),
+    ]
+    paginate = _paginator(pages)
+
+    _, off1 = _run(paginate, None, snapshot_ts=100, max_records=1)
+    ids2, off2 = _run(paginate, off1, snapshot_ts=999, max_records=1)
+    assert ids2 == ["b"]
+    assert off2 == {WATERMARK: 100}
