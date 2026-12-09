@@ -1,10 +1,13 @@
 """Backward-compatible AvailableNow lifecycle hook for source connectors."""
 
+from unittest.mock import Mock
+
 import pytest
 from pyspark.sql.streaming.datasource import ReadAllAvailable
 from pyspark.sql.types import StructType
 
 from databricks.labs.community_connector.interface.lakeflow_connect import LakeflowConnect
+from databricks.labs.community_connector.sources.example import _generated_example_python_source
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
     LakeflowPartitionedStreamReader,
     LakeflowStreamReader,
@@ -80,3 +83,23 @@ def test_opt_in_simple_reader_fails_before_io_until_available_now_callback():
 
     reader.prepareForTriggerAvailableNow()
     assert reader.read({})[1] == {}
+
+
+def test_generated_simple_reader_enforces_opt_in_before_source_io(monkeypatch):
+    spark = Mock()
+    _generated_example_python_source.register_lakeflow_source(spark)
+    (source_class,) = spark.dataSource.register.call_args.args
+    source = source_class({"tableName": "events"})
+    connector = source.lakeflow_connect
+    monkeypatch.setattr(connector, "requires_trigger_available_now", lambda: True)
+    read_table = Mock(return_value=(iter(()), {"seq": 1}))
+    monkeypatch.setattr(connector, "read_table", read_table)
+    reader = source.simpleStreamReader(StructType([]))
+
+    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+        reader.read({})
+    read_table.assert_not_called()
+
+    reader.prepareForTriggerAvailableNow()
+    assert reader.read({})[1] == {"seq": 1}
+    read_table.assert_called_once()

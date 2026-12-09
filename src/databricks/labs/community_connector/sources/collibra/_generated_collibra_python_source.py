@@ -263,8 +263,9 @@ def _build_lakeflow_source():
         def requires_trigger_available_now(self) -> bool:
             """Return whether this connector requires Spark Trigger.AvailableNow.
 
-            The default preserves the behavior of existing connectors. Streaming
-            connectors may opt in when they pin a finite source target per run.
+            Streaming readers enforce this hook before the first source read. Opt in
+            when a stream needs a finite target per run. Batch reads (spark.read)
+            are outside the Spark trigger lifecycle and do not consult this hook.
             """
             return False
 
@@ -956,7 +957,7 @@ def _build_lakeflow_source():
 
             Expected options:
                 - org: Collibra Cloud subdomain (e.g. ``"databricks"`` for
-                  ``https://databricks.collibra.com``). Alternatively pass
+                  ``https://acme.collibra.com``). Alternatively pass
                   ``base_url`` with the full REST base
                   (``https://{org}.collibra.com/rest/2.0``).
                 - access_token: OAuth 2.0 bearer token, minted and injected by
@@ -1075,7 +1076,7 @@ def _build_lakeflow_source():
             """Read assets incrementally on the ``lastModifiedOn`` cursor.
 
             ``sortField`` is required on ``/assets``. Live-validated
-            (databricks.collibra.com, 2026-07-25): ``/assets`` accepts ONLY
+            (2026-07-25): ``/assets`` accepts ONLY
             ``NAME`` / ``DISPLAY_NAME`` / ``ID`` — ``LAST_MODIFIED`` is rejected
             (400); that value is valid only on ``/responsibilities`` and
             ``/relations``. We therefore default to ``ID`` (stable keyset order),

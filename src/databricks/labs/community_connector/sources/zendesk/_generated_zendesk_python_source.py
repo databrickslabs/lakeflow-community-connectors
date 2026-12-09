@@ -250,8 +250,9 @@ def _build_lakeflow_source():
         def requires_trigger_available_now(self) -> bool:
             """Return whether this connector requires Spark Trigger.AvailableNow.
 
-            The default preserves the behavior of existing connectors. Streaming
-            connectors may opt in when they pin a finite source target per run.
+            Streaming readers enforce this hook before the first source read. Opt in
+            when a stream needs a finite target per run. Batch reads (spark.read)
+            are outside the Spark trigger lifecycle and do not consult this hook.
             """
             return False
 
