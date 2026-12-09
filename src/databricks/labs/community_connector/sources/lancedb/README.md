@@ -83,11 +83,12 @@ The pipeline configuration (stored in `ingest.py` in your workspace) looks like 
 
 Run the pipeline from the Databricks UI or schedule it as a recurring job.
 
-- **First run**: each configured table is read in full (a full-table scan). For `cdc` tables this establishes the starting cursor.
+- **First run**: `snapshot` tables are read in full. `cdc` and `append` tables are read from the beginning in batches of up to `max_records_per_batch` rows, in cursor order, until the run reaches the table version it started on. This sets the starting cursor.
 - **Subsequent runs**:
   - `snapshot` (default) — the table is re-read in full and upserted.
-  - `cdc` — only rows newer than the last-synced cursor value are read and upserted (no full re-scan).
-  - `append` — only rows whose `cursor_field` is above the last-synced value are appended.
+  - `cdc` — only rows newer than the last-synced cursor value are read (in batches) and upserted (no full re-scan).
+  - `append` — only rows whose `cursor_field` is above the last-synced value are appended (in batches).
+- Rows written to LanceDB while a run is in progress are picked up by the next run.
 
 ---
 
@@ -229,6 +230,10 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 
 ### A table isn't showing up
 - Table discovery reads the current tables in your project on each run. Make sure the table exists in this project (and region) and that the API key has access to it. Use the exact table name from LanceDB Cloud as `source_table`.
+
+### Tables in one pipeline fail with a column from another table's settings
+- Seen on a managed ingestion pipeline (2026-12) with tables that use different per-table settings, e.g. one `cdc` table on `updated_at` and one `append` table on `created_at`. At analysis time every table received the **last** table's `table_configuration`, so the first table failed with `LanceDB table '<name>' has no column(s) ['created_at'] named by the 'primary_keys' / 'cursor_field' table options`.
+- Workaround: put tables whose settings differ in separate pipelines. Tables with identical settings (for example several `snapshot` tables with no options) can share one pipeline.
 
 ### Rate limiting (`429`) or transient errors (`5xx`)
 - LanceDB Cloud does not publish rate limits. The connector retries `429`, `500`, `502`, `503`, and `504` responses with exponential backoff, honoring the `Retry-After` header when present.
