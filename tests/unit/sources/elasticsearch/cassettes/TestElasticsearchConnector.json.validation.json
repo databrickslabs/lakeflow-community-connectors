@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-09T12:49:43.531302Z",
+  "endpoints": [
+    {
+      "method": "DELETE",
+      "spec_path": "/_pit",
+      "sample_url": "https://127.0.0.1:9200/_pit",
+      "status": "validated",
+      "calls": 59,
+      "matched": 59,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/_resolve/index/{expression}",
+      "sample_url": "https://127.0.0.1:9200/_resolve/index/*?expand_wildcards=open",
+      "status": "validated",
+      "calls": 1,
+      "matched": 1,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/_search",
+      "sample_url": "https://127.0.0.1:9200/_search",
+      "status": "validated",
+      "calls": 160,
+      "matched": 160,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/{target}/_mapping",
+      "sample_url": "https://127.0.0.1:9200/lcc-events/_mapping",
+      "status": "validated",
+      "calls": 5,
+      "matched": 5,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/{target}/_pit",
+      "sample_url": "https://127.0.0.1:9200/lcc-events/_pit?keep_alive=1m",
+      "status": "validated",
+      "calls": 59,
+      "matched": 59,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/{target}/_search",
+      "sample_url": "https://127.0.0.1:9200/lcc_metrics/_search",
+      "status": "validated",
+      "calls": 1,
+      "matched": 1,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 6,
+    "endpoints_validated": 6,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}

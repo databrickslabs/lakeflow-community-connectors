@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "DELETE",
+      "url": "https://127.0.0.1:9200/_pit",
+      "count": 59,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/_resolve/index/*",
+      "count": 1,
+      "param_shapes": [
+        [
+          "expand_wildcards"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/_search",
+      "count": 160,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/lcc-events/_mapping",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc-events/_pit",
+      "count": 17,
+      "param_shapes": [
+        [
+          "keep_alive"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/lcc_catalog/_mapping",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc_catalog/_pit",
+      "count": 3,
+      "param_shapes": [
+        [
+          "keep_alive"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/lcc_catalog_alias/_mapping",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc_catalog_alias/_pit",
+      "count": 3,
+      "param_shapes": [
+        [
+          "keep_alive"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/lcc_metrics/_mapping",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc_metrics/_pit",
+      "count": 15,
+      "param_shapes": [
+        [
+          "keep_alive"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc_metrics/_search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://127.0.0.1:9200/lcc_orders/_mapping",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://127.0.0.1:9200/lcc_orders/_pit",
+      "count": 21,
+      "param_shapes": [
+        [
+          "keep_alive"
+        ]
+      ]
+    }
+  ]
+}
