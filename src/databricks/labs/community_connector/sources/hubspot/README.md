@@ -61,11 +61,12 @@ When custom objects exist, their directional definitions can therefore add new
 association columns to standard tables as well as custom tables.
 Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
 custom table to opt into `cdc_with_deletes` and remove archived records on later
-runs. A 403 schema response is cached as no custom-object access for the process.
-Other discovery failures leave standard tables readable with a warning;
-the failure is cached for the process so standard reads do not repeat the retry
-budget. Use a new connector instance to retry discovery. Explicitly reading a
-custom table still fails closed.
+runs. A 403 schema response is cached as no custom-object access for the process;
+standard CRM tables remain readable. Other discovery failures are cached for
+the process, leave standard tables listable, and fail CRM reads closed so a
+partial schema cannot be written. Use a new connector instance to retry
+discovery. Explicitly reading a custom table fails closed when it cannot be
+discovered.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:

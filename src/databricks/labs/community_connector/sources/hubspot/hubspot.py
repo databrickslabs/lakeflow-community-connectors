@@ -218,8 +218,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
             except RuntimeError as exc:
                 self._custom_objects_failure = str(exc)
                 warnings.warn(
-                    "HubSpot custom-object discovery unavailable; reading standard "
-                    f"tables only: {exc}",
+                    "HubSpot custom-object discovery unavailable; listing standard "
+                    f"tables only, and CRM reads fail closed: {exc}",
                     RuntimeWarning,
                     stacklevel=2,
                 )

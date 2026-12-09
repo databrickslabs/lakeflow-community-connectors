@@ -883,13 +883,20 @@ def register_lakeflow_source(spark):
                     continue
                 context = error.get("context")
                 if not isinstance(context, dict):
-                    continue
+                    raise RuntimeError(
+                        "Malformed HubSpot NO_ASSOCIATIONS_FOUND error context"
+                    )
                 parents = context.get("fromObjectId")
                 if not isinstance(parents, list):
-                    continue
+                    raise RuntimeError(
+                        "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                    )
                 for parent in parents:
-                    if isinstance(parent, str) and parent:
-                        empty.add(parent)
+                    if not isinstance(parent, str) or not parent:
+                        raise RuntimeError(
+                            "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                        )
+                    empty.add(parent)
             return empty
 
         @staticmethod
@@ -1309,8 +1316,8 @@ def register_lakeflow_source(spark):
                 except RuntimeError as exc:
                     self._custom_objects_failure = str(exc)
                     warnings.warn(
-                        "HubSpot custom-object discovery unavailable; reading standard "
-                        f"tables only: {exc}",
+                        "HubSpot custom-object discovery unavailable; listing standard "
+                        f"tables only, and CRM reads fail closed: {exc}",
                         RuntimeWarning,
                         stacklevel=2,
                     )
