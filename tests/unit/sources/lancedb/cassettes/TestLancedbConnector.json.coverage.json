@@ -4,7 +4,7 @@
     {
       "method": "GET",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/",
-      "count": 7,
+      "count": 19,
       "param_shapes": [
         [
           "limit"
@@ -22,7 +22,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/cdc_demo/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]
@@ -38,7 +38,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/documents/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]
@@ -54,7 +54,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/embeddings/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]
@@ -70,7 +70,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table1/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]
@@ -86,7 +86,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table2/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]
@@ -102,7 +102,7 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table3/query/",
-      "count": 3,
+      "count": 2,
       "param_shapes": [
         []
       ]

@@ -7,6 +7,7 @@ from databricks.labs.community_connector.sources.lancedb.lancedb import (
     LancedbLakeflowConnect,
 )
 from databricks.labs.community_connector.source_simulator import MODE_SIMULATE
+from tests.unit.sources.test_partition_suite import SupportsPartitionedStreamTests
 from tests.unit.sources.test_suite import (
     LakeflowConnectTests,
     _resolve_env_mode_for_simulator,
@@ -30,11 +31,14 @@ def _corpus_tests_need_simulate(request):
 
 
 _SHARED_SUITE_TESTS = {
-    name for name in dir(LakeflowConnectTests) if name.startswith("test_")
+    name
+    for suite in (LakeflowConnectTests, SupportsPartitionedStreamTests)
+    for name in dir(suite)
+    if name.startswith("test_")
 }
 
 
-class TestLancedbConnector(LakeflowConnectTests):
+class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests):
     connector_class = LancedbLakeflowConnect
     simulator_source = "lancedb"
     sample_records = 5
@@ -70,22 +74,14 @@ class TestLancedbConnector(LakeflowConnectTests):
         monkeypatch.setattr(self.connector, "_request_with_retry", spy)
         return payloads
 
-    def _drain(self, table, opts, max_iter=20):
-        """Feed offsets back until the offset stops moving.
-
-        Returns ``(batches, offsets)``: the records and the end offset of every
-        call, including the final empty one.
-        """
-        offset, batches, offsets = {}, [], []
-        for _ in range(max_iter):
-            iterator, new_offset = self.connector.read_table(table, offset, opts)
-            batches.append(list(iterator))
-            offsets.append(new_offset)
-            json.dumps(new_offset)  # pyspark stores offsets with json.dumps
-            if new_offset == offset:
-                return batches, offsets
-            offset = new_offset
-        raise AssertionError(f"[{table}] did not converge in {max_iter} calls")
+    def _read_whole(self, table, opts):
+        """Batch read through the partitioned path: get_partitions() with no
+        offsets, then read_partition() for each descriptor."""
+        return [
+            r
+            for p in self.connector.get_partitions(table, opts)
+            for r in self.connector.read_partition(table, p, opts)
+        ]
 
     # ------------------------------------------------------------------
     # schema
@@ -112,24 +108,22 @@ class TestLancedbConnector(LakeflowConnectTests):
     # snapshot
     # ------------------------------------------------------------------
 
-    def test_snapshot_mode_metadata_and_read(self):
+    def test_snapshot_metadata_and_read(self):
         meta = self.connector.read_table_metadata("documents", {})
         assert meta == {
             "primary_keys": ["_rowid"],
             "cursor_field": None,
             "ingestion_type": "snapshot",
         }
-        iterator, offset = self.connector.read_table("documents", {}, {})
-        records = list(iterator)
+        records = self._read_whole("documents", {})
         assert [r["_rowid"] for r in records] == _DOC_ROWIDS
         assert len(records[0]["embedding"]) == 384
-        assert offset == {}
 
     def test_snapshot_pages_by_rowid_keyset_on_pinned_version(self, monkeypatch):
         """batch_size=2 reads three full pages and one empty one, keyset on _rowid."""
         payloads = self._spy_queries(monkeypatch)
-        iterator, _ = self.connector.read_table("documents", {}, {"batch_size": "2"})
-        assert [r["_rowid"] for r in iterator] == _DOC_ROWIDS
+        records = self._read_whole("documents", {"batch_size": "2"})
+        assert [r["_rowid"] for r in records] == _DOC_ROWIDS
 
         assert [p.get("filter") for p in payloads] == [
             None,
@@ -146,16 +140,14 @@ class TestLancedbConnector(LakeflowConnectTests):
     def test_snapshot_user_filter_is_combined_with_keyset(self, monkeypatch):
         payloads = self._spy_queries(monkeypatch)
         opts = {"batch_size": "1", "filter_expression": "category = 'golf'"}
-        iterator, _ = self.connector.read_table("documents", {}, opts)
-        assert [r["id"] for r in iterator] == [1004, 1005]
+        assert [r["id"] for r in self._read_whole("documents", opts)] == [1004, 1005]
         assert payloads[1]["filter"] == "(category = 'golf') AND (_rowid > 4)"
 
     def test_columns_projection_keeps_rowid(self):
         opts = {"columns": '["id", "text"]'}
         schema = self.connector.get_table_schema("documents", opts)
         assert schema.fieldNames() == ["id", "text", "_rowid"]
-        iterator, _ = self.connector.read_table("documents", {}, opts)
-        assert set(next(iterator)) == {"id", "text", "_rowid"}
+        assert set(self._read_whole("documents", opts)[0]) == {"id", "text", "_rowid"}
 
     def test_projection_keeps_primary_key_and_cursor(self):
         """columns never drops the columns the mode needs (keys, cursor)."""
@@ -171,8 +163,7 @@ class TestLancedbConnector(LakeflowConnectTests):
         ]
         for opts, expected in cases:
             assert self.connector.get_table_schema("documents", opts).fieldNames() == expected
-            iterator, _ = self.connector.read_table("documents", {}, opts)
-            assert set(next(iterator)) == set(expected), opts
+            assert set(self._read_whole("documents", opts)[0]) == set(expected), opts
 
     def test_unknown_primary_key_or_cursor_column_is_rejected(self):
         for opts in (
@@ -202,35 +193,19 @@ class TestLancedbConnector(LakeflowConnectTests):
             with pytest.raises(ValueError):
                 self.connector.read_table_metadata("documents", opts)
             with pytest.raises(ValueError):
-                self.connector.read_table("documents", {}, opts)
-
-    def test_cdc_reads_every_row_in_cursor_order(self):
-        """Rows arrive out of cursor order; batches still cover every row once,
-        in cursor order, and ties stay in one batch."""
-        batches, offsets = self._drain("documents", self._CDC_OPTS)
-        ids = [[r["id"] for r in b] for b in batches]
-        # Batches follow cursor order; rows inside a batch follow _rowid order.
-        assert ids == [[1001, 1002], [1004, 1005], [1000, 1003], []]
-        assert sorted(r for b in ids for r in b) == sorted(_DOC_IDS_BY_UPDATED_AT)
-        # Timestamp cursors are stored as ISO strings.
-        assert offsets[0] == {"cursor": "2024-01-13T12:16:17+00:00"}
-        assert offsets[-1] == offsets[-2] == {"cursor": "2024-01-27T01:17:08+00:00"}
-
-    def test_cdc_tie_on_cut_value_stays_in_one_batch(self):
-        """max_records_per_batch=1: the two rows sharing updated_at come together."""
-        opts = {**self._CDC_OPTS, "max_records_per_batch": "1"}
-        batches, _ = self._drain("documents", opts)
-        assert [[r["id"] for r in b] for b in batches] == [
-            [1001], [1002], [1004, 1005], [1003], [1000], [],
-        ]
+                self.connector.latest_offset("documents", opts)
 
     def test_cdc_sends_cursor_window_filter(self, monkeypatch):
         """The cursor window goes to the server; the first pass reads only the cursor."""
         start = {"cursor": "2024-01-13T12:16:17+00:00"}
         payloads = self._spy_queries(monkeypatch)
-        iterator, offset = self.connector.read_table("documents", start, self._CDC_OPTS)
-        assert [r["id"] for r in iterator] == [1004, 1005]
-        assert offset == {"cursor": "2024-01-18T14:06:20+00:00"}
+        end = self.connector.latest_offset("documents", self._CDC_OPTS, start_offset=start)
+        assert end == {"cursor": "2024-01-18T14:06:20+00:00"}
+        parts = self.connector.get_partitions(
+            "documents", self._CDC_OPTS, start_offset=start, end_offset=end
+        )
+        ids = [r["id"] for p in parts for r in self.connector.read_partition("documents", p, self._CDC_OPTS)]
+        assert sorted(ids) == [1004, 1005]
 
         first_pass, second_pass = payloads[0], payloads[1]
         assert first_pass["columns"] == {"column_names": ["updated_at"]}
@@ -247,16 +222,103 @@ class TestLancedbConnector(LakeflowConnectTests):
     def test_cdc_integer_cursor_is_sent_bare(self, monkeypatch):
         opts = {**self._CDC_OPTS, "cursor_field": "id", "max_records_per_batch": "10"}
         payloads = self._spy_queries(monkeypatch)
-        iterator, offset = self.connector.read_table("documents", {"cursor": 1003}, opts)
-        assert [r["id"] for r in iterator] == [1004, 1005]
-        assert offset == {"cursor": 1005}
+        start = {"cursor": 1003}
+        end = self.connector.latest_offset("documents", opts, start_offset=start)
+        assert end == {"cursor": 1005}
         assert payloads[0]["filter"] == "id > 1003"
+        parts = self.connector.get_partitions("documents", opts, start_offset=start, end_offset=end)
+        ids = [r["id"] for p in parts for r in self.connector.read_partition("documents", p, opts)]
+        assert sorted(ids) == [1004, 1005]
+        assert payloads[-1]["filter"] == "(id > 1003) AND (id <= 1005)"
+
+    # ------------------------------------------------------------------
+    # partitioned streaming (SupportsPartitionedStream)
+    # ------------------------------------------------------------------
+
+    def _drain_partitioned(self, table, opts, max_iter=20):
+        """Drive the partitioned reader like Spark: latest_offset ->
+        get_partitions(start, end) -> read_partition, until the offset stops."""
+        start, batches, partitions = None, [], []
+        for _ in range(max_iter):
+            end = self.connector.latest_offset(table, opts, start_offset=start)
+            json.dumps(end)
+            if start is not None and end == start:
+                return batches, partitions
+            parts = self.connector.get_partitions(
+                table, opts, start_offset=start, end_offset=end
+            )
+            json.dumps(parts)
+            partitions.append(parts)
+            batches.append(
+                [r["id"] for p in parts for r in self.connector.read_partition(table, p, opts)]
+            )
+            start = end
+        raise AssertionError(f"[{table}] did not converge in {max_iter} batches")
+
+    def test_partitioned_cdc_reads_every_row_with_ties_together(self):
+        batches, partitions = self._drain_partitioned("documents", self._CDC_OPTS)
+        assert [sorted(b) for b in batches] == [[1001, 1002], [1004, 1005], [1000, 1003]]
+        assert partitions[0] == [
+            {"since": None, "until": "2024-01-13T12:16:17+00:00", "version": 7}
+        ]
+        assert partitions[1][0]["since"] == "2024-01-13T12:16:17+00:00"
+        # Timestamp cursors are stored as ISO 8601 strings.
+        assert partitions[-1][0]["until"] == "2024-01-27T01:17:08+00:00"
+
+    def test_partitioned_cdc_tie_on_cut_value_stays_in_one_batch(self):
+        """max_records_per_batch=1: the two rows sharing updated_at come together."""
+        opts = {**self._CDC_OPTS, "max_records_per_batch": "1"}
+        batches, _ = self._drain_partitioned("documents", opts)
+        assert [sorted(b) for b in batches] == [[1001], [1002], [1004, 1005], [1003], [1000]]
+
+    def test_replaying_a_multi_batch_range_returns_every_row(self):
+        """The Databricks failure: Spark replays (start, final] as one range.
+        The generic readBetweenOffsets returned only the first batch; one
+        partition over the stored window returns all of it."""
+        final = None
+        for _ in range(3):
+            final = self.connector.latest_offset("documents", self._CDC_OPTS, start_offset=final)
+        assert final == {"cursor": "2024-01-27T01:17:08+00:00"}
+        parts = self.connector.get_partitions(
+            "documents", self._CDC_OPTS, start_offset={}, end_offset=final
+        )
+        ids = [r["id"] for p in parts for r in self.connector.read_partition("documents", p, self._CDC_OPTS)]
+        assert sorted(ids) == sorted(_DOC_IDS_BY_UPDATED_AT)
+
+    def test_partitioned_window_matches_read_table_batch(self, monkeypatch):
+        """The one read_table test: the simple reader (still the framework's
+        fallback when get_partitions raises or is_partitioned is False) builds
+        the same window filter, at the same pinned version, as read_partition."""
+        start = {"cursor": "2024-01-13T12:16:17+00:00"}
+        payloads = self._spy_queries(monkeypatch)
+        iterator, end = self.connector.read_table("documents", start, self._CDC_OPTS)
+        assert sorted(r["id"] for r in iterator) == [1004, 1005]  # second pass is lazy
+        simple_window = payloads[-1]["filter"]
+        parts = self.connector.get_partitions(
+            "documents", self._CDC_OPTS, start_offset=start, end_offset=end
+        )
+        ids = sorted(r["id"] for r in self.connector.read_partition("documents", parts[0], self._CDC_OPTS))
+        assert ids == [1004, 1005]
+        assert payloads[-1]["filter"] == simple_window
+        assert payloads[-1]["version"] == 7
+
+    def test_partitioned_append_and_snapshot(self):
+        append_opts = {"ingestion_type": "append", "cursor_field": "created_at",
+                       "max_records_per_batch": "2"}
+        batches, _ = self._drain_partitioned("embeddings", append_opts)
+        assert [sorted(b) for b in batches] == [[1002, 1003], [1000, 1001], [1004]]
+
+        snap, parts = self._drain_partitioned("documents", {})
+        assert parts == [[{"version": 7}]]
+        assert sorted(snap[0]) == sorted(_DOC_IDS_BY_UPDATED_AT)
+        # Batch read (no offsets): one whole-table partition.
+        assert self.connector.get_partitions("documents", {}) == [{"version": 7}]
 
     # ------------------------------------------------------------------
     # append
     # ------------------------------------------------------------------
 
-    def test_append_metadata_and_read(self):
+    def test_append_metadata(self):
         opts = {"ingestion_type": "append", "cursor_field": "created_at"}
         meta = self.connector.read_table_metadata("embeddings", opts)
         assert meta == {
@@ -264,12 +326,6 @@ class TestLancedbConnector(LakeflowConnectTests):
             "cursor_field": "created_at",
             "ingestion_type": "append",
         }
-        # created_at order is 1003, 1002, 1000, 1001, 1004; within a batch rows
-        # come back in _rowid order.
-        batches, _ = self._drain("embeddings", {**opts, "max_records_per_batch": "2"})
-        assert [[r["id"] for r in b] for b in batches] == [
-            [1002, 1003], [1000, 1001], [1004], [],
-        ]
 
     def test_append_requires_cursor_field(self):
         with pytest.raises(ValueError):

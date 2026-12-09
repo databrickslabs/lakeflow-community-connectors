@@ -734,8 +734,16 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/lancedb/lancedb.py
     ########################################################
 
-    class LancedbLakeflowConnect(LakeflowConnect):
-        """LakeflowConnect implementation for LanceDB Cloud."""
+    class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
+        """LakeflowConnect implementation for LanceDB Cloud.
+
+        Implements :class:`SupportsPartitionedStream` so a streaming batch is the
+        stored window ``(start, end]`` (see :meth:`get_partitions`): replaying a
+        batch re-reads exactly that window instead of going through the generic
+        reader's ``readBetweenOffsets``, which returns only the first batch after
+        ``start`` and so drops rows when Spark replays a range that spans several
+        ``max_records_per_batch`` batches.
+        """
 
         def __init__(self, options: dict[str, str]) -> None:
             super().__init__(options)
@@ -939,34 +947,47 @@ def register_lakeflow_source(spark):
             table_options: dict[str, str],
             cursor_field: str,
         ) -> tuple[Iterator[dict], dict]:
-            """One ``cdc`` / ``append`` microbatch on ``cursor_field``.
+            """One ``cdc`` / ``append`` microbatch on ``cursor_field`` (simple reader).
 
-            LanceDB's query API cannot sort, so the cut is chosen in two passes:
-
-            1. Scan only ``cursor_field`` for rows with ``cursor > since`` and keep
-               the ``max_records_per_batch`` smallest values (``heapq``, so memory
-               stays O(max_records) however many rows match).  The largest of those
-               is the batch's upper bound ``until``.
-            2. Stream the full rows with ``since < cursor <= until``.  Every row that
-               shares the ``until`` value is in this batch, so the strict ``>`` of
-               the next batch cannot skip any of them.
-
-            The offset is ``{"cursor": until}``; timestamp and date cursors are
-            stored as ISO 8601 strings so the offset is JSON-serializable.  Rows
-            with a null cursor never match a range filter and are not read.  When
-            nothing is newer than ``since``, the batch is empty and the offset is
-            unchanged, so ``Trigger.AvailableNow`` stops; the pinned table version
-            (see module docstring) bounds the run on a table that keeps growing.
+            The batch is the window ``since < cursor <= until`` with ``until`` from
+            :meth:`_next_cut`; the partitioned reader builds the same window from
+            :meth:`latest_offset` and :meth:`read_partition`.  When nothing is newer
+            than ``since``, the batch is empty and the offset is unchanged, so
+            ``Trigger.AvailableNow`` stops.
             """
             since = start_offset.get("cursor") if start_offset else None
-            max_records = self._max_records_option(table_options)
+            until = self._next_cut(table_name, table_options, cursor_field, since)
+            if until is None:
+                return iter([]), start_offset or {}
+            window = self._cursor_window(table_name, cursor_field, since, until)
+            return self._scan(table_name, table_options, extra_filter=window), {
+                "cursor": until
+            }
+
+        def _next_cut(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            cursor_field: str,
+            since,
+        ):
+            """Return the upper bound of the next batch after ``since``, or ``None``.
+
+            LanceDB's query API cannot sort, so this scans only ``cursor_field`` for
+            rows with ``cursor > since`` and keeps the ``max_records_per_batch``
+            smallest values (``heapq``, so memory stays O(max_records) however many
+            rows match).  The largest of them is the bound.  The window
+            ``since < cursor <= bound`` then holds every row that shares the bound,
+            so the next batch's strict ``>`` cannot skip any of them.  Timestamp and
+            date bounds are returned as ISO 8601 strings (JSON-serializable).  Rows
+            with a null cursor never match a range filter and are not read.
+            """
             kind = self._temporal_kind(table_name, cursor_field)
             lower = (
                 self._cursor_clause(cursor_field, ">", since, kind)
                 if since is not None
                 else None
             )
-
             cursor_values = (
                 row.get(cursor_field)
                 for row in self._scan(
@@ -974,18 +995,105 @@ def register_lakeflow_source(spark):
                 )
             )
             smallest = heapq.nsmallest(
-                max_records, (v for v in cursor_values if v is not None)
+                self._max_records_option(table_options),
+                (v for v in cursor_values if v is not None),
             )
-            if not smallest:
-                return iter([]), start_offset or {}
+            return self._normalize_cursor(smallest[-1]) if smallest else None
 
-            until = self._normalize_cursor(smallest[-1])
-            window = self._and_filters(
-                lower, self._cursor_clause(cursor_field, "<=", until, kind)
+        def _cursor_window(self, table_name: str, cursor_field: str, since, until) -> str:
+            """The server-side filter ``since < cursor <= until`` (no lower bound if
+            ``since`` is ``None``)."""
+            kind = self._temporal_kind(table_name, cursor_field)
+            return self._and_filters(
+                self._cursor_clause(cursor_field, ">", since, kind)
+                if since is not None
+                else None,
+                self._cursor_clause(cursor_field, "<=", until, kind),
             )
-            return self._scan(table_name, table_options, extra_filter=window), {
-                "cursor": until
-            }
+
+        # ----- partitioned streaming (SupportsPartitionedStream) ----------------
+
+        def latest_offset(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            start_offset: dict | None = None,
+        ) -> dict:
+            """End offset of the next batch after ``start_offset``.
+
+            * ``cdc`` / ``append`` — ``{"cursor": <bound>}`` from :meth:`_next_cut`,
+              which reads only the cursor column (LanceDB cannot sort or aggregate,
+              so this is the cheapest way to find a bounded batch).  When nothing is
+              newer, ``start_offset`` comes back unchanged (``{"cursor": None}`` on
+              an empty table), so ``Trigger.AvailableNow`` stops; the pinned table
+              version bounds a run on a table that keeps growing.
+            * ``snapshot`` — ``{"version": <pinned table version>}``: one batch for
+              the whole table, then the same offset again.
+            """
+            ingestion_type = self._ingestion_type_option(table_options)
+            if ingestion_type == "snapshot":
+                return {"version": self._table_version(table_name) or 0}
+            cursor_field = self._require_cursor_field(table_options, ingestion_type)
+            if ingestion_type == "cdc":
+                self._require_cdc_primary_keys(table_options)
+            since = (start_offset or {}).get("cursor")
+            until = self._next_cut(table_name, table_options, cursor_field, since)
+            if until is None:
+                return start_offset or {"cursor": None}
+            return {"cursor": until}
+
+        def get_partitions(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            start_offset: dict | None = None,
+            end_offset: dict | None = None,
+        ) -> Sequence[dict]:
+            """Partition descriptors for a batch read or a streaming batch.
+
+            LanceDB offers no cheap row count or range query to split a scan, so
+            there is one partition per batch.  It carries the table ``version``
+            pinned on the driver, so every executor (and any replay) reads the same
+            snapshot.
+
+            * Batch read (no offsets): the whole table.
+            * Streaming, ``start == end``: no partitions.
+            * Streaming ``snapshot``: the whole table.
+            * Streaming ``cdc`` / ``append``: the window ``(start.cursor, end.cursor]``.
+            """
+            version = self._table_version(table_name)
+            if start_offset is None and end_offset is None:
+                return [{"version": version}]
+            if (start_offset or {}) == (end_offset or {}):
+                return []
+            if self._ingestion_type_option(table_options) == "snapshot":
+                return [{"version": version}]
+            until = (end_offset or {}).get("cursor")
+            if until is None:
+                return []
+            return [
+                {
+                    "since": (start_offset or {}).get("cursor"),
+                    "until": until,
+                    "version": version,
+                }
+            ]
+
+        def read_partition(
+            self, table_name: str, partition: dict, table_options: dict[str, str]
+        ) -> Iterator[dict]:
+            """Read one partition from :meth:`get_partitions` (runs on executors)."""
+            version = partition.get("version")
+            if "until" not in partition:
+                return self._scan(table_name, table_options, version=version)
+            ingestion_type = self._ingestion_type_option(table_options)
+            cursor_field = self._require_cursor_field(table_options, ingestion_type)
+            window = self._cursor_window(
+                table_name, cursor_field, partition.get("since"), partition["until"]
+            )
+            return self._scan(
+                table_name, table_options, extra_filter=window, version=version
+            )
 
         # ----- describe / schema ----------------------------------------------
 
@@ -1069,13 +1177,15 @@ def register_lakeflow_source(spark):
             table_options: dict[str, str],
             extra_filter: str | None = None,
             columns: list[str] | None = None,
+            version: int | None = None,
         ) -> Iterator[dict]:
             """Yield every row matching the filters, paged by keyset on ``_rowid``.
 
             ``extra_filter`` is AND-combined with the user ``filter_expression``.
             ``columns`` overrides the projection from :meth:`_projection` (the
             incremental modes' first pass reads only the cursor column).  ``_rowid``
-            is always returned.
+            is always returned.  ``version`` overrides the pinned table version (a
+            partition carries the version its driver planned with).
 
             Options, the table name and the table version are resolved here, before
             the first row is requested, so an unknown table or a bad option raises
@@ -1092,7 +1202,7 @@ def register_lakeflow_source(spark):
                 ),
                 columns=columns,
                 batch_size=self._batch_size_option(table_options),
-                version=self._table_version(table_name),
+                version=version if version is not None else self._table_version(table_name),
             )
 
         def _iter_pages(
