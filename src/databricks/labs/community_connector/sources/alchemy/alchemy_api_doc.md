@@ -11,7 +11,7 @@ The Alchemy product surface is large (JSON-RPC node APIs, Webhook APIs, Account 
 | 1 | `tokens_by_wallet` | Portfolio | snapshot |
 | 2 | `token_balances_by_wallet` | Portfolio | snapshot |
 | 3 | `nft_collections_by_wallet` | Portfolio | snapshot |
-| 4 | `wallet_transactions` | Portfolio (Beta) | append |
+| 4 | `wallet_transfers` | Portfolio (Beta) | append |
 | 5 | `token_prices_by_symbol` | Prices | snapshot |
 | 6 | `token_prices_by_address` | Prices | snapshot |
 | 7 | `token_prices_historical` | Prices | append |
@@ -21,7 +21,7 @@ The Alchemy product surface is large (JSON-RPC node APIs, Webhook APIs, Account 
 | 11 | `nft_floor_prices` | NFT v3 | snapshot |
 
 **Design choices:**
-- `wallet_transactions` is included despite beta status (ETH+Base only) because transaction history is core analytics data. It is flagged as deferred to production once the endpoint graduates from beta.
+- `wallet_transfers` (Transfers By Wallet, beta) is included because wallet activity is core analytics data. It replaces the earlier `wallet_transactions` table, whose Transaction History endpoint (ETH + Base only) has been superseded and was failing with HTTP 500 at validation time.
 - `nfts_by_wallet` (NFT v3 `getNFTsForOwner`) is kept alongside the Portfolio-family `nft_collections_by_wallet` because the two have different granularity: one returns per-token NFTs, the other returns contract-level collections.
 - Pure JSON-RPC node endpoints (e.g., `eth_getBalance`, `eth_getLogs`) are intentionally excluded — they are low-level primitives, not analytics tables.
 
@@ -89,7 +89,7 @@ These APIs use the global `api.g.alchemy.com` host. Networks are specified in th
 
 **NFT endpoints** (`nfts/contracts/by-address`): Ethereum and EVM L2s (Polygon, Arbitrum, Optimism, Base, World Chain, and more).
 
-**Transactions** (`transactions/history/by-address`): **Beta** — ETH mainnet and Base mainnet only.
+**Transfers** (`transfers/by-address`): **Beta** — 21 EVM networks with their own identifiers (e.g. `matic-mainnet` for Polygon); see Table 4.
 
 Common EVM network identifiers used in request bodies:
 
@@ -136,7 +136,7 @@ Every Alchemy API call consumes a number of Compute Units based on the complexit
 | `assets/tokens/balances/by-address` (Portfolio) | 200 CU |
 | `assets/nfts/contracts/by-address` (Portfolio) | 600 CU |
 | `assets/nfts/by-address` (Portfolio) | 1,000 CU |
-| `transactions/history/by-address` (Portfolio) | 1,000 CU |
+| `transfers/by-address` (Portfolio) | not published (beta) |
 | `prices/tokens/by-symbol` | 40 CU |
 | `prices/tokens/by-address` | 40 CU |
 | `prices/tokens/historical` | 40 CU |
@@ -171,7 +171,7 @@ The connector exposes a **static** set of tables. There is no discovery API that
 | `tokens_by_wallet` | `POST /data/v1/{key}/assets/tokens/by-address` | Fungible token balances with metadata and prices per wallet |
 | `token_balances_by_wallet` | `POST /data/v1/{key}/assets/tokens/balances/by-address` | Raw on-chain fungible token balances (no metadata/prices) |
 | `nft_collections_by_wallet` | `POST /data/v1/{key}/assets/nfts/contracts/by-address` | NFT collections (contracts) held per wallet |
-| `wallet_transactions` | `POST /data/v1/{key}/transactions/history/by-address` | Full transaction history per wallet (Beta: ETH+Base only) |
+| `wallet_transfers` | `POST /data/v1/{key}/transfers/by-address` | Every transfer in / out of a wallet (Beta, 21 networks) |
 | `token_prices_by_symbol` | `GET /prices/v1/{key}/tokens/by-symbol` | Current prices for tokens by symbol |
 | `token_prices_by_address` | `POST /prices/v1/{key}/tokens/by-address` | Current prices for tokens by contract address |
 | `token_prices_historical` | `POST /prices/v1/{key}/tokens/historical` | Historical OHLCV-style price series for a single token |
@@ -446,120 +446,56 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/assets/nfts/contracts/by-address
 
 ---
 
-### Table 4: `wallet_transactions`
+### Table 4: `wallet_transfers`
 
-**Description:** Full transaction history (external + internal) for wallet addresses. Returns transaction metadata and internal call traces.
-
-**Status:** **Beta** — Only ETH mainnet and Base mainnet are currently supported. Alchemy has indicated this endpoint may be superseded by `alchemy_getAssetTransfers`. Plan implementation accordingly.
+**Source:** Alchemy Portfolio API — Transfers By Wallet (**Beta**; "production-ready and fully supported", but breaking changes are possible while in beta). Launched 2026-11-04. It supersedes the older Transaction History endpoint (`transactions/history/by-address`, ETH + Base only), whose documentation page now serves this endpoint; that endpoint returned HTTP 500 (`NoAvailableServiceException`) for every wallet when tested on 2026-12-09.
 
 **Endpoint:**
 ```
-POST https://api.g.alchemy.com/data/v1/{apiKey}/transactions/history/by-address
+POST https://api.g.alchemy.com/data/v1/{apiKey}/transfers/by-address
 ```
 
 **Request body parameters:**
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `addresses` | array | Yes | — | **Max 1 item** (despite plural). Each has `address` (string) and `networks` (array, max 2) |
-| `addresses[].address` | string | Yes | — | Wallet address |
-| `addresses[].networks` | array | Yes | — | Only `eth-mainnet` and `base-mainnet` accepted |
-| `limit` | integer | No | 25 | Results per page (max 50) |
-| `before` | string | No | — | Cursor pointing to the previous result set |
-| `after` | string | No | — | Cursor pointing to the end of the current result set (next page) |
-| `pageKey` | string | No | — | Alternative pagination cursor |
+| `address` | string | Yes | — | Wallet address, `^0x[0-9a-fA-F]{40}$` |
+| `networks` | array | Yes | — | Max 5 of 21 identifiers: `eth-mainnet`, `matic-mainnet`, `arb-mainnet`, `opt-mainnet`, `base-mainnet`, `bnb-mainnet`, `celo-mainnet`, `ronin-mainnet`, `monad-mainnet`, `monad-testnet`, `robinhood-mainnet`, `robinhood-testnet`, `arc-mainnet`, `arc-testnet`, `gnosis-mainnet`, `gnosis-chiado`, `elysium-mainnet`, `avax-mainnet`, `giwa-sepolia`, `tempo-mainnet`, `tempo-moderato`. Note `matic-mainnet` (not `polygon-mainnet`). |
+| `category` | array | Yes | — | `external`, `internal`, `erc20`, `erc721`, `erc1155`, `specialnft`. `internal` only on eth / base / matic / arc (mainnet + testnet) / robinhood / elysium / giwa-sepolia / avax / bnb; `specialnft` only on `eth-mainnet`. |
+| `direction` | string | No | `both` | `to`, `from`, `both` |
+| `fromTimestamp` | string (ISO 8601) | No | start of chain | **Inclusive** lower bound |
+| `toTimestamp` | string (ISO 8601) | No | now | **Inclusive** upper bound |
+| `order` | string | No | `desc` | `asc` / `desc`, by `blockTimestamp` (tie order unspecified) |
+| `contractAddresses` | array | No | — | Restrict token / NFT categories to these contracts |
+| `excludeZeroValue` | boolean | No | `true` | Drops zero-value `external`, `internal`, `erc20` |
+| `maxCount` | integer | No | 100 | Page size (no documented maximum) |
+| `pageKey` | string | No | — | Opaque cursor from the previous response |
 
-**Response schema (HTTP 200):**
+**Response (HTTP 200):** `{"transfers": [...], "pageKey": "string | null", "error"?: {"message", "partialErrors": [{"network", "state": "unsupported|timeout|error", "message"}]}}`. `pageKey: null` means the last page. `error` is present only on partial fulfillment: the response is still HTTP 200 and carries whatever succeeded. `unsupported` is permanent; `timeout` / `error` may be retried.
 
-```json
-{
-  "before": "string | null",
-  "after": "string | null",
-  "totalCount": "integer",
-  "transactions": [
-    {
-      "network": "string",
-      "hash": "string",
-      "timeStamp": "string (ISO 8601)",
-      "blockNumber": "integer",
-      "blockHash": "string",
-      "nonce": "integer",
-      "transactionIndex": "integer",
-      "fromAddress": "string",
-      "toAddress": "string | null",
-      "contractAddress": "string | null",
-      "value": "string",
-      "cumulativeGasUsed": "string",
-      "effectiveGasPrice": "string",
-      "gasUsed": "string",
-      "logs": [
-        {
-          "contractAddress": "string",
-          "logIndex": "integer",
-          "data": "string",
-          "removed": "boolean",
-          "topics": ["string"]
-        }
-      ],
-      "internalTxns": [
-        {
-          "type": "string",
-          "from": "string",
-          "to": "string",
-          "value": "string",
-          "gas": "string",
-          "gasUsed": "string",
-          "input": "string",
-          "output": "string",
-          "error": "string | null"
-        }
-      ]
-    }
-  ]
-}
-```
-
-**Response fields:**
+**Transfer fields:**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `before` | string\|null | Cursor pointing to the result set before the current page |
-| `after` | string\|null | Cursor for the next page (pass as `after` in next request) |
-| `totalCount` | integer | Total transactions in result set |
-| `transactions[].hash` | string | Transaction hash (unique identifier) |
-| `transactions[].timeStamp` | string | ISO 8601 block timestamp |
-| `transactions[].blockNumber` | integer | Block number |
-| `transactions[].blockHash` | string | Block hash |
-| `transactions[].nonce` | integer | Sender nonce |
-| `transactions[].transactionIndex` | integer | Position in block |
-| `transactions[].fromAddress` | string | Sender address |
-| `transactions[].toAddress` | string\|null | Recipient address (`null` for contract creation) |
-| `transactions[].contractAddress` | string\|null | Created contract address (if contract creation tx) |
-| `transactions[].value` | string | Native token value transferred (wei) |
-| `transactions[].cumulativeGasUsed` | string | Cumulative gas used in block up to this tx |
-| `transactions[].effectiveGasPrice` | string | Gas price paid (wei) |
-| `transactions[].gasUsed` | string | Gas consumed by this transaction |
-| `transactions[].logs[].contractAddress` | string | Emitting contract |
-| `transactions[].logs[].logIndex` | integer | Log position in block |
-| `transactions[].logs[].data` | string | Hex-encoded log data |
-| `transactions[].logs[].removed` | boolean | Whether log was removed in a reorg |
-| `transactions[].logs[].topics` | array | Log topics |
-| `transactions[].internalTxns[].type` | string | Internal call type (CALL, DELEGATECALL, etc.) |
-| `transactions[].internalTxns[].from` | string | Caller address |
-| `transactions[].internalTxns[].to` | string | Callee address |
-| `transactions[].internalTxns[].value` | string | ETH value of internal call |
+| `network` | string | Network of the transfer |
+| `blockNum` | string | Hex block number (not comparable across networks) |
+| `blockHash` | string | Block hash (returned live; not in the published schema) |
+| `blockTimestamp` | string | ISO 8601; the sort key |
+| `category` | string | One of the six categories |
+| `hash` | string | Transaction hash |
+| `from` / `to` | string / string\|null | Sender / recipient (`to` null on contract creation) |
+| `contractAddress` | string | Token / NFT categories only |
+| `uniqueId` | string | `{hash}:external`, `{hash}:internal:{traceAddress}`, or `{hash}:log:{logIndex}` |
+| `fungible` | object | `external` / `internal` / `erc20`: `rawValue` (hex), `value` (number\|null), `decimals` (int\|null), `asset` (symbol\|null) |
+| `nfts` | object | NFT categories: `tokens[]` of `{tokenId (hex), amount (hex)}` |
 
-**Pagination:** Dual-cursor model. Pass the `after` cursor from the previous response as `after` in the next request to advance. `before` can be used for reverse pagination. Alchemy does not document the order transactions are returned in, and the endpoint has no order or `fromBlock` parameter (Alchemy's guidance is to sort client-side by `blockNumber`, then `transactionIndex`). The connector therefore tracks the last emitted `(blockNumber, transactionIndex)` per network rather than relying on `after` across syncs.
+**Primary key:** `(network, uniqueId)`.
 
-**Primary key:** `(hash, network)` — transaction hashes are unique per network.
+**Cursor field:** `blockTimestamp`. Incremental reads use `order=asc` with `fromTimestamp=<last emitted blockTimestamp>` (inclusive) and `toTimestamp=<init time>`; transfers already emitted at the cursor timestamp are skipped by `uniqueId`.
 
-**Cursor field:** `timeStamp` or `blockNumber` — for incremental appends, track the highest `blockNumber` seen and use block-based filtering on subsequent syncs (note: the endpoint itself does not accept a `fromBlock` parameter; incremental sync requires fetching forward and deduplicating by `hash`).
+**Ingestion type:** `append`.
 
-**Ingestion type:** `append` — transactions are immutable once finalized. New syncs should fetch only new transactions (cursor by `blockNumber`).
-
-**CU cost:** 1,000 CU per request.
-
-**Caveat:** Alchemy documentation notes a planned deprecation in favor of `alchemy_getAssetTransfers`. Monitor for updates.
+**CU cost:** not published for this beta endpoint.
 
 ---
 
@@ -1172,7 +1108,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 | `tokens_by_wallet` | `(address, network, tokenAddress)` — use `"NATIVE"` for null `tokenAddress` |
 | `token_balances_by_wallet` | `(address, network, tokenAddress)` |
 | `nft_collections_by_wallet` | `(address, network, contract.address)` |
-| `wallet_transactions` | `(hash, network)` |
+| `wallet_transfers` | `(network, uniqueId)` |
 | `token_prices_by_symbol` | `(symbol, currency, lastUpdatedAt)` |
 | `token_prices_by_address` | `(network, address, currency)` |
 | `token_prices_historical` | `(symbol OR (network, address), currency, timestamp)` |
@@ -1192,7 +1128,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 | `tokens_by_wallet` | `snapshot` | — | Full re-fetch per sync; balances are current state only |
 | `token_balances_by_wallet` | `snapshot` | — | Full re-fetch per sync |
 | `nft_collections_by_wallet` | `snapshot` | — | Full re-fetch per sync |
-| `wallet_transactions` | `append` | `blockNumber` | Track max `blockNumber` seen; fetch forward on next sync |
+| `wallet_transfers` | `append` | `blockTimestamp` | `order=asc` from the last emitted `blockTimestamp` (inclusive), skipping `uniqueId`s already emitted at that timestamp |
 | `token_prices_by_symbol` | `snapshot` | — | Poll on schedule; append rows with timestamp for history |
 | `token_prices_by_address` | `snapshot` | — | Poll on schedule |
 | `token_prices_historical` | `append` | `timestamp` | Track last synced `endTime`; request forward intervals |
@@ -1233,9 +1169,9 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 2. **Two URL shapes**: Portfolio and Prices APIs use `api.g.alchemy.com` with network in the request body. NFT v3 API uses `{network}.g.alchemy.com` with network in the subdomain. The connector must handle both shapes.
 
-3. **`wallet_transactions` is Beta**: Currently limited to ETH mainnet and Base mainnet. Alchemy has suggested it may be deprecated in favor of `alchemy_getAssetTransfers`. Treat as unstable; add feature flag for enabling/disabling.
+3. **`wallet_transfers` is Beta**: Transfers By Wallet may still change in breaking ways. A 200 response can be partial (`error.partialErrors`); the connector retries `timeout` / `error` and never advances its cursor past a failed network. It returns transfers, not full transaction records (no gas, logs, or internal-call traces).
 
-4. **Portfolio API address limits**: `tokens_by_wallet` accepts max 2 addresses, max 5 networks per address. `token_balances_by_wallet` accepts max 3 addresses, max 20 networks. `wallet_transactions` accepts max 1 address, max 2 networks. These limits require the connector to batch wallet lists.
+4. **Portfolio API address limits**: `tokens_by_wallet` accepts max 2 addresses, max 5 networks per address. `token_balances_by_wallet` accepts max 3 addresses, max 20 networks. `wallet_transfers` accepts 1 address and up to 5 networks. These limits require the connector to batch wallet lists.
 
 5. **`getFloorPrice` is ETH-only**: Floor prices are only available for Ethereum mainnet collections and only from OpenSea and LooksRare. No floor price data for Polygon, Base, or Arbitrum NFTs.
 
@@ -1247,7 +1183,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 9. **Price `value` as string**: All price values are returned as strings (e.g., `"1842.50"`) to preserve floating-point precision. Parse with `Decimal` not `float`.
 
-10. **`pageKey` vs `before`/`after` pagination**: Most endpoints use `pageKey`. The `wallet_transactions` endpoint uses a dual-cursor model (`before`/`after`). Do not confuse them.
+10. **`pageKey` placement**: Portfolio asset endpoints return `pageKey` inside `data`; `wallet_transfers` (`transfers/by-address`) returns it at the top level.
 
 11. **NFT `tokenId` format inconsistency**: Some contracts return tokenId as a decimal string, others as a hex string with `0x` prefix. Normalize to decimal for consistent primary keys.
 
@@ -1276,7 +1212,7 @@ The following tables were considered but deferred from this initial batch due to
 | Official Docs | https://www.alchemy.com/docs/data/portfolio-apis/portfolio-api-endpoints/portfolio-api-endpoints/get-tokens-by-address | 2026-05-11 | High | `tokens_by_wallet` URL, body params, response schema, pagination |
 | Official Docs | https://www.alchemy.com/docs/data/portfolio-apis/portfolio-api-endpoints/portfolio-api-endpoints/get-token-balances-by-address | 2026-05-11 | High | `token_balances_by_wallet` URL, params, response schema |
 | Official Docs | https://www.alchemy.com/docs/data/portfolio-apis/portfolio-api-endpoints/portfolio-api-endpoints/get-nft-contracts-by-address | 2026-05-11 | High | `nft_collections_by_wallet` URL, body params, full response schema |
-| Official Docs | https://www.alchemy.com/docs/data/portfolio-apis/portfolio-api-endpoints/portfolio-api-endpoints/get-transaction-history-by-address | 2026-05-11 | High | `wallet_transactions` URL, params, response schema, beta status, dual-cursor pagination |
+| Official Docs | https://www.alchemy.com/docs/data/portfolio-apis/portfolio-api-endpoints/portfolio-api-endpoints/get-transfers-by-address | 2026-12-09 | High | `wallet_transfers` URL, params (order, inclusive from/toTimestamp, pageKey, networks, category restrictions), response schema incl. partialErrors, beta status. The old get-transaction-history-by-address page now serves this endpoint. |
 | Official Docs | https://www.alchemy.com/docs/data/prices-api/prices-api-endpoints/prices-api-endpoints/get-token-prices-by-symbol | 2026-05-11 | High | `token_prices_by_symbol` URL, query params, response schema |
 | Official Docs | https://www.alchemy.com/docs/data/prices-api/prices-api-endpoints/prices-api-endpoints/get-token-prices-by-address | 2026-05-11 | High | `token_prices_by_address` URL, body params, response schema |
 | Official Docs | https://www.alchemy.com/docs/data/prices-api/prices-api-endpoints/prices-api-endpoints/get-historical-token-prices | 2026-05-11 | High | `token_prices_historical` URL, params, response schema, time range constraints |

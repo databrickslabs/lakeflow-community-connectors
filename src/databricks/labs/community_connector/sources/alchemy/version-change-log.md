@@ -8,7 +8,7 @@ Newest releases first. Versions match `version` in `sources/alchemy/pyproject.to
 - First version published as a prebuilt wheel under `wheelhouse/`.
 - **Source:** Alchemy (Portfolio, Prices, and NFT v3 APIs).
 - **Connection:** API key, plus an optional connection-level `network` (default `eth-mainnet`).
-- **Tables (11):** `nft_collections_by_wallet`, `nft_contract_metadata`, `nft_floor_prices`, `nft_metadata`, `nfts_by_wallet`, `token_balances_by_wallet`, `token_prices_by_address`, `token_prices_by_symbol`, `token_prices_historical`, `tokens_by_wallet` and `wallet_transactions`.
+- **Tables (11):** `nft_collections_by_wallet`, `nft_contract_metadata`, `nft_floor_prices`, `nft_metadata`, `nfts_by_wallet`, `token_balances_by_wallet`, `token_prices_by_address`, `token_prices_by_symbol`, `token_prices_historical`, `tokens_by_wallet` and `wallet_transfers`.
 - **Ingestion types:** `append` (2), `snapshot` (9).
 
 ### Compatibility

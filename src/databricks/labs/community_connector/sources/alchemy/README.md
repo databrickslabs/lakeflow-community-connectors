@@ -22,7 +22,7 @@ Ingest blockchain data from the **Alchemy Portfolio**, **Prices**, and **NFT v3*
 The `externalOptionsAllowList` must contain (in any order) every option you intend to pass through `table_options`. The connector's full supported set is:
 
 ```
-wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,limit,page_size,token_type,collection_slug
+wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,categories,direction,page_size,token_type,collection_slug
 ```
 
 `network` is intentionally not in this list — it's a connection-level parameter and Databricks rejects table-level overrides of connection params (`INVALID_DATASOURCE_OPTION_OVERRIDE_ATTEMPT`).
@@ -55,7 +55,7 @@ The connector exposes **11 tables** grouped by API family. Every table requires 
 | `tokens_by_wallet` | Fungible token balances (native + ERC-20 + SPL) enriched with metadata and current USD prices per wallet. | `(address, network, tokenAddress)` | — | snapshot |
 | `token_balances_by_wallet` | Raw on-chain fungible token balances per wallet. No metadata or price enrichment — cheaper than `tokens_by_wallet`. | `(address, network, tokenAddress)` | — | snapshot |
 | `nft_collections_by_wallet` | NFT collections (contracts) held per wallet, with OpenSea metadata. One row per (wallet, network, contract). | `(address, network, contract_address)` | — | snapshot |
-| `wallet_transactions` | Full transaction history (external + internal) per wallet. **Beta — ETH mainnet and Base mainnet only.** | `(hash, network)` | `timeStamp` | append |
+| `wallet_transfers` | Every transfer in or out of a wallet — native (external / internal), ERC-20, ERC-721, ERC-1155 — from Alchemy's Transfers By Wallet API (**beta**). One row per transfer, with token amounts under `fungible` and NFT tokens under `nfts`. | `(network, uniqueId)` | `blockTimestamp` | append |
 
 Notes:
 - `tokens_by_wallet` and `token_balances_by_wallet` rewrite `tokenAddress` from `null` to the literal `"NATIVE"` so the primary key stays non-null for native tokens (ETH, MATIC, etc.).
@@ -91,7 +91,7 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 
 | Option | Type | Applies to | Description |
 |--------|------|------------|-------------|
-| `wallet_address` | string | `tokens_by_wallet`, `token_balances_by_wallet`, `nft_collections_by_wallet`, `wallet_transactions`, `nfts_by_wallet` | **Required.** Wallet address (hex for EVM, base58 for Solana). |
+| `wallet_address` | string | `tokens_by_wallet`, `token_balances_by_wallet`, `nft_collections_by_wallet`, `wallet_transfers`, `nfts_by_wallet` | **Required.** Wallet address (hex for EVM, base58 for Solana). |
 | `contract_address` | string | `nft_metadata`, `nft_contract_metadata`, `nft_floor_prices`, `token_prices_historical` | **Required** for NFT-by-contract tables and for the `token_prices_historical` address selector. Token contract address (hex). Uses the connection-level `network`. |
 | `token_id` | string | `nft_metadata` | **Required.** NFT token ID (decimal or hex string). |
 | `token_type` | string | `nft_metadata` | Optional hint: `ERC721` or `ERC1155`. Improves Alchemy response time when known. |
@@ -103,10 +103,11 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 | `interval` | string | `token_prices_historical` | `5m` (max 7-day window), `1h` (max 30-day window), or `1d` (max 365-day window). Default `1d`. |
 | `with_market_data` | string | `token_prices_historical` | `true` or `false`. When `true`, includes `marketCap` and `totalVolume` columns. Default `false`. |
 | `partition_days` | string | `token_prices_historical` | Override the per-partition window size (default = the interval's maximum window). Use smaller values for higher executor parallelism at the cost of more API calls. |
-| `limit` | string | `wallet_transactions` | Page size, max 50, default 50 (each page costs 1,000 CU). |
+| `categories` | string | `wallet_transfers` | Comma-separated transfer categories: `external`, `internal`, `erc20`, `erc721`, `erc1155`, `specialnft`. Default: every category the connection's network serves (`internal` is only on some networks, `specialnft` only on `eth-mainnet`). |
+| `direction` | string | `wallet_transfers` | `both` (default), `from`, or `to` the wallet. |
 | `page_size` | string | `nfts_by_wallet` | Page size, max 100, default 100. |
 | `collection_slug` | string | `nft_floor_prices` | Optional OpenSea collection slug to refine the lookup. |
-| `max_records_per_batch` | string | append tables (`wallet_transactions`, `token_prices_historical`) | Admission cap per microbatch. `wallet_transactions` emits the oldest N new transactions and the next batch continues right after them; `token_prices_historical` (single-driver path) stops after the window that reaches the cap and the next batch reads the remaining windows. |
+| `max_records_per_batch` | string | append tables (`wallet_transfers`, `token_prices_historical`) | Admission cap per microbatch. `wallet_transfers` (default 10,000) emits the oldest N new transfers and the next batch continues right after them; `token_prices_historical` (single-driver path) stops after the window that reaches the cap and the next batch reads the remaining windows. |
 
 ## Quick start
 
@@ -122,7 +123,7 @@ OPTIONS (
   api_key SECRET('alchemy', 'api_key'),
   network 'eth-mainnet',
   externalOptionsAllowList
-    'wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,limit,page_size,token_type,collection_slug'
+    'wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,categories,direction,page_size,token_type,collection_slug'
 );
 ```
 
@@ -178,7 +179,7 @@ ingest(spark, pipeline_spec)
 
 ### 3. Run the pipeline
 
-Snapshot tables fully re-fetch each run. Append tables (`wallet_transactions`, `token_prices_historical`) advance their cursor each run and resume from the last checkpoint on the next.
+Snapshot tables fully re-fetch each run. Append tables (`wallet_transfers`, `token_prices_historical`) advance their cursor each run and resume from the last checkpoint on the next.
 
 ## Authentication notes
 
@@ -207,7 +208,7 @@ Per-request CU cost varies dramatically by endpoint. Use this table when sizing 
 | `tokens_by_wallet` | 360 |
 | `token_balances_by_wallet` | 200 |
 | `nft_collections_by_wallet` | 600 |
-| `wallet_transactions` | 1,000 |
+| `wallet_transfers` | not published (beta) |
 | `token_prices_by_symbol` | 40 |
 | `token_prices_by_address` | 40 |
 | `token_prices_historical` | 40 |
@@ -219,7 +220,7 @@ Per-request CU cost varies dramatically by endpoint. Use this table when sizing 
 Practical implications:
 - **Prices endpoints are cheap.** A daily historical price load across many tokens is essentially free on the 30M-CU tier.
 - **Portfolio / NFT-by-wallet endpoints are expensive.** A single high-NFT-count wallet may require many `nfts_by_wallet` pages at 480 CU each. Throttle pipeline frequency accordingly.
-- **`wallet_transactions` is the most expensive endpoint.** 1,000 CU per page. Alchemy does not document the page order of this endpoint, so each sync walks the wallet's history pages and keeps only transactions newer than the last `(blockNumber, transactionIndex)` it emitted; if the pages turn out to be newest-first the walk stops as soon as it reaches already-ingested transactions. Leave `limit` at its default of 50 to minimise pages per walk; `max_records_per_batch` bounds rows per batch, not pages walked.
+- **`wallet_transfers` reads forward from its cursor.** Each sync requests only transfers at or after the last emitted `blockTimestamp` (oldest first), so cost scales with new activity, not history. The first sync reads the wallet's whole history unless you set `start_time`; `max_records_per_batch` (default 10,000) splits it across batches.
 - **`nft_floor_prices` is cached for ~5 minutes** server-side — polling more frequently wastes CUs without returning fresher data.
 
 The connector retries 429 / 500 / 503 responses with exponential backoff (initial 1s, doubled per retry, up to 5 attempts) and honours `Retry-After` when present. 400 / 401 / 403 / 404 are non-retriable and propagate as errors.
@@ -234,11 +235,17 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 **Fix:** Verify the key works with a direct `curl` against `https://api.g.alchemy.com/prices/v1/{key}/tokens/by-symbol?symbols=ETH`. If that succeeds but the pipeline fails, check the IP allowlist on the App.
 
-### `wallet_transactions` errors with "only supports ['base-mainnet', 'eth-mainnet']"
+### `wallet_transfers` errors with "does not support network" or "not available on"
 
-**Cause:** `wallet_transactions` is Beta and only supports ETH mainnet and Base mainnet. The connection-level `network` is anything else.
+**Cause:** Transfers By Wallet serves 21 EVM networks, and the `internal` category only some of them (`specialnft` only `eth-mainnet`). The connection-level `network` or a requested category is outside that set. (`polygon-mainnet` is mapped to the endpoint's `matic-mainnet` automatically.)
 
-**Fix:** Set the connection's `network` parameter to `eth-mainnet` or `base-mainnet` — or create a dedicated UC connection for `wallet_transactions` on one of those chains.
+**Fix:** Use a supported network for the connection, or drop the unsupported value from `categories` (leaving `categories` unset picks every category the network serves).
+
+### `wallet_transfers` fails with "partial failure persisted"
+
+**Cause:** Alchemy answered with `error.partialErrors` (a network timed out or failed) on every retry. The connector refuses to advance its cursor past missing data.
+
+**Fix:** Re-run later; nothing is lost because the cursor did not move.
 
 ### `nft_floor_prices` errors with "only supports network 'eth-mainnet'"
 
@@ -275,12 +282,12 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 ## Limitations
 
-- **`wallet_transactions` is Beta** and **ETH mainnet + Base mainnet only**. Alchemy has indicated this endpoint may eventually be superseded by `alchemy_getAssetTransfers`. Treat as unstable; gate downstream consumers behind a feature flag.
+- **`wallet_transfers` is Beta.** Alchemy describes Transfers By Wallet as production-ready, but breaking changes are possible while it is in beta. It replaces the older Transaction History endpoint (`transactions/history/by-address`, ETH + Base only), whose documentation page now points to Transfers By Wallet; rows are transfers, not full transaction records (no gas, logs, or internal-call traces).
 - **`nft_floor_prices` is Ethereum mainnet only.** OpenSea and LooksRare are the only supported marketplaces; no floor data for Polygon / Base / Arbitrum NFTs.
 - **`openseaMetadata` is ETH + Polygon only.** On other networks expect `null` for the entire struct on `nft_collections_by_wallet`, `nfts_by_wallet`, `nft_metadata`, and `nft_contract_metadata`.
-- **No true CDC.** None of Alchemy's data-plane endpoints expose a change feed. Snapshot tables fully re-fetch on every run; append tables (`wallet_transactions`, `token_prices_historical`) walk forward by cursor but cannot detect deletes / reorgs after the fact.
-- **Portfolio API address limits.** `tokens_by_wallet` accepts max 2 wallet addresses per request; `token_balances_by_wallet` max 3; `nft_collections_by_wallet` max 2; `wallet_transactions` max 1. The connector issues one wallet per call — ingest multiple wallets by configuring separate `table` entries (one per wallet) in the pipeline spec.
-- **Only `token_prices_historical` supports partitioned reads.** All other tables use the single-driver path. Wallet-scoped tables don't benefit from partitioning (no range filter), and `wallet_transactions` uses an opaque cursor that resists parallel reads.
+- **No true CDC.** None of Alchemy's data-plane endpoints expose a change feed. Snapshot tables fully re-fetch on every run; append tables (`wallet_transfers`, `token_prices_historical`) walk forward by cursor but cannot detect deletes / reorgs after the fact.
+- **Portfolio API address limits.** `tokens_by_wallet` accepts max 2 wallet addresses per request; `token_balances_by_wallet` max 3; `nft_collections_by_wallet` max 2; `wallet_transfers` takes a single address. The connector issues one wallet per call — ingest multiple wallets by configuring separate `table` entries (one per wallet) in the pipeline spec.
+- **Only `token_prices_historical` supports partitioned reads.** All other tables use the single-driver path. Wallet-scoped tables don't benefit from partitioning (no range filter), and `wallet_transfers` pages with an opaque `pageKey` that resists parallel reads.
 - **API key is URL-path-bound.** No `Authorization` header support. Mitigate via secrets + Dashboard allowlists.
 - **No write-back.** Connector is read-only.
 

@@ -44,4 +44,4 @@ connection:
 # parameter (above), and Databricks rejects table-level overrides of
 # connection options (INVALID_DATASOURCE_OPTION_OVERRIDE_ATTEMPT).
 # ============================================================================
-external_options_allowlist: "wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,limit,page_size,token_type,collection_slug"
+external_options_allowlist: "wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,interval,with_market_data,max_records_per_batch,symbol,partition_days,categories,direction,page_size,token_type,collection_slug"

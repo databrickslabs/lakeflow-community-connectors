@@ -1,14 +1,10 @@
 """Focused tests for Alchemy paging, capping, time handling, and errors.
 
 The simulator-backed suite (``test_alchemy_lakeflow_connect.py``) serves
-every endpoint as a single page, so the ``wallet_transactions`` cursor
-walk, ``max_records_per_batch``, and the historical-prices window walk
-are never exercised there.  These tests patch ``api_call`` (or a
-fetcher) with deterministic fakes.
-
-Alchemy does not document the page order of
-``transactions/history/by-address``, so the transaction tests run with
-both oldest-first and newest-first pages.
+every endpoint as a single page and ignores POST bodies, so the
+``wallet_transfers`` cursor walk, ``max_records_per_batch``, partial
+failures, and the historical-prices window walk are never exercised
+there.  These tests patch ``api_call`` (or a fetcher) with fakes.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -25,7 +21,6 @@ INIT_TS = "2026-05-20T00:00:00+00:00"
 WALLET = "0x0000000000000000000000000000000000000001"
 MAX_BATCHES = 100
 MAX_API_CALLS = 500
-PAGE_ORDERS = ["oldest_first", "newest_first"]
 
 
 def _make_connector(network: str = "eth-mainnet") -> AlchemyLakeflowConnect:
@@ -34,39 +29,57 @@ def _make_connector(network: str = "eth-mainnet") -> AlchemyLakeflowConnect:
     return connector
 
 
-def _tx(block: int, index: int = 0, network: str = "eth-mainnet") -> dict:
-    stamp = datetime(2026, 5, 1, tzinfo=timezone.utc) + timedelta(hours=block)
+def _transfer(second: int, n: int = 0, network: str = "eth-mainnet") -> dict:
+    """A transfer at 2026-05-01 + ``second`` seconds; ``n`` separates ties."""
+    stamp = datetime(2026, 5, 1, tzinfo=timezone.utc) + timedelta(seconds=second)
     return {
         "network": network,
-        "hash": f"0x{network[:3]}{block:06d}{index:03d}",
-        "timeStamp": stamp.isoformat().replace("+00:00", "Z"),
-        "blockNumber": block,
-        "transactionIndex": index,
+        "uniqueId": f"0x{second:06d}{n:02d}:log:{n}",
+        "hash": f"0x{second:06d}{n:02d}",
+        "blockNum": hex(1_000 + second),
+        "blockTimestamp": stamp.isoformat().replace("+00:00", ".000Z"),
+        "category": "erc20",
+        "from": WALLET,
+        "to": "0x0000000000000000000000000000000000000002",
+        "fungible": {"rawValue": "0x1", "value": 1.0, "decimals": 18, "asset": "TKN"},
     }
 
 
-def _position(tx: dict) -> tuple[int, int]:
-    return tx["blockNumber"], tx["transactionIndex"]
+class FakeTransfersApi:
+    """Mimics ``transfers/by-address``: asc order, inclusive bounds, ``pageKey``."""
 
-
-class FakeTransactionsApi:
-    """Mimics ``transactions/history/by-address``: ``limit`` + opaque ``after``."""
-
-    def __init__(self, txs: list[dict], order: str) -> None:
-        self.txs = sorted(txs, key=_position, reverse=order == "newest_first")
+    def __init__(self, transfers: list[dict], partial_errors: list | None = None) -> None:
+        self.transfers = sorted(transfers, key=lambda t: t["blockTimestamp"])
+        self.partial_errors = list(partial_errors or [])
         self.calls: list[dict] = []
 
-    def __call__(self, _session, method, url, label, *, params=None, json_body=None):
-        del method, url, params
-        assert label == "wallet_transactions"
+    def __call__(self, _session, _method, _url, label, *, params=None, json_body=None):
+        del params
+        assert label == "wallet_transfers"
         self.calls.append(dict(json_body))
         if len(self.calls) > MAX_API_CALLS:
-            raise AssertionError("wallet_transactions walk is not making progress")
-        start = int(json_body.get("after") or 0)
-        limit = int(json_body.get("limit", 25))
-        page = self.txs[start : start + limit]
-        more = start + limit < len(self.txs)
-        return {"transactions": page, "after": str(start + limit) if more else ""}
+            raise AssertionError("wallet_transfers walk is not making progress")
+        if self.partial_errors:
+            return {"transfers": [], "pageKey": None, "error": self.partial_errors.pop(0)}
+        low = _parse(json_body.get("fromTimestamp"))
+        high = _parse(json_body.get("toTimestamp"))
+        matching = [
+            t
+            for t in self.transfers
+            if (low is None or _parse(t["blockTimestamp"]) >= low)
+            and (high is None or _parse(t["blockTimestamp"]) <= high)
+        ]
+        start = int(json_body.get("pageKey") or 0)
+        size = int(json_body.get("maxCount", 100))
+        more = start + size < len(matching)
+        return {
+            "transfers": matching[start : start + size],
+            "pageKey": str(start + size) if more else None,
+        }
+
+
+def _parse(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
 
 def _drain(connector, table_name: str, options: dict, start_offset: dict | None = None):
@@ -82,226 +95,222 @@ def _drain(connector, table_name: str, options: dict, start_offset: dict | None 
     return rows, offset
 
 
-def _hashes(rows: list[dict]) -> list[str]:
-    return [r["hash"] for r in rows]
+def _ids(rows: list[dict]) -> list[str]:
+    return [r["uniqueId"] for r in rows]
 
 
 # --------------------------------------------------------------------------- #
-# wallet_transactions
+# wallet_transfers
 # --------------------------------------------------------------------------- #
 
+TRANSFER_OPTIONS = {"wallet_address": WALLET}
 
-@pytest.mark.parametrize("order", PAGE_ORDERS)
-def test_wallet_transactions_reads_every_page(monkeypatch, order):
-    # Arrange: 12 transactions over 3 pages.
-    txs = [_tx(b) for b in range(1, 13)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, order))
-    options = {"wallet_address": WALLET, "limit": "5"}
+
+def test_wallet_transfers_reads_every_page(monkeypatch):
+    # Arrange: 12 transfers over 3 pages.
+    transfers = [_transfer(s) for s in range(12)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(transfers))
 
     # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", options)
+    rows, _ = _drain(_make_connector(), "wallet_transfers", {**TRANSFER_OPTIONS, "page_size": "5"})
 
     # Assert
-    assert sorted(_hashes(rows)) == sorted(t["hash"] for t in txs)
+    assert _ids(rows) == [t["uniqueId"] for t in transfers]
 
 
-@pytest.mark.parametrize("order", PAGE_ORDERS)
-@pytest.mark.parametrize("cap", ["3", "7"])  # below and above ``limit``
-def test_wallet_transactions_capped_batches_emit_each_once_and_advance(monkeypatch, order, cap):
-    # Arrange
-    txs = [_tx(b, i) for b in range(1, 6) for i in range(3)]  # 15, ties within blocks
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, order))
+@pytest.mark.parametrize("cap", ["2", "3", "7"])
+def test_wallet_transfers_capped_batches_emit_each_once_and_advance(monkeypatch, cap):
+    # Arrange: groups of 3 transfers share a timestamp, so caps of 2 and
+    # 7 cut through the middle of a timestamp.
+    transfers = [_transfer(s, n) for s in range(5) for n in range(3)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(transfers))
     connector = _make_connector()
-    options = {"wallet_address": WALLET, "limit": "5", "max_records_per_batch": cap}
+    options = {**TRANSFER_OPTIONS, "page_size": "4", "max_records_per_batch": cap}
 
-    # Act: drive batches by hand to check the offset moves on each call.
+    # Act
     rows: list[dict] = []
     offset: dict = {}
     for _ in range(MAX_BATCHES):
-        records, next_offset = connector.read_table("wallet_transactions", offset, options)
+        records, next_offset = connector.read_table("wallet_transfers", offset, options)
         batch = list(records)
         if next_offset == offset:
             assert not batch
             break
-        assert len(batch) <= int(cap)
+        assert 0 < len(batch) <= int(cap)
         rows.extend(batch)
         offset = next_offset
 
     # Assert
-    hashes = _hashes(rows)
-    assert len(hashes) == len(set(hashes)) == len(txs)
+    ids = _ids(rows)
+    assert len(ids) == len(set(ids)) == len(transfers)
 
 
-@pytest.mark.parametrize("order", PAGE_ORDERS)
-def test_wallet_transactions_capped_batches_are_emitted_oldest_first(monkeypatch, order):
+def test_wallet_transfers_next_sync_returns_only_new_transfers(monkeypatch):
+    # Arrange: drain, then new transfers land before the next trigger.
+    transfers = [_transfer(s) for s in range(6)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(transfers))
+    _, offset = _drain(_make_connector(), "wallet_transfers", TRANSFER_OPTIONS)
+    newer = [_transfer(s) for s in range(6, 9)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(transfers + newer))
+
+    # Act
+    rows, _ = _drain(_make_connector(), "wallet_transfers", TRANSFER_OPTIONS, start_offset=offset)
+
+    # Assert
+    assert _ids(rows) == [t["uniqueId"] for t in newer]
+
+
+def test_wallet_transfers_excludes_transfers_after_init_cap(monkeypatch):
+    # Arrange: 30 days after 2026-05-01 is past INIT_TS (2026-05-20).
+    transfers = [_transfer(1), _transfer(30 * 86_400)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(transfers))
+
+    # Act
+    rows, _ = _drain(_make_connector(), "wallet_transfers", TRANSFER_OPTIONS)
+
+    # Assert
+    assert _ids(rows) == [transfers[0]["uniqueId"]]
+
+
+def test_wallet_transfers_request_is_ascending_and_bounded(monkeypatch):
     # Arrange
-    txs = [_tx(b) for b in range(1, 11)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, order))
-    options = {"wallet_address": WALLET, "limit": "4", "max_records_per_batch": "3"}
-
-    # Act
-    records, _ = _make_connector().read_table("wallet_transactions", {}, options)
-
-    # Assert
-    assert [r["blockNumber"] for r in records] == [1, 2, 3]
-
-
-@pytest.mark.parametrize("order", PAGE_ORDERS)
-def test_wallet_transactions_next_sync_returns_only_new_transactions(monkeypatch, order):
-    # Arrange: drain, then new transactions land before the next trigger.
-    txs = [_tx(b) for b in range(1, 8)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, order))
-    options = {"wallet_address": WALLET, "limit": "3"}
-    _, offset = _drain(_make_connector(), "wallet_transactions", options)
-    newer = [_tx(b) for b in range(8, 11)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs + newer, order))
-
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", options, start_offset=offset)
-
-    # Assert
-    assert sorted(_hashes(rows)) == sorted(t["hash"] for t in newer)
-
-
-@pytest.mark.parametrize("order", PAGE_ORDERS)
-def test_wallet_transactions_excludes_transactions_after_init_cap(monkeypatch, order):
-    # Arrange: block 500 lands after INIT_TS (2026-05-20).
-    txs = [_tx(1), _tx(2), _tx(500)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, order))
-
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", {"wallet_address": WALLET})
-
-    # Assert
-    assert sorted(r["blockNumber"] for r in rows) == [1, 2]
-
-
-def test_wallet_transactions_newest_first_stops_at_already_ingested_rows(monkeypatch):
-    # Arrange: 30 ingested transactions, then 2 new ones; newest-first pages.
-    txs = [_tx(b) for b in range(1, 31)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, "newest_first"))
-    options = {"wallet_address": WALLET, "limit": "5"}
-    _, offset = _drain(_make_connector(), "wallet_transactions", options)
-    fake = FakeTransactionsApi(txs + [_tx(31), _tx(32)], "newest_first")
+    fake = FakeTransfersApi([])
     monkeypatch.setattr(alchemy_module, "api_call", fake)
+    options = {**TRANSFER_OPTIONS, "start_time": "2026-05-01T00:00:00Z"}
 
     # Act
-    rows, _ = _make_connector().read_table("wallet_transactions", offset, options)
-
-    # Assert: the first page already reaches ingested rows, so one call.
-    assert sorted(r["blockNumber"] for r in rows) == [31, 32]
-    assert len(fake.calls) == 1
-
-
-def _scripted_pages(pages: list[list[dict]]):
-    """Fake ``api_call`` serving ``pages`` in order via a numeric ``after``."""
-    calls: list[dict] = []
-
-    def fake_api_call(_session, _method, _url, _label, *, params=None, json_body=None):
-        del params
-        calls.append(dict(json_body))
-        index = int(json_body.get("after") or 0)
-        more = index + 1 < len(pages)
-        return {"transactions": pages[index], "after": str(index + 1) if more else ""}
-
-    return fake_api_call, calls
-
-
-def test_wallet_transactions_newest_first_early_stop_keeps_same_block_rows(monkeypatch):
-    # Arrange: blocks descend but indexes within block 100 are unordered,
-    # and (100, 7) is on the page after one that ends at (100, 2).
-    pages = [[_tx(101), _tx(100, 5), _tx(100, 2)], [_tx(100, 7), _tx(99)]]
-    fake, _ = _scripted_pages(pages)
-    monkeypatch.setattr(alchemy_module, "api_call", fake)
-    offset = {"positions": {"eth-mainnet": [100, 5]}}
-
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", {"wallet_address": WALLET}, offset)
+    _make_connector().read_table("wallet_transfers", {}, options)
 
     # Assert
-    assert sorted((r["blockNumber"], r["transactionIndex"]) for r in rows) == [(100, 7), (101, 0)]
+    body = fake.calls[0]
+    assert body["order"] == "asc"
+    assert body["toTimestamp"] == INIT_TS
+    assert body["fromTimestamp"] == "2026-05-01T00:00:00Z"
+    assert body["networks"] == ["eth-mainnet"]
+    assert body["direction"] == "both"
+    assert body["maxCount"] == 100
 
 
-def test_wallet_transactions_oldest_first_cap_keeps_unordered_same_block_rows(monkeypatch):
-    # Arrange: blocks ascend but block 50's indexes are unordered across
-    # pages; (50, 1) arrives after a page that starts with (50, 4).
-    pages = [[_tx(49), _tx(50, 3)], [_tx(50, 4), _tx(51)], [_tx(50, 1), _tx(52)]]
-    fake, _ = _scripted_pages(pages)
-    monkeypatch.setattr(alchemy_module, "api_call", fake)
-    options = {"wallet_address": WALLET, "max_records_per_batch": "2"}
-
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", options)
-
-    # Assert: every transaction exactly once.
-    keys = [(r["blockNumber"], r["transactionIndex"]) for r in rows]
-    assert sorted(keys) == [(49, 0), (50, 1), (50, 3), (50, 4), (51, 0), (52, 0)]
-
-
-def test_wallet_transactions_skips_rows_without_transaction_index(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("network", "expected_network", "has_internal", "has_specialnft"),
+    [
+        ("eth-mainnet", "eth-mainnet", True, True),
+        ("opt-mainnet", "opt-mainnet", False, False),
+        ("polygon-mainnet", "matic-mainnet", True, False),
+    ],
+)
+def test_wallet_transfers_default_categories_follow_network_support(
+    monkeypatch, network, expected_network, has_internal, has_specialnft
+):
     # Arrange
-    no_index = {**_tx(5), "transactionIndex": None}
-    fake, _ = _scripted_pages([[_tx(4), no_index, _tx(6)]])
+    fake = FakeTransfersApi([])
     monkeypatch.setattr(alchemy_module, "api_call", fake)
 
     # Act
-    with caplog.at_level("WARNING", logger=alchemy_module.__name__):
-        rows, _ = _drain(_make_connector(), "wallet_transactions", {"wallet_address": WALLET})
+    _make_connector(network).read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
 
     # Assert
-    assert sorted(r["blockNumber"] for r in rows) == [4, 6]
-    assert any("transactionIndex" in r.getMessage() for r in caplog.records)
+    body = fake.calls[0]
+    assert body["networks"] == [expected_network]
+    assert ("internal" in body["category"]) is has_internal
+    assert ("specialnft" in body["category"]) is has_specialnft
+    assert {"external", "erc20", "erc721", "erc1155"} <= set(body["category"])
 
 
-def test_wallet_transactions_dedupes_a_row_repeated_across_pages(monkeypatch):
-    # Arrange: an offset-style ``after`` shifted by a new tx repeats (2, 0).
-    fake, _ = _scripted_pages([[_tx(1), _tx(2)], [_tx(2), _tx(3)]])
+def test_wallet_transfers_rejects_unavailable_category_and_network():
+    # Act / Assert
+    with pytest.raises(ValueError, match="internal"):
+        _make_connector("opt-mainnet").read_table(
+            "wallet_transfers", {}, {**TRANSFER_OPTIONS, "categories": "erc20,internal"}
+        )
+    with pytest.raises(ValueError, match="does not support network"):
+        _make_connector("sol-mainnet").read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
+
+
+def test_wallet_transfers_retries_partial_timeouts(monkeypatch):
+    # Arrange: one partial timeout, then a full response.
+    timeout = {
+        "message": "x",
+        "partialErrors": [{"network": "eth-mainnet", "state": "timeout", "message": "x"}],
+    }
+    fake = FakeTransfersApi([_transfer(1)], partial_errors=[timeout])
     monkeypatch.setattr(alchemy_module, "api_call", fake)
+    monkeypatch.setattr(alchemy_module.time, "sleep", lambda _s: None)
 
     # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", {"wallet_address": WALLET})
+    rows, _ = _drain(_make_connector(), "wallet_transfers", TRANSFER_OPTIONS)
 
     # Assert
-    assert [r["blockNumber"] for r in rows] == [1, 2, 3]
+    assert len(rows) == 1
 
 
-def test_wallet_transactions_stops_on_empty_page_with_after_token(monkeypatch):
+def test_wallet_transfers_raises_when_partial_errors_persist(monkeypatch):
     # Arrange
-    fake, calls = _scripted_pages([[_tx(1)], [], [_tx(2)]])
-    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    failure = {
+        "message": "x",
+        "partialErrors": [{"network": "eth-mainnet", "state": "error", "message": "x"}],
+    }
+    monkeypatch.setattr(
+        alchemy_module, "api_call", FakeTransfersApi([_transfer(1)], [failure] * 10)
+    )
+    monkeypatch.setattr(alchemy_module.time, "sleep", lambda _s: None)
 
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", {"wallet_address": WALLET})
-
-    # Assert
-    assert [r["blockNumber"] for r in rows] == [1]
-    assert len(calls) <= 4
+    # Act / Assert: the offset must not move past the missing network.
+    with pytest.raises(RuntimeError, match="partial failure"):
+        _make_connector().read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
 
 
-def test_wallet_transactions_newest_first_cap_with_existing_offset(monkeypatch):
+def test_wallet_transfers_unsupported_partial_error_raises_value_error(monkeypatch):
     # Arrange
-    txs = [_tx(b) for b in range(1, 21)]
-    monkeypatch.setattr(alchemy_module, "api_call", FakeTransactionsApi(txs, "newest_first"))
-    options = {"wallet_address": WALLET, "limit": "4", "max_records_per_batch": "3"}
-    offset = {"positions": {"eth-mainnet": [10, 0]}}
+    unsupported = {
+        "message": "x",
+        "partialErrors": [{"network": "eth-mainnet", "state": "unsupported", "message": "x"}],
+    }
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi([], [unsupported]))
 
-    # Act
-    rows, _ = _drain(_make_connector(), "wallet_transactions", options, offset)
-
-    # Assert
-    assert sorted(r["blockNumber"] for r in rows) == list(range(11, 21))
+    # Act / Assert
+    with pytest.raises(ValueError, match="unsupported"):
+        _make_connector().read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
 
 
-def test_wallet_transactions_defaults_to_api_max_limit(monkeypatch):
+def test_wallet_transfers_out_of_order_page_raises(monkeypatch):
+    # Arrange: a server that ignores order=asc.
+    def descending(*_args, **_kwargs):
+        return {"transfers": [_transfer(5), _transfer(1)], "pageKey": None}
+
+    monkeypatch.setattr(alchemy_module, "api_call", descending)
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="out of order"):
+        _make_connector().read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
+
+
+def test_wallet_transfers_default_cap_bounds_a_batch(monkeypatch):
     # Arrange
-    fake = FakeTransactionsApi([], "oldest_first")
-    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    monkeypatch.setattr(alchemy_module, "TRANSFERS_DEFAULT_MAX_RECORDS", 4)
+    monkeypatch.setattr(
+        alchemy_module, "api_call", FakeTransfersApi([_transfer(s) for s in range(10)])
+    )
 
     # Act
-    _make_connector().read_table("wallet_transactions", {}, {"wallet_address": WALLET})
+    records, _ = _make_connector().read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
 
     # Assert
-    assert fake.calls[0]["limit"] == 50
+    assert len(list(records)) == 4
+
+
+def test_wallet_transfers_parse_hex_block_number(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi([_transfer(7)]))
+
+    # Act
+    records, _ = _make_connector().read_table("wallet_transfers", {}, TRANSFER_OPTIONS)
+    (row,) = list(records)
+
+    # Assert
+    assert row["blockNum"] == hex(1_007)
+    assert row["blockNumber"] == 1_007
+    assert row["address"] == WALLET
 
 
 # --------------------------------------------------------------------------- #

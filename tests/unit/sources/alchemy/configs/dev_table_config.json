@@ -8,9 +8,9 @@
   "nft_collections_by_wallet": {
     "wallet_address": "0x28C6c06298d514Db089934071355E5743bf21d60"
   },
-  "wallet_transactions": {
-    "wallet_address": "0x28C6c06298d514Db089934071355E5743bf21d60",
-    "network": "eth-mainnet"
+  "wallet_transfers": {
+    "wallet_address": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+    "start_time": "2026-12-01T00:00:00Z"
   },
   "token_prices_by_symbol": {
     "symbols": "ETH,BTC"

@@ -7,9 +7,10 @@
 # handled by a single entry per endpoint path.
 #
 # Connector flow:
-# * Portfolio (tokens / token_balances / nft_collections / wallet_transactions)
-#   → POST with a JSON body that includes the network(s) inline.  All four
-#   use `pageKey` cursor pagination inside the `data` envelope.
+# * Portfolio (tokens / token_balances / nft_collections) → POST with a
+#   JSON body that includes the network(s) inline, `pageKey` pagination
+#   inside the `data` envelope.  `wallet_transfers` (transfers/by-address)
+#   uses a top-level `pageKey`.
 # * Prices by-symbol / by-address → single-page, no pagination.
 # * Prices historical → POST with `startTime`/`endTime` range; the
 #   connector walks the range in interval-sized windows so the simulator
@@ -20,7 +21,7 @@
 #
 # Cursor capping (Trigger.AvailableNow termination): the connector caps
 # its returned cursor at `_init_ts` for the two append tables
-# (`wallet_transactions`, `token_prices_historical`).  The relevant
+# (`wallet_transfers`, `token_prices_historical`).  The relevant
 # endpoints below declare `synthesize_future_records` so simulate-mode
 # tests actually exercise the cap rather than draining a static window.
 
@@ -65,22 +66,17 @@ endpoints:
         records_key: "data.contracts"
         extras: {pageKey: null, totalCount: 0}
 
-  # ---- wallet_transactions (append, dual-cursor) ----
-  # Response is flat (no `data` envelope): `{transactions: [...], after:
-  # null, before: null, totalCount: N}`.  `synthesize_future_records`
-  # appends three rows past `_init_ts` so the connector's init-time cap
-  # is exercised; without it the corpus would naturally fit inside the
-  # cap and the test would never validate the termination contract.
-  - path: "/data/v1/{api_key}/transactions/history/by-address"
+  # ---- wallet_transfers (append, blockTimestamp cursor) ----
+  - path: "/data/v1/{api_key}/transfers/by-address"
     method: POST
-    corpus: wallet_transactions
+    corpus: wallet_transfers
     response:
       pagination_style: none
       wrapper:
-        records_key: transactions
-        extras: {after: null, before: null, totalCount: 0}
+        records_key: transfers
+        extras: {pageKey: null}
     synthesize_future_records:
-      cursor_field: timeStamp
+      cursor_field: blockTimestamp
       count: 3
 
   # ===================================================================== #

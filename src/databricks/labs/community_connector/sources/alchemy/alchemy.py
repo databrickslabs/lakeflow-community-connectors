@@ -5,7 +5,7 @@ implementation: Portfolio (POST, body-network), Prices (mixed
 GET/POST), and NFT API v3 (GET, subdomain-network).
 
 See ``alchemy_api_doc.md`` for endpoint details, CU costs, and the
-beta status of ``wallet_transactions``.
+beta status of ``wallet_transfers`` (Transfers By Wallet).
 
 This connector implements ``SupportsPartitionedStream`` because one
 table (``token_prices_historical``) supports range queries and
@@ -14,8 +14,8 @@ opt out of partitioned reads via ``is_partitioned`` and fall back to
 the single-driver ``read_table`` path.
 """
 
-import heapq
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
@@ -35,9 +35,15 @@ from databricks.labs.community_connector.sources.alchemy.alchemy_schemas import 
     SUPPORTED_TABLES,
     TABLE_METADATA,
     TABLE_SCHEMAS,
-    WALLET_TX_ALLOWED_NETWORKS,
-    WALLET_TX_DEFAULT_LIMIT,
-    WALLET_TX_MAX_LIMIT,
+    TRANSFERS_CATEGORIES,
+    TRANSFERS_DEFAULT_MAX_RECORDS,
+    TRANSFERS_DEFAULT_PAGE_SIZE,
+    TRANSFERS_DIRECTIONS,
+    TRANSFERS_INTERNAL_NETWORKS,
+    TRANSFERS_NETWORK_ALIASES,
+    TRANSFERS_NETWORKS,
+    TRANSFERS_PARTIAL_ERROR_RETRIES,
+    TRANSFERS_SPECIALNFT_NETWORKS,
 )
 from databricks.labs.community_connector.sources.alchemy.alchemy_utils import (
     api_call,
@@ -103,11 +109,17 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                              both are set.  ``contract_address`` is looked
                              up on the connection-level ``network``.
         start_time / end_time
-                           — for token_prices_historical.
+                           — for token_prices_historical; ``start_time``
+                             also bounds the first wallet_transfers sync.
         interval          — for token_prices_historical (5m, 1h, 1d).
         with_market_data  — for token_prices_historical (true/false).
+        categories        — for wallet_transfers (comma-separated; default:
+                            every category the network serves).
+        direction         — for wallet_transfers (both / from / to).
+        page_size         — page size for nfts_by_wallet and wallet_transfers.
         max_records_per_batch
-                           — admission control, honoured per microbatch.
+                           — admission control, honoured per microbatch
+                             (wallet_transfers defaults to 10,000).
     """
 
     def __init__(self, options: dict[str, str]) -> None:
@@ -170,9 +182,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if table_name == "nft_collections_by_wallet":
             return self._read_nft_collections_by_wallet(table_options)
 
-        # ----- Portfolio beta (append, dual cursor) ------------------- #
-        if table_name == "wallet_transactions":
-            return self._read_wallet_transactions(start_offset, table_options)
+        # ----- Portfolio beta (append, timestamp cursor) -------------- #
+        if table_name == "wallet_transfers":
+            return self._read_wallet_transfers(start_offset, table_options)
 
         # ----- Prices (snapshot) -------------------------------------- #
         if table_name == "token_prices_by_symbol":
@@ -208,7 +220,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         single token can produce a long time-series, so splitting the
         range across executors is worthwhile.  Everything else either
         has no range filter (snapshots) or a single-cursor pagination
-        model that resists parallelisation (``wallet_transactions``).
+        model that resists parallelisation (``wallet_transfers``).
         """
         return table_name == "token_prices_historical"
 
@@ -349,124 +361,115 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 records.append(rec)
         return iter(records), {}
 
-    def _read_wallet_transactions(
+    def _read_wallet_transfers(
         self, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Append-only read of a wallet's transaction history.
+        """Append-only read of a wallet's transfers (``transfers/by-address``).
 
-        Alchemy does not document the page order of
-        ``transactions/history/by-address`` (and it has no order or
-        ``fromBlock`` parameter), so the read does not depend on it.
-        The offset records, per network, the ``(blockNumber,
-        transactionIndex)`` of the newest transaction already emitted —
-        a strict, tie-free position (many transactions share a
-        ``timeStamp``).  Each call walks the pages and emits only
-        transactions past that position and not after ``_init_ts``,
-        oldest first.  ``max_records_per_batch`` keeps the oldest N new
-        transactions, so the next call continues exactly after them.
-
-        When a page turns out to be newest-first, the walk stops as soon
-        as it reaches already-emitted transactions; otherwise it re-reads
-        the history each call (1,000 CU per page).  An unchanged offset
-        means there is nothing new.
+        Requests transfers oldest first (``order=asc``) from the stored
+        ``cursor`` (an inclusive ``fromTimestamp``) up to ``_init_ts``.
+        Because the bound is inclusive and many transfers share a block
+        timestamp, the offset also lists the ``uniqueId``s already
+        emitted at the cursor timestamp; they are skipped on the next
+        call, so a batch may end anywhere, even mid-timestamp.  An
+        unchanged offset means there is nothing new.
         """
-        wallet = require_option(table_options, "wallet_address", "wallet_transactions")
-        networks = parse_networks(self._default_network)
-        unsupported = [n for n in networks if n not in WALLET_TX_ALLOWED_NETWORKS]
-        if unsupported:
-            raise ValueError(
-                "wallet_transactions only supports "
-                f"{sorted(WALLET_TX_ALLOWED_NETWORKS)}; got {unsupported}"
-            )
-
-        emitted_upto = _tx_positions_from_offset(start_offset)
-        limit = parse_int_option(table_options, "limit", WALLET_TX_DEFAULT_LIMIT)
-        new_rows = self._collect_new_transactions(
-            wallet,
-            networks,
-            limit=max(1, min(limit, WALLET_TX_MAX_LIMIT)),
-            emitted_upto=emitted_upto,
-            max_records=parse_max_records(table_options),
-        )
-        if not new_rows:
+        wallet = require_option(table_options, "wallet_address", "wallet_transfers")
+        network = _transfers_network(self._default_network)
+        body: dict[str, Any] = {
+            "address": wallet,
+            "networks": [network],
+            "category": _transfer_categories(table_options, network),
+            "direction": _transfer_direction(table_options),
+            "order": "asc",
+            "maxCount": parse_int_option(table_options, "page_size", TRANSFERS_DEFAULT_PAGE_SIZE),
+            "toTimestamp": self._init_ts,
+        }
+        cursor = start_offset.get("cursor") or table_options.get("start_time")
+        if cursor:
+            body["fromTimestamp"] = cursor
+        seen = frozenset(start_offset.get("seen_ids") or [])
+        max_records = parse_max_records(table_options) or TRANSFERS_DEFAULT_MAX_RECORDS
+        rows = self._collect_transfers(body, wallet, cursor, seen, max_records)
+        if not rows:
             return iter([]), start_offset
+        last_dt = _parse_iso(rows[-1]["blockTimestamp"])
+        at_last = {r["uniqueId"] for r in rows if _parse_iso(r["blockTimestamp"]) == last_dt}
+        if last_dt == _parse_iso(cursor):
+            at_last |= seen
+        offset = {"cursor": rows[-1]["blockTimestamp"], "seen_ids": sorted(at_last)}
+        return iter(rows), offset
 
-        positions = dict(emitted_upto)
-        for row in new_rows:
-            positions[row["network"]] = max(positions.get(row["network"], (-1, -1)), _tx_key(row))
-        offset = {"positions": {net: list(pos) for net, pos in sorted(positions.items())}}
-        return iter(new_rows), offset
-
-    def _collect_new_transactions(
+    def _collect_transfers(
         self,
+        body: dict[str, Any],
         wallet: str,
-        networks: list[str],
-        *,
-        limit: int,
-        emitted_upto: dict[str, tuple[int, int]],
-        max_records: int | None,
+        cursor: str | None,
+        seen: frozenset[str],
+        max_records: int,
     ) -> list[dict]:
-        """Walk every page; return new transactions sorted oldest first.
-
-        With a cap only the ``max_records`` oldest are kept (a bounded
-        max-heap), so memory stays proportional to the cap.
-        """
-        url = self._portfolio_url("wallet_transactions")
+        """Page forward; return up to ``max_records`` new transfers, oldest first."""
+        url = self._portfolio_url("wallet_transfers")
         init_dt = _parse_iso(self._init_ts)
-        kept: list[tuple[int, int, int, dict]] = []  # (-block, -index, seq, row)
-        seen: set[tuple[str, int, int]] = set()  # pages may repeat rows if new txs land mid-walk
-        seq = 0
-        after: str | None = None
+        cursor_dt = _parse_iso(cursor)
+        rows: list[dict] = []
+        page_key: str | None = None
         while True:
-            body: dict[str, Any] = {
-                "addresses": [{"address": wallet, "networks": networks}],
-                "limit": limit,
-            }
-            if after:
-                body["after"] = after
-            page = api_call(self._session, "POST", url, "wallet_transactions", json_body=body)
-            batch = page.get("transactions") or []
-            for tx in batch:
-                row = self._new_transaction_row(tx, wallet, networks[0], emitted_upto, init_dt)
-                if row is None:
+            request = {**body, "pageKey": page_key} if page_key else body
+            page = self._transfers_page(url, request)
+            transfers = page.get("transfers") or []
+            for transfer in transfers:
+                row = _transfer_row(transfer, wallet, body["networks"][0])
+                stamp = _parse_iso(row.get("blockTimestamp"))
+                if stamp is None or not row.get("uniqueId"):
+                    _LOG.warning(
+                        "Skipping transfer without blockTimestamp/uniqueId: %s", row.get("hash")
+                    )
                     continue
-                block, index = _tx_key(row)
-                if (row["network"], block, index) in seen:
+                if rows and stamp < _parse_iso(rows[-1]["blockTimestamp"]):
+                    # The offset relies on ascending order; fail loudly
+                    # rather than silently skipping older transfers.
+                    raise RuntimeError("wallet_transfers: Alchemy returned transfers out of order")
+                if stamp > init_dt or (cursor_dt is not None and stamp < cursor_dt):
                     continue
-                seen.add((row["network"], block, index))
-                heapq.heappush(kept, (-block, -index, seq, row))
-                seq += 1
-                if max_records is not None and len(kept) > max_records:
-                    heapq.heappop(kept)  # drop the newest
-            after = page.get("after")
-            if not batch or not after or _walk_can_stop(batch, emitted_upto, kept, max_records):
-                break
-        return [entry[3] for entry in sorted(kept, key=lambda e: (-e[0], -e[1], e[2]))]
+                if stamp == cursor_dt and row["uniqueId"] in seen:
+                    continue
+                rows.append(row)
+                if len(rows) >= max_records:
+                    return rows
+            page_key = page.get("pageKey")
+            if not transfers or not page_key:
+                return rows
 
-    @staticmethod
-    def _new_transaction_row(
-        tx: dict,
-        wallet: str,
-        network: str,
-        emitted_upto: dict[str, tuple[int, int]],
-        init_dt: datetime | None,
-    ) -> dict | None:
-        """Return the row for ``tx`` if it is new and before the init cap."""
-        for field in ("blockNumber", "transactionIndex"):
-            if tx.get(field) is None:
-                # Without both, the transaction has no exact position, and
-                # guessing one could drop or repeat rows at a cap boundary.
-                _LOG.warning("Skipping transaction without %s: %s", field, tx.get("hash"))
-                return None
-        row = dict(tx)
-        row["address"] = wallet
-        row["network"] = row.get("network") or network
-        if _tx_key(row) <= emitted_upto.get(row["network"], (-1, -1)):
-            return None
-        stamp = _parse_iso(row.get("timeStamp"))
-        if stamp is not None and init_dt is not None and stamp > init_dt:
-            return None  # after the init-time cap; the next trigger reads it
-        return row
+    def _transfers_page(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        """One ``transfers/by-address`` call, retrying partial network failures.
+
+        Alchemy returns HTTP 200 with ``error.partialErrors`` when a
+        network times out or fails.  Advancing the offset past such a
+        page would lose that network's transfers, so ``timeout`` /
+        ``error`` are retried, then raised; ``unsupported`` is a
+        configuration problem and raises immediately.
+        """
+        for attempt in range(TRANSFERS_PARTIAL_ERROR_RETRIES + 1):
+            page = api_call(self._session, "POST", url, "wallet_transfers", json_body=body)
+            partial = (page.get("error") or {}).get("partialErrors") or []
+            if not partial:
+                return page
+            states = sorted({str(err.get("state")) for err in partial})
+            detail = "; ".join(f"{err.get('network')}: {err.get('state')}" for err in partial)
+            if "unsupported" in states:
+                raise ValueError(f"wallet_transfers request is unsupported ({detail})")
+            if attempt < TRANSFERS_PARTIAL_ERROR_RETRIES:
+                wait = 2.0**attempt
+                _LOG.warning(
+                    "wallet_transfers partial failure (%s); retry %d/%d in %.0fs",
+                    detail,
+                    attempt + 1,
+                    TRANSFERS_PARTIAL_ERROR_RETRIES,
+                    wait,
+                )
+                time.sleep(wait)
+        raise RuntimeError(f"wallet_transfers partial failure persisted ({detail})")
 
     # ================================================================== #
     # Prices API readers
@@ -839,46 +842,55 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 # --------------------------------------------------------------------------- #
 
 
-def _tx_key(row: dict) -> tuple[int, int]:
-    """Strict, tie-free position of a transaction within its network."""
-    return int(row["blockNumber"]), int(row["transactionIndex"])
+def _transfers_network(network: str) -> str:
+    """Map the connection network to a ``transfers/by-address`` identifier."""
+    mapped = TRANSFERS_NETWORK_ALIASES.get(network, network)
+    if mapped not in TRANSFERS_NETWORKS:
+        raise ValueError(
+            f"wallet_transfers does not support network {network!r}; "
+            f"supported: {sorted(TRANSFERS_NETWORKS)}"
+        )
+    return mapped
 
 
-def _tx_positions_from_offset(offset: dict) -> dict[str, tuple[int, int]]:
-    """Per-network ``(blockNumber, transactionIndex)`` already emitted."""
-    positions = (offset or {}).get("positions") or {}
-    return {net: (int(pos[0]), int(pos[1])) for net, pos in positions.items()}
-
-
-def _walk_can_stop(
-    batch: list[dict],
-    emitted_upto: dict[str, tuple[int, int]],
-    kept: list[tuple[int, int, int, dict]],
-    max_records: int | None,
-) -> bool:
-    """Whether the remaining pages cannot hold anything still needed.
-
-    Infers the page direction from the first and last rows.  Newest-first:
-    once a page reaches a block strictly older than the emitted position,
-    later pages are older still.  Oldest-first with a full cap: once a
-    page starts at a block strictly newer than everything kept, later
-    pages are newer still.  Whole blocks are compared because the order
-    of transactions within a block is not guaranteed.
-    """
-    keyed = [
-        (row.get("network"), _tx_key(row))
-        for row in batch
-        if row.get("blockNumber") is not None and row.get("transactionIndex") is not None
+def _transfer_categories(table_options: dict[str, str], network: str) -> list[str]:
+    """Requested categories, defaulting to every category the network serves."""
+    available = [
+        c
+        for c in TRANSFERS_CATEGORIES
+        if not (c == "internal" and network not in TRANSFERS_INTERNAL_NETWORKS)
+        and not (c == "specialnft" and network not in TRANSFERS_SPECIALNFT_NETWORKS)
     ]
-    if len(keyed) < 2 or keyed[0][1] == keyed[-1][1]:
-        return False
-    if keyed[0][1] > keyed[-1][1]:
-        network, oldest = keyed[-1]
-        return network in emitted_upto and oldest[0] < emitted_upto[network][0]
-    if max_records is None or len(kept) < max_records:
-        return False
-    newest_kept_block = -kept[0][0]
-    return keyed[0][1][0] > newest_kept_block
+    requested = parse_csv_option(table_options, "categories")
+    if not requested:
+        return available
+    invalid = [c for c in requested if c not in available]
+    if invalid:
+        raise ValueError(
+            f"wallet_transfers categories {invalid} are not available on {network!r}; "
+            f"choose from {available}"
+        )
+    return requested
+
+
+def _transfer_direction(table_options: dict[str, str]) -> str:
+    direction = table_options.get("direction", "both")
+    if direction not in TRANSFERS_DIRECTIONS:
+        raise ValueError(f"wallet_transfers direction must be one of {list(TRANSFERS_DIRECTIONS)}")
+    return direction
+
+
+def _transfer_row(transfer: dict, wallet: str, network: str) -> dict:
+    """Stamp the queried wallet and a numeric block number on a transfer."""
+    row = dict(transfer)
+    row["address"] = wallet
+    row["network"] = row.get("network") or network
+    block = row.get("blockNum")
+    try:
+        row["blockNumber"] = int(block, 16) if isinstance(block, str) else block
+    except ValueError:
+        row["blockNumber"] = None
+    return row
 
 
 def _parse_iso(value: str | None) -> datetime | None:

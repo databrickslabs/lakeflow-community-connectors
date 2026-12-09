@@ -143,34 +143,34 @@ NFT_MINT_STRUCT = StructType(
     ]
 )
 
-TX_LOG_STRUCT = StructType(
-    [
-        StructField("contractAddress", StringType(), True),
-        StructField("logIndex", LongType(), True),
-        StructField("data", StringType(), True),
-        StructField("removed", BooleanType(), True),
-        StructField("topics", ArrayType(StringType()), True),
-    ]
-)
-
-TX_INTERNAL_STRUCT = StructType(
-    [
-        StructField("type", StringType(), True),
-        StructField("from", StringType(), True),
-        StructField("to", StringType(), True),
-        StructField("value", StringType(), True),
-        StructField("gas", StringType(), True),
-        StructField("gasUsed", StringType(), True),
-        StructField("input", StringType(), True),
-        StructField("output", StringType(), True),
-        StructField("error", StringType(), True),
-    ]
-)
-
 
 # =============================================================================
 # Table schemas
 # =============================================================================
+
+# ---- wallet_transfers nested structs (transfers/by-address) ---- #
+TRANSFER_FUNGIBLE_STRUCT = StructType(
+    [
+        StructField("rawValue", StringType(), True),
+        StructField("value", DoubleType(), True),
+        StructField("decimals", LongType(), True),
+        StructField("asset", StringType(), True),
+    ]
+)
+
+TRANSFER_NFT_TOKEN_STRUCT = StructType(
+    [
+        StructField("tokenId", StringType(), True),
+        StructField("amount", StringType(), True),
+    ]
+)
+
+TRANSFER_NFTS_STRUCT = StructType(
+    [
+        StructField("tokens", ArrayType(TRANSFER_NFT_TOKEN_STRUCT), True),
+    ]
+)
+
 
 TABLE_SCHEMAS: dict[str, StructType] = {
     # ---- Portfolio API ------------------------------------------------ #
@@ -205,25 +205,22 @@ TABLE_SCHEMAS: dict[str, StructType] = {
         ]
     ),
     # ---- Portfolio API (beta) ----------------------------------------- #
-    "wallet_transactions": StructType(
+    "wallet_transfers": StructType(
         [
             StructField("address", StringType(), False),
             StructField("network", StringType(), False),
-            StructField("hash", StringType(), False),
-            StructField("timeStamp", StringType(), True),
+            StructField("uniqueId", StringType(), False),
+            StructField("hash", StringType(), True),
+            StructField("blockNum", StringType(), True),
             StructField("blockNumber", LongType(), True),
             StructField("blockHash", StringType(), True),
-            StructField("nonce", LongType(), True),
-            StructField("transactionIndex", LongType(), True),
-            StructField("fromAddress", StringType(), True),
-            StructField("toAddress", StringType(), True),
+            StructField("blockTimestamp", StringType(), True),
+            StructField("category", StringType(), True),
+            StructField("from", StringType(), True),
+            StructField("to", StringType(), True),
             StructField("contractAddress", StringType(), True),
-            StructField("value", StringType(), True),
-            StructField("cumulativeGasUsed", StringType(), True),
-            StructField("effectiveGasPrice", StringType(), True),
-            StructField("gasUsed", StringType(), True),
-            StructField("logs", ArrayType(TX_LOG_STRUCT), True),
-            StructField("internalTxns", ArrayType(TX_INTERNAL_STRUCT), True),
+            StructField("fungible", TRANSFER_FUNGIBLE_STRUCT, True),
+            StructField("nfts", TRANSFER_NFTS_STRUCT, True),
         ]
     ),
     # ---- Prices API --------------------------------------------------- #
@@ -355,9 +352,12 @@ TABLE_METADATA: dict[str, dict] = {
         "primary_keys": ["address", "network", "contract_address"],
         "ingestion_type": "snapshot",
     },
-    "wallet_transactions": {
-        "primary_keys": ["hash", "network"],
-        "cursor_field": "timeStamp",
+    "wallet_transfers": {
+        # ``uniqueId`` is unique per transfer within a network
+        # (``{hash}:external``, ``{hash}:internal:{trace}``,
+        # ``{hash}:log:{logIndex}``).
+        "primary_keys": ["network", "uniqueId"],
+        "cursor_field": "blockTimestamp",
         "ingestion_type": "append",
     },
     "token_prices_by_symbol": {
@@ -409,7 +409,7 @@ PORTFOLIO_TABLES = frozenset(
         "tokens_by_wallet",
         "token_balances_by_wallet",
         "nft_collections_by_wallet",
-        "wallet_transactions",
+        "wallet_transfers",
     }
 )
 PRICES_TABLES = frozenset(
@@ -431,14 +431,60 @@ NFT_V3_TABLES = frozenset(
 # Tables whose Alchemy endpoint accepts only Ethereum mainnet.
 ETH_MAINNET_ONLY_TABLES = frozenset({"nft_floor_prices"})
 
-# Tables that the wallet_transactions beta endpoint supports.  Used to
-# validate user-supplied networks before issuing a doomed request.
-WALLET_TX_ALLOWED_NETWORKS = frozenset({"eth-mainnet", "base-mainnet"})
-
-# ``transactions/history/by-address`` page size: Alchemy's maximum is 50
-# (alchemy_api_doc.md); defaulting to it halves requests at 1,000 CU each.
-WALLET_TX_MAX_LIMIT = 50
-WALLET_TX_DEFAULT_LIMIT = WALLET_TX_MAX_LIMIT
+# ``transfers/by-address`` (Transfers By Wallet, beta).  It names
+# networks with its own identifiers; the connection-level network is
+# mapped through ``TRANSFERS_NETWORK_ALIASES`` first.
+TRANSFERS_NETWORKS = frozenset(
+    {
+        "eth-mainnet",
+        "matic-mainnet",
+        "arb-mainnet",
+        "opt-mainnet",
+        "base-mainnet",
+        "bnb-mainnet",
+        "celo-mainnet",
+        "ronin-mainnet",
+        "monad-mainnet",
+        "monad-testnet",
+        "robinhood-mainnet",
+        "robinhood-testnet",
+        "arc-mainnet",
+        "arc-testnet",
+        "gnosis-mainnet",
+        "gnosis-chiado",
+        "elysium-mainnet",
+        "avax-mainnet",
+        "giwa-sepolia",
+        "tempo-mainnet",
+        "tempo-moderato",
+    }
+)
+TRANSFERS_NETWORK_ALIASES = {"polygon-mainnet": "matic-mainnet"}
+TRANSFERS_CATEGORIES = ("external", "internal", "erc20", "erc721", "erc1155", "specialnft")
+# ``internal`` and ``specialnft`` are only served on some networks.
+TRANSFERS_INTERNAL_NETWORKS = frozenset(
+    {
+        "eth-mainnet",
+        "base-mainnet",
+        "matic-mainnet",
+        "arc-mainnet",
+        "arc-testnet",
+        "robinhood-mainnet",
+        "elysium-mainnet",
+        "giwa-sepolia",
+        "avax-mainnet",
+        "bnb-mainnet",
+    }
+)
+TRANSFERS_SPECIALNFT_NETWORKS = frozenset({"eth-mainnet"})
+TRANSFERS_DIRECTIONS = ("both", "from", "to")
+TRANSFERS_DEFAULT_PAGE_SIZE = 100
+# A batch must be fully read before its offset is known, so bound it by
+# default; later batches continue from the offset.
+TRANSFERS_DEFAULT_MAX_RECORDS = 10_000
+# A 200 response can carry ``error.partialErrors``; ``timeout`` / ``error``
+# states are retried this many times before the read fails.
+TRANSFERS_PARTIAL_ERROR_RETRIES = 3
 
 
 # Per-endpoint URL fragments.  Kept here so alchemy.py stays declarative.
@@ -446,7 +492,7 @@ PORTFOLIO_PATHS: dict[str, str] = {
     "tokens_by_wallet": "/data/v1/{api_key}/assets/tokens/by-address",
     "token_balances_by_wallet": ("/data/v1/{api_key}/assets/tokens/balances/by-address"),
     "nft_collections_by_wallet": ("/data/v1/{api_key}/assets/nfts/contracts/by-address"),
-    "wallet_transactions": ("/data/v1/{api_key}/transactions/history/by-address"),
+    "wallet_transfers": "/data/v1/{api_key}/transfers/by-address",
 }
 
 PRICES_PATHS: dict[str, str] = {
