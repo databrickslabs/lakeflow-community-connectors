@@ -302,6 +302,8 @@ There is no separate "changes" endpoint, and the query API cannot sort. Incremen
 
 Both are AND-combined with any user `filter_expression`.
 
+The connector runs these passes through `SupportsPartitionedStream`. Pass 1 is `latest_offset`, which returns the upper bound as the batch's end offset. `get_partitions` returns one partition holding the window `(since, until]` and the pinned table `version`, and pass 2 is `read_partition` reading that window. A replayed batch, or a replayed range that spans several batches, re-reads exactly its stored window. The framework's generic simple-reader replay (`readBetweenOffsets`) returns only the first batch after `start`, so this connector does not use it.
+
 #### Deleted records
 
 **Not supported.** LanceDB soft-deletes rows (tombstones them until `optimize`/compaction), but no REST endpoint exposes a deleted-rows/tombstone feed. Do not implement delete-sync for this source; ingestion type must never claim `cdc_with_deletes`.
