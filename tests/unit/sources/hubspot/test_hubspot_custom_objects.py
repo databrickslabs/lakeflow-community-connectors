@@ -437,7 +437,7 @@ def test_discovery_failure_does_not_disable_standard_tables():
     conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
     with mock.patch("requests.get", return_value=_Response(status_code=500)), pytest.warns(
-        RuntimeWarning, match="standard tables only"
+        RuntimeWarning, match="listing built-in tables only"
     ):
         tables = conn.list_tables()
     assert tables[:len(conn._STANDARD_OBJECT_TYPES)] == list(conn._STANDARD_OBJECT_TYPES)
@@ -445,11 +445,8 @@ def test_discovery_failure_does_not_disable_standard_tables():
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_discovery_failure_keeps_standard_reads_warning_only(generated):
-    """Standard CRM tables keep reading with a warning after a cached
-    discovery failure; only the resource snapshot reads fail closed. A
-    healthy connector discovers the custom association column again.
-    """
+def test_discovery_failure_fails_standard_reads_closed(generated):
+    """A degraded CRM schema must fail before it can omit custom columns."""
     schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": [
         {"fromObjectTypeId": "0-1", "toObjectTypeId": "2-100"},
     ]}]
@@ -461,10 +458,11 @@ def test_discovery_failure_keeps_standard_reads_warning_only(generated):
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
-    with mock.patch("requests.get", side_effect=get), pytest.warns(RuntimeWarning):
-        schema = conn.get_table_schema("contacts", {})
-    assert "companies" in schema.fieldNames()
-    assert "cars" not in schema.fieldNames()
+    with mock.patch("requests.get", side_effect=get), pytest.warns(
+        RuntimeWarning, match="listing built-in tables only"
+    ):
+        with pytest.raises(RuntimeError, match="Refusing to read contacts"):
+            conn.get_table_schema("contacts", {})
 
     def ok_get(url, **_kwargs):
         if url.endswith("/schemas"):
@@ -504,7 +502,7 @@ def test_discovery_containment_and_failure_cache(generated, failure):
     else:
         conn._get_custom_schemas = mock.Mock(side_effect=failure)
     expected = list(conn._STANDARD_OBJECT_TYPES) + conn._non_crm.list_tables()
-    with pytest.warns(RuntimeWarning, match="standard tables only") as caught:
+    with pytest.warns(RuntimeWarning, match="listing built-in tables only") as caught:
         assert conn.list_tables() == expected
         assert conn.list_tables() == expected
     assert len(caught) == 1
@@ -532,7 +530,7 @@ def test_cached_discovery_failure_fails_resource_snapshot_reads(generated):
     with mock.patch("requests.get", side_effect=get), mock.patch(
         "requests.post", side_effect=_empty_associations
     ), mock.patch("time.sleep"):
-        with pytest.warns(RuntimeWarning, match="standard tables only"):
+        with pytest.warns(RuntimeWarning, match="listing built-in tables only"):
             tables = conn.list_tables()
         assert tables[:len(conn._STANDARD_OBJECT_TYPES)] == list(
             conn._STANDARD_OBJECT_TYPES
@@ -544,9 +542,8 @@ def test_cached_discovery_failure_fails_resource_snapshot_reads(generated):
             conn.read_table("pipelines", {}, {})
         with pytest.raises(RuntimeError, match="status=503"):
             conn.get_table_schema("owners", {})
-        # Standard CRM tables keep the warning-only behavior.
-        rows, _ = conn.read_table("contacts", {}, {})
-        assert [row["id"] for row in rows] == ["1"]
+        with pytest.raises(RuntimeError, match="status=503"):
+            conn.read_table("contacts", {}, {})
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -571,7 +568,7 @@ def test_denied_custom_schema_scope_tolerates_resource_snapshot_reads(generated)
 def test_discovery_rejects_non_dict_json_without_breaking_standard_tables(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._get_custom_schemas = mock.Mock(return_value=_Response([]))
-    with pytest.warns(RuntimeWarning, match="standard tables only"):
+    with pytest.warns(RuntimeWarning, match="listing built-in tables only"):
         assert conn.list_tables() == (
             list(conn._STANDARD_OBJECT_TYPES) + conn._non_crm.list_tables()
         )
@@ -765,8 +762,8 @@ def test_full_refresh_mode_reconciles_association_removal_without_parent_update(
 def test_association_options_select_columns_and_typed_values(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     with mock.patch.object(conn, "list_tables", return_value=["deals"]), mock.patch.object(
-        conn, "_get_object_properties", return_value=[]
-    ):
+        conn, "_non_crm_route", return_value=None
+    ), mock.patch.object(conn, "_get_object_properties", return_value=[]):
         assert not any(
             name in conn.get_table_schema("deals", {"associations": ""}).fieldNames()
             for name in ("contacts", "companies", "tickets")

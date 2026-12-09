@@ -203,12 +203,12 @@ def test_default_bigint_mode_preserves_legacy_values(generated, number):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_search_cap_resumes_after_timestamp_and_id(generated):
+def test_search_cap_replays_boundary_timestamp_in_id_order(generated):
     api = ActivityAPI("meetings")
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
     records = [{"id": "7", "updatedAt": STAMP, "properties": {}}]
-    fetch = Mock(side_effect=[(records, 10_000, None), ([], None, None)])
+    fetch = Mock(side_effect=[(records, 10_000, None), (records, None, None), ([], None, None)])
     conn._fetch_incremental_batch = fetch
     conn.read_table_metadata = Mock(return_value={
         "property_names": [], "associations": [], "association_value_mode": "ids",
@@ -219,7 +219,9 @@ def test_search_cap_resumes_after_timestamp_and_id(generated):
         incremental=True, table_options={"associations": ""},
     )
     assert list(rows)[0]["id"] == "7"
-    assert fetch.call_args_list[1].args[5] == (STAMP, "7")
+    assert fetch.call_args_list[0].args[5] is None
+    assert fetch.call_args_list[1].args[5] == (STAMP, None)
+    assert fetch.call_args_list[2].args[5] is None
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -228,7 +230,7 @@ def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
     records = [{"id": "7", "updatedAt": STAMP, "properties": {}}]
-    fetch = Mock(side_effect=[(records, 10_000, None), ([], None, None)])
+    fetch = Mock(side_effect=[(records, 10_000, None), (records, None, None), ([], None, None)])
     conn._fetch_incremental_batch = fetch
     conn.read_table_metadata = Mock(return_value={
         "property_names": [], "associations": [], "association_value_mode": "ids",
@@ -239,12 +241,79 @@ def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
         table_options={"associations": ""},
     )
     assert list(rows) == []
-    assert fetch.call_args_list[1].args[5] == (STAMP, "7")
+    assert fetch.call_args_list[1].args[5] == (STAMP, None)
+    assert fetch.call_args_list[2].args[5] is None
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_search_cap_uses_real_simulator_tie_break_and_watermark(generated):
+def test_record_cap_drains_the_complete_timestamp_group(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._init_ts = "2026-01-03T00:00:00.000Z"
+    conn.read_table_metadata = Mock(return_value={
+        "property_names": [], "associations": [], "association_value_mode": "ids",
+        "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
+    })
+    first_page = [
+        {"id": "1", "updatedAt": STAMP, "properties": {}},
+        {"id": "2", "updatedAt": STAMP, "properties": {}},
+    ]
+    second_page = [
+        {"id": "3", "updatedAt": STAMP, "properties": {}},
+        {"id": "4", "updatedAt": STAMP, "properties": {}},
+    ]
+    fetch = Mock(side_effect=[(first_page, "next", None), (second_page, None, None)])
+    conn._fetch_incremental_batch = fetch
+
+    rows, offset = conn._read_data(
+        "meetings", {"updatedAt": "2026-01-01T00:00:00.000Z"}, incremental=True,
+        table_options={"associations": "", "max_records_per_batch": "2"},
+    )
+
+    assert [row["id"] for row in rows] == ["1", "2", "3", "4"]
+    assert offset == {"updatedAt": STAMP}
+    assert fetch.call_count == 2
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_search_cap_partial_timestamp_replays_from_id_offset(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._init_ts = "2026-01-03T00:00:00.000Z"
+    conn.read_table_metadata = Mock(return_value={
+        "property_names": [], "associations": [], "association_value_mode": "ids",
+        "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
+    })
+    initial_page = [{"id": "99", "updatedAt": STAMP, "properties": {}}]
+    first_tie_page = [
+        {"id": "1", "updatedAt": STAMP, "properties": {}},
+        {"id": "2", "updatedAt": STAMP, "properties": {}},
+    ]
+    second_tie_page = [{"id": "3", "updatedAt": STAMP, "properties": {}}]
+    fetch = Mock(side_effect=[
+        (initial_page, 10_000, None),
+        (first_tie_page, 10_000, None),
+        (second_tie_page, None, None),
+        ([], None, None),
+    ])
+    conn._fetch_incremental_batch = fetch
+    start = {"updatedAt": "2026-01-01T00:00:00.000Z"}
+
+    first_rows, first_offset = conn._read_data(
+        "meetings", start, incremental=True,
+        table_options={"associations": "", "max_records_per_batch": "2"},
+    )
+    second_rows, second_offset = conn._read_data(
+        "meetings", first_offset, incremental=True,
+        table_options={"associations": "", "max_records_per_batch": "2"},
+    )
+
+    assert [row["id"] for row in first_rows] == ["1", "2"]
+    assert first_offset == {"updatedAt": STAMP, "updatedAtId": "2"}
+    assert [row["id"] for row in second_rows] == ["3"]
+    assert second_offset == {"updatedAt": STAMP}
+
+
+def test_search_cap_uses_real_simulator_tie_break_and_watermark():
+    conn = HubspotLakeflowConnect({"access_token": "test-only-token"})
     conn._init_ts = "2026-01-03T00:00:00.000Z"
     corpus = {"meetings": [
         {
@@ -275,8 +344,11 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark(generated):
         rows = list(rows)
     assert len(rows) == 10_001
     assert rows[-1]["id"] == "10001"
-    assert len(bodies) == 101
-    assert bodies[-1]["filterGroups"][1]["filters"][0]["operator"] == "EQ"
+    assert len(bodies) == 202
+    assert all(len(body["sorts"]) == 1 for body in bodies)
+    assert bodies[0]["sorts"][0]["propertyName"] == "hs_lastmodifieddate"
+    assert bodies[100]["sorts"][0]["propertyName"] == "hs_object_id"
+    assert bodies[200]["filterGroups"][0]["filters"][1]["operator"] == "GT"
     assert all(
         any(item["operator"] == "LTE" for item in group["filters"])
         for body in bodies for group in body["filterGroups"]

@@ -554,6 +554,7 @@ def test_association_get_page_maps_404_to_none_and_raises_other_statuses(generat
 @pytest.mark.parametrize("generated", [False, True])
 def test_failed_get_reconciliation_returns_no_connector_rows_or_checkpoint(generated):
     connector = transport_connector(generated)
+    connector._non_crm_route = Mock(return_value=None)
     connector.list_tables = Mock(return_value=["deals"])
     connector.read_table_metadata = Mock(return_value={"property_names": [],
         "cursor_property_field": "hs_lastmodifieddate", "associations": ["contacts"]})
@@ -665,3 +666,15 @@ def test_only_the_explicit_no_associations_subcategory_is_trusted(generated):
     with pytest.raises(RuntimeError, match="exhausted retries"):
         helper.read("contacts", "companies", ["a"])
     assert post.call_count == 6
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_no_associations_rejects_unhashable_parent_ids(generated):
+    malformed = no_links("a")
+    malformed["context"]["fromObjectId"] = [{}]
+    helper, post, _ = reader(
+        batch(errors=[malformed], numErrors=1), generated=generated
+    )
+    with pytest.raises(RuntimeError, match="Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 1

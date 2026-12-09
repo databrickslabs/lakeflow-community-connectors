@@ -115,14 +115,17 @@ When custom objects exist, their directional definitions can therefore add new
 association columns to standard tables as well as custom tables.
 Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
 custom table to opt into `cdc_with_deletes` and remove archived records on later
-runs. A 403 schema response is cached as no custom-object access for the process.
-Other discovery failures leave standard CRM tables readable with a warning;
-the failure is cached for the process so standard reads do not repeat the retry
-budget. Use a new connector instance to retry discovery. Explicitly reading a
-custom table still fails closed. While a discovery failure is cached, the
-resource snapshot reads raise the cached error instead of publishing a built-in
-resource that a hidden custom object may own; the default `pipelines` read
-raises rather than producing a snapshot without custom-object pipelines.
+runs. A 403 schema response is cached as no custom-object access for the process;
+standard CRM tables remain readable. Other discovery failures are cached for
+the process, leave standard tables listable, and fail CRM reads closed so a
+partial schema cannot be written. Use a new connector instance to retry
+discovery. Explicitly reading a custom table fails closed when it cannot be
+discovered. Resource snapshots also fail closed on non-403 discovery failures,
+so a missing custom-object type cannot produce an incomplete `pipelines` table.
+When schema discovery returns 403, the connector retains built-in resource
+routes and `pipelines` uses built-in object types only. A custom object that owns
+a resource name cannot be distinguished from that built-in until schema access
+is restored.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:
@@ -249,10 +252,14 @@ up to five times and honor numeric or HTTP-date `Retry-After` values.
 Existing meetings and calls behavior remains unchanged by default. Set
 `meetings_sync_mode=snapshot` to reconcile all active meetings with an
 offset-free snapshot, or `calls_deletes=true` to reconcile archived calls.
-Incremental searches resume from an `(updatedAt, id)` boundary when they reach
-HubSpot's 10,000-result paging cap. Searches and returned checkpoints are capped
-at the watermark captured when the connector starts. Archive rows stream page by
-page, with duplicate identities and cursors tracked in temporary on-disk indexes.
+Incremental searches use one sort rule per request. When HubSpot's 10,000-result
+window ends within a timestamp group, the connector replays that group sorted by
+ID and stores both `updatedAt` and `updatedAtId` in a partial checkpoint. A
+configured `max_records_per_batch` can be exceeded to finish a timestamp group;
+the API-cap replay can resume within a group by ID. Searches and returned
+checkpoints are capped at the watermark captured when the connector starts.
+Archive rows stream page by page, with duplicate identities and cursors tracked
+in temporary on-disk indexes.
 
 Numeric properties remain `BIGINT` by default for backward compatibility;
 fractional values retain the shared parser's existing truncation behavior. Set
