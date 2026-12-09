@@ -286,13 +286,20 @@ class HubspotAssociations:
                 continue
             context = error.get("context")
             if not isinstance(context, dict):
-                continue
+                raise RuntimeError(
+                    "Malformed HubSpot NO_ASSOCIATIONS_FOUND error context"
+                )
             parents = context.get("fromObjectId")
             if not isinstance(parents, list):
-                continue
+                raise RuntimeError(
+                    "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                )
             for parent in parents:
-                if isinstance(parent, str) and parent:
-                    empty.add(parent)
+                if not isinstance(parent, str) or not parent:
+                    raise RuntimeError(
+                        "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                    )
+                empty.add(parent)
         return empty
 
     @staticmethod

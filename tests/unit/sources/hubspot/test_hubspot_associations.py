@@ -665,3 +665,15 @@ def test_only_the_explicit_no_associations_subcategory_is_trusted(generated):
     with pytest.raises(RuntimeError, match="exhausted retries"):
         helper.read("contacts", "companies", ["a"])
     assert post.call_count == 6
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_no_associations_rejects_unhashable_parent_ids(generated):
+    malformed = no_links("a")
+    malformed["context"]["fromObjectId"] = [{}]
+    helper, post, _ = reader(
+        batch(errors=[malformed], numErrors=1), generated=generated
+    )
+    with pytest.raises(RuntimeError, match="Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 1
