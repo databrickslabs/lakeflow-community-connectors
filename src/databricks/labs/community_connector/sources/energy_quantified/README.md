@@ -103,7 +103,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 | `frequency` | Resolution (`H`, `D`, `M`, `15min`, …). |
 | `only_subscribed` | `true` to return only curves in your subscription. |
 | `has_place` | `true` to return only curves linked to a physical place / plant. |
-| `page_size` | Page size for catalog walk; default `500`. |
+| `page_size` | Page size for catalog walk; default `250`. Energy Quantified accepts 10–250; values outside that range are clamped. |
 
 ### Timeseries shaping (`timeseries`)
 

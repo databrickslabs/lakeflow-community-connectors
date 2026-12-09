@@ -329,9 +329,13 @@ DEFAULT_PARTITION_DAYS = 30
 # 30 days is a safe default that works for both.
 DEFAULT_INITIAL_LOOKBACK_DAYS = 30
 
-# Catalog page size.  EQ's stated default is 50; 500 reduces round
-# trips and the api_doc notes it is known to work in practice.
-DEFAULT_CURVES_PAGE_SIZE = 500
+# Catalog page size.  EQ's own default is 50; the live API accepts
+# only 10-250 and returns 400 "Must be a number between 10 and 250"
+# otherwise (verified 2026-12-09).  Use the maximum to minimise
+# round trips; user values are clamped into range.
+MIN_CURVES_PAGE_SIZE = 10
+MAX_CURVES_PAGE_SIZE = 250
+DEFAULT_CURVES_PAGE_SIZE = MAX_CURVES_PAGE_SIZE
 
 # Per-call instance list cap.  EQ docs cap this at 25 (or 10 with
 # ensembles); the connector uses 25 and walks backward via

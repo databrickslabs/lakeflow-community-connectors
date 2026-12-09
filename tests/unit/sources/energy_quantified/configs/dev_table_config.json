@@ -1,7 +1,7 @@
 {
   "curves": {
     "only_subscribed": "true",
-    "page_size": "50"
+    "page_size": "250"
   },
   "timeseries": {
     "curve_name": "AL>XK Exchange Day-Ahead Capacity MW H Actual",

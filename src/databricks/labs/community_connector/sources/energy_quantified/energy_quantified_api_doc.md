@@ -125,7 +125,7 @@ GET https://app.energyquantified.com/api/metadata/curves/
 | `only-subscribed` | boolean | No | `false` | Return only curves in your subscription |
 | `has-place` | boolean | No | — | Filter curves associated with a place (plant) |
 | `page` | integer | No | `1` | Page number (1-indexed) |
-| `page-size` | integer | No | `50` | Results per page |
+| `page-size` | integer | No | `50` | Results per page; must be 10–250 (the API returns 400 otherwise) |
 
 **Note on HTTP query parameter names:** The SDK translates Python underscore params (`page_size`) to hyphen form (`page-size`) in the actual HTTP request. The REST API expects hyphens.
 
@@ -139,7 +139,7 @@ Page-based. On the wire the body is a top-level JSON **array** of curve objects;
 | `X-Page-Size` | Page size in effect |
 | `X-Total-Items` | Total matching curves |
 
-Iterate pages until `page >= X-Last-Page`; if the headers are absent, stop at the first empty or short page. Use `page-size=500` to reduce round-trips (max page size is not explicitly documented; 500 has been used in practice).
+Iterate pages until `page >= X-Last-Page`; if the headers are absent, stop at the first empty or short page. Use `page-size=250` to reduce round-trips: the live API accepts 10–250 and rejects anything else with `400 VALIDATION ERROR — Must be a number between 10 and 250` (verified 2026-12-09).
 
 The Python SDK wraps this in a list object exposing `total_items` / `total_pages` / `page` / `page_size` attributes — that is the SDK's presentation, not the HTTP response shape.
 

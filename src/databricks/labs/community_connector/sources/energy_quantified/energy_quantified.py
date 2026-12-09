@@ -49,6 +49,8 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     DEFAULT_INSTANCES_LIMIT,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PARTITION_DAYS,
+    MAX_CURVES_PAGE_SIZE,
+    MIN_CURVES_PAGE_SIZE,
     PARTITIONED_TABLES,
     SUPPORTED_TABLES,
     TABLE_METADATA,
@@ -359,7 +361,14 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         headers are missing (e.g. an in-process simulator that doesn't
         replicate them) so behaviour stays robust off-prod.
         """
-        page_size = parse_int_option(table_options, "page_size", DEFAULT_CURVES_PAGE_SIZE)
+        # EQ rejects page-size outside [MIN, MAX] with a 400, so clamp.
+        page_size = min(
+            MAX_CURVES_PAGE_SIZE,
+            max(
+                MIN_CURVES_PAGE_SIZE,
+                parse_int_option(table_options, "page_size", DEFAULT_CURVES_PAGE_SIZE),
+            ),
+        )
         params: dict[str, Any] = {"page-size": page_size}
 
         # Optional catalog filters — pass through verbatim using the

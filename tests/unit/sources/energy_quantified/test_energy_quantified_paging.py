@@ -489,9 +489,33 @@ def test_curves_follows_last_page_header(monkeypatch):
     assert seen_pages == [1, 2, 3]
 
 
+@pytest.mark.parametrize(
+    ("page_size_option", "expected"),
+    [(None, 250), ("500", 250), ("5", 10), ("100", 100)],
+)
+def test_curves_page_size_stays_within_api_limits(monkeypatch, page_size_option, expected):
+    # Arrange: the live API rejects page-size outside [10, 250] with a 400.
+    sent: list[int] = []
+
+    def fake_api_get(_session, _url, _label, *, rate_limiter, params=None, return_headers=False):
+        del rate_limiter, return_headers
+        sent.append(params["page-size"])
+        return [], {}
+
+    monkeypatch.setattr(eq_module, "api_get", fake_api_get)
+    options = {} if page_size_option is None else {"page_size": page_size_option}
+
+    # Act
+    _make_connector().read_table("curves", {}, options)
+
+    # Assert
+    assert sent == [expected]
+
+
 def test_curves_without_headers_stops_on_short_page(monkeypatch):
-    # Arrange
-    pages = {1: ["a", "b"], 2: ["c"]}
+    # Arrange: a full page of 10 (the API minimum), then a short page.
+    full_page = [f"curve-{i}" for i in range(10)]
+    pages = {1: full_page, 2: ["last"]}
     seen_pages: list[int] = []
 
     def fake_api_get(_session, _url, _label, *, rate_limiter, params=None, return_headers=False):
@@ -502,10 +526,10 @@ def test_curves_without_headers_stops_on_short_page(monkeypatch):
     monkeypatch.setattr(eq_module, "api_get", fake_api_get)
 
     # Act
-    records, _ = _make_connector().read_table("curves", {}, {"page_size": "2"})
+    records, _ = _make_connector().read_table("curves", {}, {"page_size": "10"})
 
     # Assert
-    assert [r["name"] for r in records] == ["a", "b", "c"]
+    assert [r["name"] for r in records] == full_page + ["last"]
     assert seen_pages == [1, 2]
 
 
