@@ -1,12 +1,12 @@
 [
   {
     "type": "profile",
-    "id": "01KDKF4EWZM5DQRMZB3KEKRKB3",
+    "id": "01SYNMBDYX70VW2J9D2XWYA7MY",
     "attributes": {
       "email": "redacted@example.com",
       "phone_number": "+15555550123",
       "external_id": "cust-1001",
-      "anonymous_id": "anon-01KDKF4EWZM5DQRMZB3KEKRKB3",
+      "anonymous_id": "anon-01SYNMBDYX70VW2J9D2XWYA7MY",
       "first_name": "Ada",
       "last_name": "Lovelace",
       "organization": "Example Analytics Inc",
@@ -33,31 +33,31 @@
     "relationships": {
       "lists": {
         "links": {
-          "self": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/relationships/lists/",
-          "related": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/lists/"
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/lists/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/lists/"
         }
       },
       "segments": {
         "links": {
-          "self": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/relationships/segments/",
-          "related": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/segments/"
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/segments/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/segments/"
         }
       },
       "push-tokens": {
         "links": {
-          "self": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/relationships/push-tokens/",
-          "related": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/push-tokens/"
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/push-tokens/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/push-tokens/"
         }
       },
       "conversation": {
         "links": {
-          "self": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/relationships/conversation/",
-          "related": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/conversation/"
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/conversation/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/conversation/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/profiles/01KDKF4EWZM5DQRMZB3KEKRKB3/"
+      "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/"
     }
   }
 ]

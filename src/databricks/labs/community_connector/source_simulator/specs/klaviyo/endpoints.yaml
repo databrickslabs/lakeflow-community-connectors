@@ -17,7 +17,8 @@
 #     ``_init_ts``, so a superset response from the simulator is fine.
 #   * Corpus records are stored in real JSON:API shape (``{type, id,
 #     attributes: {...}, relationships, links}``) for the tables whose
-#     corpus was reseeded from the live cassette (profiles, events,
+#     corpus was reseeded from the live cassette, with every Klaviyo id
+#     then replaced by a synthetic one (profiles, events,
 #     lists, campaigns, metrics, flows).  ``segments`` and ``templates``
 #     are still synthetic (the live account has zero records on those
 #     tables) and remain in flat shape.  The connector's

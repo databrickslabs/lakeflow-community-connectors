@@ -20,9 +20,14 @@ Schema design choices
   set of fields and merit explicit ``StructType``.
 
 * **``MapType(StringType, StringType)``** for genuinely open-ended
-  free-form objects.  Klaviyo's ``properties`` on profiles,
-  ``event_properties`` on events, and ``definition`` on segments are
-  arbitrary user-supplied JSON whose schema cannot be pinned.
+  free-form objects.  Klaviyo's ``properties`` on profiles and
+  ``definition`` on segments are arbitrary user-supplied JSON whose
+  schema cannot be pinned.
+
+* **``VariantType``** for ``event_properties`` on events: arbitrary,
+  often nested, per-event payloads.  A string map would turn nested
+  values into Python text (``{'a': 1}``); a variant keeps them
+  queryable (``event_properties:$value::double``).
 
 * **No dotted PKs.**  All primary keys are flat top-level columns.
 
@@ -43,6 +48,7 @@ from pyspark.sql.types import (
     StringType,
     StructField,
     StructType,
+    VariantType,
 )
 
 
@@ -230,12 +236,9 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("timestamp", LongType(), True),
             StructField("datetime", StringType(), True),
             StructField("uuid", StringType(), True),
-            # event_properties is arbitrary per-event payload — Map.
-            StructField(
-                "event_properties",
-                MapType(StringType(), StringType()),
-                True,
-            ),
+            # event_properties is an arbitrary (often nested) per-event
+            # payload; a variant keeps nested values queryable.
+            StructField("event_properties", VariantType(), True),
             # Hoisted relationship FKs.
             StructField("profile_id", StringType(), True),
             StructField("metric_id", StringType(), True),
@@ -357,7 +360,7 @@ TABLE_METADATA: dict[str, dict] = {
     "events": {
         "primary_keys": ["id"],
         "cursor_field": "datetime",
-        "ingestion_type": "append",
+        "ingestion_type": "cdc",
     },
     "lists": {
         "primary_keys": ["id"],
@@ -423,29 +426,30 @@ MAX_PAGE_SIZE: dict[str, int] = {
     "templates": 10,
 }
 
-# Tables whose ``updated``/``updated_at`` filter only supports
-# ``greater-than`` (no ``greater-or-equal``).  We subtract a small
-# lookback from the cursor before issuing the next call to avoid
-# missing records whose timestamp equals the cursor value.
-GREATER_THAN_ONLY_TABLES: set[str] = {"lists", "segments"}
+# Filter dialects (verified live on revision 2024-10-15): ``profiles``,
+# ``lists`` and ``segments`` reject ``greater-or-equal`` on ``updated``
+# (HTTP 400 "Allowed operators are greater-than[, less-than]"); the
+# other cursor tables accept it.  Either way the connector asks for a
+# superset (one second below the cursor for ``greater-than``) and
+# filters exactly client-side, skipping ids already emitted at the
+# cursor timestamp.
+GREATER_THAN_ONLY_TABLES: frozenset[str] = frozenset({"profiles", "lists", "segments"})
+GTE_FILTER_TABLES: frozenset[str] = frozenset({"events", "campaigns", "flows", "templates"})
 
-# Tables whose ``updated``/``updated_at`` filter supports
-# ``greater-or-equal``.  Strict client-side ``>`` is applied after the
-# server-side filter to make the boundary exclusive (avoid re-emitting
-# the boundary record on every microbatch).
-GTE_FILTER_TABLES: set[str] = {
-    "profiles",
-    "events",
-    "campaigns",
-    "flows",
-    "templates",
-}
+# A single-driver batch must be read in full before its offset is known,
+# so bound it by default; later batches continue from the offset.
+DEFAULT_MAX_RECORDS_PER_BATCH = 10_000
 
-# Default lookback (seconds) for the ``greater-than``-only tables.
-DEFAULT_LOOKBACK_SECONDS: dict[str, int] = {
-    "lists": 1,
-    "segments": 1,
-}
+# Klaviyo can record events with a back-dated ``datetime``.  ``events``
+# is a CDC table (merged on ``id``), so after a read reaches the init
+# cap the next one re-reads this many seconds before the cursor to pick
+# up late arrivals; re-read rows merge harmlessly.
+EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
+
+# Partitioned ``events`` reads: window size, and the most windows one
+# microbatch covers (the next microbatch continues where it stopped).
+EVENTS_DEFAULT_WINDOW_SECONDS = 86400
+EVENTS_MAX_WINDOWS_PER_BATCH = 500
 
 # Channel values the connector fans-out over for ``campaigns``.  The
 # Klaviyo API requires a ``messages.channel`` filter on every campaigns
@@ -460,27 +464,10 @@ DEFAULT_LOOKBACK_SECONDS: dict[str, int] = {
 # support, expand this tuple and re-record the cassette.
 CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms")
 
-# Per-table cursor field name as it appears in the response
-# ``attributes`` (i.e. after flattening).  ``campaigns`` uses
-# ``updated_at`` with the ``_at`` suffix; every other table uses
-# ``updated`` / ``datetime``.
+# Per-table cursor field (after flattening), derived from
+# ``TABLE_METADATA`` so the two cannot drift.  Results are sorted by the
+# same field.
 CURSOR_FIELD: dict[str, str] = {
-    "profiles": "updated",
-    "events": "datetime",
-    "lists": "updated",
-    "campaigns": "updated_at",
-    "flows": "updated",
-    "segments": "updated",
-    "templates": "updated",
+    table: meta["cursor_field"] for table, meta in TABLE_METADATA.items() if "cursor_field" in meta
 }
-
-# Per-table sort param value (matches the cursor field).
-SORT_FIELD: dict[str, str] = {
-    "profiles": "updated",
-    "events": "datetime",
-    "lists": "updated",
-    "campaigns": "updated_at",
-    "flows": "updated",
-    "segments": "updated",
-    "templates": "updated",
-}
+SORT_FIELD: dict[str, str] = dict(CURSOR_FIELD)

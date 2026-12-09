@@ -1,14 +1,14 @@
 [
   {
     "type": "metric",
-    "id": "RH4NzG",
+    "id": "S5Z3YB",
     "attributes": {
       "name": "Received SMS",
       "created": "2025-12-28T21:51:50+00:00",
       "updated": "2025-12-28T21:51:50+00:00",
       "integration": {
         "object": "integration",
-        "id": "0rG4eQ",
+        "id": "S6JPBN",
         "key": "klaviyo",
         "name": "Klaviyo",
         "category": "Internal"
@@ -17,25 +17,25 @@
     "relationships": {
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/metrics/RH4NzG/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/metrics/RH4NzG/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/metrics/S5Z3YB/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/metrics/S5Z3YB/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/metrics/RH4NzG/"
+      "self": "https://a.klaviyo.com/api/metrics/S5Z3YB/"
     }
   },
   {
     "type": "metric",
-    "id": "RMG4V6",
+    "id": "SVVPXB",
     "attributes": {
       "name": "Clicked Email",
       "created": "2025-12-28T21:51:46+00:00",
       "updated": "2025-12-28T21:51:46+00:00",
       "integration": {
         "object": "integration",
-        "id": "0rG4eQ",
+        "id": "S6JPBN",
         "key": "klaviyo",
         "name": "Klaviyo",
         "category": "Internal"
@@ -44,25 +44,25 @@
     "relationships": {
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/metrics/RMG4V6/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/metrics/RMG4V6/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/metrics/SVVPXB/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/metrics/SVVPXB/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/metrics/RMG4V6/"
+      "self": "https://a.klaviyo.com/api/metrics/SVVPXB/"
     }
   },
   {
     "type": "metric",
-    "id": "RaF2it",
+    "id": "SWANXJ",
     "attributes": {
       "name": "Dropped Email",
       "created": "2025-12-28T21:51:46+00:00",
       "updated": "2025-12-28T21:51:46+00:00",
       "integration": {
         "object": "integration",
-        "id": "0rG4eQ",
+        "id": "S6JPBN",
         "key": "klaviyo",
         "name": "Klaviyo",
         "category": "Internal"
@@ -71,25 +71,25 @@
     "relationships": {
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/metrics/RaF2it/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/metrics/RaF2it/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/metrics/SWANXJ/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/metrics/SWANXJ/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/metrics/RaF2it/"
+      "self": "https://a.klaviyo.com/api/metrics/SWANXJ/"
     }
   },
   {
     "type": "metric",
-    "id": "SStDty",
+    "id": "SQ8EZS",
     "attributes": {
       "name": "Subscribed to SMS Marketing",
       "created": "2025-12-28T21:51:50+00:00",
       "updated": "2025-12-28T21:51:50+00:00",
       "integration": {
         "object": "integration",
-        "id": "0rG4eQ",
+        "id": "S6JPBN",
         "key": "klaviyo",
         "name": "Klaviyo",
         "category": "Internal"
@@ -98,25 +98,25 @@
     "relationships": {
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/metrics/SStDty/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/metrics/SStDty/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/metrics/SQ8EZS/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/metrics/SQ8EZS/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/metrics/SStDty/"
+      "self": "https://a.klaviyo.com/api/metrics/SQ8EZS/"
     }
   },
   {
     "type": "metric",
-    "id": "SfsAQV",
+    "id": "SSN0HG",
     "attributes": {
       "name": "Relayed SMS",
       "created": "2025-12-28T21:51:50+00:00",
       "updated": "2025-12-28T21:51:50+00:00",
       "integration": {
         "object": "integration",
-        "id": "0rG4eQ",
+        "id": "S6JPBN",
         "key": "klaviyo",
         "name": "Klaviyo",
         "category": "Internal"
@@ -125,13 +125,13 @@
     "relationships": {
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/metrics/SfsAQV/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/metrics/SfsAQV/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/metrics/SSN0HG/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/metrics/SSN0HG/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/metrics/SfsAQV/"
+      "self": "https://a.klaviyo.com/api/metrics/SSN0HG/"
     }
   }
 ]

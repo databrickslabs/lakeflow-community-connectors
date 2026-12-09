@@ -1,41 +1,30 @@
 """Klaviyo Lakeflow connector.
 
-Implements ``LakeflowConnect`` against the Klaviyo JSON:API.  Eight
-tables are supported: profiles, events, lists, campaigns, metrics,
-flows, segments, templates.  See ``klaviyo_api_doc.md`` for endpoint
-details, filter operators, rate limits, and per-table quirks.
+Implements ``LakeflowConnect`` against the Klaviyo JSON:API for eight
+tables: profiles, events, lists, campaigns, metrics, flows, segments,
+templates.  See ``klaviyo_api_doc.md`` for endpoint details.
 
-Partitioning
-------------
-The connector also implements ``SupportsPartitionedStream`` so the
-Spark engine can spread certain reads across executors.  Most Klaviyo
-endpoints use opaque cursor pagination and don't benefit from parallel
-windowed reads (and the smaller tiers have strict rate limits), so
-``is_partitioned`` returns ``False`` for them — those tables fall back
-to the single-driver ``read_table`` path.  Two tables opt in:
+Incremental reads go oldest first from the stored cursor up to the
+init-time cap.  The offset holds the cursor timestamp plus the ``id``s
+already emitted at exactly that timestamp, so a batch can stop anywhere
+(``max_records_per_batch``, default 10,000) without losing or repeating
+rows that share a timestamp.  Timestamps are compared as datetimes.
 
-* ``events`` (XL tier — 350/s, 3500/m) is partitioned by time window.
-  Klaviyo accepts ``greater-or-equal(datetime, ...)`` + ``less-than``
-  so the connector can split the cursor range into windows and read
-  each one on a different executor.
-* ``campaigns`` is partitioned by channel.  Klaviyo *requires* the
-  ``messages.channel`` filter on every campaign request.  On API
-  revision 2024-10-15 the filter accepts ``email`` and ``sms`` only
-  (verified live — ``mobile_push`` returns HTTP 400), so the
-  connector fans out across those two channels.  Each channel still
-  uses ordinary cursor pagination inside its partition.
+``events`` is CDC: after a read reaches the cap, the next re-reads
+``lookback_seconds`` (default 3600) before the cursor to catch events
+recorded late with a back-dated ``datetime``; re-read rows merge on
+``id``.  ``events`` (time windows, at most 500 per microbatch) and
+``campaigns`` (one partition per channel) use
+``SupportsPartitionedStream``; other tables use ``read_table``.
 
-Schema / Record shape
----------------------
-Klaviyo wraps records as ``{type, id, attributes, relationships}``.
-The connector flattens this to ``{id, type, ...attributes}`` so primary
-keys are flat top-level columns (the engine doesn't allow dotted PKs).
-See ``klaviyo_schemas.py`` for the resulting Spark schemas.
+Records ``{type, id, attributes, relationships}`` are flattened to
+``{id, type, ...attributes}`` so primary keys are flat columns.
 """
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import requests
 from pyspark.sql.types import StructType
@@ -47,9 +36,11 @@ from databricks.labs.community_connector.interface import (
 from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (
     CAMPAIGN_CHANNELS,
     CURSOR_FIELD,
-    DEFAULT_LOOKBACK_SECONDS,
+    DEFAULT_MAX_RECORDS_PER_BATCH,
+    EVENTS_DEFAULT_LOOKBACK_SECONDS,
+    EVENTS_DEFAULT_WINDOW_SECONDS,
+    EVENTS_MAX_WINDOWS_PER_BATCH,
     GREATER_THAN_ONLY_TABLES,
-    GTE_FILTER_TABLES,
     MAX_PAGE_SIZE,
     SORT_FIELD,
     SUPPORTED_TABLES,
@@ -57,7 +48,6 @@ from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import 
     TABLE_SCHEMAS,
 )
 from databricks.labs.community_connector.sources.klaviyo.klaviyo_utils import (
-    api_get,
     flatten_record,
     make_pacer,
     paginate_get,
@@ -71,68 +61,75 @@ _LOG = logging.getLogger(__name__)
 
 BASE_URL = "https://a.klaviyo.com/api"
 DEFAULT_API_REVISION = "2024-10-15"
-
-# Klaviyo can ingest events with a backdated ``datetime`` value — the
-# api_doc recommends a 1-hour lookback for ``events`` to catch
-# late-arriving records.
-EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
-
-# Default time-window size when partitioning ``events`` across
-# executors.  One day is a reasonable balance — small accounts have
-# < 1 day of events per window (cheap, one partition); large accounts
-# get parallelism over multi-day backfills.  Override via the
-# ``window_seconds`` table option.
-EVENTS_DEFAULT_WINDOW_SECONDS = 86400
-
-
-# --------------------------------------------------------------------------- #
-# Datetime helpers
-# --------------------------------------------------------------------------- #
+_ONE_SECOND = timedelta(seconds=1)
 
 
 def _now_iso() -> str:
     """Return the current UTC time as an RFC 3339 string."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _format_iso(datetime.now(timezone.utc))
 
 
 def _parse_iso(value: str) -> datetime:
-    """Parse an RFC 3339 / ISO 8601 string into an aware ``datetime``.
-
-    Accepts either ``...Z`` or ``...+00:00`` suffixes.  Naive strings
-    are interpreted as UTC.
-    """
+    """Parse RFC 3339 (``Z`` / ``+hh:mm``, fractional seconds) to aware UTC."""
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parsed.astimezone(timezone.utc)
+
+
+def _try_parse_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _parse_iso(value)
+    except ValueError:
+        return None
 
 
 def _format_iso(value: datetime) -> str:
-    """Format a ``datetime`` back to an RFC 3339 string with ``Z``."""
+    """Format a ``datetime`` as whole-second RFC 3339 with ``Z``."""
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _subtract_seconds(iso_value: str, seconds: int) -> str:
-    """Return ``iso_value`` minus ``seconds`` as an RFC 3339 string."""
     if seconds <= 0:
         return iso_value
     return _format_iso(_parse_iso(iso_value) - timedelta(seconds=seconds))
 
 
 def _add_seconds(iso_value: str, seconds: int) -> str:
-    """Return ``iso_value`` plus ``seconds`` as an RFC 3339 string."""
     if seconds <= 0:
         return iso_value
     return _format_iso(_parse_iso(iso_value) + timedelta(seconds=seconds))
 
 
-# =========================================================================== #
-# Connector
-# =========================================================================== #
+def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str], bool]:
+    """Unpack ``(cursor, seen_ids, drained)`` from a cursor offset."""
+    state = state or {}
+    return state.get("cursor"), frozenset(state.get("seen_ids") or []), bool(state.get("drained"))
+
+
+def _next_cursor_state(
+    new_rows: list[dict], cursor_field: str, state: dict | None, drained: bool
+) -> dict:
+    """Offset after emitting ``new_rows`` (ascending) on top of ``state``."""
+    cursor, seen, _ = _cursor_state(state)
+    if new_rows:
+        last = new_rows[-1][cursor_field]
+        last_dt = _parse_iso(last)
+        at_last = {r["id"] for r in new_rows if _parse_iso(r[cursor_field]) == last_dt}
+        if cursor is not None and _parse_iso(cursor) == last_dt:
+            at_last |= seen
+        cursor, seen = last, frozenset(at_last)
+    out: dict[str, Any] = {"drained": drained}
+    if cursor is not None:
+        out["cursor"] = cursor
+        out["seen_ids"] = sorted(seen)
+    return out
 
 
 class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -145,17 +142,14 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                       sent as the ``revision`` header.
 
     Per-table options (read from ``table_options`` per call):
-        max_records_per_batch — admission cap; the connector returns at
-                                most this many records per microbatch
-                                and emits a partial cursor when reached.
-        page_size             — page size for collection requests
-                                (clamped to the per-endpoint max).
-        lookback_seconds      — overrides the default lookback for
-                                ``lists`` / ``segments`` (default 1)
-                                and ``events`` (default 3600).
-        window_seconds        — partition window size for ``events``
-                                when running under the partitioned
-                                stream path (default 86400).
+        max_records_per_batch — single-driver batch cap (default 10,000);
+                                partitioned events use window_seconds.
+        page_size             — page size (clamped to the endpoint max).
+        lookback_seconds      — events late-arrival re-read window
+                                (default 3600; 0 turns it off).
+        window_seconds        — events partition window (default 86400).
+        start_timestamp       — events backfill start (default: the
+                                account's oldest event).
     """
 
     def __init__(self, options: dict[str, str]) -> None:
@@ -255,26 +249,25 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         table_options: dict[str, str],
         start_offset: dict | None = None,
     ) -> dict:
-        """Return the high-water-mark offset, capped at ``_init_ts``.
+        """End offset for the next microbatch.
 
-        Klaviyo doesn't expose a cheap "max cursor" endpoint, so we
-        simply return ``_init_ts`` — the connector init timestamp —
-        which serves as both the upper bound for partitioning and the
-        AvailableNow termination cap.  Reading the actual max cursor
-        from the source would require a paginated walk anyway.
-
-        For ``campaigns`` the offset is structural (per-channel cursor
-        bag); we still cap at ``_init_ts`` so windowing terminates.
+        ``campaigns``: the init cap.  ``events``: the cap, or the end of
+        ``EVENTS_MAX_WINDOWS_PER_BATCH`` windows after the start if that
+        comes first, so a long backfill spans microbatches instead of
+        stopping early.  ``drained`` marks an offset at the cap.
         """
         if table_name == "campaigns":
-            # Per-channel cursor bag plus the cap.
-            offset: dict[str, str] = {"cap": self._init_ts}
-            for channel in CAMPAIGN_CHANNELS:
-                key = f"updated_at__{channel}"
-                offset[key] = self._init_ts
-            return offset
-        # events (and any other partitioned table) — single cursor.
-        return {"cursor": self._init_ts}
+            return {"cap": self._init_ts}
+        options = table_options or {}
+        start = self._events_start(options, start_offset)
+        end = self._init_ts
+        if start is not None:
+            limit = _add_seconds(
+                start, self._events_window_seconds(options) * EVENTS_MAX_WINDOWS_PER_BATCH
+            )
+            if _parse_iso(limit) < _parse_iso(end):
+                end = limit
+        return {"cursor": end, "drained": end == self._init_ts}
 
     def get_partitions(  # type: ignore[override]
         self,
@@ -313,13 +306,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         partition: dict,
         table_options: dict[str, str],
     ) -> Iterator[dict]:
-        """Read one partition's worth of records.
-
-        Runs on a Spark executor; must rebuild any per-call state from
-        ``self.options`` (which is preserved across executors because
-        the connector is pickled by Spark).  Network sessions are
-        constructed lazily inside the helper readers.
-        """
+        """Stream one partition's records page by page (runs on an executor)."""
         if table_name not in {"events", "campaigns"}:
             raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
@@ -337,484 +324,315 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     def _read_snapshot_table(
         self, table_name: str, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Full-refresh paginated read.  Used by ``metrics``.
-
-        Klaviyo's ``metrics`` endpoint has no timestamp filter, so we
-        always reload the full set.  The table is small (api_doc:
-        typically < 200 records) and the L tier is generous.
-        """
+        """Full-refresh paginated read, streamed page by page (``metrics``)."""
         url = f"{BASE_URL}/{table_name}/"
         params = self._initial_params(table_name, table_options)
-        records: list[dict[str, Any]] = []
-        for raw in paginate_get(self._session, url, params, table_name):
-            records.append(flatten_record(raw))
-        return iter(records), {}
+        rows = (flatten_record(raw) for raw in paginate_get(self._session, url, params, table_name))
+        return rows, {}
 
     # ================================================================== #
-    # Generic CDC / append reader
+    # Shared cursor walk (all incremental single-driver reads)
+    # ================================================================== #
+
+    def _walk_cursor(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        url: str,
+        params: dict[str, str],
+        label: str,
+        cursor_field: str,
+        state: dict | None,
+        max_records: int,
+        transform: Callable[[dict], dict],
+        lookback_seconds: int = 0,
+    ) -> tuple[list[dict], dict]:
+        """Walk pages oldest first; return ``(rows, next_state)``.
+
+        Emits rows after the stored cursor (plus rows at the cursor
+        timestamp whose ``id`` was not yet emitted) and before the init
+        cap, stopping after ``max_records`` new rows.  When the previous
+        read had drained to the cap and ``lookback_seconds`` is set,
+        rows in the lookback window before the cursor are re-emitted
+        too (merged on ``id``; they don't count toward the cap).
+        """
+        cursor, seen, was_drained = _cursor_state(state)
+        cursor_dt = _parse_iso(cursor) if cursor else None
+        lookback_dt = (
+            cursor_dt - timedelta(seconds=lookback_seconds)
+            if cursor_dt is not None and was_drained and lookback_seconds > 0
+            else None
+        )
+        init_dt = _parse_iso(self._init_ts)
+        rows: list[dict] = []
+        new_rows: list[dict] = []
+        pacer = make_pacer(label)
+        for raw in paginate_get(self._session, url, params, label, pacer=pacer):
+            row = transform(raw)
+            stamp = _try_parse_iso(row.get(cursor_field))
+            if stamp is None or row.get("id") is None:
+                _LOG.warning(
+                    "Skipping %s record without %s/id: %s", label, cursor_field, row.get("id")
+                )
+                continue
+            if stamp >= init_dt:
+                continue
+            if cursor_dt is not None and stamp < cursor_dt:
+                if lookback_dt is not None and stamp >= lookback_dt:
+                    rows.append(row)
+                continue
+            if stamp == cursor_dt and row["id"] in seen:
+                continue
+            if new_rows and stamp < _parse_iso(new_rows[-1][cursor_field]):
+                raise RuntimeError(f"Klaviyo returned {label} out of {cursor_field} order")
+            rows.append(row)
+            new_rows.append(row)
+            if len(new_rows) >= max_records:
+                return rows, _next_cursor_state(new_rows, cursor_field, state, drained=False)
+        return rows, _next_cursor_state(new_rows, cursor_field, state, drained=True)
+
+    def _cursor_filter(self, table_name: str, cursor: str | None, lower: str | None) -> list[str]:
+        """Server-side filter parts: a superset of the rows still needed.
+
+        ``greater-than``-only tables get a bound one second below
+        ``lower`` (whole-second precision); the rest ``greater-or-equal``.
+        """
+        if not lower:
+            return []
+        field = CURSOR_FIELD[table_name]
+        bound_dt = _parse_iso(lower).replace(microsecond=0)
+        if table_name in GREATER_THAN_ONLY_TABLES:
+            return [f"greater-than({field},{_format_iso(bound_dt - _ONE_SECOND)})"]
+        del cursor
+        return [f"greater-or-equal({field},{_format_iso(bound_dt)})"]
+
+    def _max_records(self, table_options: dict[str, str]) -> int:
+        return parse_int_option(
+            table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+        )
+
+    def _finish(self, rows: list[dict], start_offset: dict, end_offset: dict):
+        if not rows and end_offset == start_offset:
+            return iter([]), start_offset
+        return iter(rows), end_offset
+
+    # ================================================================== #
+    # Generic CDC reader (profiles, lists, flows, segments, templates)
     # ================================================================== #
 
     def _read_incremental(
-        self,
-        table_name: str,
-        start_offset: dict,
-        table_options: dict[str, str],
+        self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Paginated incremental read for the single-cursor tables.
-
-        Handles ``profiles``, ``lists``, ``flows``, ``segments``,
-        ``templates``.  ``events`` and ``campaigns`` use dedicated
-        readers (events: 1-hour lookback + partitioned; campaigns:
-        channel fan-out).
-
-        Termination contract:
-          * The cursor advances to ``max(seen_cursor, _init_ts)`` when
-            the API window is fully drained.  This makes a follow-up
-            call with the returned offset terminate immediately (since
-            ``start >= _init_ts`` short-circuits).
-          * The cursor is capped at ``_init_ts`` even when the API
-            returns rows past it (defensive: server may not always
-            honor a hypothetical ``less-than`` cap, and we don't
-            enforce one for these L-tier endpoints to keep query
-            shapes simple).
-        """
-        cursor_key = CURSOR_FIELD[table_name]
-        since: str | None = start_offset.get("cursor")
-
-        # Already drained up to init_ts — return a stable offset so
-        # the framework terminates this microbatch.
-        if since and since >= self._init_ts:
-            return iter([]), start_offset
-
-        max_records = parse_int_option(table_options, "max_records_per_batch")
-        lookback = (
-            parse_int_option(
-                table_options,
-                "lookback_seconds",
-                DEFAULT_LOOKBACK_SECONDS.get(table_name, 0),
-            )
-            or 0
-        )
-
-        url = f"{BASE_URL}/{table_name}/"
+        """Single-driver incremental read for the single-cursor tables."""
+        cursor, _, _ = _cursor_state(start_offset)
         params = self._initial_params(table_name, table_options)
         params["sort"] = SORT_FIELD[table_name]
-
-        if since:
-            params["filter"] = self._make_cursor_filter(table_name, since, lookback)
-
-        pacer = make_pacer(table_name)
-        records: list[dict[str, Any]] = []
-        max_seen: str | None = since
-        cap_hit = False
-
-        for raw in paginate_get(self._session, url, params, table_name, pacer=pacer):
-            flat = flatten_record(raw)
-            cursor_val = flat.get(cursor_key)
-
-            # When we applied a lookback (``lists`` / ``segments``)
-            # records strictly <= ``since`` slipped through the
-            # server-side filter — drop them here.  For ``greater-or-
-            # equal`` tables the server may also return the boundary
-            # record on every refresh; drop it too to keep the cursor
-            # strictly forward-moving.
-            if since and cursor_val is not None and cursor_val <= since:
-                continue
-
-            # Defensive: drop records past init_ts so the cursor never
-            # advances past the cap.
-            if cursor_val is not None and cursor_val > self._init_ts:
-                continue
-
-            records.append(flat)
-            if cursor_val is not None and (max_seen is None or cursor_val > max_seen):
-                max_seen = cursor_val
-
-            if max_records is not None and len(records) >= max_records:
-                cap_hit = True
-                break
-
-        if cap_hit:
-            return iter(records), {"cursor": max_seen}
-
-        # Window drained — pin the cursor at init_ts so the next call
-        # short-circuits (or, if we did see records past ``since``,
-        # use the larger of the two).
-        if max_seen and max_seen >= self._init_ts:
-            end_cursor = max_seen
-        else:
-            end_cursor = self._init_ts
-        return iter(records), {"cursor": end_cursor}
+        filters = self._cursor_filter(table_name, cursor, cursor)
+        if filters:
+            params["filter"] = ",".join(filters)
+        rows, end_offset = self._walk_cursor(
+            url=f"{BASE_URL}/{table_name}/",
+            params=params,
+            label=table_name,
+            cursor_field=CURSOR_FIELD[table_name],
+            state=start_offset,
+            max_records=self._max_records(table_options),
+            transform=flatten_record,
+        )
+        return self._finish(rows, start_offset, end_offset)
 
     # ================================================================== #
-    # Events — single-driver path (paginated, 1-hour lookback)
+    # Events
     # ================================================================== #
+
+    @staticmethod
+    def _event_row(raw: dict) -> dict:
+        flat = flatten_record(raw)
+        flat["profile_id"] = relationship_id(raw, "profile")
+        flat["metric_id"] = relationship_id(raw, "metric")
+        props = flat.get("event_properties")
+        if props is not None and not isinstance(props, str):
+            flat["event_properties"] = json.dumps(props)
+        return flat
+
+    def _events_lookback(self, table_options: dict[str, str]) -> int:
+        return parse_int_option(
+            table_options, "lookback_seconds", EVENTS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
+        )
+
+    def _events_window_seconds(self, table_options: dict[str, str]) -> int:
+        return parse_int_option(table_options, "window_seconds", EVENTS_DEFAULT_WINDOW_SECONDS)
+
+    def _events_start(self, table_options: dict[str, str], start_offset: dict | None) -> str | None:
+        """Where an events read starts: offset cursor, ``start_timestamp``, or oldest event."""
+        cursor = (start_offset or {}).get("cursor")
+        if cursor:
+            return cursor
+        return table_options.get("start_timestamp") or self._oldest_event_datetime()
+
+    def _oldest_event_datetime(self) -> str | None:
+        """One request for the account's oldest event (cached per instance)."""
+        if not hasattr(self, "_oldest_event"):
+            params = {"sort": "datetime", "page[size]": "1"}
+            first = next(
+                iter(paginate_get(self._session, f"{BASE_URL}/events/", params, "events")), None
+            )
+            self._oldest_event = flatten_record(first).get("datetime") if first else None
+        return self._oldest_event
 
     def _read_events_single(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
+        self, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Single-driver event reader used when partitioning is off.
-
-        Same shape as ``_read_incremental`` but with the events-
-        specific 1-hour lookback and FK-hoisting for
-        ``profile_id`` / ``metric_id``.  Used both when the framework
-        falls back from ``SupportsPartitionedStream`` and as the
-        ``read_table`` entry point for the same table.
-        """
-        since: str | None = start_offset.get("cursor")
-
-        if since and since >= self._init_ts:
-            return iter([]), start_offset
-
-        max_records = parse_int_option(table_options, "max_records_per_batch")
-        lookback = (
-            parse_int_option(
-                table_options,
-                "lookback_seconds",
-                EVENTS_DEFAULT_LOOKBACK_SECONDS,
-            )
-            or 0
-        )
-
-        # Apply lookback to the cursor we send to the server (events
-        # supports ``greater-or-equal``).  We still strict-`>` filter
-        # client-side to make the boundary exclusive.
-        since_param = _subtract_seconds(since, lookback) if since else None
-
-        url = f"{BASE_URL}/events/"
+        """Single-driver events read (used when partitioning is off)."""
+        cursor, _, drained = _cursor_state(start_offset)
+        lookback = self._events_lookback(table_options)
+        lower = cursor or table_options.get("start_timestamp")
+        if cursor and drained and lookback:
+            lower = _subtract_seconds(cursor, lookback)
         params = self._initial_params("events", table_options)
         params["sort"] = SORT_FIELD["events"]
-        filter_parts = []
-        if since_param:
-            filter_parts.append(f"greater-or-equal(datetime,{since_param})")
-        # Server-side cap at init_ts so we never include records past
-        # connector init — guarantees the cap_hit ladder converges.
-        filter_parts.append(f"less-than(datetime,{self._init_ts})")
-        params["filter"] = ",".join(filter_parts)
-
-        records: list[dict[str, Any]] = []
-        max_seen: str | None = since
-        cap_hit = False
-
-        for raw in paginate_get(self._session, url, params, "events"):
-            flat = flatten_record(raw)
-            flat["profile_id"] = relationship_id(raw, "profile")
-            flat["metric_id"] = relationship_id(raw, "metric")
-
-            cursor_val = flat.get("datetime")
-
-            # Strict `>` to make the lookback-tolerant filter exclusive.
-            if since and cursor_val is not None and cursor_val <= since:
-                continue
-            # Defensive: drop anything past the cap.
-            if cursor_val is not None and cursor_val >= self._init_ts:
-                continue
-
-            records.append(flat)
-            if cursor_val is not None and (max_seen is None or cursor_val > max_seen):
-                max_seen = cursor_val
-
-            if max_records is not None and len(records) >= max_records:
-                cap_hit = True
-                break
-
-        if cap_hit:
-            return iter(records), {"cursor": max_seen}
-
-        if max_seen and max_seen >= self._init_ts:
-            end_cursor = max_seen
-        else:
-            end_cursor = self._init_ts
-        return iter(records), {"cursor": end_cursor}
-
-    # ================================================================== #
-    # Events — partitioned path
-    # ================================================================== #
+        filters = self._cursor_filter("events", cursor, lower)
+        filters.append(f"less-than(datetime,{self._init_ts})")
+        params["filter"] = ",".join(filters)
+        rows, end_offset = self._walk_cursor(
+            url=f"{BASE_URL}/events/",
+            params=params,
+            label="events",
+            cursor_field="datetime",
+            state=start_offset if cursor else {"cursor": None},
+            max_records=self._max_records(table_options),
+            transform=self._event_row,
+            lookback_seconds=lookback,
+        )
+        if not cursor and table_options.get("start_timestamp"):
+            rows = [
+                r
+                for r in rows
+                if _parse_iso(r["datetime"]) >= _parse_iso(table_options["start_timestamp"])
+            ]
+        return self._finish(rows, start_offset, end_offset)
 
     def _events_partitions(
-        self,
-        table_options: dict[str, str],
-        start_offset: dict | None,
-        end_offset: dict | None,
+        self, table_options: dict[str, str], start_offset: dict | None, end_offset: dict | None
     ) -> list[dict]:
-        """Split the events cursor range into fixed-size time windows."""
-        end_cursor = (end_offset or {}).get("cursor") or self._init_ts
-        start_cursor = (start_offset or {}).get("cursor")
-        if start_cursor is None:
-            # First microbatch — start from a sensible default (an hour
-            # before the cap).  The caller can override via
-            # ``start_timestamp`` for backfills.
-            override = (table_options or {}).get("start_timestamp")
-            if override:
-                start_cursor = override
-            else:
-                start_cursor = _subtract_seconds(end_cursor, EVENTS_DEFAULT_WINDOW_SECONDS)
+        """Split the events range into ``window_seconds`` windows.
 
-        if start_cursor >= end_cursor:
+        Streaming: ``[start, end_offset)``, widened back by the lookback
+        when the previous microbatch reached the cap (CDC merge).  Batch
+        (no offsets): the whole history up to the cap.
+        """
+        start = self._events_start(table_options, start_offset)
+        if start is None:
             return []
-
-        window_seconds = (
-            parse_int_option(
-                table_options,
-                "window_seconds",
-                EVENTS_DEFAULT_WINDOW_SECONDS,
-            )
-            or EVENTS_DEFAULT_WINDOW_SECONDS
-        )
-
+        end = (end_offset or {}).get("cursor") or self._init_ts
+        if start_offset is not None and end_offset is not None and start_offset == end_offset:
+            return []
+        if (start_offset or {}).get("drained"):
+            start = _subtract_seconds(start, self._events_lookback(table_options))
+        window = self._events_window_seconds(table_options)
         partitions: list[dict] = []
-        cur = start_cursor
-        # Bound the number of partitions to avoid pathological splits
-        # when a user passes a very old ``start_timestamp`` with a tiny
-        # ``window_seconds``.  500 windows is plenty (e.g. 500 days at
-        # 1-day windows).
-        for _ in range(500):
-            if cur >= end_cursor:
-                break
-            next_end = min(_add_seconds(cur, window_seconds), end_cursor)
-            partitions.append({"start": cur, "end": next_end})
-            cur = next_end
+        cur = start
+        while _parse_iso(cur) < _parse_iso(end):
+            nxt = _add_seconds(cur, window)
+            nxt = nxt if _parse_iso(nxt) < _parse_iso(end) else end
+            partitions.append({"start": cur, "end": nxt})
+            cur = nxt
         return partitions
 
     def _read_events_partition(
         self, partition: dict, table_options: dict[str, str]
     ) -> Iterator[dict]:
-        """Read records for a single events time-window partition.
-
-        Runs on an executor.  Builds its own filter from the partition
-        bounds; pagination uses ``links.next`` cursors as usual.
-        """
-        start = partition["start"]
-        end = partition["end"]
-
-        url = f"{BASE_URL}/events/"
+        """Stream one events time window (``[start, end)``), page by page."""
         params = self._initial_params("events", table_options)
         params["sort"] = SORT_FIELD["events"]
-        params["filter"] = f"greater-or-equal(datetime,{start}),less-than(datetime,{end})"
-
-        records: list[dict[str, Any]] = []
-        for raw in paginate_get(self._session, url, params, "events"):
-            flat = flatten_record(raw)
-            flat["profile_id"] = relationship_id(raw, "profile")
-            flat["metric_id"] = relationship_id(raw, "metric")
-            records.append(flat)
-        return iter(records)
+        params["filter"] = (
+            f"greater-or-equal(datetime,{partition['start']}),less-than(datetime,{partition['end']})"
+        )
+        for raw in paginate_get(self._session, f"{BASE_URL}/events/", params, "events"):
+            yield self._event_row(raw)
 
     # ================================================================== #
     # Campaigns — channel fan-out
     # ================================================================== #
 
-    def _read_campaigns(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
-    ) -> tuple[Iterator[dict], dict]:
-        """Single-driver campaigns reader (channel fan-out).
-
-        Klaviyo requires a ``messages.channel`` filter on every request,
-        so we make one paginated request per channel and union the
-        results.  The cursor is a per-channel bag, e.g.::
-
-            {"updated_at__email": "...", "updated_at__sms": "..."}
-
-        On revision 2024-10-15 the filter accepts ``email`` and ``sms``
-        only; see ``CAMPAIGN_CHANNELS``.  Each channel terminates
-        independently at ``_init_ts``; the microbatch terminates only
-        when every channel has drained.  Dedup-by-id is unnecessary
-        because a campaign belongs to exactly one channel — the filter
-        is mutually exclusive across the active values.
-        """
-        max_records = parse_int_option(table_options, "max_records_per_batch")
-
-        end_offset = dict(start_offset) if start_offset else {}
-        all_records: list[dict[str, Any]] = []
-        cap_hit = False
-
-        for channel in CAMPAIGN_CHANNELS:
-            key = f"updated_at__{channel}"
-            since: str | None = (start_offset or {}).get(key)
-
-            if since and since >= self._init_ts:
-                # Channel already drained — keep the existing offset
-                # and skip the request.
-                end_offset[key] = since
-                continue
-
-            channel_records, channel_cursor, channel_cap_hit = self._read_campaigns_channel(
-                channel=channel,
-                since=since,
-                table_options=table_options,
-                remaining=((max_records - len(all_records)) if max_records is not None else None),
-            )
-            all_records.extend(channel_records)
-            end_offset[key] = channel_cursor or (since or self._init_ts)
-            if channel_cap_hit:
-                cap_hit = True
-                # We stop the fan-out here so the next microbatch
-                # resumes from the correct per-channel cursors.
-                break
-
-        # Mark the rest of the channels as untouched (preserve their
-        # existing offsets, or seed to None which is fine).
-        if cap_hit:
-            for channel in CAMPAIGN_CHANNELS:
-                end_offset.setdefault(
-                    f"updated_at__{channel}",
-                    (start_offset or {}).get(f"updated_at__{channel}"),
-                )
-
-        # AvailableNow termination guard: if nothing changed return
-        # start_offset verbatim so the framework converges.
-        if not all_records and end_offset == (start_offset or {}):
-            return iter([]), start_offset or {}
-        return iter(all_records), end_offset
-
-    def _read_campaigns_channel(
-        self,
-        channel: str,
-        since: str | None,
-        table_options: dict[str, str],
-        remaining: int | None,
-    ) -> tuple[list[dict[str, Any]], str | None, bool]:
-        """Walk one campaigns channel; return ``(records, cursor, capped)``.
-
-        ``remaining`` caps the records returned by this channel call.
-        ``None`` means uncapped.  ``capped`` is True when we stopped
-        early because we hit the cap.
-        """
-        url = f"{BASE_URL}/campaigns/"
+    def _campaign_params(
+        self, table_options: dict[str, str], channel: str, lower: str | None
+    ) -> dict:
         params = self._initial_params("campaigns", table_options)
         params["sort"] = SORT_FIELD["campaigns"]
+        filters = [f"equals(messages.channel,'{channel}')"]
+        filters += self._cursor_filter("campaigns", lower, lower)
+        filters.append(f"less-than(updated_at,{self._init_ts})")
+        params["filter"] = ",".join(filters)
+        return params
 
-        filter_parts = [f"equals(messages.channel,'{channel}')"]
-        if since:
-            filter_parts.append(f"greater-or-equal(updated_at,{since})")
-        # Server-side cap to guarantee termination.  ``campaigns``
-        # supports ``less-than`` on ``updated_at`` per the api_doc.
-        filter_parts.append(f"less-than(updated_at,{self._init_ts})")
-        params["filter"] = ",".join(filter_parts)
+    def _read_campaigns(
+        self, start_offset: dict, table_options: dict[str, str]
+    ) -> tuple[Iterator[dict], dict]:
+        """Single-driver campaigns read: one cursor walk per channel.
 
-        records: list[dict[str, Any]] = []
-        max_seen: str | None = since
-        cap_hit = False
-
-        for raw in paginate_get(self._session, url, params, "campaigns"):
-            flat = flatten_record(raw)
-            # Stamp the queried channel on the row so callers can join
-            # / filter by it without re-parsing nested data.
-            flat["channel"] = channel
-            cursor_val = flat.get("updated_at")
-
-            if since and cursor_val is not None and cursor_val <= since:
-                continue
-            if cursor_val is not None and cursor_val >= self._init_ts:
-                continue
-
-            records.append(flat)
-            if cursor_val is not None and (max_seen is None or cursor_val > max_seen):
-                max_seen = cursor_val
-
-            if remaining is not None and len(records) >= remaining:
-                cap_hit = True
+        Offset: ``{"channels": {channel: cursor_state}}``.  The cap is
+        shared across channels; a channel left unread this batch keeps
+        its state.  A campaign belongs to exactly one channel.
+        """
+        remaining = self._max_records(table_options)
+        channels = dict((start_offset or {}).get("channels") or {})
+        rows: list[dict] = []
+        for channel in CAMPAIGN_CHANNELS:
+            if remaining <= 0:
                 break
-
-        if cap_hit:
-            return records, max_seen, True
-        # Window drained — pin cursor at init_ts so next call short-
-        # circuits.
-        end_cursor = max_seen if max_seen and max_seen >= self._init_ts else self._init_ts
-        return records, end_cursor, False
+            state = channels.get(channel)
+            cursor, _, _ = _cursor_state(state)
+            channel_rows, channels[channel] = self._walk_cursor(
+                url=f"{BASE_URL}/campaigns/",
+                params=self._campaign_params(table_options, channel, cursor),
+                label="campaigns",
+                cursor_field="updated_at",
+                state=state,
+                max_records=remaining,
+                transform=lambda raw, ch=channel: {**flatten_record(raw), "channel": ch},
+            )
+            rows.extend(channel_rows)
+            remaining -= len(channel_rows)
+        return self._finish(rows, start_offset, {"channels": channels})
 
     def _campaigns_partitions(
-        self,
-        start_offset: dict | None,
-        end_offset: dict | None,
+        self, start_offset: dict | None, end_offset: dict | None
     ) -> list[dict]:
-        """One partition per Klaviyo campaign channel.
-
-        Channels are read independently — that's the natural axis of
-        parallelism for this endpoint.  We propagate per-channel
-        cursors from ``start_offset`` into each partition descriptor
-        so executors don't need driver-side state.
-
-        Returns an empty list when ``start_offset == end_offset`` (i.e.
-        the microbatch has nothing to do) — the framework's
-        convergence contract requires equality-of-offsets to produce
-        zero partitions.
-        """
-        # Convergence: when start and end offsets are equal, every
-        # channel has already drained to the cap. Nothing to schedule.
+        """One partition per channel, reading ``[previous cap, cap)``."""
         if start_offset is not None and end_offset is not None and start_offset == end_offset:
             return []
-        del end_offset  # cap is already in self._init_ts
-        partitions = []
-        for channel in CAMPAIGN_CHANNELS:
-            key = f"updated_at__{channel}"
-            since = (start_offset or {}).get(key)
-            partitions.append({"channel": channel, "since": since or ""})
-        return partitions
+        since = (start_offset or {}).get("cap") or ""
+        return [{"channel": channel, "since": since} for channel in CAMPAIGN_CHANNELS]
 
     def _read_campaigns_partition(
         self, partition: dict, table_options: dict[str, str]
     ) -> Iterator[dict]:
-        """Read one channel's worth of campaigns on an executor."""
+        """Stream one channel's campaigns updated since the previous cap."""
         channel = partition["channel"]
         since = partition.get("since") or None
-        records, _, _ = self._read_campaigns_channel(
-            channel=channel,
-            since=since,
-            table_options=table_options,
-            remaining=None,
-        )
-        return iter(records)
+        since_dt = _parse_iso(since) if since else None
+        init_dt = _parse_iso(self._init_ts)
+        params = self._campaign_params(table_options, channel, since)
+        for raw in paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns"):
+            row = {**flatten_record(raw), "channel": channel}
+            stamp = _try_parse_iso(row.get("updated_at"))
+            if stamp is None or stamp >= init_dt or (since_dt is not None and stamp < since_dt):
+                continue
+            yield row
 
     # ================================================================== #
     # Helpers
     # ================================================================== #
 
     def _initial_params(self, table_name: str, table_options: dict[str, str]) -> dict[str, str]:
-        """Return the per-page params for a paginated request.
+        """Return ``page[size]`` (clamped to the endpoint max) when supported.
 
-        Applies ``page[size]`` based on ``page_size`` from
-        ``table_options`` clamped to the endpoint's max.
-
-        ``metrics`` and ``campaigns`` reject the ``page[size]`` parameter
-        at runtime with HTTP 400 (``'page_size' is not a valid field for
-        the resource ...``) — verified live against the 2024-10-15 API
-        revision.  Both still support ``page[cursor]`` for pagination,
-        so we just omit ``page[size]`` and let the server use its
-        default page size.  ``MAX_PAGE_SIZE`` is set to 0 for these
-        tables to opt them out cleanly.
+        ``metrics`` and ``campaigns`` reject ``page[size]`` with HTTP 400
+        on revision 2024-10-15 (``MAX_PAGE_SIZE`` 0), so it is omitted and
+        the server default applies; ``page[cursor]`` still paginates.
         """
         max_size = MAX_PAGE_SIZE.get(table_name, 100)
         if max_size <= 0:
             return {}
         requested = parse_int_option(table_options, "page_size", max_size)
-        size = max(1, min(requested or max_size, max_size))
-        return {"page[size]": str(size)}
-
-    def _make_cursor_filter(self, table_name: str, since: str, lookback_seconds: int) -> str:
-        """Build the ``filter=`` expression for an incremental call.
-
-        Tables fall into two filter dialects:
-
-        * ``GREATER_THAN_ONLY_TABLES`` (lists, segments) — only
-          ``greater-than`` is supported on ``updated``.  We subtract
-          ``lookback_seconds`` from ``since`` so the strict ``>``
-          boundary catches records whose timestamp equals the previous
-          cursor.
-        * ``GTE_FILTER_TABLES`` — ``greater-or-equal`` is supported.
-          We use that directly and drop the boundary record client-
-          side to keep the cursor strictly forward-moving.
-        """
-        cursor_field = CURSOR_FIELD[table_name]
-        if table_name in GREATER_THAN_ONLY_TABLES:
-            bound = _subtract_seconds(since, lookback_seconds) if lookback_seconds > 0 else since
-            return f"greater-than({cursor_field},{bound})"
-        if table_name in GTE_FILTER_TABLES:
-            return f"greater-or-equal({cursor_field},{since})"
-        # Defensive fallback — shouldn't be reachable for the tables
-        # that go through this code path.
-        return f"greater-or-equal({cursor_field},{since})"
+        return {"page[size]": str(max(1, min(requested, max_size)))}

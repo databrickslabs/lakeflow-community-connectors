@@ -1,7 +1,7 @@
 [
   {
     "type": "flow",
-    "id": "UwegjB",
+    "id": "S87MG8",
     "attributes": {
       "name": "Essential Flow Recommendation_",
       "status": "draft",
@@ -13,19 +13,19 @@
     "relationships": {
       "flow-actions": {
         "links": {
-          "self": "https://a.klaviyo.com/api/flows/UwegjB/relationships/flow-actions/",
-          "related": "https://a.klaviyo.com/api/flows/UwegjB/flow-actions/"
+          "self": "https://a.klaviyo.com/api/flows/S87MG8/relationships/flow-actions/",
+          "related": "https://a.klaviyo.com/api/flows/S87MG8/flow-actions/"
         }
       },
       "tags": {
         "links": {
-          "self": "https://a.klaviyo.com/api/flows/UwegjB/relationships/tags/",
-          "related": "https://a.klaviyo.com/api/flows/UwegjB/tags/"
+          "self": "https://a.klaviyo.com/api/flows/S87MG8/relationships/tags/",
+          "related": "https://a.klaviyo.com/api/flows/S87MG8/tags/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/flows/UwegjB/"
+      "self": "https://a.klaviyo.com/api/flows/S87MG8/"
     }
   }
 ]

@@ -1,7 +1,7 @@
 [
   {
     "type": "list",
-    "id": "XHmvHL",
+    "id": "SAYK7T",
     "attributes": {
       "name": "SMS List",
       "created": "2025-12-28T21:51:50+00:00",
@@ -11,30 +11,30 @@
     "relationships": {
       "profiles": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/XHmvHL/relationships/profiles/",
-          "related": "https://a.klaviyo.com/api/lists/XHmvHL/profiles/"
+          "self": "https://a.klaviyo.com/api/lists/SAYK7T/relationships/profiles/",
+          "related": "https://a.klaviyo.com/api/lists/SAYK7T/profiles/"
         }
       },
       "tags": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/XHmvHL/relationships/tags/",
-          "related": "https://a.klaviyo.com/api/lists/XHmvHL/tags/"
+          "self": "https://a.klaviyo.com/api/lists/SAYK7T/relationships/tags/",
+          "related": "https://a.klaviyo.com/api/lists/SAYK7T/tags/"
         }
       },
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/XHmvHL/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/lists/XHmvHL/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/lists/SAYK7T/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/lists/SAYK7T/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/lists/XHmvHL/"
+      "self": "https://a.klaviyo.com/api/lists/SAYK7T/"
     }
   },
   {
     "type": "list",
-    "id": "R63KX5",
+    "id": "SXQX8D",
     "attributes": {
       "name": "Email List",
       "created": "2025-12-28T21:51:50+00:00",
@@ -44,30 +44,30 @@
     "relationships": {
       "profiles": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/R63KX5/relationships/profiles/",
-          "related": "https://a.klaviyo.com/api/lists/R63KX5/profiles/"
+          "self": "https://a.klaviyo.com/api/lists/SXQX8D/relationships/profiles/",
+          "related": "https://a.klaviyo.com/api/lists/SXQX8D/profiles/"
         }
       },
       "tags": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/R63KX5/relationships/tags/",
-          "related": "https://a.klaviyo.com/api/lists/R63KX5/tags/"
+          "self": "https://a.klaviyo.com/api/lists/SXQX8D/relationships/tags/",
+          "related": "https://a.klaviyo.com/api/lists/SXQX8D/tags/"
         }
       },
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/R63KX5/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/lists/R63KX5/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/lists/SXQX8D/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/lists/SXQX8D/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/lists/R63KX5/"
+      "self": "https://a.klaviyo.com/api/lists/SXQX8D/"
     }
   },
   {
     "type": "list",
-    "id": "VQimRT",
+    "id": "S458DD",
     "attributes": {
       "name": "Preview List",
       "created": "2025-12-28T21:51:50+00:00",
@@ -77,25 +77,25 @@
     "relationships": {
       "profiles": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/VQimRT/relationships/profiles/",
-          "related": "https://a.klaviyo.com/api/lists/VQimRT/profiles/"
+          "self": "https://a.klaviyo.com/api/lists/S458DD/relationships/profiles/",
+          "related": "https://a.klaviyo.com/api/lists/S458DD/profiles/"
         }
       },
       "tags": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/VQimRT/relationships/tags/",
-          "related": "https://a.klaviyo.com/api/lists/VQimRT/tags/"
+          "self": "https://a.klaviyo.com/api/lists/S458DD/relationships/tags/",
+          "related": "https://a.klaviyo.com/api/lists/S458DD/tags/"
         }
       },
       "flow-triggers": {
         "links": {
-          "self": "https://a.klaviyo.com/api/lists/VQimRT/relationships/flow-triggers/",
-          "related": "https://a.klaviyo.com/api/lists/VQimRT/flow-triggers/"
+          "self": "https://a.klaviyo.com/api/lists/S458DD/relationships/flow-triggers/",
+          "related": "https://a.klaviyo.com/api/lists/S458DD/flow-triggers/"
         }
       }
     },
     "links": {
-      "self": "https://a.klaviyo.com/api/lists/VQimRT/"
+      "self": "https://a.klaviyo.com/api/lists/S458DD/"
     }
   }
 ]

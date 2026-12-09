@@ -573,7 +573,8 @@ GET https://a.klaviyo.com/api/campaigns/{campaign_id}   (single record)
 | `fields[campaign-message]` | No | string[] | — | — | If using `include=campaign-messages` |
 | `include` | No | string[] | — | — | `campaign-messages`, `tags` |
 | `page[cursor]` | No | string | — | — | From `links.next` |
-| `page[size]` | No | integer | 100 | 100 | Max 100 per page |
+
+**`page[size]`:** not accepted — revision `2024-10-15` rejects it with HTTP 400 (`'page_size' is not a valid field`); the server default page size applies and `page[cursor]` still paginates.
 
 **IMPORTANT:** The `filter` parameter is **required** and must include a channel specifier. On revision `2024-10-15` the filter accepts only two channel values (verified live):
 - `equals(messages.channel,'email')`

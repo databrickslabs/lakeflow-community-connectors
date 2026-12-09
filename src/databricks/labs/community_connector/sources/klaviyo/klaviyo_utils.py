@@ -35,6 +35,10 @@ INITIAL_BACKOFF_SECONDS = 1.0  # doubled each retry; jittered ±20%.
 # Per-request timeouts.  Tuple form: (connect, read).  Read timeout is
 # larger because Klaviyo can be slow on large pages (events, templates).
 REQUEST_TIMEOUT: tuple[float, float] = (5.0, 30.0)
+# Upper bound on an honoured ``Retry-After`` (seconds).
+MAX_RETRY_AFTER_SECONDS = 300.0
+# Statuses that mean the API key is wrong or lacks the needed scope.
+AUTH_ERROR_STATUS_CODES = frozenset({401, 403})
 
 
 # --------------------------------------------------------------------------- #
@@ -43,12 +47,18 @@ REQUEST_TIMEOUT: tuple[float, float] = (5.0, 30.0)
 
 
 def parse_int_option(
-    table_options: dict[str, str], key: str, default: int | None = None
+    table_options: dict[str, str],
+    key: str,
+    default: int | None = None,
+    *,
+    allow_zero: bool = False,
 ) -> int | None:
-    """Read a positive integer option from ``table_options``.
+    """Read an integer option from ``table_options``.
 
     Returns ``default`` when the key is missing, the value is empty, or
-    the value fails to parse / is not strictly positive.
+    the value fails to parse or is out of range (must be positive, or
+    non-negative with ``allow_zero`` — e.g. ``lookback_seconds=0`` turns
+    the lookback off).
     """
     raw = table_options.get(key)
     if raw is None or raw == "":
@@ -57,7 +67,8 @@ def parse_int_option(
         value = int(raw)
     except (TypeError, ValueError):
         return default
-    return value if value > 0 else default
+    minimum = 0 if allow_zero else 1
+    return value if value >= minimum else default
 
 
 # --------------------------------------------------------------------------- #
@@ -143,18 +154,22 @@ def make_pacer(table_name: str) -> RatePacer | None:
 # --------------------------------------------------------------------------- #
 
 
-def _compute_retry_after(response: requests.Response, fallback: float) -> float:
-    """Return the wait time (s) for a retriable response."""
-    raw = response.headers.get("Retry-After")
-    if raw is None:
-        return fallback
+def _retry_wait(response: requests.Response | None, backoff: float) -> float:
+    """Seconds to wait before the next attempt.
+
+    Honours ``Retry-After`` (seconds; Klaviyo sends it on 429), clamped
+    to a sane bound, with *positive* jitter only so the retry never
+    lands before the server's window ends.  Without the header, uses
+    the exponential backoff with ±20% jitter to avoid herd retries.
+    """
+    raw = response.headers.get("Retry-After") if response is not None else None
     try:
-        wait = float(raw)
+        server_wait = float(raw) if raw is not None else None
     except (TypeError, ValueError):
-        return fallback
-    # Klaviyo's Retry-After is in seconds; clamp to a sane upper bound
-    # to avoid pathological waits in case of misbehaving headers.
-    return max(0.0, min(wait, 300.0))
+        server_wait = None
+    if server_wait is not None:
+        return max(0.0, min(server_wait, MAX_RETRY_AFTER_SECONDS)) * (1.0 + random.uniform(0, 0.2))
+    return backoff * (1.0 + random.uniform(-0.2, 0.2))
 
 
 def request_with_retry(
@@ -165,39 +180,43 @@ def request_with_retry(
 ) -> requests.Response:
     """Issue a GET request with exponential backoff on retriable errors.
 
-    * Honors ``Retry-After`` when the server provides it (Klaviyo
-      returns this on 429 with a value in seconds).
-    * Adds ±20% jitter to the backoff to avoid herd retries.
-    * Caps retries at ``MAX_RETRIES``; the final response (success or
-      failure) is returned to the caller.
-    * Every request uses ``REQUEST_TIMEOUT`` to bound socket waits.
+    Retries ``RETRIABLE_STATUS_CODES`` and transient network failures
+    (``requests.Timeout`` / ``requests.ConnectionError``) up to
+    ``MAX_RETRIES`` times, waiting per :func:`_retry_wait`.  Returns
+    the final response (success or failure) for the caller to judge;
+    raises ``RuntimeError`` if every attempt failed at the network
+    level.  Every request uses ``REQUEST_TIMEOUT`` to bound socket waits.
     """
     backoff = INITIAL_BACKOFF_SECONDS
-    response: requests.Response | None = None
-    for attempt in range(MAX_RETRIES):
+    failure = ""
+    for attempt in range(1, MAX_RETRIES + 1):
         if pacer is not None:
             pacer.acquire()
-        response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
-        if response.status_code not in RETRIABLE_STATUS_CODES:
-            return response
-        if attempt >= MAX_RETRIES - 1:
+        response: requests.Response | None = None
+        try:
+            response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            failure = type(exc).__name__
+        else:
+            if response.status_code not in RETRIABLE_STATUS_CODES:
+                return response
+            failure = f"HTTP {response.status_code}"
+        if attempt == MAX_RETRIES:
+            if response is not None:
+                return response
             break
-        wait = _compute_retry_after(response, fallback=backoff)
-        # Jitter ±20%.
-        wait *= 1.0 + random.uniform(-0.2, 0.2)
+        wait = _retry_wait(response, backoff)
         _LOG.warning(
-            "Klaviyo %s returned %s; retrying in %.2fs (attempt %d/%d)",
+            "Klaviyo %s failed (%s); retrying in %.2fs (attempt %d/%d)",
             url,
-            response.status_code,
+            failure,
             wait,
-            attempt + 1,
+            attempt,
             MAX_RETRIES,
         )
         time.sleep(max(0.0, wait))
         backoff *= 2.0
-    # If we got here we exhausted retries — let the caller see the
-    # last response (and decide whether to raise).
-    return response  # type: ignore[return-value]
+    raise RuntimeError(f"Klaviyo request to {url} failed after {MAX_RETRIES} attempts ({failure})")
 
 
 def api_get(
@@ -214,10 +233,16 @@ def api_get(
     extract headers (e.g. rate-limit headers) when useful.
     """
     response = request_with_retry(session, url, params=params, pacer=pacer)
-    if response is None or response.status_code != 200:
-        status = response.status_code if response is not None else "no response"
-        body = response.text if response is not None else ""
-        raise RuntimeError(f"Klaviyo API error for {label}: {status} {body}")
+    if response.status_code in AUTH_ERROR_STATUS_CODES:
+        raise RuntimeError(
+            f"Klaviyo rejected the request for {label} ({response.status_code}). "
+            "Check the 'api_key' connection option (a private key, prefix pk_) and "
+            f"that it has read access to {label}. Response: {response.text[:500]}"
+        )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Klaviyo API error for {label}: {response.status_code} {response.text[:500]}"
+        )
     return response.json(), response
 
 
@@ -345,19 +370,3 @@ def relationship_id(raw: dict[str, Any], rel_name: str) -> str | None:
         return None
     rel_id = data.get("id")
     return str(rel_id) if rel_id is not None else None
-
-
-# --------------------------------------------------------------------------- #
-# Cursor / datetime helpers
-# --------------------------------------------------------------------------- #
-
-
-def normalise_iso(value: str | None) -> str | None:
-    """Best-effort: return the input or None.
-
-    Klaviyo emits ISO 8601 strings already; we keep them as-is rather
-    than reparsing into datetimes (which would risk timezone drift).
-    Callers compare strings lexically — safe for RFC 3339 dates with
-    a fixed offset (UTC).
-    """
-    return value
