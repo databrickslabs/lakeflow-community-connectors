@@ -943,7 +943,7 @@ def register_lakeflow_source(spark):
 
             Expected options:
                 - org: Collibra Cloud subdomain (e.g. ``"databricks"`` for
-                  ``https://databricks.collibra.com``). Alternatively pass
+                  ``https://acme.collibra.com``). Alternatively pass
                   ``base_url`` with the full REST base
                   (``https://{org}.collibra.com/rest/2.0``).
                 - access_token: OAuth 2.0 bearer token, minted and injected by
@@ -1062,7 +1062,7 @@ def register_lakeflow_source(spark):
             """Read assets incrementally on the ``lastModifiedOn`` cursor.
 
             ``sortField`` is required on ``/assets``. Live-validated
-            (databricks.collibra.com, 2026-07-25): ``/assets`` accepts ONLY
+            (2026-07-25): ``/assets`` accepts ONLY
             ``NAME`` / ``DISPLAY_NAME`` / ``ID`` — ``LAST_MODIFIED`` is rejected
             (400); that value is valid only on ``/responsibilities`` and
             ``/relations``. We therefore default to ``ID`` (stable keyset order),
