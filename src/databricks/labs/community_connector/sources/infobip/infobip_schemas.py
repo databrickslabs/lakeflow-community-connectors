@@ -9,22 +9,20 @@ from pyspark.sql.types import (
     StructType,
 )
 
-# (table name -> (endpoint path, ingestion kind))
+# table name -> endpoint path
 TABLE_ENDPOINTS = {
     "sms_logs": "/sms/3/logs",
-    "sms_delivery_reports": "/sms/3/reports",
     "email_logs": "/email/1/logs",
-    "email_delivery_reports": "/email/1/reports",
 }
-LOG_TABLES = {"sms_logs", "email_logs"}
-REPORT_TABLES = {"sms_delivery_reports", "email_delivery_reports"}
 
 RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_RETRIES = 6
 INITIAL_BACKOFF = 1.0
+# Upper bound on any single wait, including a server-supplied Retry-After.
+MAX_RETRY_DELAY = 60.0
 REQUEST_TIMEOUT = 30
 
-# Infobip keeps message logs / reports for 48 hours only.
+# Infobip keeps message logs for 48 hours only.
 RETENTION_SECONDS = 48 * 3600
 
 
@@ -76,26 +74,6 @@ SMS_LOGS_SCHEMA = StructType(
     ]
 )
 
-SMS_REPORTS_SCHEMA = StructType(
-    [
-        _s("messageId"),
-        _s("bulkId"),
-        _s("to"),
-        _s("sentAt"),
-        _s("doneAt"),
-        _l("smsCount"),
-        _l("messageCount"),
-        StructField("price", PRICE_STRUCT, True),
-        StructField("status", STATUS_STRUCT, True),
-        StructField("error", ERROR_STRUCT, True),
-        _s("callbackData"),
-        _s("entityId"),
-        _s("applicationId"),
-        _s("campaignReferenceId"),
-        _s("mccMnc"),
-    ]
-)
-
 EMAIL_LOGS_SCHEMA = StructType(
     [
         _s("messageId"),
@@ -121,30 +99,9 @@ EMAIL_LOGS_SCHEMA = StructType(
     ]
 )
 
-EMAIL_REPORTS_SCHEMA = StructType(
-    [
-        _s("messageId"),
-        _s("bulkId"),
-        _s("to"),
-        _s("sentAt"),
-        _s("doneAt"),
-        _l("messageCount"),
-        StructField("price", PRICE_STRUCT, True),
-        StructField("status", STATUS_STRUCT, True),
-        StructField("error", ERROR_STRUCT, True),
-        _s("channel"),
-        _s("callbackData"),
-        _s("campaignReferenceId"),
-        _s("applicationId"),
-        _s("entityId"),
-    ]
-)
-
 TABLE_SCHEMAS = {
     "sms_logs": SMS_LOGS_SCHEMA,
-    "sms_delivery_reports": SMS_REPORTS_SCHEMA,
     "email_logs": EMAIL_LOGS_SCHEMA,
-    "email_delivery_reports": EMAIL_REPORTS_SCHEMA,
 }
 
 TABLE_METADATA = {
@@ -158,6 +115,4 @@ TABLE_METADATA = {
         "cursor_field": "_ingested_at",
         "ingestion_type": "cdc",
     },
-    "sms_delivery_reports": {"primary_keys": ["messageId"], "ingestion_type": "append"},
-    "email_delivery_reports": {"primary_keys": ["messageId"], "ingestion_type": "append"},
 }

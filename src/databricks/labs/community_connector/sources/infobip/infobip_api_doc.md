@@ -1,6 +1,6 @@
 # **Infobip API Documentation**
 
-Scope: four tables — `sms_logs`, `sms_delivery_reports`, `email_logs`, `email_delivery_reports`.
+Scope: four tables — `sms_logs`, `sms_delivery_reports`, `email_logs`, `email_delivery_reports`. The two delivery report tables are documented here for reference but are not implemented by the connector (see the README for the reason).
 
 Research caveat: the research was done via a web-search tool that returns synthesized answers citing the Infobip OpenAPI snapshot (skmtc.dev), Infobip docs pages and the Infobip Go SDK models. Pages could not be fetched directly. Where field-level detail was not confirmed against an official schema, it is marked `TBD:`. The implementer should confirm against the live OpenAPI spec (https://www.infobip.com/docs/api) or a real response during live testing.
 

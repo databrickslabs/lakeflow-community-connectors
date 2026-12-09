@@ -14,4 +14,4 @@ connection:
         Account-specific Infobip base URL, for example `https://api.infobip.com`
         or `https://{subdomain}.api.infobip.com`.
 
-external_options_allowlist: "max_records_per_batch,window_seconds,windows_per_batch,start_timestamp,limit,lookback_seconds"
+external_options_allowlist: "window_seconds,windows_per_batch,start_timestamp,limit,lookback_seconds"

@@ -41,6 +41,9 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import logging
+import math
+import random
 import requests
 
 
@@ -595,19 +598,17 @@ def register_lakeflow_source(spark):
 
     TABLE_ENDPOINTS = {
         "sms_logs": "/sms/3/logs",
-        "sms_delivery_reports": "/sms/3/reports",
         "email_logs": "/email/1/logs",
-        "email_delivery_reports": "/email/1/reports",
     }
-    LOG_TABLES = {"sms_logs", "email_logs"}
-    REPORT_TABLES = {"sms_delivery_reports", "email_delivery_reports"}
 
     RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
     MAX_RETRIES = 6
     INITIAL_BACKOFF = 1.0
+    # Upper bound on any single wait, including a server-supplied Retry-After.
+    MAX_RETRY_DELAY = 60.0
     REQUEST_TIMEOUT = 30
 
-    # Infobip keeps message logs / reports for 48 hours only.
+    # Infobip keeps message logs for 48 hours only.
     RETENTION_SECONDS = 48 * 3600
 
 
@@ -659,26 +660,6 @@ def register_lakeflow_source(spark):
         ]
     )
 
-    SMS_REPORTS_SCHEMA = StructType(
-        [
-            _s("messageId"),
-            _s("bulkId"),
-            _s("to"),
-            _s("sentAt"),
-            _s("doneAt"),
-            _l("smsCount"),
-            _l("messageCount"),
-            StructField("price", PRICE_STRUCT, True),
-            StructField("status", STATUS_STRUCT, True),
-            StructField("error", ERROR_STRUCT, True),
-            _s("callbackData"),
-            _s("entityId"),
-            _s("applicationId"),
-            _s("campaignReferenceId"),
-            _s("mccMnc"),
-        ]
-    )
-
     EMAIL_LOGS_SCHEMA = StructType(
         [
             _s("messageId"),
@@ -704,30 +685,9 @@ def register_lakeflow_source(spark):
         ]
     )
 
-    EMAIL_REPORTS_SCHEMA = StructType(
-        [
-            _s("messageId"),
-            _s("bulkId"),
-            _s("to"),
-            _s("sentAt"),
-            _s("doneAt"),
-            _l("messageCount"),
-            StructField("price", PRICE_STRUCT, True),
-            StructField("status", STATUS_STRUCT, True),
-            StructField("error", ERROR_STRUCT, True),
-            _s("channel"),
-            _s("callbackData"),
-            _s("campaignReferenceId"),
-            _s("applicationId"),
-            _s("entityId"),
-        ]
-    )
-
     TABLE_SCHEMAS = {
         "sms_logs": SMS_LOGS_SCHEMA,
-        "sms_delivery_reports": SMS_REPORTS_SCHEMA,
         "email_logs": EMAIL_LOGS_SCHEMA,
-        "email_delivery_reports": EMAIL_REPORTS_SCHEMA,
     }
 
     TABLE_METADATA = {
@@ -741,8 +701,6 @@ def register_lakeflow_source(spark):
             "cursor_field": "_ingested_at",
             "ingestion_type": "cdc",
         },
-        "sms_delivery_reports": {"primary_keys": ["messageId"], "ingestion_type": "append"},
-        "email_delivery_reports": {"primary_keys": ["messageId"], "ingestion_type": "append"},
     }
 
 
@@ -752,9 +710,10 @@ def register_lakeflow_source(spark):
 
     DEFAULT_WINDOW_SECONDS = 3600
     DEFAULT_WINDOWS_PER_BATCH = 24
-    DEFAULT_LIMIT = 500
+    DEFAULT_LIMIT = 1000
     DEFAULT_LOOKBACK_SECONDS = 3600
-    DEFAULT_MAX_RECORDS = 5000
+
+    _LOG = logging.getLogger(__name__)
 
 
     def _parse_ts(value: str) -> datetime:
@@ -778,8 +737,12 @@ def register_lakeflow_source(spark):
         return ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}+0000"
 
 
+    def _ingest_stamp(ts: datetime) -> str:
+        return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
     class InfobipLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
-        """Reads Infobip message logs (time-window partitioned) and delivery reports."""
+        """Reads Infobip SMS and email message logs, partitioned by sentAt windows."""
 
         def __init__(self, options: dict[str, str]) -> None:
             super().__init__(options)
@@ -789,7 +752,10 @@ def register_lakeflow_source(spark):
                 raise ValueError("Infobip connector requires 'api_key' in options")
             if not base_url:
                 raise ValueError("Infobip connector requires 'base_url' in options")
-            if not base_url.startswith(("http://", "https://")):
+            # The Authorization header carries the API key, so plain HTTP is refused.
+            if base_url.lower().startswith("http://"):
+                raise ValueError("Infobip connector requires an https:// 'base_url'")
+            if not base_url.lower().startswith("https://"):
                 base_url = "https://" + base_url
             self._base_url = base_url.rstrip("/")
             self._headers = {
@@ -800,9 +766,6 @@ def register_lakeflow_source(spark):
             self._init_time = datetime.now(timezone.utc)
             # The lookback is applied once per trigger (first non-empty read).
             self._lookback_done = False
-            # Last drained report batch, kept so a replay of the same batch in
-            # this process does not lose reports already consumed server-side.
-            self._report_cache: tuple[str, list[dict], dict] | None = None
 
         # ------------------------------------------------------------------
         # Metadata
@@ -818,12 +781,8 @@ def register_lakeflow_source(spark):
             self._validate_table(table_name)
             return dict(TABLE_METADATA[table_name])
 
-        def is_partitioned(self, table_name: str) -> bool:
-            # Delivery reports are consumed on read: no time filter, no parallelism.
-            return table_name in LOG_TABLES
-
         # ------------------------------------------------------------------
-        # Incremental stream for logs
+        # Incremental stream
         # ------------------------------------------------------------------
         def _window_seconds(self, table_options: dict[str, str]) -> int:
             return max(1, int(table_options.get("window_seconds", DEFAULT_WINDOW_SECONDS)))
@@ -843,18 +802,10 @@ def register_lakeflow_source(spark):
             self, table_name: str, table_options: dict[str, str], start_offset: dict | None = None
         ) -> dict:
             self._validate_table(table_name)
-            if table_name not in LOG_TABLES:
-                return start_offset or {}
             start = self._start_of(start_offset, table_options)
             if start >= self._init_time:
                 return {"cursor": _iso(start)}
             windows = max(1, int(table_options.get("windows_per_batch", DEFAULT_WINDOWS_PER_BATCH)))
-            if "max_records_per_batch" in table_options:
-                # Each window costs at least one page of ``limit`` records, so the
-                # record cap bounds how many windows one micro-batch may cover.
-                cap = int(table_options["max_records_per_batch"])
-                pages = max(1, cap // self._limit(table_options))
-                windows = min(windows, pages)
             span = timedelta(seconds=self._window_seconds(table_options) * windows)
             return {"cursor": _iso(min(self._init_time, start + span))}
 
@@ -866,8 +817,6 @@ def register_lakeflow_source(spark):
             end_offset: dict | None = None,
         ) -> Sequence[dict]:
             self._validate_table(table_name)
-            if table_name not in LOG_TABLES:
-                raise ValueError(f"Table '{table_name}' does not support partitioned reads")
             start = self._start_of(start_offset, table_options)
             if end_offset and end_offset.get("cursor"):
                 end = _parse_ts(end_offset["cursor"])
@@ -882,12 +831,18 @@ def register_lakeflow_source(spark):
                 floor = self._init_time - timedelta(seconds=RETENTION_SECONDS)
                 start = max(start - timedelta(seconds=max(0, lookback)), min(start, floor))
                 self._lookback_done = True
+            # One value per trigger, taken from the driver-side init time. Partitions must
+            # be a pure function of their inputs (Spark may plan them again on retry), so
+            # the stamp is not read from a clock here, and executor clocks are not used.
+            ingested_at = _ingest_stamp(self._init_time)
             step = timedelta(seconds=self._window_seconds(table_options))
             partitions = []
             cur = start
             while cur < end:
                 nxt = min(cur + step, end)
-                partitions.append({"since": _iso(cur), "until": _iso(nxt)})
+                partitions.append(
+                    {"since": _iso(cur), "until": _iso(nxt), "ingested_at": ingested_at}
+                )
                 cur = nxt
             return partitions
 
@@ -900,35 +855,26 @@ def register_lakeflow_source(spark):
             # do not return the same message twice.
             until = _parse_ts(partition["until"]) - timedelta(milliseconds=1)
             if until < since:
-                return iter([])
-            return self._stamp(
-                self._read_window(
-                    TABLE_ENDPOINTS[table_name], since, until, self._limit(table_options)
-                )
-            )
-
-        @staticmethod
-        def _stamp(records: Iterator[dict]) -> Iterator[dict]:
-            """Add ``_ingested_at`` (read time), the CDC sequence column.
-
-            A re-read message keeps the same ``sentAt``, so ``sentAt`` cannot order
-            its versions; the later read time makes the refreshed row win the upsert.
-            """
-            for record in records:
+                return
+            ingested_at = partition["ingested_at"]
+            for record in self._read_window(
+                table_name, since, until, self._limit(table_options)
+            ):
                 stamped = dict(record)
-                stamped["_ingested_at"] = datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ"
-                )
+                # CDC sequence column: a re-read message keeps its sentAt, so the batch
+                # read time is what makes the refreshed row win the upsert.
+                stamped["_ingested_at"] = ingested_at
                 yield stamped
 
         def _read_window(
-            self, path: str, since: datetime, until: datetime, limit: int
+            self, table_name: str, since: datetime, until: datetime, limit: int
         ) -> Iterator[dict]:
             """Lazily yield one window's records, following cursors page by page.
 
             If the first page is full but carries no cursor, the API may have cut
             the window off, so the window is split in two and each half re-read.
             """
+            path = TABLE_ENDPOINTS[table_name]
             params = {
                 "sentSince": _api_ts(since),
                 "sentUntil": _api_ts(until),
@@ -941,13 +887,17 @@ def register_lakeflow_source(spark):
             if not next_cursor and len(results) >= limit:
                 if until - since < timedelta(milliseconds=2):
                     raise RuntimeError(
-                        f"Infobip returned {len(results)} records without a cursor for a "
-                        f"1 ms window on {path}; cannot read it completely."
+                        f"Infobip returned {len(results)} records without a cursor for table "
+                        f"'{table_name}' in the 1 ms window sentSince={_api_ts(since)} "
+                        f"sentUntil={_api_ts(until)} (limit={limit}); the window cannot be split "
+                        "further. A larger 'limit' (up to 1000) may return the whole window."
                     )
                 mid = since + (until - since) / 2
                 mid = mid.replace(microsecond=(mid.microsecond // 1000) * 1000)
-                yield from self._read_window(path, since, mid, limit)
-                yield from self._read_window(path, mid + timedelta(milliseconds=1), until, limit)
+                yield from self._read_window(table_name, since, mid, limit)
+                yield from self._read_window(
+                    table_name, mid + timedelta(milliseconds=1), until, limit
+                )
                 return
             yield from results
             while next_cursor:
@@ -959,9 +909,16 @@ def register_lakeflow_source(spark):
                     break
                 next_cursor = new_cursor
 
-        def _read_logs(
+        def read_table(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
+            """Non-partitioned read, used by the simple stream reader and batch reads.
+
+            Reads the same windows as the partitioned path, from the stored cursor
+            (or the retention start) up to the cap taken at connector init.
+            """
+            self._validate_table(table_name)
+            start_offset = start_offset or {}
             end_offset = self.latest_offset(table_name, table_options, start_offset)
             if start_offset and start_offset == end_offset:
                 return iter([]), start_offset
@@ -974,72 +931,52 @@ def register_lakeflow_source(spark):
             return _records(), end_offset
 
         # ------------------------------------------------------------------
-        # read_table
-        # ------------------------------------------------------------------
-        def read_table(
-            self, table_name: str, start_offset: dict, table_options: dict[str, str]
-        ) -> tuple[Iterator[dict], dict]:
-            self._validate_table(table_name)
-            if table_name in LOG_TABLES:
-                return self._read_logs(table_name, start_offset or {}, table_options)
-            return self._read_reports(table_name, start_offset or {}, table_options)
-
-        def _read_reports(
-            self, table_name: str, start_offset: dict, table_options: dict[str, str]
-        ) -> tuple[Iterator[dict], dict]:
-            """Drain the server-side report queue (reports are returned only once).
-
-            The offset is a batch counter: it advances when the queue yielded data
-            and stays unchanged once the queue is empty, which ends the trigger.
-            """
-            cache_key = f"{table_name}:{sorted(start_offset.items())}"
-            if self._report_cache and self._report_cache[0] == cache_key:
-                # Replay of a batch already drained by this process.
-                return iter(self._report_cache[1]), self._report_cache[2]
-            limit = self._limit(table_options)
-            max_records = int(table_options.get("max_records_per_batch", DEFAULT_MAX_RECORDS))
-            path = TABLE_ENDPOINTS[table_name]
-            records: list[dict] = []
-            while len(records) < max_records:
-                body = self._get(path, {"limit": str(limit)})
-                batch = body.get("results") or []
-                records.extend(batch)
-                if len(batch) < limit:
-                    break
-            if not records:
-                return iter([]), start_offset
-            batch_no = int(start_offset.get("batch", 0)) + 1 if start_offset else 1
-            end_offset = {"batch": batch_no}
-            self._report_cache = (cache_key, records, end_offset)
-            return iter(records), end_offset
-
-        # ------------------------------------------------------------------
         # HTTP helpers
         # ------------------------------------------------------------------
         @staticmethod
         def _limit(table_options: dict[str, str]) -> int:
             return max(1, min(1000, int(table_options.get("limit", DEFAULT_LIMIT))))
 
+        @staticmethod
+        def _retry_delay(resp: requests.Response, backoff: float) -> float:
+            """Seconds to wait before retrying.
+
+            A server-supplied Retry-After is honoured but capped; otherwise the
+            exponential backoff gets jitter so parallel windows do not retry in step.
+            """
+            retry_after = resp.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    seconds = float(retry_after)
+                except ValueError:
+                    seconds = math.nan
+                if math.isfinite(seconds) and seconds >= 0:
+                    return min(seconds, MAX_RETRY_DELAY)
+            return min(backoff * random.uniform(0.5, 1.5), MAX_RETRY_DELAY)
+
         def _get(self, path: str, params: dict) -> dict:
             backoff = INITIAL_BACKOFF
             resp = None
-            for attempt in range(MAX_RETRIES):
+            for attempt in range(1, MAX_RETRIES + 1):
                 resp = requests.get(
                     self._base_url + path,
                     headers=self._headers,
                     params=params,
                     timeout=REQUEST_TIMEOUT,
                 )
-                if resp.status_code not in RETRIABLE_STATUS_CODES:
+                if resp.status_code not in RETRIABLE_STATUS_CODES or attempt == MAX_RETRIES:
                     break
-                if attempt < MAX_RETRIES - 1:
-                    retry_after = resp.headers.get("Retry-After")
-                    try:
-                        delay = float(retry_after) if retry_after else backoff
-                    except ValueError:
-                        delay = backoff
-                    time.sleep(delay)
-                    backoff *= 2
+                delay = self._retry_delay(resp, backoff)
+                _LOG.warning(
+                    "Infobip %s returned HTTP %s; retry %d of %d in %.1f s",
+                    path,
+                    resp.status_code,
+                    attempt,
+                    MAX_RETRIES - 1,
+                    delay,
+                )
+                time.sleep(delay)
+                backoff *= 2
             if resp.status_code != 200:
                 raise RuntimeError(
                     f"Infobip request to {path} failed: {resp.status_code} {resp.text[:300]}"
