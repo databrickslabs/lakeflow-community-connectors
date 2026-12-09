@@ -202,7 +202,7 @@ The following 8 tables were selected based on:
 | Table | Ingestion Type | Cursor Field | Notes |
 |-------|---------------|--------------|-------|
 | `profiles` | cdc | `updated` | Core customer records |
-| `events` | append | `datetime` | High-volume event log; append-only |
+| `events` | cdc | `datetime` | High-volume event log; merged on `id` so the late-arrival lookback is safe |
 | `lists` | cdc | `updated` | Subscriber list definitions |
 | `campaigns` | cdc | `updated_at` | Email/SMS campaign objects |
 | `metrics` | snapshot | — | ~100s of records; full reload acceptable |
@@ -447,7 +447,7 @@ sort=datetime
 
 #### Ingestion Strategy
 
-- **Type:** `append` (events are immutable; no updates)
+- **Type:** `cdc`. Events are immutable, but Klaviyo can record them late with a back-dated `datetime`. After a read reaches the cap, the connector re-reads a lookback window (`lookback_seconds`, default 3600), and re-read events merge on `id` instead of duplicating.
 - **Cursor field:** `datetime`
 - **Sort:** `sort=datetime` (ascending)
 - **Filter:** `filter=greater-or-equal(datetime,<last_cursor>)`
