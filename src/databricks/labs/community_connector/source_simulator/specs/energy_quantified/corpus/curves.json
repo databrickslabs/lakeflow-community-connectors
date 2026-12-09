@@ -1,5 +1,55 @@
 [
   {
+    "name": "BA @Capljina Hydro Pumped-storage Capacity Available MW REMIT",
+    "area": "BA",
+    "area_sink": null,
+    "categories": [
+      "Hydro",
+      "Pumped-storage",
+      "Capacity",
+      "Available"
+    ],
+    "resolution": {
+      "frequency": "NONE",
+      "timezone": "CET"
+    },
+    "unit": "MW",
+    "denominator": null,
+    "source": null,
+    "data_type": "REMIT",
+    "curve_type": "INSTANCE_PERIOD",
+    "instance_issued_timezone": "CET",
+    "place": {
+      "type": "producer",
+      "key": "pp-capljina",
+      "name": "Capljina",
+      "unit": null,
+      "area": "BA",
+      "areas": [
+        "BA"
+      ],
+      "location": [
+        42.934681,
+        17.831044
+      ],
+      "fuels": [
+        "Pumped storage"
+      ]
+    },
+    "subscription": {
+      "access": "PAYING",
+      "type": "package_area",
+      "label": "Day-ahead – Bosnia and Herzegovina",
+      "package": "Day-ahead",
+      "area": "BA"
+    },
+    "commodity": "Power",
+    "description": {
+      "source": "transparency.entsoe.eu",
+      "notes": "Unavailability of production units as published under REMIT."
+    }
+  },
+  {
     "name": "AL>XK Exchange Day-Ahead Capacity MW H Actual",
     "area": "AL",
     "area_sink": "XK",

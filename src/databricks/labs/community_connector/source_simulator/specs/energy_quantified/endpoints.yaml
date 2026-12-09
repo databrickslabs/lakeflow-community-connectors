@@ -228,6 +228,15 @@ endpoints:
   # ``timeseries`` block.  The connector tolerates the missing outer
   # ``curve`` / ``contract`` / ``srmc_options`` keys by falling back to
   # the inner copies, which is what the simulator emits.
+  #
+  # ``ignore_extra_keys``: because extras can only be emitted next to
+  # the records array, the live outer keys (``contract``, ``curve``,
+  # ``denominator``, ``srmc_options``, ``unit``) can never appear at
+  # the top level of the simulated body, so the validator's top-level
+  # key diff would always fire.  Confirmed against live on 2026-12-09:
+  # outer keys are exactly {contract, curve, denominator, srmc_options,
+  # timeseries, unit}.  The record-level field diff (``d`` / ``v``)
+  # still runs.
 
   - path: "/api/srmc/{curve_name}/timeseries/"
     method: GET
@@ -236,6 +245,7 @@ endpoints:
       pagination_style: none
       wrapper:
         records_key: timeseries.data
+        ignore_extra_keys: true
         extras:
           resolution: {frequency: "P1D", timezone: "UTC"}
           curve:
