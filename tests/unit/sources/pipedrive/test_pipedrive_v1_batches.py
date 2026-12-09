@@ -4,6 +4,7 @@ The fakes honour ``sort``, ``updated_since`` and pagination (see fakes.py).  A f
 is needed because there is no Pipedrive account.
 """
 
+import logging
 from datetime import datetime, timedelta
 
 import pytest
@@ -180,7 +181,7 @@ def test_leads_archived_ignoring_updated_since_still_terminates_and_tombstones()
     )
     assert sorted(r["id"] for r in rows) == ["b-mid", "c-new"]
     assert all(set(r) == {"id", "update_time"} for r in rows)
-    assert offset == {"cursor": "2024-02-03T00:00:00Z", "ids": ["c-new"]}
+    assert offset == {"cursor": "2024-02-03T00:00:00Z", "ids": ["c-new"], "start": 3}
     archived_requests = [p for path, p in client.requests if path == "/v1/leads/archived"]
     assert archived_requests and all(p["sort"] == "update_time ASC, id ASC" for p in archived_requests)
 
@@ -294,3 +295,47 @@ def test_first_sync_ignoring_since_across_pages_terminates_without_duplicates(ta
     assert offset["cursor"] == "2024-02-02T05:00:00Z"
     if deleted:
         assert all(set(row) == {"id", "update_time"} for row in rows)
+
+
+def test_ignored_updated_since_resumes_at_saved_row_and_warns_once_per_batch(caplog):
+    """A server that ignores updated_since must not restart each batch at row 0.
+
+    The scan position is saved in the offset, and every batch logs one warning.
+    """
+    notes = [_note(i, _hour(i)) for i in range(1, 31)]
+    client = V1Fake({"/v1/notes": notes}, ignore_since=["/v1/notes"])
+    options = {**SETTLE, "max_records_per_batch": "5", "page_size": "10"}
+    caplog.set_level(logging.WARNING)
+
+    offset, rows, warnings_per_batch = {}, [], []
+    resumed_batches = 0
+    for _ in range(30):
+        saved_row = int(offset.get("start") or 0)
+        requests_before = len(client.requests)
+        warnings_before = len(caplog.records)
+
+        records, end = _connector(client).read_table("notes", offset, options)
+        batch = list(records)
+
+        warnings_per_batch.append(
+            sum("updated_since" in r.getMessage() for r in caplog.records[warnings_before:])
+        )
+        first_request_start = int(client.requests[requests_before][1]["start"])
+        if saved_row:
+            resumed_batches += 1
+            assert first_request_start == saved_row, "batch restarted instead of resuming"
+        rows.extend(batch)
+        if end == offset:
+            break
+        offset = end
+    else:
+        raise AssertionError("read did not converge")
+
+    # The first batch hits its cap before a second page reveals the ignored filter, so
+    # it needs no fallback.  Every later batch is in fallback and logs exactly once.
+    assert warnings_per_batch[0] == 0
+    assert resumed_batches >= 2
+    assert all(count == 1 for count in warnings_per_batch[1:])
+    ids = [row["id"] for row in rows]
+    assert sorted(ids) == list(range(1, 31))
+    assert len(ids) == len(set(ids))

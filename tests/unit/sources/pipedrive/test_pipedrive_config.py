@@ -95,6 +95,16 @@ def test_html_404_is_a_real_failure_not_a_skip():
         list(records)
 
 
+def test_burst_limit_that_is_not_an_integer_names_the_option():
+    with pytest.raises(ValueError, match="'burst_limit' must be an integer"):
+        PipedriveLakeflowConnect({"api_token": "fake", "burst_limit": "fast"})
+
+
+def test_burst_limit_is_clamped_to_at_least_one():
+    connector = PipedriveLakeflowConnect({"api_token": "fake", "burst_limit": "0"})
+    assert connector._client._burst_limit == 1  # pylint: disable=protected-access
+
+
 @pytest.mark.parametrize("company_domain", ["evil.example.com", "pipedrive.com",
                                             "https://evil.example.com/x", "a.b.pipedrive.com"])
 def test_company_domain_outside_pipedrive_is_rejected(company_domain):

@@ -1808,6 +1808,15 @@ def register_lakeflow_source(spark):
         return f"https://{host.lower()}"
 
 
+    def _log_ignored_updated_since(path: str, row: int) -> None:
+        _LOG.warning(
+            "Pipedrive ignored updated_since on %s; scanning the full list from row %d. "
+            "Each batch resumes at the saved row position.",
+            path,
+            row,
+        )
+
+
     def _log_optional_skip(table_name: str, exc: PipedriveAPIError) -> None:
         # Status code only: the error text can echo response bodies.
         _LOG.warning(
@@ -1836,7 +1845,7 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"Invalid 'start_date' {start_date!r}; expected RFC 3339")
             self._start_date = normalized_start
 
-            burst_limit = int(options.get("burst_limit") or DEFAULT_BURST_LIMIT)
+            burst_limit = self._int_option(options, "burst_limit", DEFAULT_BURST_LIMIT, minimum=1)
             self._client = PipedriveClient(api_token, base_url, burst_limit=burst_limit)
 
             # Changes after this instant (less the settle margin) are read by the next
@@ -1941,7 +1950,7 @@ def register_lakeflow_source(spark):
             try:
                 value = int(raw)
             except (TypeError, ValueError) as exc:
-                raise ValueError(f"Table option '{name}' must be an integer, got {raw!r}") from exc
+                raise ValueError(f"Option '{name}' must be an integer, got {raw!r}") from exc
             return max(minimum, value)
 
         def _resolve_since(self, start_offset: Optional[dict]) -> Optional[str]:
@@ -1983,36 +1992,33 @@ def register_lakeflow_source(spark):
             ids: list,
             until: str,
             max_records: int,
-        ) -> tuple[list[dict], str, set, int, bool]:
+        ) -> tuple[list[dict], str, set]:
             """Consume the merged streams in ``(update_time, id)`` order.
 
             A row is consumed when its update_time is past ``cursor``, or equal to it
             with an id not yet recorded at the cursor.  Consumption stops at the first
             row past ``until`` or right after the ``max_records``-th emitted row.
-            Returns ``(rows, cursor, ids_at_cursor, visits, capped)``.  ``visits``
-            counts the consumed rows at the final cursor, and ``capped`` tells whether
-            the batch was cut short by the cap rather than by reaching ``until``.
+            Returns ``(rows, cursor, ids_at_cursor)``.
             """
             merged = heapq.merge(*streams, key=lambda item: (item[0], item[1]))
-            cur, at_cur, visits = cursor, set(ids), 0
+            cur, at_cur = cursor, set(ids)
             rows: list[dict] = []
             for rc, _, raw_id, out in merged:
                 # A v1 fallback restarts the scan after some rows were consumed.
                 if rc < cur:
                     continue
                 if rc > until:
-                    return rows, cur, at_cur, visits, False
+                    return rows, cur, at_cur
                 if rc > cur:
-                    cur, at_cur, visits = rc, set(), 0
-                visits += 1
+                    cur, at_cur = rc, set()
                 if raw_id in at_cur:
                     continue
                 at_cur.add(raw_id)
                 if out is not None:
                     rows.append(out)
                     if len(rows) >= max_records:
-                        return rows, cur, at_cur, visits, True
-            return rows, cur, at_cur, visits, False
+                        return rows, cur, at_cur
+            return rows, cur, at_cur
 
         @staticmethod
         def _sorted_ids(ids: set) -> list:
@@ -2093,7 +2099,7 @@ def register_lakeflow_source(spark):
             )
             emit = self._live_emitter(table_name, guard=status is not None)
             stream = self._tagged(self._v2_rows(cfg["path"], params, cursor), cursor, emit)
-            rows, cur, at_cur, _, _ = self._merge_scan([stream], cursor, ids, until, max_records)
+            rows, cur, at_cur = self._merge_scan([stream], cursor, ids, until, max_records)
             return iter(rows), _offset(cur, self._sorted_ids(at_cur))
 
         def _read_v2_deletes(
@@ -2118,7 +2124,7 @@ def register_lakeflow_source(spark):
                 streams.append(
                     self._tagged(self._v2_rows(src_cfg["path"], params, cursor), cursor, emit)
                 )
-            rows, cur, at_cur, _, _ = self._merge_scan(streams, cursor, ids, until, max_records)
+            rows, cur, at_cur = self._merge_scan(streams, cursor, ids, until, max_records)
             return iter(rows), _offset(cur, self._sorted_ids(at_cur))
 
         # ------------------------------------------------------------------ #
@@ -2150,8 +2156,8 @@ def register_lakeflow_source(spark):
 
             A batch starts at ``updated_since=cursor`` (inclusive), so only the
             cursor's tie group is re-read, and the ``ids`` already emitted there are
-            skipped.  Pages inside the batch are re-anchored on the last update_time
-            read (see ``_v1_rows``).
+            skipped.  A server that ignores ``updated_since`` switches the batch to a
+            row-position scan, and that position is saved in ``start``.
             """
             max_records = self._int_option(
                 table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH, minimum=1
@@ -2168,26 +2174,32 @@ def register_lakeflow_source(spark):
             if cursor >= until:
                 return iter([]), start_offset or _offset(cursor, ids, start)
 
-            flags = {"fallback": False}
-            # Always resume at the start of the cursor's tie group and skip the ids
-            # already read there: a stored row count would skip a row if a read row
-            # in that group was edited or removed between batches.
-            stream = self._tagged(self._v1_rows(path, cursor, 0, page_size, flags), cursor, emit)
-            rows, cur, at_cur, visits, capped = self._merge_scan(
-                [stream], cursor, ids, until, max_records
-            )
-            del visits, capped  # position within a tie group comes from ``ids`` alone
-            return iter(rows), _offset(cur, self._sorted_ids(at_cur), 0)
+            # ``row`` is the absolute index of the next row the scan has not consumed.
+            scan = {"row": start, "fallback": start > 0}
+            if scan["fallback"]:
+                _log_ignored_updated_since(path, start)
+                rows = self._v1_offset_scan(path, cursor, start, page_size, scan, until)
+            else:
+                rows = self._v1_keyset_rows(path, cursor, page_size, scan, until)
+            stream = self._tagged(rows, cursor, emit)
+            merged, cur, at_cur = self._merge_scan([stream], cursor, ids, until, max_records)
+            # The keyset walk resumes from the cursor's tie group, so it saves no row position.
+            saved = scan["row"] if scan["fallback"] else 0
+            return iter(merged), _offset(cur, self._sorted_ids(at_cur), saved)
 
-        def _v1_rows(
-            self, path: str, since: str, start: int, page_size: int, flags: dict
+        def _v1_keyset_rows(
+            self, path: str, since: str, page_size: int, scan: dict, until: str
         ) -> Iterator[dict]:
             """Rows of a v1 list sorted by ``update_time, id`` from ``since`` (lazy).
 
-            ``flags["fallback"]`` is set when the server returns rows older than
-            ``since``, which means it ignored ``updated_since`` (seen on
-            ``/v1/leads/archived``).  The walk then restarts from the first row, and the
-            caller filters by cursor. Each page is checked against its current anchor.
+            Every page is re-anchored on the last update_time read, with ``start``
+            counting only the rows already read at that instant.  A row that leaves
+            the list (archived, deleted, edited past the cap) can then shift rows only
+            inside one same-second tie group, never across the whole walk.
+
+            A page holding a row older than its anchor means the server ignored
+            ``updated_since`` (seen on ``/v1/leads/archived``).  The walk then switches
+            to ``_v1_offset_scan`` from row 0 and sets ``scan["fallback"]``.
             """
 
             def request(anchor: str, at: int) -> dict:
@@ -2201,17 +2213,14 @@ def register_lakeflow_source(spark):
                     },
                 )
 
-            body = request(since, start)
-            # Every page is re-anchored on the last update_time read, with ``start``
-            # counting only the rows already read at that instant.  A row that leaves
-            # the list (archived, deleted, edited past the cap) can then shift rows
-            # only inside one same-second tie group, never across the whole walk.
-            anchor, at = since, start
+            body = request(since, 0)
+            anchor, at = since, 0
             while True:
                 data = _page_data(body)
                 if any(_older_than(raw, anchor) for raw in data):
-                    flags["fallback"] = True
-                    yield from self._v1_offset_scan(body, at, lambda offset: request(since, offset))
+                    scan["fallback"] = True
+                    _log_ignored_updated_since(path, 0)
+                    yield from self._v1_offset_scan(path, since, 0, page_size, scan, until)
                     return
                 yield from data
                 pagination = (body.get("additional_data") or {}).get("pagination") or {}
@@ -2225,16 +2234,33 @@ def register_lakeflow_source(spark):
                     at = sum(1 for raw in data if record_cursor(raw) == last)
                 body = request(anchor, at)
 
-        @staticmethod
-        def _v1_offset_scan(body: dict, start: int, request: Callable[[int], dict]) -> Iterator[dict]:
-            """Plain offset paging, for a server that ignores ``updated_since``."""
+        def _v1_offset_scan(
+            self, path: str, since: str, start: int, page_size: int, scan: dict, until: str
+        ) -> Iterator[dict]:
+            """Plain offset paging from row ``start``, for a server that ignores ``updated_since``.
+
+            ``scan["row"]`` advances only past rows that are yielded, so it always points
+            at the first row not yet consumed.  A row past ``until`` is left for a later
+            batch and does not move it.
+            """
             offset = start
-            if start:
-                offset = 0
-                body = request(0)
             while True:
+                body = self._client.get_json(
+                    path,
+                    {
+                        "limit": page_size,
+                        "start": offset,
+                        "sort": V1_INCREMENTAL_SORT,
+                        "updated_since": since,
+                    },
+                )
                 data = _page_data(body)
-                yield from data
+                for index, raw in enumerate(data):
+                    rc = record_cursor(raw)
+                    if rc is not None and rc > until:
+                        return
+                    scan["row"] = offset + index + 1
+                    yield raw
                 pagination = (body.get("additional_data") or {}).get("pagination") or {}
                 if not pagination.get("more_items_in_collection") or not data:
                     return
@@ -2244,7 +2270,6 @@ def register_lakeflow_source(spark):
                 if int(next_start) <= offset:
                     return  # defensive: never loop on a non-advancing offset
                 offset = int(next_start)
-                body = request(offset)
 
         # ------------------------------------------------------------------ #
         # Snapshots
