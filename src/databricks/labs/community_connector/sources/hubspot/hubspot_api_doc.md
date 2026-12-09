@@ -53,12 +53,19 @@ resume at the configured limit.
 | `tasks`      | `GET /crm/objects/2026-09/tasks`              | `POST /crm/objects/2026-09/tasks/search`            | `id`        | `updatedAt`  |
 | `notes`      | `GET /crm/objects/2026-09/notes`              | `POST /crm/objects/2026-09/notes/search`            | `id`        | `updatedAt`  |
 
+Every CRM object schema includes `id`, `createdAt`, `updatedAt`, `archived`,
+and a nested `properties` struct. Discovered association columns are also
+included; they are ID arrays by default and arrays of typed association values
+when `association_value_mode=typed` is selected.
+
 Custom objects are discovered through
 `GET /crm-object-schemas/2026-09/schemas`. The connector retries 429 and 5xx
-responses. Explicit custom-object reads then fail closed, while standard-table
-discovery continues without custom association columns and emits a warning. If
-the date-versioned route reports 404 or 410, the connector falls back to
-`GET /crm/v3/schemas` for tenant compatibility.
+responses. Discovery 403 is tolerated and leaves standard CRM reads available
+without custom association columns. Other discovery failures are cached and
+CRM reads fail closed to avoid writing rows without discovered association
+columns. Explicit custom-object reads also fail closed when discovery is
+unavailable. If the date-versioned route reports 404 or 410, the connector
+falls back to `GET /crm/v3/schemas` for tenant compatibility.
 
 ### Cursor property mapping
 
