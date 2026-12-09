@@ -222,3 +222,57 @@ def test_temporal_kind_from_describe(connector, monkeypatch, arrow_type, expecte
     body = {"version": 1, "schema": {"fields": [{"name": "c", "type": arrow_type}]}}
     _route(connector, monkeypatch, lambda *a: _Resp(200, body))
     assert connector._temporal_kind("t", "c") == expected
+
+
+# ----- deployed (merged) source and per-table options ------------------------
+
+
+def _closure_lookup(obj, name, seen=None):
+    """Find a free variable ``name`` reachable through function closures."""
+    seen = seen if seen is not None else set()
+    funcs = []
+    if isinstance(obj, type):
+        funcs = [v for v in vars(obj).values() if callable(v)]
+    elif callable(obj):
+        funcs = [obj]
+    for func in funcs:
+        code = getattr(func, "__code__", None)
+        if code is None or id(func) in seen:
+            continue
+        seen.add(id(func))
+        for var, cell in zip(code.co_freevars, func.__closure__ or ()):
+            value = cell.cell_contents
+            if var == name:
+                return value
+            found = _closure_lookup(value, name, seen)
+            if found is not None:
+                return found
+    return None
+
+
+def test_merged_source_parses_arrow_timestamps():
+    """The pipeline loads the merged single-file source, where every module's
+    imports share one scope.  ``import datetime`` there used to shadow utils'
+    ``from datetime import datetime`` and broke ``parse_value`` for
+    TimestampType (``isinstance() arg 2 must be a type``)."""
+    from pyspark.sql.types import StructField, StructType, TimestampType
+
+    from databricks.labs.community_connector.sources.lancedb import (
+        _generated_lancedb_python_source as merged,
+    )
+
+    registered = []
+
+    class _Spark:
+        class dataSource:  # pylint: disable=invalid-name
+            @staticmethod
+            def register(cls):
+                registered.append(cls)
+
+    merged.register_lakeflow_source(_Spark())
+    parse_value = _closure_lookup(registered[0], "parse_value")
+    assert parse_value is not None
+
+    ts = datetime.datetime(2024, 1, 18, 2, 28, 27, tzinfo=datetime.timezone.utc)
+    schema = StructType([StructField("created_at", TimestampType())])
+    assert parse_value({"created_at": ts}, schema)["created_at"] == ts

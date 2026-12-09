@@ -6,10 +6,9 @@
 # ==============================================================================
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterator, Sequence
-import datetime
 import io
 import json
 import time
@@ -1341,7 +1340,7 @@ def register_lakeflow_source(spark):
             stored as ISO 8601 strings, which the service converts back to the
             column type in the next batch's filter.
             """
-            if isinstance(value, datetime.date):
+            if isinstance(value, (date, datetime)):
                 return value.isoformat()
             return value
 

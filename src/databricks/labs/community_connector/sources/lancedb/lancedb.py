@@ -56,11 +56,11 @@ the single-driver ``LakeflowConnect`` interface rather than
 ``SupportsPartitionedStream``.
 """
 
-import datetime
 import heapq
 import io
 import json
 import time
+from datetime import date, datetime
 from typing import Iterator
 from urllib.parse import quote
 
@@ -691,7 +691,7 @@ class LancedbLakeflowConnect(LakeflowConnect):
         stored as ISO 8601 strings, which the service converts back to the
         column type in the next batch's filter.
         """
-        if isinstance(value, datetime.date):
+        if isinstance(value, (date, datetime)):
             return value.isoformat()
         return value
 
