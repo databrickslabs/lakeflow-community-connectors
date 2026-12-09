@@ -1,172 +1,112 @@
 # **Elasticsearch API Documentation**
 
+Scope: Elasticsearch 8.x and 9.x REST API (self-managed and Elastic Cloud), read-only access for ingestion. Verified against Elasticsearch 8.19.0.
+
 ## **Authorization**
-- **Chosen methods (connector only supports these):**
-  - API Key authentication
-  - Bearer token authentication (Elasticsearch token service)
-- **Base URL:** `https://<elasticsearch-host>:9200` (TLS recommended). Self-managed clusters may use self-signed certs; allow configuring certificate verification.
-- **Auth placement in HTTP header**:
-  - API key: `Authorization: ApiKey <BASE64(api_key_id:api_key)>` (base64 of the literal `id:api_key` pair returned by the Create API Key response). Source: [Create API key](https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api-create-api-key.html).
-  - Bearer token: `Authorization: Bearer <access_token>` (token returned by the token service). Source: [Get token API](https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api-get-token.html).
-- **Other methods (not used by this connector):**
-    - Basic auth Source: [Security APIs overview](https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api.html).
-- **Example (API key):**
+
+- **Base URL:** `https://<host>:<port>` (the connector requires HTTPS) (Elastic Cloud: the deployment's Elasticsearch endpoint, port 443; self-managed: usually 9200). Self-managed clusters may use self-signed certificates, so TLS verification must be configurable.
+- **Methods supported by the connector** (one per connection; all are HTTP headers):
+  - **API key:** `Authorization: ApiKey <encoded>`, where `<encoded>` is base64 of `id:api_key`, returned as `encoded` by [Create API key](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key).
+  - **Bearer token:** `Authorization: Bearer <token>` — service account tokens ([Create service account token](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-service-token)) or OAuth / OIDC / token-service access tokens ([Get token](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-get-token)). Access tokens expire (default 20 minutes); the connector does not refresh them.
+  - **Basic:** `Authorization: Basic base64(username:password)` for native or realm users.
+- **Required privileges** ([Security privileges](https://www.elastic.co/docs/reference/elasticsearch/security-privileges)): index privileges `read` (search, point in time) and `view_index_metadata` (resolve index, get mapping) on every ingested name. For a data stream, on the stream and its backing indices (`.ds-<stream>-*`). No cluster privileges are needed.
+- **Example:**
+
   ```bash
-  curl -X GET "https://<host>:9200/_cat/indices?format=json&expand_wildcards=all" \
-    -H "Authorization: ApiKey <BASE64(api_key_id:api_key)>"
+  curl "https://<host>:9200/_resolve/index/*?expand_wildcards=open" \
+    -H "Authorization: ApiKey <encoded>"
   ```
-- **How to obtain credentials (out-of-band examples):**
-  - Create API key (requires a user with `manage_api_key`):
-    ```bash
-    curl -X POST "https://<host>:9200/_security/api_key" \
-      -u "<user>:<password>" \
-      -H "Content-Type: application/json" \
-      -d '{"name": "connector-key", "expiration": "7d", "role_descriptors": {}}'
-    ```
-    Response contains `id` and `api_key`; concatenate as `id:api_key` and base64-encode for the header.
-  - Get bearer token (token service):
-    ```bash
-    curl -X POST "https://<host>:9200/_security/oauth2/token" \
-      -u "<user>:<password>" \
-      -H "Content-Type: application/json" \
-      -d '{"grant_type": "password", "username": "<user>", "password": "<password>"}'
-    ```
-    Response contains `access_token`; use it in `Authorization: Bearer <access_token>`.
 
 ## **Object List**
-- The connector supports **any index/alias** that is visible to the provided credentials — including system/hidden indices (dot-prefixed). Discovery requests include hidden/system indices by default.
-- Discovery flow:
-  - `GET /_cat/indices?format=json&expand_wildcards=all` to enumerate indices (includes hidden/system when permissions allow) with status and doc counts. Source: [cat indices](https://www.elastic.co/guide/en/elasticsearch/reference/current/cat-indices.html).
-  - `GET /_aliases` to resolve aliases → concrete indices (data streams resolve similarly). Source: [aliases API](https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-aliases.html).
-- Supported Indices / object list (non-exhaustive):
 
-| Object (index/alias) | Description | Notes |
-|----------------------|-------------|-------|
-| Any user index/alias | User-created index or alias (e.g., `logs-prod`, `orders`, `logs-2026-*`) | Available if credentials can read it |
-| `.security-*` | Security model state (users, roles, API keys) | System index; requires elevated privileges |
-| `.kibana_*` | Kibana saved objects/state | System index; requires elevated privileges |
-| `.tasks` | Persistent task info | System index; requires elevated privileges |
-| `.geoip_databases` | GeoIP database storage | System index; requires elevated privileges |
-| `.transform-internal-*` | Transform internal state | System index; requires elevated privileges |
+Objects are dynamic: every open index, alias and data stream the credentials can see.
 
-System indices vary by features enabled; table shows common ones documented for security/Kibana/geoip/transform. Source: [System indices](https://www.elastic.co/guide/en/elasticsearch/reference/current/system-indices.html).
+- `GET /_resolve/index/*?expand_wildcards=open` ([Resolve index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-resolve-index)) returns, in one call:
+
+  ```json
+  {
+    "indices": [{"name": "orders", "aliases": ["orders_current"], "attributes": ["open"]}],
+    "aliases": [{"name": "orders_current", "indices": ["orders"]}],
+    "data_streams": [{"name": "logs-app-default", "backing_indices": [".ds-logs-app-default-2026.11.20-000001"], "timestamp_field": "@timestamp"}]
+  }
+  ```
+
+- `expand_wildcards=open` excludes closed and hidden indices (data stream backing indices and most system indices are hidden). The connector also drops names starting with `.`.
+- Only names the caller has privileges on are returned, so no per-index access probe is needed.
+- The resolve API exists since 7.9. The connector previously used `GET /_cat/indices` plus `GET /_aliases` plus one `_search` probe per index; the resolve API replaces all of them and adds data streams.
+
+Example objects in the simulator corpus (`source_simulator/specs/elasticsearch/corpus/`), seeded to cover every ingestion mode: `lcc_orders` (cdc on `updated_at`), `lcc-events` (data stream, append on `@timestamp` / `date_nanos`), `lcc_catalog` and its alias `lcc_catalog_alias` (snapshot), `lcc_metrics` (cdc on numeric `seq`).
 
 ## **Object Schema**
-- Elasticsearch exposes schema via mappings. Fetch per index/alias:
-  - `GET /{index}/_mapping`. Source: [get mapping](https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-get-mapping.html).
-- Mappings include field names and types (`keyword`, `text`, `date`, `long`, `double`, `boolean`, `object`, `nested`, `geo_point`, `binary`, etc.) as a properties tree.
-- Connector mapping rules:
-  - Treat each index/alias as a table; derive columns from its mapping.
-  - Multi-fields (e.g., `field` and `field.keyword`): connector will select explicit subfields as needed (typically `.keyword` for exact keys).
-  - Nested/object fields map to struct / array<struct> in Spark.
-- Example schema retrieval:
-  ```bash
-  curl -X GET "https://<host>:9200/logs-*/_mapping" \
-    -H "Authorization: ApiKey <BASE64(api_key_id:api_key)>"
-  ```
-- System index schemas (not published; must be fetched at runtime):
 
-| Index | How to fetch schema | Notes |
-|-------|---------------------|-------|
-| `.security-*` | `GET /.security-*/_mapping` | Security state (users/roles/API keys); mapping varies by version/features. |
-| `.kibana_*` | `GET /.kibana_*/_mapping` | Kibana saved objects; mapping varies by Kibana version/plugins. |
-| `.tasks` | `GET /.tasks/_mapping` | Persistent task info; mapping not published. |
-| `.geoip_databases` | `GET /.geoip_databases/_mapping` | GeoIP database storage; mapping not published. |
-| `.transform-internal-*` | `GET /.transform-internal-*/_mapping` | Transform internal state; mapping varies by version. |
-
-Schema per system index is resolved live from `_mapping`; Elasticsearch does not publish fixed schemas for these indices. The connector will always derive columns at runtime from the retrieved mappings (applies to user indices/aliases as well).
+- `GET /{target}/_mapping` ([Get mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-mapping)) returns one entry per concrete index: `{"<index>": {"mappings": {"properties": {...}}}}`. For an alias or data stream there is one entry per backing index; the connector merges their properties and fails on a field mapped with two different types.
+- Mappings are typeless since 7.x (`mappings.properties`). Each field has a `type`; objects omit it and have `properties`; `nested` fields have `type: nested` and `properties`; multi-fields live under `fields` (for example `title.raw`).
+- Fields with `type: alias` and runtime fields are never in `_source`. With `dynamic: false`, unmapped `_source` keys exist but are not in the mapping.
 
 ## **Get Object Primary Keys**
-- Elasticsearch uniquely identifies each document in an index with `_id`. Source: [Index docs](https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-index_.html).
-- There is no API to declare a custom primary key; the connector will use `_id` as the primary key column for every index it ingests.
+
+Every document is identified by `_id`, unique within an index. It is returned on every hit (outside `_source`). There is no other primary key concept. Across an alias or data stream, `_id` is unique per backing index; documents in a data stream are not updated in place, so collisions don't arise in practice.
 
 ## **Object's ingestion type**
-- Elasticsearch has no delete/change feed; search returns current docs only.
-- Supported ingestion types and prerequisites:
-  - `cdc` (upserts): requires a sortable cursor field in documents (e.g., `timestamp`, `updated_at`, or `_seq_no`). Connector sorts by cursor + `_shard_doc` and uses `search_after` for pagination. If `cursor_field` is not provided, the connector auto-detects using `["timestamp", "updated_at", "_seq_no"]` in that order.
-  - `append`: optional override for append-only streams; requires a cursor field (explicit or auto-detected). Uses the same PIT + cursor + `_shard_doc` pagination as `cdc`.
-  - `snapshot`: if no reliable cursor is available; full reload via batch search (still uses PIT + `_shard_doc` for deterministic paging).
-  - `cdc_with_deletes`: not supported (no delete stream). If a soft-delete flag exists in an index, this could be revisited per index.
-- Application:
-  - User indices/aliases: connector uses `cdc` when a cursor is available (or `append` if explicitly set); otherwise `snapshot`.
-  - System indices: same rules apply; if no cursor, treat as `snapshot`.
+
+- There is no change feed or delete log: search returns the current documents only, so `cdc_with_deletes` is not possible.
+- `cdc`: needs a sortable cursor (date, date_nanos, numeric or keyword with doc values) that grows on every insert and update, such as `updated_at`.
+- `append`: for immutable documents (logs, metrics, data streams) with an `@timestamp`-like cursor.
+- `snapshot`: no usable cursor; full read every run.
 
 ## **Read API for Data Retrieval**
-- **Search endpoint:** `POST /{index}/_search` (or `GET`). Source: [Search API](https://www.elastic.co/guide/en/elasticsearch/reference/current/search-search.html).
-- **Pagination / consistency:**
-  - **Point in time (PIT):** `POST /{index}/_pit?keep_alive=1m` → PIT ID. Source: [PIT API](https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html).
-  - **search_after with PIT (preferred):**
-    ```json
-    {
-      "pit": {"id": "<PIT_ID>", "keep_alive": "1m"},
-      "size": 1000,
-      "sort": [{"timestamp": "asc"}, {"_shard_doc": "asc"}],
-      "search_after": ["<last_timestamp>", "<last_shard_doc>"],
-      "_source": {"includes": ["field1", "field2", "..."]},
-      "query": {"match_all": {}}
-    }
-    ```
-    Source: [search_after](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html#search-after).
-  - **Scroll (fallback/legacy):** `POST /{index}/_search?scroll=1m` then `POST /_search/scroll` with `_scroll_id` until no hits; clear via `DELETE /_search/scroll`. Source: [Scroll](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html#scroll-search-results).
-  - **Tiebreaker note:** `_shard_doc` is used instead of `_id` as the secondary sort key to avoid fielddata requirements on `_id`.
-- **PIT lifecycle:** PITs are opened per read, `keep_alive` is included on each `_search` request, and PITs are closed when no more hits are returned to release resources.
-- **Filtering:** pass Query DSL in `query`; use `_source` includes/excludes to trim payload.
-- **Count (optional):** `GET /{index}/_count`. Source: [Count API](https://www.elastic.co/guide/en/elasticsearch/reference/current/search-count.html).
-- **Deletes:** Search APIs return only existing docs; no delete stream is provided.
+
+- **Point in time** ([Open PIT](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time)): `POST /{target}/_pit?keep_alive=1m` → `{"id": "<pit id>", "_shards": {...}}`. Close with `DELETE /_pit` and body `{"id": "<pit id>"}` → `{"succeeded": true, "num_freed": 1}`. An unclosed PIT expires after `keep_alive`.
+- **Search within a PIT** ([Paginate search results](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results)): `POST /_search` without index in the path:
+
+  ```json
+  {
+    "pit": {"id": "<pit id>", "keep_alive": "1m"},
+    "size": 1000,
+    "sort": [{"updated_at": {"order": "asc"}}, {"_shard_doc": "asc"}],
+    "query": {"exists": {"field": "updated_at"}},
+    "search_after": [1793527200000, 9223372036854775807],
+    "track_total_hits": false
+  }
+  ```
+
+  Each hit has `_index`, `_id`, `_score` (null when sorting), `_source` and `sort` (the sort values; pass the last hit's `sort` as `search_after` for the next page).
+- **Sort values:** `date` sorts as epoch milliseconds, `date_nanos` as epoch nanoseconds, numbers and keywords as their value — independent of how `_source` stores the date. `_shard_doc` (PIT only) is a non-negative long that orders documents uniquely within the PIT, so `[<cursor>, 2^63 - 1]` as `search_after` starts strictly after every document with that cursor value.
+- **Late visibility:** a newly indexed document becomes searchable after the next refresh (`index.refresh_interval`, default 1s), and clients may write event timestamps out of order. Cursor reads therefore re-read a lookback window on the first batch of each run for `cdc`.
+- **Highest cursor value** (for non-date cursors): `POST /{target}/_search` with `{"size": 1, "_source": false, "sort": [{"<cursor>": {"order": "desc"}}], "query": {"exists": {"field": "<cursor>"}}}`.
+- **Limits:** `size` at most 10,000 per request (`index.max_result_window` does not apply to `search_after`). Sorting on `text` fails (no doc values); sorting on `_id` is disabled by default in 8.x.
+- **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429/5xx with exponential backoff, honoring `Retry-After`.
 
 ## **Field Type Mapping**
-- Reference: [Field data types](https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping-types.html).
-- Typical mapping to connector types:
-  - `keyword` → string
-  - `text` → string (not ideal for exact keys)
-  - `date`, `date_nanos` → datetime
-  - `long` / `integer` / `double` / `float` / `half_float` / `scaled_float` → numeric
-  - `boolean` → boolean
-  - `binary` → bytes (base64)
-  - `ip`, `version`, `completion` → string
-  - `flattened` → map<string, string>
-  - `object` → struct
-  - `nested` → array\<struct\>
-  - `geo_point` → struct/array (lat, lon)
-  - `geo_shape` → string/struct (representation choice TBD per use case)
-- Multi-fields: fields can have subfields (e.g., `field.keyword`); choose the subfield explicitly when needed.
+
+Reference: [Field data types](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/field-data-types).
+
+| Elasticsearch | Spark | Notes |
+|---|---|---|
+| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, ... | `StringType` | Multi-valued: JSON array string. |
+| `long`, `integer`, `short`, `byte`, `token_count` | `LongType` | |
+| `unsigned_long` | `DecimalType(20, 0)` | Exceeds signed long. |
+| `double`, `float`, `half_float`, `scaled_float`, `rank_feature` | `DoubleType` | |
+| `boolean` | `BooleanType` | |
+| `date`, `date_nanos` | `TimestampType` | `_source` holds the client's input, parsed with the mapping's `\|\|`-separated formats in order (default `strict_date_optional_time\|\|epoch_millis`). No offset means UTC. Custom formats (`dd/MM/yyyy`) → `StringType` with the raw value. |
+| `binary` | `BinaryType` | Base64 in `_source`. |
+| object | `StructType` | |
+| `nested` | `ArrayType(StructType)` | |
+| `geo_point` | `StructType(lat, lon)` | Inputs: object, `[lon, lat]`, `"lat,lon"`, WKT `POINT`, geohash (decoded). |
+| `dense_vector` | `ArrayType(DoubleType)` | |
+| `flattened`, disabled object, `geo_shape`, ranges, `join`, others | `StringType` | JSON-encoded. |
+
+Any field can hold an array of values without a mapping change; the mapping doesn't tell. By default scalars and objects keep the first value and strings keep all values as a JSON array; the `array_fields` table option turns listed fields into `ArrayType` columns.
 
 ## **Sources and References**
-- Official docs (Elastic):
-  - Security/API key auth: https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api-create-api-key.html
-  - Security APIs overview: https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api.html
-  - Configuring security/TLS: https://www.elastic.co/guide/en/elasticsearch/reference/current/configuring-stack-security.html
-  - Cat indices: https://www.elastic.co/guide/en/elasticsearch/reference/current/cat-indices.html
-  - Aliases: https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-aliases.html
-  - Get mapping: https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-get-mapping.html
-  - Index docs: https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-index_.html
-  - Search API: https://www.elastic.co/guide/en/elasticsearch/reference/current/search-search.html
-  - Pagination (search_after, scroll): https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html
-  - Point in time: https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html
-  - Count API: https://www.elastic.co/guide/en/elasticsearch/reference/current/search-count.html
-  - Field mapping types: https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping-types.html
-
-## **Connector defaults and options**
-- Default cursor detection order: `timestamp`, `updated_at` (falls back to snapshot ingestion if no default cursor was found!)
-- Per-table options:
-  - `cursor_field`: override cursor detection.
-  - `ingestion_type`: optional override (`append` or `cdc`); requires a cursor field. If none is available, the connector falls back to `snapshot`.
-  - `page_size`: page size for search (default `1000`). Legacy `size` is still accepted.
-  - `pit_keep_alive`: PIT keep-alive duration (default `1m`).
-
-## **Restrictions**
-- Wildcards or comma-separated patterns are not supported; each table must reference a single index or alias (no `logs-*` fanout).
-- Cursor fields: Meta-fields starting with `_` are currently not allowed as cursors.
-- Aliases or data streams resolving to multiple backing indices must have identical mappings; otherwise the connector raises an error to avoid schema drift.
-
-## Research Log
 
 | Source Type | URL | Accessed (UTC) | Confidence | What it confirmed |
-|-------------|-----|----------------|------------|-------------------|
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/cat-indices.html | 2026-01-09 | High | Index listing endpoint and params |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/indices-get-mapping.html | 2026-01-09 | High | Schema retrieval endpoint |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/search-search.html | 2026-01-09 | High | Core search endpoint and request structure |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html | 2026-01-09 | High | Pagination options (search_after, scroll) |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html | 2026-01-09 | High | PIT creation/usage |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/security-api-create-api-key.html | 2026-01-09 | High | API key auth header/usage |
-| Official Docs | https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping-types.html | 2026-01-09 | High | Field type definitions |
+|---|---|---|---|---|
+| Official Docs | https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-resolve-index | 2026-12-09 | High | Discovery of indices, aliases, data streams in one call; `expand_wildcards` |
+| Official Docs | https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-mapping | 2026-12-09 | High | Mapping response keyed by concrete index |
+| Official Docs | https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time | 2026-12-09 | High | PIT open/close, keep_alive |
+| Official Docs | https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results | 2026-12-09 | High | `search_after` with PIT and `_shard_doc` tie-breaker |
+| Official Docs | https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/field-data-types | 2026-12-09 | High | Field types |
+| Official Docs | https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key | 2026-12-09 | High | API key header and `encoded` value |
+| Official Docs | https://www.elastic.co/docs/reference/elasticsearch/security-privileges | 2026-12-09 | High | `read`, `view_index_metadata` |
+| Live test | Local Elasticsearch 8.19.0 (Docker, security on, API key with `read` + `view_index_metadata`) | 2026-12-09 | High | Response shapes of all six endpoints (simulator validation report: 0 mismatches), sort value units, PIT behavior |

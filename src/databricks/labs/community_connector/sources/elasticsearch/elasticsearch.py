@@ -1,620 +1,487 @@
-from typing import Iterator, Any
+"""Elasticsearch source connector.
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util import Retry
-from pyspark.sql.types import (
-    StructType,
-    StructField,
-    StringType,
-    LongType,
-    DoubleType,
-    BooleanType,
-    BinaryType,
-    ArrayType,
-    TimestampType,
-    MapType,
+Every index, alias and data stream visible to the credentials is a table.
+Schemas come from the index mapping; reads use a point-in-time (PIT) with
+``search_after`` paging so pages are consistent and deterministic.
+
+Incremental tables (``cdc`` / ``append``) sort by the cursor field with
+``_shard_doc`` as tie-breaker. Each ``read_table`` call opens a PIT, reads up
+to ``max_records_per_batch`` records past the stored cursor and closes the
+PIT. The offset is ``{"cursor": <sort value of the last record>, "run": <run
+start in epoch millis>}``. Cursor values are epoch millis for ``date``, epoch
+nanos for ``date_nanos`` and the raw value for numeric and keyword cursors.
+"""
+
+from datetime import datetime, timezone
+from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+from pyspark.sql.types import StringType, StructField, StructType
+
+from databricks.labs.community_connector.interface import LakeflowConnect
+from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_client import (
+    ElasticsearchClient,
+    build_auth,
+)
+from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_schema import (
+    DATE_TYPES,
+    SORTABLE_CURSOR_TYPES,
+    find_field,
+    has_builtin_date_format,
+    normalize_document,
+    properties_from_mapping_response,
+    properties_to_struct,
 )
 
+# Date fields picked as cursor when the table options don't name one, in order.
+DEFAULT_CURSOR_FIELDS = ("@timestamp", "timestamp", "updated_at")
+INGESTION_TYPES = ("cdc", "append", "snapshot")
 
-class _AuthMethod:
-    """Authentication method for producing auth headers for Elasticsearch API requests."""
+DEFAULT_PAGE_SIZE = 1000
+MAX_PAGE_SIZE = 10000
+DEFAULT_MAX_RECORDS_PER_BATCH = 10000
+DEFAULT_PIT_KEEP_ALIVE = "1m"
+DEFAULT_CDC_LOOKBACK_SECONDS = 60
 
-    def headers(self) -> dict[str, str]:
-        raise NotImplementedError
+# ``_shard_doc`` sort values are non-negative longs; pairing a cursor value with
+# the largest long resumes strictly after every document holding that value.
+_MAX_SHARD_DOC = 2**63 - 1
 
-    @classmethod
-    def keys(cls) -> list[str]:
-        raise NotImplementedError
+# Cursor sort-value units per second.
+_UNITS_PER_SECOND = {"date": 1000, "date_nanos": 1_000_000_000}
 
-    @staticmethod
-    def kind() -> str:
-        raise NotImplementedError
-
-
-class _ApiKeyAuth(_AuthMethod):
-    def __init__(self, api_key: str):
-        self._api_key = api_key
-
-    def headers(self) -> dict[str, str]:
-        return {"Authorization": f"ApiKey {self._api_key}"}
-
-    @staticmethod
-    def keys() -> list[str]:
-        return ["api_key"]
-
-    @staticmethod
-    def kind() -> str:
-        return "API_KEY"
+_ID_FIELD = StructField("_id", StringType(), False)
 
 
-class _BearerAuth(_AuthMethod):
-    def __init__(self, token: str):
-        self._token = token
-
-    def headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
-
-    @classmethod
-    def keys(cls) -> list[str]:
-        return ["token"]
-
-    @staticmethod
-    def kind() -> str:
-        return "BEARER"
-
-
-class _ElasticsearchClient:
-    def __init__(
-        self,
-        endpoint: str,
-        auth: _AuthMethod,
-        verify_ssl: bool = True,
-        timeout: float | tuple[float, float] = (5.0, 30.0),
-        max_retries: int = 3,
-        backoff_factor: float = 0.5,
-    ):
-        self._endpoint = endpoint.rstrip("/")
-        self._auth = auth
-        self._verify_ssl = verify_ssl
-        self._timeout = timeout
-
-        # Configure a session with basic retry/backoff for transient failures.
-        retry = Retry(
-            total=max_retries,
-            connect=max_retries,
-            read=max_retries,
-            status=max_retries,
-            backoff_factor=backoff_factor,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=frozenset(["GET", "POST"]),
-            respect_retry_after_header=True,
-            raise_on_status=False,
-        )
-        adapter = HTTPAdapter(max_retries=retry)
-        session = requests.Session()
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        self._session = session
-
-    def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        headers.update(self._auth.headers())
-        if extra:
-            headers.update(extra)
-        return headers
-
-    def get(self, path: str, params: dict | None = None) -> dict:
-        resp = self._session.get(
-            f"{self._endpoint}{path}",
-            headers=self._build_headers(),
-            params=params,
-            verify=self._verify_ssl,
-            timeout=self._timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def post(self, path: str, json: dict, params: dict | None = None) -> dict:
-        resp = self._session.post(
-            f"{self._endpoint}{path}",
-            headers=self._build_headers(),
-            json=json,
-            params=params,
-            verify=self._verify_ssl,
-            timeout=self._timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def delete(self, path: str, json: dict | None = None, params: dict | None = None) -> dict:
-        resp = self._session.delete(
-            f"{self._endpoint}{path}",
-            headers=self._build_headers(),
-            json=json,
-            params=params,
-            verify=self._verify_ssl,
-            timeout=self._timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-
-class LakeflowConnect:
-
-    _supported_auth_strategies = [
-        _ApiKeyAuth,
-        _BearerAuth,
-    ]
+class ElasticsearchLakeflowConnect(LakeflowConnect):
+    """Lakeflow connector for Elasticsearch 8.x / 9.x and Elastic Cloud."""
 
     def __init__(self, options: dict[str, str]) -> None:
-        """
-        Initialize the Elasticsearch connector.
+        """Connection options.
 
-        Required options:
-          - endpoint: base URL (e.g., https://elasticsearch-host:9200)
-          - authentication: one of [API_KEY, BEARER]
-            - api_key when authentication=API_KEY
-            - token when authentication=BEARER
+        Required:
+          - ``endpoint``: HTTPS cluster URL, e.g. ``https://my-cluster.es.example.com:443``.
+          - credentials for one auth method: ``api_key``; ``token``; or
+            ``username`` and ``password``.
         Optional:
-          - verify_ssl: "true"/"false" to control TLS verification (default: true)
+          - ``authentication``: ``API_KEY``, ``BEARER`` or ``BASIC`` to pick the
+            method explicitly (inferred from the credentials otherwise).
+          - ``verify_ssl``: ``false`` disables TLS certificate verification
+            (default ``true``).
         """
-        endpoint = options.get("endpoint")
-        authentication = options.get("authentication", "").upper()
-
-        if not endpoint or authentication == "":
-            raise ValueError("Missing required options: endpoint, authentication")
-
-        auth_method = next((method for method in self._supported_auth_strategies if method.kind() == authentication), None)
-
-        if auth_method is None:
-            raise ValueError(f"Unsupported authentication method: {authentication}")
-
-        auth_opts: dict[str, str] = {}
-
-        for k in auth_method.keys():
-            if k not in options or options.get(k, None) is None:
-                raise ValueError(f"Missing required authentication option: {k}")
-            auth_opts[k] = options.get(k)
-
-        verify_ssl = str(options.get("verify_ssl", "true")).lower() != "false"
-
-        self._client = _ElasticsearchClient(
-            endpoint=endpoint,
-            auth=auth_method(**auth_opts),
-            verify_ssl=verify_ssl
+        super().__init__(options)
+        endpoint = (options.get("endpoint") or "").strip()
+        if not endpoint:
+            raise ValueError("Missing required option: endpoint")
+        if urlsplit(endpoint).scheme.lower() != "https":
+            raise ValueError(
+                "endpoint must be an https:// URL; credentials are never sent over plain HTTP"
+            )
+        verify_ssl = str(options.get("verify_ssl", "true")).strip().lower() != "false"
+        self._client = ElasticsearchClient(
+            endpoint=endpoint, auth=build_auth(options), verify_ssl=verify_ssl
         )
 
-        self._default_cursor_fields = ["timestamp", "updated_at"]  # evaluated in order!
+        # Incremental reads never go past the time this instance was created, so
+        # an AvailableNow trigger terminates even while documents keep arriving.
+        self._init_time = datetime.now(timezone.utc)
+        self._init_time_ms = int(self._init_time.timestamp() * 1000)
 
-        # Cache for discovered and available indices to avoid repeated API calls
-        self._indices_cache: list[str] = []
+        self._tables: list[str] | None = None
+        self._properties: dict[str, dict] = {}
+        self._high_watermarks: dict[tuple[str, str], Any] = {}
 
-        # Cache for index properties to avoid repeated API calls
-        self._index_properties_cache: dict[str, dict] = {}
+    # ------------------------------------------------------------------ #
+    # Discovery and schema
+    # ------------------------------------------------------------------ #
 
-        # Cache for table metadata to avoid recomputation
-        self._metadata_cache: dict[str, dict[str, Any]] = {}
+    def list_tables(self) -> list[str]:
+        """Open indices, aliases and data streams, excluding hidden and system (``.``) ones."""
+        if self._tables is None:
+            resp = self._client.get("/_resolve/index/*", params={"expand_wildcards": "open"})
+            names: set[str] = set()
+            for key in ("indices", "aliases", "data_streams"):
+                for entry in resp.get(key) or []:
+                    name = entry.get("name")
+                    attributes = entry.get("attributes") or []
+                    if name and not name.startswith(".") and "hidden" not in attributes:
+                        names.add(name)
+            self._tables = sorted(names)
+        return self._tables
 
-        # Cache for discovered schemas to avoid recomputation
-        self._schema_cache: dict[str, StructType] = {}
-
-    @staticmethod
-    def _validate_index(index: str) -> None:
-        """Reject wildcard/pattern inputs; only single index/alias names are allowed."""
-        if any(ch in index for ch in ["*", "?", ","]):
+    def _validate_table(self, table_name: str) -> None:
+        if not table_name or any(ch in table_name for ch in "*?,"):
             raise ValueError(
-                f"Unsupported index name '{index}'. Wildcards or comma-separated patterns are not allowed; "
-                "specify a single index or alias."
+                f"Unsupported table '{table_name}': wildcards and comma-separated lists "
+                "are not allowed; use a single index, alias or data stream."
+            )
+        if table_name not in self.list_tables():
+            raise ValueError(
+                f"Unsupported table '{table_name}': no open index, alias or data stream "
+                "with this name is visible to the configured credentials."
             )
 
-    def _discover_indices(self) -> list[str]:
-        """Fetch indices and aliases visible to the provided credentials."""
-        candidates: set[str] = set()
+    def _index_properties(self, table_name: str) -> dict:
+        if table_name not in self._properties:
+            resp = self._client.get(f"/{table_name}/_mapping")
+            self._properties[table_name] = properties_from_mapping_response(table_name, resp)
+        return self._properties[table_name]
 
-        # _cat/indices returns a list of dicts with "index"
-        cat = self._client.get(path="/_cat/indices", params={"format": "json", "expand_wildcards": "all"})
-        if isinstance(cat, list):
-            for entry in cat:
-                idx = entry.get("index")
-                if idx:
-                    candidates.add(idx)
-
-        # aliases: include alias names too
-        aliases_resp = self._client.get(path="/_aliases")
-        if isinstance(aliases_resp, dict):
-            for idx, data in aliases_resp.items():
-                candidates.add(idx)
-                aliases = data.get("aliases") or {}
-                for alias in aliases.keys():
-                    candidates.add(alias)
-
-        accessible: set[str] = set()
-
-        # Probe each candidate with a lightweight search to ensure accessibility
-        for idx in candidates:
-            try:
-                self._client.post(path=f"/{idx}/_search", json={"size": 0}, params={"size": 0})
-                accessible.add(idx)
-            except Exception:
-                continue
-
-        return sorted(accessible)
-
-    def _fetch_index_properties(self, index: str) -> dict:
-        """
-        Fetch and cache index properties for Elasticsearch 8.x+ (typeless mappings).
-        Expects `mappings.properties` to be present; raises if the structure is not found.
-        """
-        if index in self._index_properties_cache:
-            return self._index_properties_cache[index]
-
-        # Fetch mapping from API
-        mapping = self._client.get(f"/{index}/_mapping")
-
-        # mapping can be keyed by concrete index even when requested via alias
-        if not isinstance(mapping, dict):
-            raise ValueError(f"Unexpected mapping response for index/alias {index}")
-
-        # Resolve the mapping item:
-        # - direct match when key exists
-        # - single concrete index when len == 1
-        # - multi-index alias/data stream: ensure properties are identical, else raise
-        selected_item = None
-
-        if index in mapping:
-            selected_item = mapping[index]
-        elif len(mapping) == 1:
-            _, selected_item = next(iter(mapping.items()))
-        else:
-            # multi-index response: compare properties across all backing indices
-            properties_list = []
-            for _, item in mapping.items():
-                props = item.get("mappings", {}).get("properties")
-                if not isinstance(props, dict):
-                    raise ValueError(
-                        "Expected typeless mapping with 'mappings.properties' (Elasticsearch 8.x+). "
-                        f"Received keys: {list(item.get('mappings', {}).keys())}"
-                    )
-                properties_list.append(props)
-
-            first_props = properties_list[0]
-            if all(props == first_props for props in properties_list[1:]):
-                selected_item = next(iter(mapping.values()))
-            else:
+    def _array_fields(self, table_name: str, table_options: dict[str, str]) -> frozenset:
+        """Validated dotted paths from the ``array_fields`` table option."""
+        raw = (table_options or {}).get("array_fields") or ""
+        paths = frozenset(p.strip() for p in raw.split(",") if p.strip())
+        properties = self._index_properties(table_name)
+        for path in paths:
+            if find_field(properties, path, multi_fields=False) is None:
                 raise ValueError(
-                    f"Alias or pattern '{index}' resolves to multiple indices with different mappings; "
-                    "ensure backing indices share the same schema or target a specific index."
+                    f"array_fields entry '{path}' is not a mapped field of '{table_name}'"
                 )
+        return paths
 
-        properties = selected_item.get("mappings", {}).get("properties")
-        if not isinstance(properties, dict):
-            raise ValueError(
-                "Expected typeless mapping with 'mappings.properties' (Elasticsearch 8.x+). "
-                f"Received keys: {list(selected_item.get('mappings', {}).keys())}"
-            )
+    def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
+        """Schema from the index mapping plus a non-null ``_id`` column."""
+        self._validate_table(table_name)
+        arrays = self._array_fields(table_name, table_options or {})
+        schema = properties_to_struct(self._index_properties(table_name), arrays)
+        return StructType(schema.fields + [_ID_FIELD])
 
-        # Cache the result
-        self._index_properties_cache[index] = properties
+    # ------------------------------------------------------------------ #
+    # Metadata
+    # ------------------------------------------------------------------ #
 
-        return properties
-
-    @staticmethod
-    def _is_field_available(properties: dict, field_path: str | None) -> bool:
-        """
-        Determine whether a (possibly dotted) field path exists in the mapping. Supports
-        nested objects (properties) and multi-fields (fields).
-        """
-        parts = (field_path or "").split(".")
-        current = properties
-
-        for part in parts:
-            next_level = None
-            if part in current:
-                next_level = current[part]
-            elif "properties" in current and isinstance(current["properties"], dict) and part in current["properties"]:
-                next_level = current["properties"][part]
-            elif "fields" in current and isinstance(current["fields"], dict) and part in current["fields"]:
-                next_level = current["fields"][part]
-            else:
-                return False
-            current = next_level
-
-        return True
-
-    def _metadata_for_index(self, index: str, options: dict[str, str]) -> dict[str, Any]:
-        """Compute metadata (PKs, ingestion type, cursor) for a given index."""
-
-        properties = self._fetch_index_properties(index=index)
-
-        # Determine cursor field
-        if "cursor_field" in options:
-            cursor_field = options["cursor_field"]
-            if cursor_field.startswith("_"):
-                raise ValueError(
-                    f"Unsupported cursor_field '{cursor_field}'. Fields starting with '_' (meta fields) are not allowed as cursors."
-                )
-            if not self._is_field_available(properties=properties, field_path=cursor_field):
-                raise ValueError(f"Configured cursor_field '{cursor_field}' not found in index '{index}'")
-
-        else:
-            # fallback to default cursor fields, None if no default field is available
-            cursor_field = next(
+    def _cursor_field(self, table_name: str, table_options: dict[str, str]) -> str | None:
+        properties = self._index_properties(table_name)
+        arrays = self._array_fields(table_name, table_options)
+        configured = (table_options.get("cursor_field") or "").strip()
+        if not configured:
+            return next(
                 (
-                    field for field in self._default_cursor_fields
-                    if self._is_field_available(properties=properties, field_path=field)
+                    name
+                    for name in DEFAULT_CURSOR_FIELDS
+                    if name not in arrays
+                    and _is_usable_date_cursor(find_field(properties, name, multi_fields=False))
+                    and not _under_nested(properties, name)
                 ),
-                None
+                None,
+            )
+        if configured.startswith("_"):
+            raise ValueError(
+                f"Unsupported cursor_field '{configured}': metadata fields (starting "
+                "with '_') cannot be used as cursor."
+            )
+        field = find_field(properties, configured, multi_fields=False)
+        if field is None:
+            raise ValueError(
+                f"cursor_field '{configured}' is not a mapped field of '{table_name}' "
+                "(multi-fields such as 'title.keyword' are not in _source and cannot be used)"
+            )
+        field_type = field.get("type", "object")
+        if (
+            field_type not in SORTABLE_CURSOR_TYPES
+            or _under_nested(properties, configured)
+            or configured in arrays
+        ):
+            raise ValueError(
+                f"cursor_field '{configured}' has type '{field_type}'; use a single-valued "
+                "date, date_nanos, numeric or keyword field outside nested objects."
+            )
+        if field_type in DATE_TYPES and not has_builtin_date_format(field):
+            raise ValueError(
+                f"cursor_field '{configured}' uses the custom date format "
+                f"'{field.get('format')}'; use a field with ISO-8601 or epoch formats."
+            )
+        return configured
+
+    def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
+        """``_id`` primary key; ``cdc`` with a cursor field, ``snapshot`` without one.
+
+        Table options ``cursor_field`` and ``ingestion_type`` (``cdc``,
+        ``append`` or ``snapshot``) override the defaults.
+        """
+        self._validate_table(table_name)
+        table_options = table_options or {}
+        cursor_field = self._cursor_field(table_name, table_options)
+
+        requested = (table_options.get("ingestion_type") or "").strip().lower()
+        if requested and requested not in INGESTION_TYPES:
+            raise ValueError(
+                f"Unsupported ingestion_type '{requested}'; use one of {', '.join(INGESTION_TYPES)}."
+            )
+        if requested in ("cdc", "append") and cursor_field is None:
+            raise ValueError(
+                f"ingestion_type '{requested}' needs a cursor_field; '{table_name}' has "
+                f"none of the default date fields {', '.join(DEFAULT_CURSOR_FIELDS)}."
+            )
+        ingestion_type = requested or ("cdc" if cursor_field else "snapshot")
+        if ingestion_type == "append" and _non_negative_int(table_options, "lookback_seconds", 0):
+            raise ValueError(
+                "lookback_seconds re-reads documents and would duplicate rows in an "
+                "append table; use it with ingestion_type 'cdc' only."
             )
 
-        # Determine ingestion type with optional override (requires a cursor)
-        ingestion_override = str(options.get("ingestion_type", "")).lower()
-        has_cursor = cursor_field is not None
-        ingestion_type = "cdc" if has_cursor else "snapshot"
-        if ingestion_override in {"append", "cdc"}:
-            ingestion_type = ingestion_override if has_cursor else "snapshot"
-
-        metadata: dict[str, Any] = {
-            "primary_keys": ["_id"],
-            "ingestion_type": ingestion_type,
-        }
-        if cursor_field:
+        metadata: dict[str, Any] = {"primary_keys": ["_id"], "ingestion_type": ingestion_type}
+        if ingestion_type != "snapshot":
             metadata["cursor_field"] = cursor_field
         return metadata
 
-    def _map_elasticsearch_field_to_spark(self, name: str, field: dict) -> StructField:
-        """
-        Convert an Elasticsearch field definition to a StructField.
-        Unknown or dynamic types are mapped to StringType.
-        """
-        field_type = field.get("type")
-
-        # object → struct; nested → array<struct>
-        if "properties" in field and field_type != "nested":
-            return StructField(
-                name=name,
-                dataType=self._properties_to_struct(properties=field.get("properties", {})),
-                nullable=True,
-            )
-
-        if field_type == "nested":
-            return StructField(
-                name=name,
-                dataType=ArrayType(
-                    self._properties_to_struct(properties=field.get("properties", {})),
-                    containsNull=True
-                ),
-                nullable=True
-            )
-
-        type_map = {
-            "keyword": StringType(),
-            "text": StringType(),
-            "date": TimestampType(),
-            "date_nanos": TimestampType(),
-            "boolean": BooleanType(),
-            "binary": BinaryType(),
-            "long": LongType(),
-            "integer": LongType(),
-            "short": LongType(),
-            "byte": LongType(),
-            "unsigned_long": LongType(),
-            "double": DoubleType(),
-            "float": DoubleType(),
-            "half_float": DoubleType(),
-            "scaled_float": DoubleType(),
-            "ip": StringType(),
-            "flattened": MapType(StringType(), StringType(), True),
-            "version": StringType(),
-            "completion": StringType(),
-            "geo_shape": StringType(),
-            "geo_point": StructType(
-                [
-                    StructField("lat", DoubleType(), True),
-                    StructField("lon", DoubleType(), True),
-                ]
-            ),
-        }
-
-        spark_type = type_map.get(field_type, StringType())
-        return StructField(name=name, dataType=spark_type, nullable=True)
-
-    def _properties_to_struct(self, properties: dict) -> StructType:
-        fields = []
-        for name, field in properties.items():
-            fields.append(self._map_elasticsearch_field_to_spark(name=name, field=field))
-        return StructType(fields)
-
-    def _schema_for_index(self, index: str) -> StructType:
-        """Get table schema for a given index."""
-        properties = self._fetch_index_properties(index=index)
-        return self._properties_to_struct(properties=properties)
-
-    def _open_point_in_time(self, index: str, keep_alive: str) -> str:
-        resp = self._client.post(path=f"/{index}/_pit", json={}, params={"keep_alive": keep_alive})
-        pit_id = resp.get("id")
-        if not pit_id:
-            raise ValueError(f"Failed to open point-in-time for index {index}")
-        return pit_id
-
-    def _close_point_in_time(self, pit_id: str) -> None:
-        """Best-effort PIT close to release server-side resources."""
-        try:
-            self._client.delete(path="/_pit", json={"id": pit_id})
-        except Exception:
-            # Ignore close failures; PIT will expire on its own
-            pass
-
-    def _build_search_request(
-        self,
-        index: str,
-        cursor_field: str | None,
-        start_offset: dict | None,
-        size: int,
-        keep_alive: str,
-    ) -> tuple[str, dict]:
-        offset = start_offset or {}
-        pit_id = offset.get("pit_id") or self._open_point_in_time(index=index, keep_alive=keep_alive)
-        search_after = offset.get("search_after")
-
-        query: dict[str, Any] = {"match_all": {}}
-        # Backward compatibility when only a cursor value is available
-        if cursor_field and not search_after and offset.get("cursor") is not None:
-            query = {"range": {cursor_field: {"gt": offset["cursor"]}}}
-
-        if cursor_field:
-            # Use _shard_doc as a stable tiebreaker
-            sort_order = [{cursor_field: "asc"}, {"_shard_doc": "asc"}]
-        else:
-            # For snapshot reads without a cursor, use a deterministic shard order
-            sort_order = [{"_shard_doc": "asc"}]
-
-        body: dict[str, Any] = {
-            "pit": {"id": pit_id, "keep_alive": keep_alive},
-            "size": size,
-            "sort": sort_order,
-            "query": query,
-            "track_total_hits": False,
-        }
-
-        if search_after:
-            body["search_after"] = search_after
-
-        return pit_id, body
-
-    def _read_index(self, index: str, start_offset: dict | None, options: dict[str, str]) -> tuple[Iterator[dict], dict]:
-        options = options or {}
-        start_offset = start_offset or {}
-
-        metadata = self.read_table_metadata(table_name=index, table_options=options)
-        schema = self.get_table_schema(table_name=index, table_options=options)
-
-        # Page size per Elasticsearch request (default 1000)
-        size = int(options.get("page_size", 1000))
-        keep_alive = str(options.get("pit_keep_alive", "1m"))
-        cursor_field = options.get("cursor_field") or metadata.get("cursor_field")
-
-        def _normalize_record(record: dict, schema: StructType) -> dict:
-            """Coerce list values into structs when schema expects a StructType."""
-            normalized = dict(record)
-            for field in schema.fields:
-                value = normalized.get(field.name)
-                if isinstance(field.dataType, StructType) and isinstance(value, list):
-                    if value:
-                        normalized[field.name] = value[0] if isinstance(value[0], dict) else None
-                    else:
-                        normalized[field.name] = None
-            return normalized
-
-        # Eager pagination: loop over all pages (search_after + PIT) and compute the
-        # final cursor before returning
-        records: list[dict[str, Any]] = []
-        pit_id: str | None = None
-        search_after: list | None = start_offset.get("search_after")
-        cursor_value = start_offset.get("cursor")
-        last_sort: list | None = None
-
-        try:
-            # Open PIT up-front so keep_alive overrides always apply.
-            pit_id = start_offset.get("pit_id") or self._open_point_in_time(
-                index=index, keep_alive=keep_alive
-            )
-
-            while True:
-                prev_search_after = search_after
-                effective_offset: dict[str, Any] = {"pit_id": pit_id} if pit_id else {}
-                if search_after:
-                    effective_offset["search_after"] = search_after
-                if cursor_value:
-                    effective_offset["cursor"] = cursor_value
-
-                pit_id, search_body = self._build_search_request(
-                    index=index,
-                    cursor_field=cursor_field,
-                    start_offset=effective_offset,
-                    size=size,
-                    keep_alive=keep_alive,
-                )
-
-                response = self._client.post(path="/_search", json=search_body)
-                hits = response.get("hits", {}).get("hits", [])
-                if not hits:
-                    break
-
-                last_sort = hits[-1].get("sort", [])
-                # Protect against infinite loops if ES repeats the same sort key.
-                if prev_search_after is not None and last_sort == prev_search_after:
-                    break
-
-                for hit in hits:
-                    record = _normalize_record(dict(hit.get("_source", {})), schema)
-                    record["_id"] = hit.get("_id")
-                    records.append(record)
-
-                search_after = last_sort
-                if cursor_field and last_sort:
-                    cursor_value = last_sort[0]
-        finally:
-            if pit_id:
-                self._close_point_in_time(pit_id)
-
-        next_offset: dict[str, Any] = {}
-        if cursor_field and last_sort:
-            next_offset = {"cursor": cursor_value or last_sort[0], "cursor_field": cursor_field}
-
-        return iter(records), next_offset
-
-    def list_tables(self) -> list[str]:
-        """List available indices/aliases."""
-        if not self._indices_cache:
-            indices = self._discover_indices()
-            # Cache the result
-            self._indices_cache = indices
-        return self._indices_cache
-
-    def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
-        self._validate_index(table_name)
-        if table_name not in self.list_tables():
-            raise ValueError(f"Unsupported index: {table_name}. Index is not available or not accessible.")
-
-        # Check cache first
-        if table_name in self._schema_cache:
-            return self._schema_cache[table_name]
-
-        # Get schema for index and add _id column for downstream consumers
-        schema = self._schema_for_index(index=table_name)
-        fields = schema.fields + [StructField("_id", StringType(), False)]
-        augmented = StructType(fields)
-
-        # Cache the result
-        self._schema_cache[table_name] = augmented
-
-        return augmented
-
-    def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict[str, Any]:
-        table_options = table_options or {}
-        self._validate_index(table_name)
-        if table_name not in self.list_tables():
-            raise ValueError(f"Unsupported index: {table_name}. Index is not available or not accessible.")
-
-        # Check cache first
-        if table_name in self._metadata_cache:
-            return self._metadata_cache[table_name]
-
-        # Get metadata for index
-        metadata = self._metadata_for_index(index=table_name, options=table_options)
-
-        # Cache the result
-        self._metadata_cache[table_name] = metadata
-
-        return metadata
+    # ------------------------------------------------------------------ #
+    # Reads
+    # ------------------------------------------------------------------ #
 
     def read_table(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
+        table_options = table_options or {}
+        metadata = self.read_table_metadata(table_name, table_options)
+        if metadata["ingestion_type"] == "snapshot":
+            return self._read_snapshot(table_name, table_options), {}
+        return self._read_incremental(
+            table_name, start_offset or {}, table_options, metadata
+        )
 
-        self._validate_index(table_name)
-        if table_name not in self.list_tables():
-            raise ValueError(f"Unsupported index: {table_name}. Index is not available or not accessible.")
+    def _read_snapshot(self, table_name: str, table_options: dict[str, str]) -> Iterator[dict]:
+        """Lazily page through the whole index so it is never held in memory at once."""
+        properties = self._index_properties(table_name)
+        arrays = self._array_fields(table_name, table_options)
+        page_size = _page_size(table_options)
+        keep_alive = _keep_alive(table_options)
+        pit_id = self._open_pit(table_name, keep_alive)
+        try:
+            search_after = None
+            while True:
+                hits = self._search_page(
+                    pit_id, keep_alive, page_size, [{"_shard_doc": "asc"}], None, search_after
+                )
+                for hit in hits:
+                    yield _to_record(hit, properties, arrays)
+                if len(hits) < page_size:
+                    return
+                search_after = hits[-1]["sort"]
+        finally:
+            self._close_pit(pit_id)
 
-        return self._read_index(index=table_name, start_offset=start_offset, options=table_options)
+    def _lookback(self, table_name: str, cursor_field: str, metadata: dict, options: dict) -> Any:
+        """Lookback in cursor sort units: cdc tables with a date cursor only."""
+        field_type = (find_field(self._index_properties(table_name), cursor_field) or {}).get(
+            "type"
+        )
+        if metadata["ingestion_type"] != "cdc" or field_type not in _UNITS_PER_SECOND:
+            return 0
+        seconds = _non_negative_int(options, "lookback_seconds", DEFAULT_CDC_LOOKBACK_SECONDS)
+        return seconds * _UNITS_PER_SECOND[field_type]
+
+    def _read_incremental(
+        self,
+        table_name: str,
+        start_offset: dict,
+        table_options: dict[str, str],
+        metadata: dict,
+    ) -> tuple[Iterator[dict], dict]:
+        """One bounded micro-batch of documents with the cursor after the offset.
+
+        Stops at ``max_records_per_batch`` but never between two documents with
+        the same cursor value, so resuming strictly after the last cursor value
+        neither skips nor repeats documents (safe for ``append`` too). A run of
+        equal cursor values longer than the limit is read in full.
+
+        For ``cdc`` tables with a date cursor, the first batch of each run
+        starts ``lookback_seconds`` before the stored cursor, picking up
+        documents that became searchable late. The re-read window is paged
+        like any other batch: ``window_pos`` in the offset is the position
+        inside the window, ``lookback_for`` the cursor the window belongs to.
+        A lookback runs at most once per stored cursor and once per run.
+        """
+        cursor_field = metadata["cursor_field"]
+        cursor = start_offset.get("cursor")
+        high_watermark = self._high_watermark(table_name, cursor_field)
+        if high_watermark is None or (cursor is not None and cursor >= high_watermark):
+            return iter([]), start_offset
+        lower, lookback_for = self._resume_point(
+            table_name, start_offset, table_options, metadata
+        )
+
+        properties = self._index_properties(table_name)
+        arrays = self._array_fields(table_name, table_options)
+        max_records = _positive_int(
+            table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+        )
+        page_size = min(_page_size(table_options), max_records + 1)
+        keep_alive = _keep_alive(table_options)
+
+        records: list[dict] = []
+        last_cursor = lower
+        stopped_at_limit = False
+        search_after = [lower, _MAX_SHARD_DOC] if lower is not None else None
+        pit_id = self._open_pit(table_name, keep_alive)
+        try:
+            done = False
+            while not done:
+                hits = self._search_page(
+                    pit_id,
+                    keep_alive,
+                    page_size,
+                    [{cursor_field: {"order": "asc"}}, {"_shard_doc": "asc"}],
+                    {"exists": {"field": cursor_field}},
+                    search_after,
+                )
+                for hit in hits:
+                    value = hit["sort"][0]
+                    if value > high_watermark:
+                        done = True
+                        break
+                    if len(records) >= max_records and value != last_cursor:
+                        done = stopped_at_limit = True
+                        break
+                    records.append(_to_record(hit, properties, arrays))
+                    last_cursor = value
+                if len(hits) < page_size:
+                    done = True
+                elif not done:
+                    search_after = hits[-1]["sort"]
+        finally:
+            self._close_pit(pit_id)
+
+        if not records:
+            return iter([]), start_offset
+        end_offset: dict[str, Any] = {
+            "cursor": last_cursor if cursor is None else max(last_cursor, cursor),
+            "run": self._init_time_ms,
+        }
+        if lookback_for is not None:
+            end_offset["lookback_for"] = lookback_for
+            if stopped_at_limit and last_cursor < lookback_for:
+                end_offset["window_pos"] = last_cursor
+        return iter(records), end_offset
+
+    def _resume_point(
+        self, table_name: str, start_offset: dict, table_options: dict, metadata: dict
+    ) -> tuple[Any, Any]:
+        """Sort value to resume after, and the cursor whose lookback window is being read."""
+        cursor = start_offset.get("cursor")
+        if cursor is None:
+            return None, None
+        if start_offset.get("window_pos") is not None:
+            return start_offset["window_pos"], start_offset.get("lookback_for", cursor)
+        lookback = self._lookback(table_name, metadata["cursor_field"], metadata, table_options)
+        if (
+            lookback
+            and start_offset.get("lookback_for") != cursor
+            and start_offset.get("run") != self._init_time_ms
+        ):
+            return cursor - lookback, cursor
+        return cursor, None
+
+    def _high_watermark(self, table_name: str, cursor_field: str) -> Any:
+        """Largest cursor sort value this instance reads up to.
+
+        ``date`` / ``date_nanos`` cursors stop at ``_init_time``. Other cursor
+        types stop at the largest value present on the first read.
+        """
+        key = (table_name, cursor_field)
+        if key in self._high_watermarks:
+            return self._high_watermarks[key]
+        field_type = (find_field(self._index_properties(table_name), cursor_field) or {}).get(
+            "type"
+        )
+        if field_type in _UNITS_PER_SECOND:
+            value: Any = self._init_time_ms * (_UNITS_PER_SECOND[field_type] // 1000)
+        else:
+            resp = self._client.post(
+                f"/{table_name}/_search",
+                body={
+                    "size": 1,
+                    "_source": False,
+                    "track_total_hits": False,
+                    "sort": [{cursor_field: {"order": "desc"}}],
+                    "query": {"exists": {"field": cursor_field}},
+                },
+            )
+            hits = (resp.get("hits") or {}).get("hits") or []
+            value = hits[0]["sort"][0] if hits else None
+        self._high_watermarks[key] = value
+        return value
+
+    def _search_page(
+        self,
+        pit_id: str,
+        keep_alive: str,
+        size: int,
+        sort: list,
+        query: dict | None,
+        search_after: list | None,
+    ) -> list[dict]:
+        body: dict[str, Any] = {
+            "pit": {"id": pit_id, "keep_alive": keep_alive},
+            "size": size,
+            "sort": sort,
+            "track_total_hits": False,
+        }
+        if query:
+            body["query"] = query
+        if search_after is not None:
+            body["search_after"] = search_after
+        resp = self._client.post("/_search", body=body)
+        return (resp.get("hits") or {}).get("hits") or []
+
+    def _open_pit(self, table_name: str, keep_alive: str) -> str:
+        resp = self._client.post(f"/{table_name}/_pit", params={"keep_alive": keep_alive})
+        pit_id = resp.get("id")
+        if not pit_id:
+            raise RuntimeError(f"Elasticsearch returned no point-in-time id for '{table_name}'")
+        return pit_id
+
+    def _close_pit(self, pit_id: str) -> None:
+        """Best effort: an unclosed PIT expires after its keep-alive."""
+        try:
+            self._client.delete("/_pit", body={"id": pit_id})
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+def _to_record(hit: dict, properties: dict, arrays: frozenset) -> dict:
+    record = normalize_document(hit.get("_source") or {}, properties, arrays)
+    record["_id"] = hit["_id"]
+    return record
+
+
+def _is_usable_date_cursor(field: dict | None) -> bool:
+    return bool(field) and field.get("type") in DATE_TYPES and has_builtin_date_format(field)
+
+
+def _under_nested(properties: dict, path: str) -> bool:
+    parts = path.split(".")
+    return any(
+        (find_field(properties, ".".join(parts[:i])) or {}).get("type") == "nested"
+        for i in range(1, len(parts))
+    )
+
+
+def _int_option(table_options: dict[str, str], key: str, default: int, minimum: int) -> int:
+    raw = table_options.get(key)
+    if raw in (None, ""):
+        return default
+    error = f"Table option '{key}' must be an integer >= {minimum}, got '{raw}'"
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(error) from exc
+    if value < minimum:
+        raise ValueError(error)
+    return value
+
+
+def _positive_int(table_options: dict[str, str], key: str, default: int) -> int:
+    return _int_option(table_options, key, default, 1)
+
+
+def _non_negative_int(table_options: dict[str, str], key: str, default: int) -> int:
+    return _int_option(table_options, key, default, 0)
+
+
+def _page_size(table_options: dict[str, str]) -> int:
+    return min(_positive_int(table_options, "page_size", DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE)
+
+
+def _keep_alive(table_options: dict[str, str]) -> str:
+    return str(table_options.get("pit_keep_alive") or DEFAULT_PIT_KEEP_ALIVE).strip()

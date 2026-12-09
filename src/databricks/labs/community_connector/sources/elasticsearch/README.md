@@ -1,103 +1,161 @@
 # Lakeflow Elasticsearch Community Connector
 
-This documentation describes how to configure and use the **Elasticsearch** community connector to ingest any accessible index by its name or alias into Databricks.
+This documentation provides setup instructions and reference information for the Elasticsearch source connector. It ingests Elasticsearch indices, aliases and data streams into Databricks, incrementally when the documents carry a timestamp and as a full snapshot otherwise.
 
 ## Prerequisites
-- An Elasticsearch cluster reachable from your Databricks environment (TLS recommended).
-- One of: **API key** (base64 encoded) or **Bearer token** from the token service.
-- Permissions to read the indices/aliases you plan to ingest (including system indices if needed).
-- Trust for the cluster certificate if using a private CA (set `verify_ssl=false` only when you explicitly accept that risk).
+
+- An Elasticsearch 8.x or 9.x cluster (self-managed or Elastic Cloud) reachable over HTTPS from your Databricks compute.
+- Credentials for one of these methods:
+  - an **API key** (recommended),
+  - a **bearer token** (service account token or OAuth / OIDC access token), or
+  - a **user name and password** (HTTP Basic).
+- These privileges on every index, alias and data stream to ingest: `read` and `view_index_metadata`. For a data stream, grant them on the stream name and its backing indices (`.ds-<stream>-*`).
 
 ## Setup
 
 ### Required Connection Parameters
 
-Provide these connector options when creating the Unity Catalog connection:
-
 | Name | Type | Required | Description | Example |
-| --- | --- | --- | --- | --- |
-| `endpoint` | string | yes | Base URL for the cluster. | `https://es.example.com:9200` |
-| `authentication` | string | yes | Auth method: `API_KEY` or `BEARER`. | `API_KEY` |
-| `api_key` | string | conditional | Required when `authentication=API_KEY`; value is the base64 of `id:api_key`. | `ZXNfaWQ6ZXNfa2V5` |
-| `token` | string | conditional | Required when `authentication=BEARER`; OAuth/token service bearer token. | `eyJhbGciOi...` |
-| `verify_ssl` | boolean | no | Set to `false` to skip TLS verification (default: `true`). | `true` |
-| `externalOptionsAllowList` | string | yes | Comma-separated list of **table-level** options allowed to pass through. **Required** because this connector supports per-table options. | `cursor_field,ingestion_type,page_size,pit_keep_alive` |
+|---|---|---|---|---|
+| `endpoint` | string | yes | HTTPS base URL of the cluster, including port. Plain `http://` endpoints are rejected so credentials are never sent unencrypted. | `https://my-deployment.es.us-east-1.aws.elastic.cloud:443` |
+| `api_key` | string | one auth method | Encoded API key (base64 of `id:api_key`), sent as `Authorization: ApiKey`. | `<encoded API key>` |
+| `token` | string | one auth method | Bearer token, sent as `Authorization: Bearer`. | `<bearer token>` |
+| `username` | string | one auth method | User name for HTTP Basic authentication; requires `password`. | `lakeflow_reader` |
+| `password` | string | one auth method | Password for `username`. | |
+| `authentication` | string | no | `API_KEY`, `BEARER` or `BASIC`. When omitted, the connector uses the first method whose credentials are set, in the order `api_key`, `token`, `username`/`password`. | `API_KEY` |
+| `verify_ssl` | boolean | no | `false` disables TLS certificate verification, for example for a self-signed certificate. Default `true`. | `true` |
+| `externalOptionsAllowList` | string | yes | Table options the pipeline may pass to the connector. Must be exactly: `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` | `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` |
 
-Table-level option names (must appear in `externalOptionsAllowList`):
-- `cursor_field`
-- `ingestion_type`
-- `page_size`
-- `pit_keep_alive`
+`externalOptionsAllowList` is required because the connector supports per-table options (see [Table Configurations](#table-configurations)).
 
-### Get the Required Parameters
-- **Endpoint**: Use the HTTPS base URL of your cluster, e.g., `https://<elasticsearch-host>:9200`.
-- **API key** (if using `API_KEY`):
-  1. Use a user with `manage_api_key` (or similar) to call `POST /_security/api_key`.
-  2. Concatenate the returned `id` and `api_key` as `id:api_key`, then base64-encode that string for the `Authorization: ApiKey ...` header.
-- **Bearer token** (if using `BEARER`):
-  1. Call `POST /_security/oauth2/token` (password grant or your org’s SSO flow).
-  2. Use the `access_token` in `Authorization: Bearer <token>`.
-- **TLS trust**: If your cluster uses a private CA, either import the CA cert into the environment trust store or temporarily set `verify_ssl=false`.
+### Obtain the Connection Parameters
+
+- **Endpoint**: in Elastic Cloud, open the deployment and copy the Elasticsearch endpoint (*Manage* → *Copy endpoint*). For a self-managed cluster use the HTTPS address of a coordinating node or the load balancer in front of the cluster.
+- **API key** (recommended): in Kibana go to *Stack Management* → *API keys* → *Create API key*, or call the API as a user with `manage_api_key`:
+
+  ```http
+  POST /_security/api_key
+  {
+    "name": "lakeflow-connector",
+    "role_descriptors": {
+      "lakeflow_reader": {
+        "indices": [
+          { "names": ["orders", "logs-app-*", ".ds-logs-app-*"], "privileges": ["read", "view_index_metadata"] }
+        ]
+      }
+    }
+  }
+  ```
+
+  Use the `encoded` value of the response as `api_key`.
+- **Bearer token**: create a service account token (`POST /_security/service/<namespace>/<service>/credential/token/<name>`) or obtain an access token from your identity provider, then use it as `token`. The connector does not refresh tokens; use a long-lived token or an API key for scheduled pipelines.
+- **User name and password**: create a user with a role that has the privileges listed in [Prerequisites](#prerequisites).
+- **TLS**: keep `verify_ssl=true` with certificates from a public CA (Elastic Cloud). Set `verify_ssl=false` only for clusters with a self-signed certificate on a network you control.
 
 ### Create a Unity Catalog Connection
-1. In the Lakeflow Community Connector UI (`Add Data`), choose Elasticsearch.
-2. Choose to create a new connection.
-3. Enter the connection options above. Set `externalOptionsAllowList` to `cursor_field,ingestion_type,page_size,pit_keep_alive`.
-3. Save the connection.
+
+A Unity Catalog connection for this connector can be created in two ways via the UI:
+
+1. Follow the Lakeflow Community Connector UI flow from the "Add Data" page.
+2. Select any existing Lakeflow Community Connector connection for this source or create a new one.
+3. Set `externalOptionsAllowList` to `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive`.
 
 The connection can also be created using the standard Unity Catalog API.
 
 ## Supported Objects
-- Supports **any index or alias** visible to the provided credentials (including system/hidden indices if permitted).
 
-| Object (index/alias) | Primary Key | Ingestion Type | Cursor | Notes |
-| --- | --- | --- | --- | --- |
-| Any accessible index/alias | `_id` | Defaults to `cdc` when a cursor field exists; otherwise `snapshot`. Override with `ingestion_type=cdc` or `append` when a cursor is present. | Auto-detected in order: `timestamp`, `updated_at` (or set `cursor_field`). Fields starting with `_` (meta fields) are currently not allowed as cursors. | Works with user and system indices; aliases and data streams resolve to concrete indices. Wildcards/patterns (e.g., `logs-*`) are not supported; specify a single index or alias per table. |
+Tables are discovered at run time: every **open index, alias and data stream** visible to the credentials is a table, under its exact Elasticsearch name (for example `orders`, `orders_current`, `logs-app-default`). Hidden indices (including data stream backing indices) and names starting with `.` are not listed. Each table is one name; wildcards (`logs-*`) and comma-separated lists are rejected.
 
-Table options (set per table in the pipeline):
-- `cursor_field` (string, optional): Force the cursor field if auto-detection is not desired.
-- `ingestion_type` (string, optional): `cdc` (default when cursor available) or `append`. If no cursor is available, the connector falls back to `snapshot`.
-- `page_size` (integer, optional): Page size for search pagination (default `1000`).
-- `pit_keep_alive` (string, optional): Point-in-time keep-alive duration (default `1m`).
+| Aspect | Behavior |
+|---|---|
+| Primary key | `_id` (document id), added as a non-null string column. |
+| Default ingestion type | `cdc` when the mapping has a `date` / `date_nanos` field named `@timestamp`, `timestamp` or `updated_at` (first match wins); `snapshot` otherwise. |
+| Cursor | The detected field, or `cursor_field` from the table options. Must be a `date`, `date_nanos`, numeric or `keyword` field outside a `nested` field; multi-fields (`title.keyword`) and metadata fields (`_seq_no`, `_version`, ...) are not allowed. Documents without a value in the cursor field are not ingested by incremental tables. |
+| Deletes | Not synchronized: Elasticsearch has no change feed for deleted documents. Run a full refresh, or use `ingestion_type=snapshot`, to remove deleted documents. |
+| Aliases and data streams | Read across all backing indices. Their mappings are merged; a field mapped with different types in two backing indices is an error. |
 
-Behavior notes:
-- Reads use **point-in-time (PIT)** plus `search_after` with `_shard_doc` as a tiebreaker for deterministic paging.
-- `_id` is always added as a column in the ingested data.
-- Fields starting with `_` (meta fields such as `_seq_no`, `_version`, `_id`) are currently not accepted as cursors. If no suitable cursor is found, the connector performs a snapshot read.
-- Wildcards or comma-separated patterns are not supported; each table must reference a single index or alias (no `logs-*` fanout).
-- Aliases/data streams that resolve to multiple backing indices must share identical mappings; otherwise the connector raises an error to avoid schema drift.
-- PIT lifecycle: each read opens a PIT with the configured `pit_keep_alive`; keep-alive is sent on every page, and the PIT is closed when no more hits are returned to free resources.
-- Network resiliency: HTTP calls use explicit timeouts (5s connect / 30s read) and a small retry with backoff (up to 3 attempts on 429/5xx, honoring `Retry-After`).
+### How incremental reads work
+
+Each micro-batch opens a point in time (PIT), pages with `search_after` sorted by the cursor field (with `_shard_doc` as tie-breaker), and closes the PIT. A batch stops after `max_records_per_batch` documents, but never between two documents with the same cursor value, so the next batch resumes strictly after the last cursor value without skipping or repeating documents. A run of documents sharing one cursor value that is longer than `max_records_per_batch` is read in one batch.
+
+For `cdc` tables with a `date` / `date_nanos` cursor, every pipeline update first re-reads the `lookback_seconds` (default 60) before the stored cursor, in batches of `max_records_per_batch`. This picks up documents that were written with an older cursor value or became searchable late (Elasticsearch makes new documents searchable after its refresh interval, 1 second by default). Re-read documents are upserted by `_id`, so this adds no duplicates. `append` tables have no lookback, because re-read documents would be inserted twice.
+
+A pipeline update reads documents up to the moment it started: `date` / `date_nanos` cursors stop at the start time, numeric and `keyword` cursors at the largest value present when the table is first read. Later documents are picked up by the next update.
+
+The cursor must only grow: a document that is indexed or updated with a cursor value lower than the last ingested one (minus the lookback for `cdc`) is not picked up until the next full refresh. An edit to a document that doesn't change its cursor value, for example `@timestamp`, isn't picked up either. `updated_at`-style fields that the writer sets on every change work well; `@timestamp` on data streams fits `append`.
+
+## Table Configurations
+
+### Source & Destination
+
+These are set directly under each `table` object in the pipeline spec:
+
+| Option | Required | Description |
+|---|---|---|
+| `source_table` | Yes | Index, alias or data stream name |
+| `destination_catalog` | No | Target catalog (defaults to pipeline's default) |
+| `destination_schema` | No | Target schema (defaults to pipeline's default) |
+| `destination_table` | No | Target table name (defaults to `source_table`) |
+
+### Common `table_configuration` options
+
+These are set inside the `table_configuration` map alongside any source-specific options:
+
+| Option | Required | Description |
+|---|---|---|
+| `scd_type` | No | `SCD_TYPE_1` (default) or `SCD_TYPE_2`. Only applicable to tables with CDC or SNAPSHOT ingestion mode; APPEND_ONLY tables do not support this option. |
+| `primary_keys` | No | List of columns to override the connector's default primary keys |
+| `sequence_by` | No | Column used to order records for SCD Type 2 change tracking |
+| `cluster_by` | No | List of columns to cluster the destination Delta table by (Liquid Clustering). Consumed by the pipeline; not forwarded to the source. |
+
+### Elasticsearch `table_configuration` options
+
+All are optional and apply to any table:
+
+| Option | Default | Description |
+|---|---|---|
+| `cursor_field` | auto-detected | Field used as incremental cursor, for example `event.ingested` or `seq`. Dotted paths address object fields. |
+| `ingestion_type` | `cdc` with a cursor, else `snapshot` | `cdc` (upsert by `_id`), `append` (insert only, for immutable documents such as logs) or `snapshot` (full reload every run). `cdc` and `append` need a cursor field. |
+| `max_records_per_batch` | `10000` | Documents per micro-batch for incremental tables. |
+| `page_size` | `1000` | Documents per search request (maximum `10000`). |
+| `lookback_seconds` | `60` for `cdc` with a date cursor | Seconds before the stored cursor that the first batch of each update re-reads (see [How incremental reads work](#how-incremental-reads-work)). `0` disables it. Not allowed for `append`. |
+| `array_fields` | none | Comma-separated field paths (for example `tags,comments,items.codes`) that hold several values per document. Each becomes an `ARRAY` of its type, so no value is lost. The mapping doesn't say which fields are multi-valued, so list them here. For a repeating object, list the object itself (`comments`); listing only `comments.author` makes `author` an array inside one `comments` object. |
+| `pit_keep_alive` | `1m` | How long Elasticsearch keeps the point in time open between two page requests, as an Elasticsearch time value (`30s`, `5m`). Raise it if pages time out with `search_context_missing_exception`. |
 
 ## Data Type Mapping
 
-| Elasticsearch type | Connector type (Spark) | Notes |
-| --- | --- | --- |
-| `keyword`, `text` | string | |
-| `date`, `date_nanos` | timestamp | |
-| `boolean` | boolean | |
-| `binary` | binary | Base64 payload preserved. |
-| `long`, `integer`, `short`, `byte`, `unsigned_long` | long | |
-| `double`, `float`, `half_float`, `scaled_float` | double | |
-| `ip`, `version`, `completion` | string | |
-| `flattened` | map<string, string> | |
-| `geo_point` | struct(lat: double, lon: double) | |
-| `geo_shape` | string | Shape serialized to string. |
-| `object` | struct | Nested properties mapped to struct. |
-| `nested` | array<struct> | Nested type stays as array of structs. |
-| other/unknown | string | Fallback type. |
-| `_id` (added) | string | Added by the connector as primary key. |
+The schema comes from the index mapping. Elasticsearch has no array type: any field can hold one value or several, and the mapping doesn't say which. By default, string columns keep every value (as a JSON array string), while numeric, boolean, date, object and `geo_point` columns keep only the **first** value. List multi-valued fields in the `array_fields` table option to get an `ARRAY` column with every value.
+
+| Elasticsearch type | Databricks type | Notes |
+|---|---|---|
+| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, `search_as_you_type`, `completion` | `STRING` | A field holding several values is stored as a JSON array string, for example `["a","b"]`. |
+| `long`, `integer`, `short`, `byte`, `token_count` | `BIGINT` | First value if the field holds several (see `array_fields`). |
+| `unsigned_long` | `DECIMAL(20,0)` | Values up to 2^64 - 1. |
+| `double`, `float`, `half_float`, `scaled_float`, `rank_feature` | `DOUBLE` | First value if the field holds several (see `array_fields`). |
+| `boolean` | `BOOLEAN` | |
+| `date`, `date_nanos` with built-in formats | `TIMESTAMP` | Parsed like Elasticsearch does, trying the mapping's formats in order: ISO-8601 formats (`strict_date_optional_time` and similar) and epoch numbers (`epoch_millis`, `epoch_second`; the default format is `strict_date_optional_time\|\|epoch_millis`). Values without an offset are UTC. Precision is microseconds. Values that match no format, or lie outside years 1–9999, become `NULL`. |
+| `date`, `date_nanos` with a custom format (for example `dd/MM/yyyy`) | `STRING` | The raw value; convert it with `to_timestamp(col, '<pattern>')`. |
+| `binary` | `BINARY` | Decoded from base64. |
+| `object` | `STRUCT` | Sub-fields follow the same rules; the first object if the field holds several (see `array_fields`). |
+| `nested` | `ARRAY<STRUCT>` | |
+| `geo_point` | `STRUCT<lat: DOUBLE, lon: DOUBLE>` | Accepts object, `[lon, lat]`, `"lat,lon"`, WKT `POINT` and geohash input (decoded to the cell center). |
+| `dense_vector` | `ARRAY<DOUBLE>` | |
+| `flattened`, `object` with `enabled: false`, `geo_shape`, range types, `join` and other types | `STRING` | Objects and lists are JSON-encoded. |
+| `alias` (field alias) | not ingested | Field aliases never appear in `_source`. |
+| — | `_id STRING NOT NULL` | Document id added by the connector. |
+
+Fields present in `_source` but missing from the mapping (`dynamic: false`, runtime fields) are not ingested. Indices with `_source` disabled ingest only `_id`.
 
 ## How to Run
 
 ### Step 1: Clone/Copy the Source Connector Code
-Use the Lakeflow Community Connector UI flow to copy or reference `sources/elasticsearch/elasticsearch.py` in your workspace.
+
+Follow the Lakeflow Community Connector UI, which will guide you through setting up a pipeline using the selected source connector code.
 
 ### Step 2: Configure Your Pipeline
-1. Point `connection_name` to the UC connection configured above.
-2. List the indices/aliases you want to ingest as `source_table` entries. Add table options when needed.
 
-Example pipeline snippet:
+1. Update the `pipeline_spec` in the main pipeline file (e.g., `ingest.py`).
+2. List the indices, aliases and data streams to ingest, with table options where the defaults don't fit:
 
 ```json
 {
@@ -106,17 +164,36 @@ Example pipeline snippet:
     "object": [
       {
         "table": {
-          "source_table": "logs-2026-01",
-          "cursor_field": "timestamp",
-          "page_size": 1000,
-          "pit_keep_alive": "2m"
+          "source_table": "orders",
+          "table_configuration": {
+            "array_fields": "tags,line_items"
+          }
         }
       },
       {
         "table": {
-          "source_table": "orders",
-          "ingestion_type": "append",
-          "cursor_field": "updated_at"
+          "source_table": "logs-app-default",
+          "table_configuration": {
+            "ingestion_type": "append",
+            "max_records_per_batch": "50000",
+            "page_size": "5000"
+          }
+        }
+      },
+      {
+        "table": {
+          "source_table": "inventory",
+          "table_configuration": {
+            "cursor_field": "audit.modified_at"
+          }
+        }
+      },
+      {
+        "table": {
+          "source_table": "product_catalog",
+          "table_configuration": {
+            "ingestion_type": "snapshot"
+          }
         }
       }
     ]
@@ -124,24 +201,38 @@ Example pipeline snippet:
 }
 ```
 
-3. (Optional) Adjust `ingestion_type`, `page_size`, or `pit_keep_alive` per index based on size and latency needs.
+3. (Optional) Customize the source connector code if needed for special use cases.
 
 ### Step 3: Run and Schedule the Pipeline
 
 #### Best Practices
-- **Start small**: Begin with one index/alias to validate access and schema.
-- **Pick a stable cursor**: Prefer monotonically increasing fields (`timestamp`, `updated_at`, `_seq_no`). Set `cursor_field` explicitly for reliability.
-- **Tune pagination**: Use `page_size` to balance throughput vs. memory; extend `pit_keep_alive` for large scans.
-- **Secure transport**: Keep `verify_ssl=true` unless you control the certificates and accept the risk.
+
+- **Start small**: validate access, schema and cursor on one index before adding more.
+- **Choose the cursor deliberately**: use a field that the writer sets on every insert and update (for example `updated_at`). `@timestamp` on a data stream is a good cursor for `append`.
+- **Use a least-privilege API key** with `read` and `view_index_metadata` on the ingested names only.
+- **Size batches for the cluster**: larger `page_size` means fewer requests but more heap per request on the cluster; keep it at or below `10000`.
+- **Prefer an alias or data stream** over a dated index name so the pipeline keeps working across rollovers, as long as the backing indices keep compatible mappings.
 
 #### Troubleshooting
-- **401/403 auth errors**: Verify `authentication`, `api_key`/`token`, and user privileges on the target indices.
-- **Index not accessible**: Ensure the index/alias exists and the credential can read it; discovery only lists accessible indices.
-- **Cursor not found**: If the chosen `cursor_field` is missing, the connector falls back to snapshot or raises an error if explicitly set.
-- **PIT expired**: Increase `pit_keep_alive` or reduce `page_size` for very large indices.
-- **Mapping shape issues**: Connector expects typeless mappings (Elasticsearch 8.x+); unexpected structures may raise errors.
+
+**Common Issues:**
+
+- **`HTTP 401` / `HTTP 403`**: the credentials are invalid or lack `read` / `view_index_metadata` on the index (for a data stream, also on its `.ds-` backing indices).
+- **`Unsupported table '<name>'`**: the name is not an open index, alias or data stream visible to the credentials, or it contains a wildcard or comma.
+- **`cursor_field ... has type 'text'`** or **`... is not a mapped field`**: the cursor must be a `date`, `date_nanos`, numeric or `keyword` field that is part of `_source`. Multi-fields such as `title.keyword` are indexed but not in `_source`, so they can't be used.
+- **`Field '<x>' is mapped as 'long' and 'keyword' in different backing indices`**: an alias or data stream spans indices with conflicting mappings. Read a single index, or reindex so the field types match.
+- **`search_context_missing_exception`**: the point in time expired between two pages; raise `pit_keep_alive`.
+- **`endpoint must be an https:// URL`**: enable TLS on the HTTP layer of the cluster (`xpack.security.http.ssl`); Elastic Cloud endpoints are always HTTPS.
+- **A numeric or object column has only one value per row**: the field holds several values in `_source`; add it to `array_fields`.
+- **`cursor_field ... uses the custom date format`**: cursors need ISO-8601 or epoch formats so the destination can order by them; use another field.
+- **Missing documents in an incremental table**: documents without a value in the cursor field, or written with a cursor value older than the last ingested one minus `lookback_seconds`, are skipped. Raise `lookback_seconds` (cdc), run a full refresh, or use `snapshot`.
 
 ## References
-- Connector implementation: `sources/elasticsearch/elasticsearch.py`
-- Source research notes: `sources/elasticsearch/elasticsearch_api_doc.md`
-- Elastic docs: Search API, pagination (`search_after`, scroll), point-in-time, API key auth, and mapping types.
+
+- [Point in time API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time)
+- [Paginate search results (`search_after`)](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/paginate-search-results)
+- [Resolve index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-resolve-index)
+- [Get mapping API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-mapping)
+- [Field data types](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/field-data-types)
+- [Create API key](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key)
+- [Security privileges](https://www.elastic.co/docs/reference/elasticsearch/security-privileges)
