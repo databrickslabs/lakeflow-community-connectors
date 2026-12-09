@@ -380,6 +380,12 @@ e-conomic does not publish fixed bucket sizes or refill rates, and the actual li
   - Check `base_url`, `projects_api_version` and `customers_api_version`. An API version that does not exist on e-conomic returns `404`. Leave these options unset to use the tested defaults.
 - **Deleted records still appear in Databricks**
   - This is expected for the CDC tables (`projects`, `project_time_entries`, `cost_types`, `customer_contacts`, `customer_delivery_locations`). Run a full refresh of the affected table (see [Handling deletes](#handling-deletes-periodic-full-refresh)).
+- **`items are not in ascending 'number' order` error on a CDC table**
+  - The connector stopped the read because e-conomic returned a lower `number` after a higher one. The incremental scan resumes on `number`, so continuing could skip rows.
+  - No data is lost or skipped. The run fails before any new progress marker is saved, and every later run fails the same way until the cause is fixed.
+  - No table option bypasses the check, and a full refresh of the table does not help either, because the same check applies. Open an issue with the table name and the two numbers from the error message. The most likely cause is a change in e-conomic's result ordering.
+- **`item without a valid integer 'number'` error**
+  - e-conomic returned an item with a missing, null or non-numeric `number`, which the connector needs to order and resume the scan. Open an issue with the table name and the value from the error message.
 - **Table options seem to be ignored**
   - Check that `externalOptionsAllowList` on the connection is exactly `max_records_per_batch,lookback_seconds,start_timestamp`.
   - `start_timestamp` only affects the first run. Changing it later has no effect until you run a full refresh of that table.

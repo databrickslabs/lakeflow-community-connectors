@@ -389,6 +389,20 @@ def _normalize_ts(value: Any) -> Optional[str]:
     return parsed.strftime(CURSOR_FORMAT)
 
 
+def _int_pk(record: dict, table_name: str, pk: str) -> int:
+    """Return the record's integer PK, or raise a clear error if it has none."""
+    value = record.get(pk)
+    try:
+        if isinstance(value, bool):
+            raise TypeError(value)
+        return int(value)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"e-conomic {table_name}: item without a valid integer '{pk}' "
+            f"({value!r}); cannot order or resume the scan."
+        ) from None
+
+
 def _in_pk_order(
     pages: Iterable[list[dict]], table_name: str, pk: str, after_pk: Any
 ) -> Iterator[dict]:
@@ -397,13 +411,20 @@ def _in_pk_order(
     The cdc scan resumes with ``<pk>$gt:<last pk>``, which is only lossless
     if items arrive in ascending PK order: a lower PK after a higher one
     means rows below the resume point could be skipped by the next call,
-    so fail the read loudly instead. A repeated PK is the same record
-    (upserted on the PK) and loses nothing, so only a decrease is rejected.
+    so fail the read loudly instead.
+
+    A repeated PK is allowed, under an assumption about the API: ``number``
+    is e-conomic's unique resource identifier, so within one list endpoint a
+    PK never refers to two different items. A repeat can therefore only be
+    the same record served twice (e.g. the simulator's future-record clones),
+    and upserting it on the PK loses nothing. If the API ever reused a PK for
+    a different item, a truncation boundary between the two would skip the
+    second one on the ``$gt`` resume.
     """
     prev = int(after_pk) if after_pk is not None else None
     for page in pages:
         for record in page:
-            current = int(record[pk])
+            current = _int_pk(record, table_name, pk)
             if prev is not None and current < prev:
                 raise RuntimeError(
                     f"e-conomic {table_name}: items are not in ascending '{pk}' "

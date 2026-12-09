@@ -76,3 +76,17 @@ class TestEconomicConnector(LakeflowConnectTests):
         with patch.object(self.connector, "_iter_pages", return_value=iter(pages)):
             records, _ = self.connector.read_table("project_time_entries", {}, {})
         assert [r["number"] for r in records] == [1, 2, 2, 9]
+
+    @pytest.mark.parametrize(
+        "bad_item",
+        [
+            {"lastUpdated": "2026-10-30T10:32:00"},
+            {"number": None, "lastUpdated": "2026-10-30T10:32:00"},
+        ],
+        ids=["missing", "null"],
+    )
+    def test_cdc_scan_rejects_item_without_integer_pk(self, bad_item):
+        pages = [[self._entry(1), bad_item]]
+        with patch.object(self.connector, "_iter_pages", return_value=iter(pages)):
+            with pytest.raises(RuntimeError, match="without a valid integer 'number'"):
+                self.connector.read_table("project_time_entries", {}, {})
