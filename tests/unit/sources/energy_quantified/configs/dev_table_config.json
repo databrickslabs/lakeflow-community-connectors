@@ -23,7 +23,7 @@
     "curve_name": "Futures Coal API-2 USD/t ICE OHLC",
     "period": "month",
     "front": "1",
-    "start_date": "2026-04-01",
+    "start_date": "2026-04-10",
     "end_date": "2026-05-10"
   },
   "srmc": {

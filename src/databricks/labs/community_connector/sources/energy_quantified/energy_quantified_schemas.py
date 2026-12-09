@@ -54,6 +54,15 @@ SUBSCRIPTION_STRUCT = StructType(
     ]
 )
 
+# Curve provenance: data publisher and free-text notes.  Present on a
+# minority of catalog records (null otherwise).
+CURVE_DESCRIPTION_STRUCT = StructType(
+    [
+        StructField("source", StringType(), True),
+        StructField("notes", StringType(), True),
+    ]
+)
+
 # Curve sub-object embedded on timeseries / instance / period / ohlc /
 # srmc responses.  Kept slim — the full curve catalog lives in the
 # ``curves`` table; here we keep only the fields useful for joins and
@@ -107,6 +116,7 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("source", StringType(), True),
             StructField("commodity", StringType(), True),
             StructField("subscription", SUBSCRIPTION_STRUCT, True),
+            StructField("description", CURVE_DESCRIPTION_STRUCT, True),
         ]
     ),
     # ---- /timeseries/{curve_name}/ ----
@@ -333,6 +343,11 @@ DEFAULT_INITIAL_LOOKBACK_DAYS = 30
 # only 10-250 and returns 400 "Must be a number between 10 and 250"
 # otherwise (verified 2026-12-09).  Use the maximum to minimise
 # round trips; user values are clamped into range.
+# First-sync probe window for ``ohlc``: a range this long with no
+# trades means ``start_date`` is outside the subscription's history
+# (``/ohlc/`` returns an empty 200 there, not an error).
+OHLC_HISTORY_PROBE_DAYS = 7
+
 MIN_CURVES_PAGE_SIZE = 10
 MAX_CURVES_PAGE_SIZE = 250
 DEFAULT_CURVES_PAGE_SIZE = MAX_CURVES_PAGE_SIZE

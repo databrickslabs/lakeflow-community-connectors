@@ -417,6 +417,115 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# ohlc: start_date outside subscription history
+# --------------------------------------------------------------------------- #
+
+OHLC_OPTIONS = {
+    "curve_name": CURVE,
+    "period": "month",
+    "front": "1",
+    "start_date": "2026-04-01",
+    "end_date": "2026-05-20",
+}
+
+
+def _ohlc_fetch_with_history_from(first_day: str, calls: list[tuple[str, str]]):
+    """Fake ``_fetch_ohlc``: one row per day, but only from ``first_day``."""
+
+    def fake_fetch(_self, _options, begin, end):
+        calls.append((begin, end))
+        return [
+            {**row, "traded_at": row["datetime"]}
+            for row in _daily_rows(max(begin, first_day), end)
+            if row["datetime"] < end
+        ]
+
+    return fake_fetch
+
+
+def test_ohlc_first_sync_raises_when_start_date_predates_history(monkeypatch):
+    # Arrange: data only from 2026-05-01; start_date is a month earlier.
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect,
+        "_fetch_ohlc",
+        _ohlc_fetch_with_history_from("2026-05-01", calls),
+    )
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="subscription"):
+        _make_connector().read_table("ohlc", {}, OHLC_OPTIONS)
+    assert calls[0] == ("2026-04-01", "2026-04-08")
+
+
+def test_ohlc_partitioned_first_sync_raises_when_start_date_predates_history(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect,
+        "_fetch_ohlc",
+        _ohlc_fetch_with_history_from("2026-05-01", []),
+    )
+
+    # Act / Assert: both the batch and the first streaming call probe.
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().get_partitions("ohlc", OHLC_OPTIONS)
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().get_partitions("ohlc", OHLC_OPTIONS, {}, {"cursor": INIT_DATE})
+
+
+def test_ohlc_first_sync_proceeds_when_history_covers_start_date(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect,
+        "_fetch_ohlc",
+        _ohlc_fetch_with_history_from("2026-04-01", []),
+    )
+    connector = _make_connector()
+
+    # Act
+    rows, _ = connector.read_table("ohlc", {}, OHLC_OPTIONS)
+    partitions = connector.get_partitions("ohlc", OHLC_OPTIONS)
+
+    # Assert
+    assert list(rows)
+    assert partitions
+
+
+def test_ohlc_incremental_sync_does_not_probe(monkeypatch):
+    # Arrange: a resumed read over a quiet stretch must not raise.
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect,
+        "_fetch_ohlc",
+        _ohlc_fetch_with_history_from("2099-01-01", calls),
+    )
+    connector = _make_connector()
+
+    # Act
+    connector.read_table("ohlc", {"cursor": "2026-05-01"}, OHLC_OPTIONS)
+    connector.get_partitions("ohlc", OHLC_OPTIONS, {"cursor": "2026-05-01"}, {"cursor": INIT_DATE})
+
+    # Assert: only the real window reads, no extra probe.
+    assert ("2026-05-01", "2026-05-08") not in calls
+
+
+def test_ohlc_short_first_sync_range_does_not_probe(monkeypatch):
+    # Arrange: a 2-day range (e.g. a weekend) can legitimately be empty.
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect,
+        "_fetch_ohlc",
+        _ohlc_fetch_with_history_from("2099-01-01", []),
+    )
+    options = {**OHLC_OPTIONS, "start_date": "2026-05-16", "end_date": "2026-05-18"}
+
+    # Act
+    rows, _ = _make_connector().read_table("ohlc", {}, options)
+
+    # Assert
+    assert not list(rows)
+
+
+# --------------------------------------------------------------------------- #
 # srmc primary key
 # --------------------------------------------------------------------------- #
 
@@ -487,6 +596,43 @@ def test_curves_follows_last_page_header(monkeypatch):
     # Assert
     assert [r["name"] for r in records] == ["a", "b", "c", "d", "e"]
     assert seen_pages == [1, 2, 3]
+
+
+def test_curves_keep_description_struct():
+    # Arrange: shape returned by the live catalog (2026-12-09).
+    raw = {
+        "name": "DE Wind Power Production MWh/h 15min Actual",
+        "description": {"source": "transparency.entsoe.eu", "notes": "Published under REMIT."},
+    }
+
+    # Act
+    record = eq_module._normalise_curve(raw)  # pylint: disable=protected-access
+
+    # Assert
+    assert record["description"] == {
+        "source": "transparency.entsoe.eu",
+        "notes": "Published under REMIT.",
+    }
+
+
+def test_curves_without_description_get_null():
+    # Act
+    record = eq_module._normalise_curve({"name": "X"})  # pylint: disable=protected-access
+
+    # Assert
+    assert record["description"] is None
+
+
+def test_curves_schema_declares_description_struct():
+    # Arrange
+    schema = EnergyQuantifiedLakeflowConnect({"api_key": "k"}).get_table_schema("curves", {})
+
+    # Act
+    field = schema["description"]
+
+    # Assert
+    assert [f.name for f in field.dataType.fields] == ["source", "notes"]
+    assert field.nullable
 
 
 @pytest.mark.parametrize(

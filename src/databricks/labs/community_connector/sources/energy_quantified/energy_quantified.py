@@ -51,6 +51,7 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     DEFAULT_PARTITION_DAYS,
     MAX_CURVES_PAGE_SIZE,
     MIN_CURVES_PAGE_SIZE,
+    OHLC_HISTORY_PROBE_DAYS,
     PARTITIONED_TABLES,
     SUPPORTED_TABLES,
     TABLE_METADATA,
@@ -313,6 +314,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         # the missing-option error here rather than waiting for an
         # executor-side failure.
         require_option(table_options, "curve_name", table_name)
+        if table_name == "ohlc" and not (start_offset or {}).get("cursor"):
+            self._check_ohlc_history(table_options, start, end)
 
         return _split_date_range_into_partitions(start, end, partition_days)
 
@@ -683,6 +686,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             if start_offset and start_offset == terminal:
                 return iter([]), start_offset
             return iter([]), terminal
+        if table_name == "ohlc" and not since:
+            self._check_ohlc_history(table_options, start, end)
 
         partition_days = max(
             1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
@@ -868,6 +873,35 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             params["unit"] = table_options["unit"]
         return params
 
+    def _check_ohlc_history(self, table_options: dict[str, str], start: str, end: str) -> None:
+        """Fail a first ``ohlc`` sync whose ``start_date`` predates the history.
+
+        Unlike ``/srmc/`` (which returns HTTP 400 for a range outside
+        the subscription), ``/ohlc/`` returns an empty 200 — identical to
+        a window with no trades.  So on a first sync, probe the first
+        ``OHLC_HISTORY_PROBE_DAYS`` after ``start``: a whole week with no
+        trades means ``start_date`` is almost certainly outside the
+        available history.  Ranges shorter than the probe are skipped,
+        since a weekend or holiday can legitimately be empty.
+        """
+        start_dt = parse_iso_date_or_datetime(start)
+        end_dt = parse_iso_date_or_datetime(end)
+        if start_dt is None or end_dt is None:
+            return
+        probe_end_dt = start_dt + timedelta(days=OHLC_HISTORY_PROBE_DAYS)
+        if probe_end_dt > end_dt:
+            return
+        probe_end = to_iso_date(probe_end_dt)
+        if self._fetch_ohlc(table_options, start, probe_end):
+            return
+        raise ValueError(
+            f"Table 'ohlc' returned no data for curve {table_options.get('curve_name')!r} "
+            f"in the {OHLC_HISTORY_PROBE_DAYS} days from start_date {start} to {probe_end}. "
+            "start_date is probably before the history your Energy Quantified "
+            "subscription covers (trial/freemium accounts get about 30 days). "
+            "Set a later start_date."
+        )
+
     def _resolve_start_date(self, table_options: dict[str, str]) -> str:
         explicit = table_options.get("start_date")
         if explicit:
@@ -938,6 +972,7 @@ def _normalise_curve(raw: dict[str, Any]) -> dict[str, Any]:
         "source": raw.get("source"),
         "commodity": raw.get("commodity"),
         "subscription": _slim_subscription(raw.get("subscription")),
+        "description": _slim_description(raw.get("description")),
     }
     return out
 
@@ -959,6 +994,12 @@ def _slim_subscription(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     return {"access": value.get("access"), "type": value.get("type")}
+
+
+def _slim_description(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    return {"source": value.get("source"), "notes": value.get("notes")}
 
 
 def _embedded_curve(raw: dict[str, Any]) -> dict[str, Any]:

@@ -163,6 +163,8 @@ The Python SDK wraps this in a list object exposing `total_items` / `total_pages
 | `commodity` | string | Yes | High-level commodity (`"Power"`, `"Gas"`, `"Coal"`) |
 | `subscription.access` | string | No | `"PAYING"`, `"FREEMIUM"`, `"NONE"` |
 | `subscription.type` | string | Yes | Subscription plan type |
+| `description.source` | string | Yes | Data publisher (e.g. `"transparency.entsoe.eu"`); `description` itself is absent on most curves |
+| `description.notes` | string | Yes | Free-text provenance notes |
 
 **Place sub-object fields (when present):**
 
@@ -707,6 +709,7 @@ Energy Quantified is an Oslo-based provider serving the European power market. T
 | `curve_type`, `data_type` | `str` (enum) | `StringType` | See enums below |
 | `categories` | `list[str]` | `ArrayType(StringType)` | |
 | `subscription.access` | `str` | `StringType` | `"PAYING"`, `"FREEMIUM"`, `"NONE"` |
+| `description` | `dict` / absent | `StructType(source, notes)` | Null when the API omits it |
 | `scenario values` | `list[float]` | `ArrayType(DoubleType)` | 40 elements for scenario curves |
 | `period.begin` / `period.end` | `datetime` | `TimestampType` | `end` may be null for open intervals |
 
@@ -743,7 +746,7 @@ The following objects were identified but are not documented in detail in this b
 
 3. **No explicit 429 handling in SDK:** The official Python SDK retries on 5xx and connection errors but does not specifically handle HTTP 429. A connector implementation should add explicit 429 handling with `Retry-After` header respect.
 
-4. **Trial accounts:** Limited to 30 days of historical data. Full historical depth requires a paying subscription.
+4. **Trial accounts:** Limited to 30 days of historical data. Full historical depth requires a paying subscription. Out-of-range requests behave differently per endpoint (verified 2026-12-09): `/srmc/.../timeseries/` returns `400 VALIDATION ERROR` ("…a date range outside your subscription"), while `/ohlc/` returns `200` with an empty `data` array — indistinguishable from a window with no trades. The connector therefore probes the first 7 days of an `ohlc` first sync and raises if they are empty.
 
 5. **Instance list direction:** `/instances/{curve}/list/` returns instances in reverse chronological order (newest first). Pagination by cursor (`issued_at_latest`) walks backward in time.
 
