@@ -1,0 +1,38 @@
+# YouTube Analytics API v2 + the YouTube Data API v3 calls used to resolve the
+# channel and list its video IDs.
+#
+# Hosts:
+#   * https://oauth2.googleapis.com/token
+#   * https://youtubeanalytics.googleapis.com/v2/reports
+#   * https://www.googleapis.com/youtube/v3/...
+
+endpoints:
+  - path: /token
+    method: POST
+    corpus: oauth_token
+    response: {single_entity: true, pagination_style: none}
+
+  - path: /youtube/v3/channels
+    method: GET
+    corpus: channels_list
+    response: {single_entity: true, pagination_style: none}
+
+  - path: /youtube/v3/playlistItems
+    method: GET
+    corpus: playlist_items_list
+    response: {single_entity: true, pagination_style: none}
+
+  # reports.query: the columns depend on the ``dimensions`` and ``metrics``
+  # params and rows on the date range and ``video`` filter, so a handler builds
+  # deterministic rows (one per day, and per video when filtered). The corpus
+  # only holds a template day record: ``synthesize_future_records`` adds
+  # future-dated days that the handler serves when the request's date range
+  # includes them, so ``test_read_terminates`` fails if the init-date cap is
+  # missing.
+  - path: /v2/reports
+    method: GET
+    corpus: report_days
+    synthesize_future_records:
+      cursor_field: day
+      count: 3
+    handler: databricks.labs.community_connector.source_simulator.specs.youtube_analytics.handlers.reports:serve_reports
