@@ -31,11 +31,11 @@ https://api.hubapi.com
 
 ## Pagination
 
-HubSpot CRM v3 paginates with an opaque `paging.next.after` cursor. The
-connector follows it until either:
-1. The endpoint returns no `paging.next.after`, or
-2. The configured `max_records_per_batch` (admission control) is reached, in
-   which case the partial cursor is returned and the next microbatch resumes.
+HubSpot CRM search and object endpoints paginate with an opaque
+`paging.next.after` cursor. The connector follows it until the endpoint returns
+no `paging.next.after`. On incremental reads, `max_records_per_batch` can stop
+the current microbatch after a page; the next microbatch resumes from its
+`updatedAt` checkpoint.
 
 ## Tables
 
@@ -51,12 +51,19 @@ connector follows it until either:
 | `tasks`      | `GET /crm/objects/2026-09/tasks`              | `POST /crm/objects/2026-09/tasks/search`            | `id`        | `updatedAt`  |
 | `notes`      | `GET /crm/objects/2026-09/notes`              | `POST /crm/objects/2026-09/notes/search`            | `id`        | `updatedAt`  |
 
+Every CRM object schema includes `id`, `createdAt`, `updatedAt`, `archived`,
+and a nested `properties` struct. Discovered association columns are also
+included; they are ID arrays by default and arrays of typed association values
+when `association_value_mode=typed` is selected.
+
 Custom objects are discovered through
 `GET /crm-object-schemas/2026-09/schemas`. The connector retries 429 and 5xx
-responses. Explicit custom-object reads then fail closed, while standard-table
-discovery continues without custom association columns and emits a warning. If
-the date-versioned route reports 404 or 410, the connector falls back to
-`GET /crm/v3/schemas` for tenant compatibility.
+responses. Discovery 403 is tolerated and leaves standard CRM reads available
+without custom association columns. Other discovery failures are cached and
+CRM reads fail closed to avoid writing rows without discovered association
+columns. Explicit custom-object reads also fail closed when discovery is
+unavailable. If the date-versioned route reports 404 or 410, the connector
+falls back to `GET /crm/v3/schemas` for tenant compatibility.
 
 ### Cursor property mapping
 
