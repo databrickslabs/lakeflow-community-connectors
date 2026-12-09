@@ -157,6 +157,32 @@ class TestLancedbConnector(LakeflowConnectTests):
         iterator, _ = self.connector.read_table("documents", {}, opts)
         assert set(next(iterator)) == {"id", "text", "_rowid"}
 
+    def test_projection_keeps_primary_key_and_cursor(self):
+        """columns never drops the columns the mode needs (keys, cursor)."""
+        cases = [
+            # (options, expected schema columns)
+            ({"columns": '["text"]', "primary_keys": '["id"]'},
+             ["id", "text", "_rowid"]),
+            ({**self._CDC_OPTS, "columns": '["text"]'},
+             ["id", "text", "updated_at", "_rowid"]),
+            ({"ingestion_type": "append", "cursor_field": "updated_at",
+              "columns": '["text"]'},
+             ["text", "updated_at", "_rowid"]),
+        ]
+        for opts, expected in cases:
+            assert self.connector.get_table_schema("documents", opts).fieldNames() == expected
+            iterator, _ = self.connector.read_table("documents", {}, opts)
+            assert set(next(iterator)) == set(expected), opts
+
+    def test_unknown_primary_key_or_cursor_column_is_rejected(self):
+        for opts in (
+            {"primary_keys": '["nope"]'},
+            {**self._CDC_OPTS, "cursor_field": "nope"},
+            {"ingestion_type": "append", "cursor_field": "nope"},
+        ):
+            with pytest.raises(ValueError, match="nope"):
+                self.connector.get_table_schema("documents", opts)
+
     # ------------------------------------------------------------------
     # cdc
     # ------------------------------------------------------------------

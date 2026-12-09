@@ -129,7 +129,7 @@ These settings are **optional** — all tables work without them. To use them, a
 | `cursor_field` | *(none)* | **Required for `cdc` and `append`.** Name of an orderable column (e.g. an `updated_at` timestamp or an increasing id). For `append`, the column must only grow for new rows. |
 | `primary_keys` | `["_rowid"]` (`snapshot`) | JSON array of column names used as the merge/upsert key, e.g. `["id"]`. **Required for `cdc`** (`_rowid` changes when a row is updated, see above). Ignored for `append`. |
 | `max_records_per_batch` | `1000` | (`cdc` / `append`) Target number of rows per microbatch. A batch can be larger when many rows share the cut-off cursor value, because those rows are always kept together. |
-| `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. (`_rowid` is always kept.) |
+| `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. `_rowid`, the `primary_keys` (`snapshot` / `cdc`) and the `cursor_field` (`cdc` / `append`) are always kept, even when not listed. |
 | `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Clamped to the range `1`–`10000`. |
 | `filter_expression` | *(none)* | A Lance SQL filter applied server-side, e.g. `category = 'news'`. For `cdc` and `append` it is AND-combined with the cursor filter. |
 
@@ -190,6 +190,7 @@ These settings are **optional** — all tables work without them. To use them, a
 - **Schema source:** Each table's Spark schema is derived from the LanceDB `describe` endpoint (`POST /v1/table/{name}/describe/`), which returns the table's Arrow field list. A failed `describe` stops the pipeline with the error; there is no built-in fallback schema.
 - **Query results:** Rows come back as **Apache Arrow IPC** (the file format; the stream format is also accepted) and are converted to rows of `column name → value`.
 - **Vector / embedding columns:** A `fixed_size_list` column is your embedding/vector column. It is read as an **array of numbers** using the element type `describe` reports (`ArrayType(FloatType)` for `float`, `ArrayType(DoubleType)` for `double`).
+- **Required columns:** with a `columns` projection, the primary key and cursor columns are added automatically, and a `primary_keys` or `cursor_field` that names a column the table does not have stops the pipeline with an error.
 - **System columns:** `_rowid` is always requested and is always part of the schema, even when `columns` is set (it is the default `snapshot` merge key). `_distance` is never returned, because reads are not similarity searches.
 - **Cursor offsets:** For `cdc` / `append`, timestamp and date cursor values are stored in the checkpoint as ISO 8601 strings; numeric cursors are stored as numbers.
 

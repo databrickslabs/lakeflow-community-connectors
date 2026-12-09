@@ -214,15 +214,24 @@ class LancedbLakeflowConnect(LakeflowConnect):
         """Derive the Spark schema from ``POST /v1/table/{name}/describe/``.
 
         When a ``columns`` table option is set, the schema is projected to those
-        columns so it matches the records ``read_table`` returns.  ``_rowid``
-        (``LongType``) is always included, in addition to any projection.
+        columns plus the columns the mode needs (see :meth:`_projection`), so it
+        matches the records ``read_table`` returns.  ``_rowid`` (``LongType``) is
+        always included.  A ``primary_keys`` or ``cursor_field`` naming a column
+        the table does not have raises ``ValueError``.
         """
         schema = self._schema_from_describe(self._describe(table_name))
         if not schema.fields:
             raise RuntimeError(
                 f"LanceDB describe returned no columns for table '{table_name}'"
             )
-        columns = self._columns_option(table_options)
+        present = set(schema.fieldNames()) | {ROW_ID_COLUMN}
+        missing = [c for c in self._required_columns(table_options) if c not in present]
+        if missing:
+            raise ValueError(
+                f"LanceDB table '{table_name}' has no column(s) {missing} named by "
+                "the 'primary_keys' / 'cursor_field' table options."
+            )
+        columns = self._projection(table_options)
         if columns:
             wanted = set(columns)
             schema = StructType([f for f in schema.fields if f.name in wanted])
@@ -415,9 +424,9 @@ class LancedbLakeflowConnect(LakeflowConnect):
         """Yield every row matching the filters, paged by keyset on ``_rowid``.
 
         ``extra_filter`` is AND-combined with the user ``filter_expression``.
-        ``columns`` overrides the ``columns`` table option (the incremental
-        modes' first pass reads only the cursor column).  ``_rowid`` is always
-        returned.
+        ``columns`` overrides the projection from :meth:`_projection` (the
+        incremental modes' first pass reads only the cursor column).  ``_rowid``
+        is always returned.
 
         Options, the table name and the table version are resolved here, before
         the first row is requested, so an unknown table or a bad option raises
@@ -425,7 +434,7 @@ class LancedbLakeflowConnect(LakeflowConnect):
         """
         safe = self._sanitize_identifier(table_name)
         if columns is None:
-            columns = self._columns_option(table_options)
+            columns = self._projection(table_options)
         return self._iter_pages(
             table_name,
             endpoint=f"/v1/table/{quote(safe)}/query/",
@@ -520,6 +529,35 @@ class LancedbLakeflowConnect(LakeflowConnect):
     def _columns_option(self, table_options: dict[str, str]) -> list[str] | None:
         """Parse the ``columns`` projection option (JSON array, or a single name)."""
         return self._parse_name_list(table_options.get("columns"), "columns")
+
+    def _required_columns(self, table_options: dict[str, str]) -> list[str]:
+        """Columns the ingestion mode needs in every record.
+
+        ``primary_keys`` for ``snapshot`` / ``cdc`` (``append`` has no key) and
+        ``cursor_field`` for ``cdc`` / ``append``.  ``_rowid`` is handled
+        separately: it is always requested and always kept.
+        """
+        ingestion_type = self._ingestion_type_option(table_options)
+        required: list[str] = []
+        if ingestion_type in ("snapshot", "cdc"):
+            required += self._primary_keys_option(table_options) or []
+        if ingestion_type in ("cdc", "append"):
+            raw = table_options.get("cursor_field")
+            if raw:
+                required.append(self._validate_name(raw, "cursor_field"))
+        return [c for c in dict.fromkeys(required) if c != ROW_ID_COLUMN]
+
+    def _projection(self, table_options: dict[str, str]) -> list[str] | None:
+        """The ``columns`` option plus the mode's required columns, or ``None``.
+
+        A projection that left out the primary key or the cursor would produce
+        records the pipeline cannot merge or checkpoint, so those columns are
+        added rather than dropped.
+        """
+        columns = self._columns_option(table_options)
+        if not columns:
+            return None
+        return list(dict.fromkeys(columns + self._required_columns(table_options)))
 
     def _primary_keys_option(self, table_options: dict[str, str]) -> list[str] | None:
         """Parse the optional ``primary_keys`` option (JSON array, or a name)."""
