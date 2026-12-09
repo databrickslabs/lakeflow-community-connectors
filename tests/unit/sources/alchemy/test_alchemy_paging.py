@@ -496,3 +496,42 @@ def test_retries_log_a_warning_without_the_url(monkeypatch, caplog):
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert warnings
     assert all(API_KEY not in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# NFT contract fields seen live (2026-12-09)
+# --------------------------------------------------------------------------- #
+
+
+def test_contract_struct_types_match_live_responses():
+    # Arrange
+    schema = _make_connector().get_table_schema("nfts_by_wallet", {})
+    contract = schema["contract"].dataType
+
+    # Act / Assert: live returns isSpam as a JSON boolean.
+    assert contract["isSpam"].dataType.typeName() == "boolean"
+    assert "collectionSlug" in contract["openseaMetadata"].dataType.fieldNames()
+
+
+def test_nft_contract_metadata_keeps_spam_flags_and_collection_slug(monkeypatch):
+    # Arrange: shape of a live getContractMetadata response.
+    body = {
+        "address": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "name": "BoredApeYachtClub",
+        "isSpam": False,
+        "spamClassifications": [],
+        "openSeaMetadata": {"collectionName": "Bored Ape", "collectionSlug": "boredapeyachtclub"},
+    }
+    monkeypatch.setattr(alchemy_module, "api_call", lambda *a, **k: body)
+    options = {"contract_address": body["address"]}
+
+    # Act
+    records, _ = _make_connector().read_table("nft_contract_metadata", {}, options)
+    (row,) = list(records)
+
+    # Assert
+    assert row["isSpam"] is False
+    assert row["spamClassifications"] == []
+    assert row["openseaMetadata"]["collectionSlug"] == "boredapeyachtclub"
+    schema = _make_connector().get_table_schema("nft_contract_metadata", {})
+    assert {"isSpam", "spamClassifications"} <= set(schema.fieldNames())

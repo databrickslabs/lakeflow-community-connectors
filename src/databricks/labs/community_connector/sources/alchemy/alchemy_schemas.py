@@ -65,6 +65,7 @@ OPENSEA_METADATA_STRUCT = StructType(
         StructField("discordUrl", StringType(), True),
         StructField("bannerImageUrl", StringType(), True),
         StructField("lastIngestedAt", StringType(), True),
+        StructField("collectionSlug", StringType(), True),
     ]
 )
 
@@ -82,7 +83,7 @@ CONTRACT_METADATA_STRUCT = StructType(
         StructField("contractDeployer", StringType(), True),
         StructField("deployedBlockNumber", LongType(), True),
         StructField("openseaMetadata", OPENSEA_METADATA_STRUCT, True),
-        StructField("isSpam", StringType(), True),
+        StructField("isSpam", BooleanType(), True),
         StructField("spamClassifications", ArrayType(StringType()), True),
     ]
 )
@@ -311,6 +312,8 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("contractDeployer", StringType(), True),
             StructField("deployedBlockNumber", LongType(), True),
             StructField("openseaMetadata", OPENSEA_METADATA_STRUCT, True),
+            StructField("isSpam", BooleanType(), True),
+            StructField("spamClassifications", ArrayType(StringType()), True),
         ]
     ),
     "nft_floor_prices": StructType(

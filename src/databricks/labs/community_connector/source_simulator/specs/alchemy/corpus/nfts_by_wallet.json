@@ -1,7 +1,5 @@
 [
   {
-    "owner": "echo-777-pk0",
-    "network": "golf-536-pk0",
     "contract": {
       "address": "delta-22-pk0",
       "name": "alpha-422",
@@ -20,7 +18,8 @@
         "twitterUsername": "romeo-776",
         "discordUrl": "mike-674",
         "bannerImageUrl": "quebec-696",
-        "lastIngestedAt": "sierra-885"
+        "lastIngestedAt": "sierra-885",
+        "collectionSlug": "kilo-531-slug"
       },
       "isSpam": "india-305",
       "spamClassifications": []
@@ -73,12 +72,9 @@
       "uniform-374",
       "papa-339"
     ],
-    "balance": "zulu-846",
-    "contract_address": "delta-22-pk0"
+    "balance": "zulu-846"
   },
   {
-    "owner": "charlie--pk1",
-    "network": "tango-64-pk1",
     "contract": {
       "address": "zulu-105-pk1",
       "name": "alpha-176",
@@ -97,7 +93,8 @@
         "twitterUsername": "kilo-309",
         "discordUrl": "tango-681",
         "bannerImageUrl": "whiskey-834",
-        "lastIngestedAt": "lima-788"
+        "lastIngestedAt": "lima-788",
+        "collectionSlug": "kilo-663-slug"
       },
       "isSpam": "delta-251",
       "spamClassifications": [
@@ -152,12 +149,9 @@
     "owners": [
       "juliet-174"
     ],
-    "balance": "echo-617",
-    "contract_address": "zulu-105-pk1"
+    "balance": "echo-617"
   },
   {
-    "owner": "kilo-431-pk2",
-    "network": "yankee-6-pk2",
     "contract": {
       "address": "india-22-pk2",
       "name": "sierra-914",
@@ -176,7 +170,8 @@
         "twitterUsername": "tango-271",
         "discordUrl": "lima-756",
         "bannerImageUrl": "november-294",
-        "lastIngestedAt": "charlie-446"
+        "lastIngestedAt": "charlie-446",
+        "collectionSlug": "quebec-518-slug"
       },
       "isSpam": "mike-976",
       "spamClassifications": []
@@ -225,12 +220,9 @@
       "transactionHash": "tango-879"
     },
     "owners": [],
-    "balance": "tango-847",
-    "contract_address": "india-22-pk2"
+    "balance": "tango-847"
   },
   {
-    "owner": "november-pk3",
-    "network": "victor-6-pk3",
     "contract": {
       "address": "india-82-pk3",
       "name": "oscar-736",
@@ -249,7 +241,8 @@
         "twitterUsername": "uniform-106",
         "discordUrl": "xray-494",
         "bannerImageUrl": "quebec-779",
-        "lastIngestedAt": "mike-720"
+        "lastIngestedAt": "mike-720",
+        "collectionSlug": "delta-667-slug"
       },
       "isSpam": "sierra-380",
       "spamClassifications": [
@@ -305,12 +298,9 @@
       "foxtrot-406",
       "oscar-276"
     ],
-    "balance": "kilo-831",
-    "contract_address": "india-82-pk3"
+    "balance": "kilo-831"
   },
   {
-    "owner": "golf-160-pk4",
-    "network": "papa-733-pk4",
     "contract": {
       "address": "tango-90-pk4",
       "name": "xray-391",
@@ -329,7 +319,8 @@
         "twitterUsername": "mike-846",
         "discordUrl": "zulu-627",
         "bannerImageUrl": "uniform-266",
-        "lastIngestedAt": "kilo-426"
+        "lastIngestedAt": "kilo-426",
+        "collectionSlug": "quebec-570-slug"
       },
       "isSpam": "oscar-643",
       "spamClassifications": [
@@ -380,7 +371,6 @@
       "transactionHash": "zulu-690"
     },
     "owners": [],
-    "balance": "romeo-743",
-    "contract_address": "tango-90-pk4"
+    "balance": "romeo-743"
   }
 ]

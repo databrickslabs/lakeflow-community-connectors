@@ -1,5 +1,4 @@
 {
-  "network": "echo-913-pk0",
   "address": "victor-6-pk0",
   "name": "oscar-518",
   "symbol": "whiskey-499",
@@ -10,6 +9,7 @@
   "openSeaMetadata": {
     "floorPrice": 799.28,
     "collectionName": "golf-109",
+    "collectionSlug": "golf-109-slug",
     "safelistRequestStatus": "whiskey-263",
     "imageUrl": "sierra-260",
     "description": "quebec-860",
@@ -18,5 +18,7 @@
     "discordUrl": "whiskey-315",
     "bannerImageUrl": "echo-900",
     "lastIngestedAt": "whiskey-882"
-  }
+  },
+  "isSpam": false,
+  "spamClassifications": []
 }

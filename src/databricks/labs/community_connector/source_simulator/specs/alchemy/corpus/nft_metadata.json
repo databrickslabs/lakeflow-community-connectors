@@ -1,5 +1,4 @@
 {
-  "network": "tango-73-pk0",
   "contract": {
     "address": "sierra-7-pk0",
     "name": "alpha-207",
@@ -18,7 +17,8 @@
       "twitterUsername": "papa-218",
       "discordUrl": "alpha-368",
       "bannerImageUrl": "sierra-423",
-      "lastIngestedAt": "delta-721"
+      "lastIngestedAt": "delta-721",
+      "collectionSlug": "hotel-562-slug"
     },
     "isSpam": "juliet-742",
     "spamClassifications": []
@@ -66,6 +66,5 @@
   "owners": [
     "mike-711",
     "hotel-320"
-  ],
-  "contract_address": "sierra-7-pk0"
+  ]
 }

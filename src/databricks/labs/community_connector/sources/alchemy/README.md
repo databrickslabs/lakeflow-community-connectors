@@ -75,7 +75,7 @@ Notes:
 |-------|-------------|-------------|--------|-----------|
 | `nfts_by_wallet` | All individual NFTs (ERC-721 + ERC-1155) owned by a wallet, with full token metadata. | `(owner, network, contract_address, tokenId)` | — | snapshot |
 | `nft_metadata` | Metadata for one specific NFT — name, description, image, traits. | `(network, contract_address, tokenId)` | — | snapshot |
-| `nft_contract_metadata` | Collection-level metadata for an NFT contract — name, symbol, total supply, deployer, OpenSea metadata. | `(network, address)` | — | snapshot |
+| `nft_contract_metadata` | Collection-level metadata for an NFT contract — name, symbol, total supply, deployer, OpenSea metadata (including `collectionSlug`), and Alchemy's `isSpam` / `spamClassifications`. | `(network, address)` | — | snapshot |
 | `nft_floor_prices` | Current floor prices for an NFT collection by marketplace (OpenSea, LooksRare). **`eth-mainnet` only.** | `(network, contractAddress, marketplace)` | — | snapshot |
 
 ### Schema highlights

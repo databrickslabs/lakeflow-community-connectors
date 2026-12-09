@@ -748,6 +748,8 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             "contractDeployer": normalised.get("contractDeployer"),
             "deployedBlockNumber": normalised.get("deployedBlockNumber"),
             "openseaMetadata": normalised.get("openseaMetadata"),
+            "isSpam": normalised.get("isSpam"),
+            "spamClassifications": normalised.get("spamClassifications"),
         }
         return iter([rec]), {}
 

@@ -626,6 +626,7 @@ def register_lakeflow_source(spark):
             StructField("discordUrl", StringType(), True),
             StructField("bannerImageUrl", StringType(), True),
             StructField("lastIngestedAt", StringType(), True),
+            StructField("collectionSlug", StringType(), True),
         ]
     )
 
@@ -643,7 +644,7 @@ def register_lakeflow_source(spark):
             StructField("contractDeployer", StringType(), True),
             StructField("deployedBlockNumber", LongType(), True),
             StructField("openseaMetadata", OPENSEA_METADATA_STRUCT, True),
-            StructField("isSpam", StringType(), True),
+            StructField("isSpam", BooleanType(), True),
             StructField("spamClassifications", ArrayType(StringType()), True),
         ]
     )
@@ -872,6 +873,8 @@ def register_lakeflow_source(spark):
                 StructField("contractDeployer", StringType(), True),
                 StructField("deployedBlockNumber", LongType(), True),
                 StructField("openseaMetadata", OPENSEA_METADATA_STRUCT, True),
+                StructField("isSpam", BooleanType(), True),
+                StructField("spamClassifications", ArrayType(StringType()), True),
             ]
         ),
         "nft_floor_prices": StructType(
@@ -1234,11 +1237,11 @@ def register_lakeflow_source(spark):
     def normalise_contract(contract: dict[str, Any] | None) -> dict[str, Any] | None:
         """Normalise NFT contract metadata across endpoints.
 
-        Different Alchemy endpoints alternate between ``openSeaMetadata``
-        (NFT v3 ``getNFTsForOwner``, ``getNFTMetadata``) and
-        ``openseaMetadata`` (Portfolio ``assets/nfts/contracts/by-address``
-        and ``getContractMetadata``).  Normalise to the lowercase form so
-        the static struct works for all of them.
+        Live responses (2026-12-09) use ``openSeaMetadata`` on every NFT
+        endpoint (``getNFTsForOwner``, ``getNFTMetadata``,
+        ``getContractMetadata``, Portfolio ``assets/nfts/contracts/by-address``);
+        the lowercase ``openseaMetadata`` is tolerated too.  Normalise to the
+        lowercase form, which is the schema's column name.
         """
         if not contract:
             return contract
@@ -2019,6 +2022,8 @@ def register_lakeflow_source(spark):
                 "contractDeployer": normalised.get("contractDeployer"),
                 "deployedBlockNumber": normalised.get("deployedBlockNumber"),
                 "openseaMetadata": normalised.get("openseaMetadata"),
+                "isSpam": normalised.get("isSpam"),
+                "spamClassifications": normalised.get("spamClassifications"),
             }
             return iter([rec]), {}
 

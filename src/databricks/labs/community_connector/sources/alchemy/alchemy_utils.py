@@ -221,11 +221,11 @@ def require_option(table_options: dict[str, str], key: str, table_name: str) -> 
 def normalise_contract(contract: dict[str, Any] | None) -> dict[str, Any] | None:
     """Normalise NFT contract metadata across endpoints.
 
-    Different Alchemy endpoints alternate between ``openSeaMetadata``
-    (NFT v3 ``getNFTsForOwner``, ``getNFTMetadata``) and
-    ``openseaMetadata`` (Portfolio ``assets/nfts/contracts/by-address``
-    and ``getContractMetadata``).  Normalise to the lowercase form so
-    the static struct works for all of them.
+    Live responses (2026-12-09) use ``openSeaMetadata`` on every NFT
+    endpoint (``getNFTsForOwner``, ``getNFTMetadata``,
+    ``getContractMetadata``, Portfolio ``assets/nfts/contracts/by-address``);
+    the lowercase ``openseaMetadata`` is tolerated too.  Normalise to the
+    lowercase form, which is the schema's column name.
     """
     if not contract:
         return contract

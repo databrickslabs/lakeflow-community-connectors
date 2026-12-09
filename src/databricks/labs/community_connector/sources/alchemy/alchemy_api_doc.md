@@ -404,7 +404,7 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/assets/nfts/contracts/by-address
             "bannerImageUrl": "string | null",
             "lastIngestedAt": "string (ISO 8601)"
           },
-          "isSpam": "string",
+          "isSpam": "boolean",
           "spamClassifications": ["string"]
         }
       }
@@ -431,7 +431,7 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/assets/nfts/contracts/by-address
 | `data.contracts[].contract.openseaMetadata.floorPrice` | number\|null | Floor price in ETH |
 | `data.contracts[].contract.openseaMetadata.collectionName` | string | OpenSea collection name |
 | `data.contracts[].contract.openseaMetadata.safelistRequestStatus` | string | OpenSea safelist status |
-| `data.contracts[].contract.isSpam` | string | Spam classification result |
+| `data.contracts[].contract.isSpam` | boolean | Spam classification result (a JSON boolean on every NFT endpoint, verified live 2026-12-09) |
 | `data.contracts[].contract.spamClassifications` | array | List of spam reasons |
 | `data.totalCount` | integer | Total collections found |
 | `data.pageKey` | string\|null | Pagination cursor |
@@ -856,7 +856,7 @@ GET https://eth-mainnet.g.alchemy.com/nft/v3/YOUR_API_KEY/getNFTsForOwner?owner=
           "bannerImageUrl": "string | null",
           "lastIngestedAt": "string (ISO 8601)"
         },
-        "isSpam": "string",
+        "isSpam": "boolean",
         "spamClassifications": ["string"]
       },
       "tokenId": "string",
@@ -983,7 +983,7 @@ Same structure as a single item from `nfts_by_wallet.ownedNfts[]` — see that t
 
 ```json
 {
-  "contract": { "address": "string", "name": "string", "symbol": "string", "totalSupply": "string", "tokenType": "string", "contractDeployer": "string", "deployedBlockNumber": "number", "openSeaMetadata": {}, "isSpam": "string", "spamClassifications": [] },
+  "contract": { "address": "string", "name": "string", "symbol": "string", "totalSupply": "string", "tokenType": "string", "contractDeployer": "string", "deployedBlockNumber": "number", "openSeaMetadata": {}, "isSpam": "boolean", "spamClassifications": [] },
   "tokenId": "string",
   "tokenType": "string",
   "name": "string",
