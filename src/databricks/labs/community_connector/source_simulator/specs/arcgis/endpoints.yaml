@@ -1,0 +1,71 @@
+# ArcGIS Feature Service connector — simulated service.
+#
+# A small city-parks Feature Service with one layer per read path:
+#   0  Park Assets  points, editor tracking (cdc). Rows 1-2 have no edit
+#                   date (loaded before tracking was enabled); rows 3-14 share
+#                   one edit timestamp (a bulk edit), so cdc pages must break
+#                   ties on OBJECTID.
+#   1  Trails       polylines, no editor tracking (append). maxRecordCount=4
+#                   and no supportsPagination, so every page is server-capped.
+#   2  Inspections  non-spatial table, editor tracking with ArcGIS Online
+#                   field names (EditDate, ObjectId).
+#   3  Park Groups  group layer, which the connector must skip.
+#
+# Metadata endpoints are static documents; /query goes through a custom
+# handler (handlers/feature_service.py) that implements the where /
+# orderByFields / resultRecordCount subset the connector uses.
+#
+# Service URL the tests use:
+#   https://services.example.com/arcgis/rest/services/Parks/FeatureServer
+
+endpoints:
+  - path: "/arcgis/rest/services/Parks/FeatureServer"
+    method: GET
+    corpus: service_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/0"
+    method: GET
+    corpus: layer_0_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/1"
+    method: GET
+    corpus: layer_1_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/2"
+    method: GET
+    corpus: layer_2_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/0/query"
+    method: GET
+    corpus: layer_0_features
+    handler: databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service:serve_query
+    # Clones edited 1-3 hours from now. The connector caps cdc reads at its start
+    # time, so these must never be returned and the read must still converge.
+    synthesize_future_records:
+      cursor_field: attributes.last_edited_date
+      count: 3
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/1/query"
+    method: GET
+    corpus: layer_1_features
+    handler: databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service:serve_query
+
+  - path: "/arcgis/rest/services/Parks/FeatureServer/2/query"
+    method: GET
+    corpus: layer_2_features
+    handler: databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service:serve_query
+    synthesize_future_records:
+      cursor_field: attributes.EditDate
+      count: 3

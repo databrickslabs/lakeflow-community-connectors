@@ -1,0 +1,82 @@
+{
+  "id": 0,
+  "name": "Park Assets",
+  "type": "Feature Layer",
+  "geometryType": "esriGeometryPoint",
+  "objectIdField": "OBJECTID",
+  "globalIdField": "GlobalID",
+  "maxRecordCount": 1000,
+  "advancedQueryCapabilities": {
+    "supportsPagination": true,
+    "supportsOrderBy": true,
+    "supportsQueryWithResultType": true
+  },
+  "editFieldsInfo": {
+    "creationDateField": "created_date",
+    "creatorField": "created_user",
+    "editDateField": "last_edited_date",
+    "editorField": "last_edited_user"
+  },
+  "fields": [
+    {
+      "name": "OBJECTID",
+      "type": "esriFieldTypeOID",
+      "alias": "OBJECTID",
+      "nullable": false
+    },
+    {
+      "name": "GlobalID",
+      "type": "esriFieldTypeGlobalID",
+      "alias": "GlobalID",
+      "nullable": false
+    },
+    {
+      "name": "AssetName",
+      "type": "esriFieldTypeString",
+      "alias": "AssetName",
+      "nullable": true
+    },
+    {
+      "name": "AssetType",
+      "type": "esriFieldTypeString",
+      "alias": "AssetType",
+      "nullable": true
+    },
+    {
+      "name": "Condition",
+      "type": "esriFieldTypeSmallInteger",
+      "alias": "Condition",
+      "nullable": true
+    },
+    {
+      "name": "HeightM",
+      "type": "esriFieldTypeDouble",
+      "alias": "HeightM",
+      "nullable": true
+    },
+    {
+      "name": "InstallDate",
+      "type": "esriFieldTypeDateOnly",
+      "alias": "InstallDate",
+      "nullable": true
+    },
+    {
+      "name": "ExternalId",
+      "type": "esriFieldTypeBigInteger",
+      "alias": "ExternalId",
+      "nullable": true
+    },
+    {
+      "name": "created_date",
+      "type": "esriFieldTypeDate",
+      "alias": "created_date",
+      "nullable": true
+    },
+    {
+      "name": "last_edited_date",
+      "type": "esriFieldTypeDate",
+      "alias": "last_edited_date",
+      "nullable": true
+    }
+  ]
+}

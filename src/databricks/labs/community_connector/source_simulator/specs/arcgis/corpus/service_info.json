@@ -1,0 +1,32 @@
+{
+  "currentVersion": 11.3,
+  "serviceDescription": "Simulated city parks service",
+  "maxRecordCount": 1000,
+  "supportedQueryFormats": "JSON, geoJSON",
+  "layers": [
+    {
+      "id": 0,
+      "name": "Park Assets",
+      "type": "Feature Layer",
+      "geometryType": "esriGeometryPoint"
+    },
+    {
+      "id": 1,
+      "name": "Trails",
+      "type": "Feature Layer",
+      "geometryType": "esriGeometryPolyline"
+    },
+    {
+      "id": 3,
+      "name": "Park Groups",
+      "type": "Group Layer"
+    }
+  ],
+  "tables": [
+    {
+      "id": 2,
+      "name": "Inspections",
+      "type": "Table"
+    }
+  ]
+}
