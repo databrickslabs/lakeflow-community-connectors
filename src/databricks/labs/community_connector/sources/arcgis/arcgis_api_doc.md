@@ -241,9 +241,18 @@ the last row read, in a stable order:
 - `append`: `where=(<where>) AND OBJECTID > <last_oid> AND OBJECTID <= <ceiling>`,
   `orderByFields=OBJECTID ASC`. `<ceiling>` is the highest `OBJECTID` when the run started
   (one `orderByFields=OBJECTID DESC` query).
-- `cdc`: `where=(<where>) AND ((EditDate > <c>) OR (EditDate = <c> AND OBJECTID > <oid>)) AND
-  EditDate <= <run start>`, `orderByFields=EditDate ASC, OBJECTID ASC`. `OBJECTID` breaks ties,
-  so a bulk edit that gives thousands of rows the same edit date still pages through.
+- `cdc` pages by edit date, then by `OBJECTID` among rows that share a reported edit time, and
+  never compares dates with `=` (see *Edit date precision* below). Two query shapes alternate:
+  - scan: `where=(<where>) AND EditDate >= TIMESTAMP '<c>' AND EditDate < TIMESTAMP '<run start>'`,
+    `orderByFields=EditDate ASC, OBJECTID ASC`. If the page is cut off, the rows reported at its
+    last edit time `r` are dropped, because that time may continue on the next page. Every
+    earlier reported time on the page is complete.
+  - bucket: `where=(<where>) AND EditDate >= TIMESTAMP '<r>' AND EditDate < TIMESTAMP '<r + 1 s>'
+    AND OBJECTID > <oid>`, `orderByFields=OBJECTID ASC`. This pages through one second of edits,
+    so a bulk edit that gives thousands of rows the same edit time still reads in full.
+  The offset is `{"phase": "edits", "cursor": <ms>, "oid": <id or null>}`: every row edited
+  before `cursor` is done, plus rows in `[cursor, cursor + 1 s)` up to `oid` when it is set. A
+  drained run ends at its own start time, so consecutive runs cover time with no gap.
 - A first `cdc` run with no `start_date` first reads rows whose edit date is null (rows loaded
   before editor tracking was enabled), by `OBJECTID`.
 
@@ -256,12 +265,28 @@ of ArcGIS Enterprise) reject a bare integer compared with a date field. Verified
 `400 Unable to perform query operation`. Use `TIMESTAMP 'YYYY-MM-DD HH:MM:SS.mmm'` (UTC); the
 same server accepted it for `>`, `>=` and millisecond-exact `=`.
 
+**Edit date precision.** ArcGIS stores edit dates more precisely than its JSON reports them,
+and the reported value is the stored value rounded down to a granularity that varies by server.
+Verified live (2026-12-09):
+- ArcGIS Online hosted layer (server version 12, `EditDate` with `"precision": 1`): reported to
+  the millisecond. For rows reported as `...30.994`, `EditDate = TIMESTAMP '...30.994'` returned no
+  rows, and for all 11 distinct milliseconds `[c, c + 1 ms)` returned exactly the rows reported as `c`.
+- ArcGIS Enterprise 10.91 (Wildfire lines): reported to the whole second. All 82 rows report
+  `...000` milliseconds; the 12 rows reported as `...43.000` are stored in `(43.001, 44.000)`, so
+  `[c, c + 1 ms)` matches nothing, and for all 54 distinct seconds `[c, c + 1 s)` returned exactly
+  the rows reported as `c`.
+
+So the connector compares only with `>=` / `<`, groups rows by one-second windows (correct for any
+granularity of a second or finer), and orders rows inside a window by `OBJECTID` alone, because
+their hidden sub-second order need not follow `OBJECTID`. A layer that reports more coarsely than
+a second raises a clear error instead of paging incorrectly.
+
 Example incremental read:
 
 ```bash
 curl -G "https://services.arcgis.com/<org_id>/arcgis/rest/services/MyService/FeatureServer/0/query" \
-  --data-urlencode "where=(1=1) AND ((EditDate > TIMESTAMP '2024-01-01 00:00:00.000') OR (EditDate = TIMESTAMP '2024-01-01 00:00:00.000' AND OBJECTID > 41))" \
-  --data-urlencode "orderByFields=EditDate ASC, OBJECTID ASC" \
+  --data-urlencode "where=(1=1) AND EditDate >= TIMESTAMP '2024-01-01 00:00:00.000' AND EditDate < TIMESTAMP '2024-01-01 00:00:01.000' AND OBJECTID > 41" \
+  --data-urlencode "orderByFields=OBJECTID ASC" \
   --data-urlencode "outFields=*" --data-urlencode "resultRecordCount=1000" --data-urlencode "f=json"
 ```
 
@@ -341,7 +366,9 @@ Beyond Feature Service, other ArcGIS REST APIs that may be useful for data inges
 | Official Docs | https://developers.arcgis.com/rest/services-reference/enterprise/query-feature-service-layer/ | 2024-12-10 | High | Query operation parameters and pagination |
 | Official Docs | https://developers.arcgis.com/documentation/mapping-apis-and-services/security/ | 2024-12-10 | High | Authentication methods and token management |
 | OSS Reference | https://github.com/Esri/arcgis-python-api | 2024-12-10 | High | Python API patterns for querying features |
-| Live probe | https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0 | 2026-12-09 | High | Integer vs date comparison rejected under standardized queries; `TIMESTAMP` literals work for `>`, `>=`, ms-exact `=`; compound (edit date, OBJECTID) keyset returns the expected rows; GeoJSON carries `exceededTransferLimit` under `properties`; `X-Esri-Authorization` header is read (fake token -> 498) |
+| Live probe | https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0 | 2026-12-09 | High | Integer vs date comparison rejected under standardized queries; `TIMESTAMP` literals work for `>`, `>=`, ms-exact `=`; GeoJSON carries `exceededTransferLimit` under `properties`; `X-Esri-Authorization` header is read (fake token -> 498) |
+| Live probe | https://services2.arcgis.com/NQC8oBejgXkIxQpu/arcgis/rest/services/Zoning_Glendora/FeatureServer/0 | 2026-12-09 | High | ArcGIS Online hosted layer: dates stored below the reported millisecond (`=` on the reported ms matches nothing, `>` includes it); reported ms is the floor (`[c, c + 1 ms)` = reported rows for all 11 milliseconds); 860 of 873 rows share one millisecond |
+| Live probe | https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/1 | 2026-12-09 | High | ArcGIS Enterprise reports edit dates to the whole second while storing fractions: `[c, c + 1 ms)` matches nothing, `[c, c + 1 s)` = reported rows for all 54 seconds |
 
 
 ## **Sources and References**

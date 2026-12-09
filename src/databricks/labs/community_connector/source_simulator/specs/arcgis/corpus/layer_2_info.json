@@ -64,5 +64,6 @@
       "alias": "EditDate",
       "nullable": true
     }
-  ]
+  ],
+  "_simulator_sub_ms_dates": true
 }

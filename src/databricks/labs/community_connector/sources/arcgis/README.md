@@ -102,9 +102,12 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
 
 ### Incremental behaviour
 
-- **`cdc`** pages by `(edit date, OBJECTID)`. Each batch ends at an exact position, so a bulk
-  edit that gives many rows the same edit date is read in full across batches. Each run stops at
-  the time it started; edits made during a run arrive in the next one.
+- **`cdc`** pages by edit date, then by `OBJECTID` among rows that share an edit time. Each batch
+  ends at an exact position, so a bulk edit that gives many rows the same edit date is read in
+  full across batches. Dates are compared only with `>=` and `<`, which stays correct where
+  ArcGIS stores edit dates more precisely than it reports them (to the millisecond on ArcGIS
+  Online, to the second on some ArcGIS Enterprise servers). Each run reads edits made before it
+  started and ends at that time; edits made during a run arrive in the next one.
 - On a first `cdc` run without `start_date`, rows with no edit date (loaded before editor tracking
   was enabled) are read first.
 - **`append`** pages by `OBJECTID` up to the highest `OBJECTID` when the run started. It picks up
@@ -187,6 +190,8 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 - Feature attachments and relationship classes are not ingested.
 - Deletes are not captured.
 - Date fields are read as UTC. Layers with a non-UTC `dateFieldsTimeReference` are not adjusted.
+- `cdc` needs edit dates reported to the second or finer; a layer that reports more coarsely fails
+  with a clear error.
 - On `append` tables in Enterprise geodatabases, a row committed late with a lower `OBJECTID`
   can be missed. Enable editor tracking to use `cdc`.
 

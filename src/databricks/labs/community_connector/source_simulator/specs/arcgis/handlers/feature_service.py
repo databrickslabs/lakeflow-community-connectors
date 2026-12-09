@@ -12,6 +12,13 @@ file ``layer_<id>_features.json`` and the layer metadata in
   epoch-millisecond date values, as a real service does). A bare integer
   compared with a date field raises, matching the HTTP-200 error body a
   standardized-query service returns for it.
+* ``_simulator_sub_ms_dates`` (layer info flag, simulator-only): store dates
+  below the millisecond that JSON reports, as ArcGIS Online hosted layers do.
+  Each date is its reported value plus the row's hidden ``_sub_ms`` fraction
+  (default 0.5). ``where`` and ``orderByFields`` use the precise value, so
+  ``=`` on a reported millisecond matches nothing, ``[c, c+1)`` matches
+  exactly the rows reported as ``c``, and rows sharing a millisecond can sort
+  out of OBJECTID order.
 * ``orderByFields``: ``field [ASC|DESC]`` terms; nulls sort first ascending.
 * ``resultRecordCount``: honoured only if the layer advertises
   ``supportsPagination``, and capped at the layer's ``maxRecordCount``. Without
@@ -88,11 +95,12 @@ def run_query(records: List[Dict[str, Any]], info: Dict[str, Any], query: Dict[s
     }
     where = query.get("where", "1=1")
     predicate = _WhereParser(where, date_fields).parse()
-    rows = [r for r in records if predicate(r.get("attributes") or {})]
+    precise = _precise_attributes(records, date_fields, info)
+    rows = [r for r in records if predicate(precise[id(r)])]
 
     order_by = query.get("orderByFields")
     if order_by:
-        rows = _apply_order(rows, order_by)
+        rows = _apply_order(rows, order_by, precise)
 
     max_count = int(info.get("maxRecordCount") or 1000)
     supports_pagination = (info.get("advancedQueryCapabilities") or {}).get(
@@ -273,7 +281,25 @@ def _compare(left: Any, op: str, right: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _apply_order(rows: List[Dict[str, Any]], order_by: str) -> List[Dict[str, Any]]:
+def _precise_attributes(
+    records: List[Dict[str, Any]], date_fields: set, info: Dict[str, Any]
+) -> Dict[int, Dict[str, Any]]:
+    """Attributes as the server compares and sorts them, keyed by ``id(record)``."""
+    sub_ms = bool(info.get("_simulator_sub_ms_dates"))
+    out = {}
+    for r in records:
+        attributes = dict(r.get("attributes") or {})
+        if sub_ms:
+            for name in date_fields:
+                if attributes.get(name) is not None:
+                    attributes[name] = attributes[name] + r.get("_sub_ms", 0.5)
+        out[id(r)] = attributes
+    return out
+
+
+def _apply_order(
+    rows: List[Dict[str, Any]], order_by: str, precise: Dict[int, Dict[str, Any]]
+) -> List[Dict[str, Any]]:
     terms = []
     for term in order_by.split(","):
         parts = term.split()
@@ -285,8 +311,8 @@ def _apply_order(rows: List[Dict[str, Any]], order_by: str) -> List[Dict[str, An
         rows = sorted(
             rows,
             key=lambda r, f=field: (
-                (r.get("attributes") or {}).get(f) is not None,
-                (r.get("attributes") or {}).get(f) or 0,
+                precise[id(r)].get(f) is not None,
+                precise[id(r)].get(f) or 0,
             ),
             reverse=desc,
         )

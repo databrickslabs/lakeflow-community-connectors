@@ -49,7 +49,8 @@
       "CreationDate": 1741132800000,
       "EditDate": 1741133400000
     },
-    "geometry": null
+    "geometry": null,
+    "_sub_ms": 0.9
   },
   {
     "attributes": {
@@ -60,9 +61,10 @@
       "InspectedAt": "2025-03-05T09:30:00.000+11:00",
       "Notes": null,
       "CreationDate": 1741219200000,
-      "EditDate": 1741219800000
+      "EditDate": 1741133400000
     },
-    "geometry": null
+    "geometry": null,
+    "_sub_ms": 0.7
   },
   {
     "attributes": {
@@ -73,9 +75,10 @@
       "InspectedAt": "2025-03-06T09:30:00.000+11:00",
       "Notes": "Follow-up 6",
       "CreationDate": 1741305600000,
-      "EditDate": 1741306200000
+      "EditDate": 1741133400000
     },
-    "geometry": null
+    "geometry": null,
+    "_sub_ms": 0.5
   },
   {
     "attributes": {
@@ -86,9 +89,10 @@
       "InspectedAt": "2025-03-07T09:30:00.000+11:00",
       "Notes": null,
       "CreationDate": 1741392000000,
-      "EditDate": 1741392600000
+      "EditDate": 1741133400000
     },
-    "geometry": null
+    "geometry": null,
+    "_sub_ms": 0.3
   },
   {
     "attributes": {

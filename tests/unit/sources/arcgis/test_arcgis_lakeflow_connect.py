@@ -16,6 +16,7 @@ Two layers:
 
 import json
 import re
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -88,6 +89,13 @@ class TestArcgisConnector(LakeflowConnectTests):
         # growing OBJECTID tiebreaker. The old cursor stopped moving here.
         assert offsets[0] == {"phase": "edits", "cursor": BULK_EDIT_MS, "oid": 6}
         assert offsets[1] == {"phase": "edits", "cursor": BULK_EDIT_MS, "oid": 10}
+
+    def test_cdc_sub_millisecond_dates_read_every_row(self):
+        """Inspections emulates ArcGIS Online: rows 4-7 share a reported
+        millisecond, and their hidden sub-millisecond order runs against OBJECTID."""
+        options = {"max_records_per_batch": "2", "page_size": "2"}
+        rows, _ = _drain(ArcgisLakeflowConnect(self.config), "table_2_inspections", options)
+        assert sorted(r["ObjectId"] for r in rows) == list(range(1, 9))
 
     def test_append_reads_server_capped_pages(self):
         """Trails: maxRecordCount 4, no supportsPagination, 5-record batches."""
@@ -192,10 +200,59 @@ def test_reviewer_case_3000_rows_one_edit_date():
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
     rows, offsets = _drain(connector, "layer_0_assets", {"max_records_per_batch": "2000"})
     assert sorted(r["OBJECTID"] for r in rows) == list(range(1, 3001))
+    # A checkpoint inside the shared edit time carries the OBJECTID; a drained
+    # read ends at the run's start time.
     assert offsets == [
         {"phase": "edits", "cursor": 1699999999999, "oid": 2000},
-        {"phase": "edits", "cursor": 1699999999999, "oid": 3000},
+        {"phase": "edits", "cursor": connector._init_time, "oid": None},
     ]
+
+
+@responses.activate
+def test_enterprise_dates_reported_to_the_second():
+    """Found live on an ArcGIS Enterprise layer (Wildfire lines): edit dates are
+    reported to the whole second but stored with fractions, so a 1 ms window on
+    the reported value matches nothing and the read looped."""
+    info = {**_layer_info(maxrec=10), "_simulator_sub_ms_dates": True}
+    rows = _rows(30, edit_ms=1782135343000) + [
+        {"attributes": {"OBJECTID": 30 + i, "Name": "later", "EditDate": 1782135343000 + i * 1000},
+         "geometry": None}
+        for i in range(1, 6)
+    ]
+    for row in rows:  # hidden fractions of a second, against OBJECTID order
+        row["_sub_ms"] = 999 - row["attributes"]["OBJECTID"] * 10
+    one_ms = run_query(rows, info, {"where": (
+        f"EditDate >= {_sql_timestamp(1782135343000)} AND EditDate < {_sql_timestamp(1782135343001)}"
+    )})
+    assert one_ms["features"] == [], "fake server must reproduce the live 1 ms miss"
+
+    _fake_service(rows, info)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    got, _ = _drain(connector, "layer_0_assets", {"max_records_per_batch": "20"})
+    assert sorted(r["OBJECTID"] for r in got) == list(range(1, 36))
+
+
+@responses.activate
+def test_arcgis_online_sub_millisecond_edit_dates():
+    """Found live on an ArcGIS Online hosted layer: edit dates are stored below
+    the millisecond JSON reports, so ``EditDate = <reported ms>`` matches nothing
+    and rows sharing a millisecond can sort out of OBJECTID order. That layer
+    had 860 of 873 rows in one millisecond."""
+    info = {**_layer_info(maxrec=100), "_simulator_sub_ms_dates": True}
+    rows = _rows(860, edit_ms=1785869970994) + [
+        {"attributes": {"OBJECTID": 860 + i, "Name": "later", "EditDate": 1785869970994 + i * 1000},
+         "geometry": None}
+        for i in range(1, 14)
+    ]
+    for row in rows[:860]:  # precise order runs against OBJECTID inside the millisecond
+        row["_sub_ms"] = 1 - row["attributes"]["OBJECTID"] / 1000
+    eq = run_query(rows, info, {"where": f"EditDate = {_sql_timestamp(1785869970994)}"})
+    assert eq["features"] == [], "fake server must reproduce the live equality miss"
+
+    _fake_service(rows, info)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    got, _ = _drain(connector, "layer_0_assets", {"max_records_per_batch": "250"})
+    assert sorted(r["OBJECTID"] for r in got) == list(range(1, 874))
 
 
 @pytest.mark.parametrize("edit_tracking", [True, False])
@@ -290,19 +347,20 @@ def test_start_date_accepts_iso_and_rejects_garbage():
 
 @responses.activate
 def test_lookback_rereads_window_once_per_instance():
-    _fake_service(_rows(5, edit_ms=1700000000000), _layer_info())
+    recent = int(time.time() * 1000) - 10_000  # inside the 60 s lookback window
+    _fake_service(_rows(5, edit_ms=recent), _layer_info())
     options = {"lookback_ms": "60000"}
 
     first_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
     _, offsets = _drain(first_run, "layer_0_assets", options)
     checkpoint = offsets[-1]
 
-    # A new trigger re-reads the window once, commits it under a distinct
-    # offset, then converges on the next call.
+    # A new trigger re-reads the window once and ends at its own start time,
+    # so the re-read rows are committed; the next call converges.
     second_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
     records, offset = second_run.read_table("layer_0_assets", checkpoint, options)
     assert len(list(records)) == 5
-    assert offset == {**checkpoint, "lookback_at": second_run._init_time}
+    assert offset == {"phase": "edits", "cursor": second_run._init_time, "oid": None}
     records, again = second_run.read_table("layer_0_assets", offset, options)
     assert list(records) == [] and again == offset
 

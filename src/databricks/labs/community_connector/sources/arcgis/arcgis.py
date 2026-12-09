@@ -83,6 +83,12 @@ DEFAULT_PAGE_SIZE = 1000
 DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 DEFAULT_LOOKBACK_MS = 0
 
+# Width of a cdc bucket. ArcGIS reports edit dates rounded down to a
+# granularity that varies by server (1 ms on ArcGIS Online, 1 s on some
+# Enterprise servers) while storing them more precisely, so rows are grouped by
+# windows this wide, which covers any granularity of one second or finer.
+_BUCKET_MS = 1000
+
 # Orders offsets across the two cdc phases: rows without an edit date first.
 _PHASE_RANK = {"nulls": 0, "edits": 1}
 
@@ -231,15 +237,21 @@ def _ms_to_iso(ms: Any) -> Any:
 
 @dataclass(frozen=True)
 class _Position:
-    """A point in a keyset read. Comparable so a batch can prove progress."""
+    """A point in a keyset read. Comparable so a batch can prove progress.
+
+    For "edits", everything edited before ``edit_ms`` is done. ``oid`` None
+    means nothing at or after ``edit_ms`` is done; otherwise rows in
+    ``[edit_ms, edit_ms + _BUCKET_MS)`` up to that OBJECTID are done.
+    """
 
     phase: str  # "oid" for append; "nulls" or "edits" for cdc
-    oid: int
+    oid: Optional[int]
     edit_ms: Optional[int] = None
 
     def key(self) -> tuple:
         edit = -(2**63) if self.edit_ms is None else self.edit_ms
-        return (_PHASE_RANK.get(self.phase, 0), edit, self.oid)
+        oid = -1 if self.oid is None else self.oid
+        return (_PHASE_RANK.get(self.phase, 0), edit, oid)
 
     def to_offset(self) -> dict:
         if self.phase == "oid":
@@ -374,7 +386,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             return iter([]), start_offset or start.to_offset()
 
         oid = layer.oid_field
-        records, end = self._drain(
+        records, end, _ = self._drain(
             layer,
             settings,
             start=start,
@@ -393,17 +405,20 @@ class ArcgisLakeflowConnect(LakeflowConnect):
     ) -> tuple[Iterator[dict], dict]:
         """Keyset read over (edit date, OBJECTID), capped at the instance start time.
 
-        The offset is exact: ``{"phase": "edits", "cursor": <ms>, "oid": <id>}``.
-        A first run without ``start_date`` also reads rows whose edit date is
+        The offset is exact: ``{"phase": "edits", "cursor": <ms>, "oid": <id or null>}``
+        (see ``_Position``). Dates are only compared with ``>=`` / ``<``, never
+        ``=``: ArcGIS stores edit dates more precisely than its JSON reports
+        them, so equality on a reported value can match nothing. Each run
+        reads edits before its own start time and a drained read ends at
+        exactly that time, so consecutive runs cover time with no gap. A
+        first run without ``start_date`` also reads rows whose edit date is
         null (data loaded before editor tracking was enabled) in an initial
         ``"nulls"`` phase.
 
         ``lookback_ms`` (off by default) re-reads a window before the
         checkpoint once per connector instance, on its first call for the
         table, to catch edits stored with an older timestamp (offline sync
-        that preserves client edit times). Applying it once per instance,
-        rather than to every offset, keeps the offsets convergent even when
-        the window holds more rows than one batch.
+        that preserves client edit times).
         """
         start = self._cdc_start(start_offset, settings)
         read_from = start
@@ -414,67 +429,135 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             and table_name not in self._lookback_applied
         )
         if lookback:
-            read_from = _Position("edits", -1, start.edit_ms - settings.lookback_ms)
+            read_from = _Position("edits", None, start.edit_ms - settings.lookback_ms)
         elif start.edit_ms is not None and start.edit_ms >= self._init_time:
             # Caught up to this run's start: later edits belong to the next run.
             return iter([]), start_offset
         self._lookback_applied.add(table_name)
 
-        records, end = self._drain(
-            layer,
-            settings,
-            start=read_from,
-            progress_floor=start,
-            where_for=lambda p: self._cdc_where(layer, settings, p),
-            order_by=f"{layer.edit_field} ASC, {layer.oid_field} ASC",
-            advance=lambda p, rec: self._cdc_advance(layer, p, rec),
-            next_phase=lambda p: _Position("edits", -1) if p.phase == "nulls" else None,
-        )
+        records: list[dict] = []
+        end = read_from
+        if end.phase == "nulls":
+            oid = layer.oid_field
+            records, end, drained = self._drain(
+                layer,
+                settings,
+                start=end,
+                progress_floor=start,
+                where_for=lambda p: (
+                    f"({settings.where}) AND {layer.edit_field} IS NULL AND {oid} > {p.oid}"
+                ),
+                order_by=f"{oid} ASC",
+                advance=lambda p, rec: _Position("nulls", rec[oid]),
+            )
+            if drained:
+                end = _Position("edits", None)
+        if end.phase == "edits":
+            end = self._read_edits(layer, settings, end, start, records)
+
         if end.key() > start.key():
             return iter(records), end.to_offset()
-        if lookback and records:
-            # The window re-read rows but found nothing past the checkpoint.
-            # Spark drops a batch whose end offset equals its start, so tag
-            # the offset with this instance's start time to commit the
-            # re-read rows. The next call (no lookback) returns it unchanged.
-            return iter(records), {**start.to_offset(), "lookback_at": self._init_time}
         # Nothing new: the same offset ends the trigger.
         return iter([]), start_offset or start.to_offset()
 
     def _cdc_start(self, start_offset: dict, settings: TableSettings) -> _Position:
         if not start_offset:
             if settings.start_date_ms is not None:
-                # "edit >= start_date" expressed as a position just before it.
-                return _Position("edits", -1, settings.start_date_ms)
+                return _Position("edits", None, settings.start_date_ms)
             return _Position("nulls", -1)
         phase = start_offset.get("phase")
         if phase == "nulls":
             return _Position("nulls", _offset_int(start_offset, "oid"))
         if phase == "edits":
             cursor = start_offset.get("cursor")
-            if cursor is not None:
-                cursor = _offset_int(start_offset, "cursor")
-            return _Position("edits", _offset_int(start_offset, "oid"), cursor)
+            oid = start_offset.get("oid")
+            return _Position(
+                "edits",
+                None if oid is None else _offset_int(start_offset, "oid"),
+                None if cursor is None else _offset_int(start_offset, "cursor"),
+            )
         raise ValueError(f"Unrecognised ArcGIS cdc offset: {start_offset!r}")
 
-    def _cdc_where(self, layer: _Layer, settings: TableSettings, pos: _Position) -> str:
+    def _read_edits(
+        self,
+        layer: _Layer,
+        settings: TableSettings,
+        pos: _Position,
+        floor: _Position,
+        records: list[dict],
+    ) -> _Position:
+        """Read edited rows into ``records`` from ``pos``; return the position reached.
+
+        Two query shapes alternate:
+
+        * **scan** (``pos.oid`` is None): rows edited at or after ``pos.edit_ms``,
+          by edit date. If the page is cut off, its last reported time ``r``
+          may continue on the next page, so rows reported at ``r`` are dropped
+          and ``[r, r + _BUCKET_MS)`` is read as a bucket. Every earlier
+          reported time on the page is complete.
+        * **bucket**: rows in ``[pos.edit_ms, pos.edit_ms + _BUCKET_MS)`` with a
+          higher OBJECTID, ordered by OBJECTID alone. Rows that share a
+          reported time can differ below it, so only OBJECTID gives a stable
+          order there.
+
+        A drained scan ends at the run's start time.
+        """
         edit, oid = layer.edit_field, layer.oid_field
-        if pos.phase == "nulls":
-            return f"({settings.where}) AND {edit} IS NULL AND {oid} > {pos.oid}"
-        cap = f"{edit} <= {_sql_timestamp(self._init_time)}"
-        if pos.edit_ms is None:
-            return f"({settings.where}) AND {edit} IS NOT NULL AND {cap}"
-        ts = _sql_timestamp(pos.edit_ms)
-        return (
-            f"({settings.where}) AND (({edit} > {ts}) OR ({edit} = {ts} AND {oid} > {pos.oid}))"
-            f" AND {cap}"
-        )
+        cap = f"{edit} < {_sql_timestamp(self._init_time)}"
+        while not (len(records) >= settings.max_records_per_batch and pos.key() > floor.key()):
+            if pos.oid is not None:
+                where = (
+                    f"({settings.where}) AND {edit} >= {_sql_timestamp(pos.edit_ms)}"
+                    f" AND {edit} < {_sql_timestamp(pos.edit_ms + _BUCKET_MS)}"
+                    f" AND {oid} > {pos.oid} AND {cap}"
+                )
+                features, more = self._query_page(layer, settings, where, f"{oid} ASC")
+                for feature in features:
+                    attributes = self._attributes(feature)
+                    if attributes[oid] <= pos.oid:
+                        raise RuntimeError(
+                            f"ArcGIS layer {layer.layer_id} returned OBJECTID {attributes[oid]} "
+                            f"after {pos.oid}; the service may be ignoring 'where' or "
+                            "'orderByFields'"
+                        )
+                    pos = _Position("edits", attributes[oid], pos.edit_ms)
+                    records.append(self._to_record(layer, settings, feature, attributes))
+                if not more:
+                    pos = _Position(
+                        "edits", None, min(pos.edit_ms + _BUCKET_MS, self._init_time)
+                    )
+                continue
+
+            lower = (
+                f"{edit} >= {_sql_timestamp(pos.edit_ms)}"
+                if pos.edit_ms is not None
+                else f"{edit} IS NOT NULL"
+            )
+            features, more = self._query_page(
+                layer, settings, f"({settings.where}) AND {lower} AND {cap}",
+                f"{edit} ASC, {oid} ASC",
+            )
+            if not features:
+                return _Position("edits", None, self._init_time)
+            rows = [(feature, self._attributes(feature)) for feature in features]
+            last_ms = rows[-1][1][edit]
+            if pos.edit_ms is not None and last_ms + _BUCKET_MS <= pos.edit_ms:
+                raise RuntimeError(
+                    f"ArcGIS layer {layer.layer_id} reports {edit} more coarsely than "
+                    f"{_BUCKET_MS} ms, which this connector cannot page through exactly"
+                )
+            for feature, attributes in rows:
+                if not more or attributes[edit] < last_ms:
+                    records.append(self._to_record(layer, settings, feature, attributes))
+            if not more:
+                return _Position("edits", None, self._init_time)
+            pos = _Position("edits", -1, last_ms)
+        return pos
 
     @staticmethod
-    def _cdc_advance(layer: _Layer, pos: _Position, rec: dict) -> _Position:
-        if pos.phase == "nulls":
-            return _Position("nulls", rec[layer.oid_field])
-        return _Position("edits", rec[layer.oid_field], rec[layer.edit_field])
+    def _attributes(feature: dict) -> dict:
+        attributes = feature.get("properties")
+        return attributes if attributes is not None else (feature.get("attributes") or {})
 
     def _drain(  # pylint: disable=too-many-arguments
         self,
@@ -486,27 +569,24 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         order_by: str,
         advance,
         progress_floor: Optional[_Position] = None,
-        next_phase=None,
-    ) -> tuple[list[dict], _Position]:
+    ) -> tuple[list[dict], _Position, bool]:
         """Page through a keyset until the batch is full or the source is drained.
 
         A batch stops at ``max_records_per_batch`` only once it has moved past
         ``progress_floor`` (the checkpoint), so a call never returns a full
         batch that ends at or before where it started. Returns
-        ``(records, last position)``.
+        ``(records, last position, drained)``.
         """
         floor = progress_floor or start
         pos = start
         records: list[dict] = []
         while True:
             if len(records) >= settings.max_records_per_batch and pos.key() > floor.key():
-                return records, pos
+                return records, pos, False
             page_start = pos
             features, more = self._query_page(layer, settings, where_for(pos), order_by)
             for feature in features:
-                attributes = feature.get("properties")
-                if attributes is None:
-                    attributes = feature.get("attributes") or {}
+                attributes = self._attributes(feature)
                 pos = advance(pos, attributes)
                 records.append(self._to_record(layer, settings, feature, attributes))
             if features and pos.key() <= page_start.key():
@@ -516,10 +596,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                     "'where' or 'orderByFields'"
                 )
             if not more:
-                following = next_phase(pos) if next_phase else None
-                if following is None:
-                    return records, pos
-                pos = following
+                return records, pos, True
 
     # ------------------------------------------------------------------
     # HTTP
