@@ -862,7 +862,8 @@ class LakeflowConnectTests:
         already makes, so a live run doesn't repeat them; it is re-read only
         when that result is missing (e.g. ``test_read_terminates`` was
         deselected). For ``cdc_with_deletes`` tables, ``read_table_deletes`` is
-        always drained here, so a live run makes those calls.
+        drained here in simulate mode only, so a live run makes no extra calls
+        for the delete path.
         """
         tables = [
             t for t in self._non_partitioned_tables()
@@ -888,8 +889,10 @@ class LakeflowConnectTests:
             err = self._first_offset_not_advanced(table, self.connector.read_table)
         if err:
             return err
-        if self._ingestion_type(table) == "cdc_with_deletes" and hasattr(
-            self.connector, "read_table_deletes"
+        if (
+            self._ingestion_type(table) == "cdc_with_deletes"
+            and hasattr(self.connector, "read_table_deletes")
+            and _resolve_env_mode_for_simulator(self.simulator_source) == MODE_SIMULATE
         ):
             return self._first_offset_not_advanced(table, self.connector.read_table_deletes)
         return None
@@ -927,8 +930,11 @@ class LakeflowConnectTests:
         primary keys returned must cover every key in ``corpus/<table>.json``.
         Comparing keys, not counts, means extra rows (such as synthesized
         future records) can't hide a missing page, and duplicate keys in the
-        corpus can't fail a correct connector. Keys that are comparable but
-        match nothing fail outright. Only when the connector derives key
+        corpus can't fail a correct connector. Because keys are compared as
+        sets, a table whose corpus repeats a key can't detect a dropped
+        duplicate; a ``completeness_key_fields`` override whose values repeat
+        is rejected for that reason. Keys that are comparable but match
+        nothing fail outright. Only when the connector derives key
         fields that aren't in the raw corpus (so keys can't be compared) does
         it fall back to comparing distinct counts.
 
@@ -972,8 +978,13 @@ class LakeflowConnectTests:
             return None
         meta = self.connector.read_table_metadata(table, self._opts(table)) or {}
         override = self.completeness_key_fields.get(table)
-        pks = list(override) if override else (meta.get("primary_keys") or [])
-        if override and not all(
+        if override is not None and not override:
+            return (
+                f"[{table}] completeness_key_fields lists no fields for this table.\n"
+                "  Fix: name the key fields to compare, or remove the entry."
+            )
+        pks = list(override) if override is not None else (meta.get("primary_keys") or [])
+        if override is not None and not all(
             isinstance(r, dict) and all(k in r for k in override) for r in corpus
         ):
             # Never fall back to counts for an explicit override: that would
@@ -988,7 +999,10 @@ class LakeflowConnectTests:
             return rec if isinstance(rec, dict) else rec.asDict(recursive=True)
 
         def _norm(value):
-            # str() so 1 and "1" compare equal; structured values by content.
+            # str() so 1 and "1" compare equal; structured values by content;
+            # a sentinel for null, so it can't match the string "None".
+            if value is None:
+                return "\u2400null"
             if isinstance(value, (dict, list)):
                 return json.dumps(value, sort_keys=True, default=str)
             return str(value)
@@ -997,6 +1011,20 @@ class LakeflowConnectTests:
             if pks:
                 return tuple(_norm(row.get(k)) for k in pks)
             return json.dumps(row, sort_keys=True, default=str)
+
+        if override is not None:
+            # Keys are compared as sets, so an override is only truncation-proof
+            # if its values are unique across the corpus: if two records share
+            # them (e.g. the same ref name in two repositories), dropping one
+            # wouldn't change the drained key set.
+            distinct_rows = {json.dumps(r, sort_keys=True, default=str): r for r in corpus}
+            if len({_key(r) for r in distinct_rows.values()}) < len(distinct_rows):
+                return (
+                    f"[{table}] completeness_key_fields {override} repeat across records "
+                    f"in corpus/{table}.json, so a dropped record could go unnoticed.\n"
+                    "  Fix: add a key field the connector passes through unchanged that "
+                    "makes them unique, or exempt the table with the reason."
+                )
 
         seen = set()
         if meta.get("ingestion_type") == "snapshot":

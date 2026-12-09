@@ -278,3 +278,57 @@ def test_key_override_naming_a_missing_field_fails_instead_of_counting(harness, 
 def test_key_override_for_an_unknown_table_is_reported(harness):
     h = harness(Good(), completeness_key_fields={"ghost": ["id"]})
     _fails(h.test_read_drains_full_corpus, r"doesn't run on: \['ghost'\]")
+
+
+def test_key_override_with_repeating_values_is_rejected(harness, tmp_path):
+    # Same "id" under two parents: comparing on id alone can't see a dropped one.
+    rows = [{"id": "1", "v": "a", "parent": "p1"}, {"id": "1", "v": "a2", "parent": "p2"},
+            {"id": "2", "v": "b", "parent": "p1"}]
+    (tmp_path / "items.json").write_text(json.dumps(rows))
+    h = harness(Restamping(), completeness_key_fields={"items": ["id"]})
+    _fails(h.test_read_drains_full_corpus, r"repeat across records")
+
+
+def test_empty_key_override_is_an_error(harness, tmp_path):
+    _corpus_with_parent(tmp_path)
+    h = harness(Restamping(), completeness_key_fields={"items": []})
+    _fails(h.test_read_drains_full_corpus, "lists no fields")
+
+
+class NullKeys(_Fake):
+    """Returns the string "None" where the corpus has a null key."""
+
+    def read_table(self, table, start, options):
+        if start:
+            return iter([]), dict(start)
+        return iter([{"id": "None", "v": "a"}]), {"n": 1}
+
+
+def test_null_key_does_not_match_the_string_none(harness, tmp_path):
+    (tmp_path / "items.json").write_text(json.dumps([{"id": None, "v": "a"}]))
+    _fails(harness(NullKeys()).test_read_drains_full_corpus, "none of them among")
+
+
+class WithDeletes(Good):
+    ingestion_type = "cdc_with_deletes"
+
+    def __init__(self):
+        super().__init__()
+        self.delete_calls = 0
+
+    def read_table_deletes(self, table, start, options):
+        self.delete_calls += 1
+        return iter([]), dict(start or {})
+
+
+def test_delete_path_is_drained_in_simulate_mode(harness):
+    connector = WithDeletes()
+    harness(connector).test_read_offset_advances_with_records()
+    assert connector.delete_calls > 0
+
+
+def test_delete_path_makes_no_live_calls(harness, monkeypatch):
+    monkeypatch.setattr(test_suite, "_resolve_env_mode_for_simulator", lambda _src: test_suite.MODE_LIVE)
+    connector = WithDeletes()
+    harness(connector).test_read_offset_advances_with_records()
+    assert connector.delete_calls == 0
