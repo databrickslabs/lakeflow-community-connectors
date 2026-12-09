@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterator, Sequence
 import json
+import re
 import time
 
 from pyspark.sql import Row
@@ -41,6 +42,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import heapq
 import logging
 import random
 import requests
@@ -991,6 +993,11 @@ def register_lakeflow_source(spark):
     # validate user-supplied networks before issuing a doomed request.
     WALLET_TX_ALLOWED_NETWORKS = frozenset({"eth-mainnet", "base-mainnet"})
 
+    # ``transactions/history/by-address`` page size: Alchemy's maximum is 50
+    # (alchemy_api_doc.md); defaulting to it halves requests at 1,000 CU each.
+    WALLET_TX_MAX_LIMIT = 50
+    WALLET_TX_DEFAULT_LIMIT = WALLET_TX_MAX_LIMIT
+
 
     # Per-endpoint URL fragments.  Kept here so alchemy.py stays declarative.
     PORTFOLIO_PATHS: dict[str, str] = {
@@ -1018,8 +1025,10 @@ def register_lakeflow_source(spark):
     # Retry & request constants
     # =============================================================================
 
-    RETRIABLE_STATUS_CODES = frozenset({429, 500, 503})
+    RETRIABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
     MAX_RETRIES = 5
+    # Upper bound on a single retry wait, per Alchemy's retry guidance.
+    MAX_RETRY_WAIT_SECONDS = 64.0
     INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
     REQUEST_CONNECT_TIMEOUT = 5
     REQUEST_READ_TIMEOUT = 30
@@ -1042,30 +1051,40 @@ def register_lakeflow_source(spark):
     _TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
 
 
-    def _sleep_with_retry_after(resp: requests.Response, attempt: int, backoff: float) -> float:
-        """Sleep before retrying.
+    # Alchemy puts the API key in the URL path, always as the segment after
+    # the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
+    # ``/nft/v3/{key}/``).  Anything that might reach logs or exception
+    # messages is scrubbed with this pattern first.
+    _KEY_SEGMENT = re.compile(r"(/v\d+/)([^/?#]+)")
+    _REDACTED = "<redacted>"
+
+
+    def redact_url(url: str) -> str:
+        """Return ``url`` with the API-key path segment replaced."""
+        return _KEY_SEGMENT.sub(rf"\g<1>{_REDACTED}", url) if url else url
+
+
+    def _scrub(text: str, url: str) -> str:
+        """Remove the API key embedded in ``url`` from ``text``."""
+        match = _KEY_SEGMENT.search(url or "")
+        if not match or not text:
+            return text
+        return text.replace(match.group(2), _REDACTED)
+
+
+    def _retry_wait(resp: requests.Response | None, backoff: float) -> float:
+        """Seconds to wait before retrying.
 
         Honours ``Retry-After`` (Alchemy returns it on 429) when parseable,
-        otherwise applies exponential backoff with jitter to avoid the
-        thundering-herd Alchemy explicitly calls out in their docs.  The
-        next backoff value is returned so the caller can keep doubling.
+        otherwise uses exponential backoff, plus jitter to avoid the
+        thundering herd Alchemy calls out in their docs.
         """
         retry_after = resp.headers.get("Retry-After") if resp is not None else None
         try:
             wait = float(retry_after) if retry_after else backoff
         except (TypeError, ValueError):
             wait = backoff
-        # Random jitter (0-1s) per Alchemy's retry guidance.
-        wait += random.uniform(0, 1)
-        # Hard cap per Alchemy docs.
-        wait = min(wait, 64.0)
-        _LOG.debug(
-            "Alchemy retry attempt %d: sleeping %.2fs before retry",
-            attempt + 1,
-            wait,
-        )
-        time.sleep(wait)
-        return backoff * 2
+        return min(wait + random.uniform(0, 1), MAX_RETRY_WAIT_SECONDS)
 
 
     def request_with_retry(
@@ -1073,37 +1092,55 @@ def register_lakeflow_source(spark):
         method: str,
         url: str,
         *,
+        label: str = "request",
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> requests.Response:
-        """Issue a request, retrying on 429 / 500 / 503.
+        """Issue a request, retrying retriable statuses and connection errors.
 
-        Args:
-            session: ``requests.Session`` reused across calls.
-            method: ``"GET"`` or ``"POST"``.
-            url: Fully qualified URL.
-            params: Query string parameters (for GET).
-            json_body: JSON body (for POST).
+        Each retry is logged at WARNING with the table label only — never
+        the URL, which carries the API key.  Raises ``RuntimeError``
+        (without the original exception attached, whose message contains
+        the URL) when the request keeps failing at the network level.
         """
+        if method not in ("GET", "POST"):
+            raise ValueError(f"Unsupported HTTP method: {method}")
         backoff = INITIAL_BACKOFF
-        resp: requests.Response | None = None
-        for attempt in range(MAX_RETRIES):
-            if method == "GET":
-                resp = session.get(url, params=params, timeout=_TIMEOUT)
-            elif method == "POST":
-                resp = session.post(url, params=params, json=json_body, timeout=_TIMEOUT)
+        for attempt in range(1, MAX_RETRIES + 1):
+            failure: str
+            resp: requests.Response | None = None
+            try:
+                if method == "GET":
+                    resp = session.get(url, params=params, timeout=_TIMEOUT)
+                else:
+                    resp = session.post(url, params=params, json=json_body, timeout=_TIMEOUT)
+            except requests.RequestException as exc:
+                failure = type(exc).__name__
             else:
-                raise ValueError(f"Unsupported HTTP method: {method}")
-
-            if resp.status_code not in RETRIABLE_STATUS_CODES:
-                return resp
-
-            if attempt < MAX_RETRIES - 1:
-                backoff = _sleep_with_retry_after(resp, attempt, backoff)
-
-        # All retries exhausted — return the last response so the caller
-        # can include the failure body in the RuntimeError it raises.
-        return resp  # type: ignore[return-value]
+                if resp.status_code not in RETRIABLE_STATUS_CODES:
+                    return resp
+                failure = f"HTTP {resp.status_code}"
+            if attempt == MAX_RETRIES:
+                if resp is not None:
+                    return resp
+                break
+            wait = _retry_wait(resp, backoff)
+            _LOG.warning(
+                "Alchemy %s request failed (%s); retry %d/%d in %.1fs",
+                label,
+                failure,
+                attempt,
+                MAX_RETRIES - 1,
+                wait,
+            )
+            time.sleep(wait)
+            backoff *= 2
+        # Raised outside the ``except`` block so no exception context (whose
+        # message includes the URL) is chained onto this error.
+        raise RuntimeError(
+            f"Alchemy {label} request failed after {MAX_RETRIES} attempts ({failure}); "
+            f"endpoint {redact_url(url)}"
+        )
 
 
     def api_call(
@@ -1118,17 +1155,17 @@ def register_lakeflow_source(spark):
         """Issue a request and return the decoded JSON body.
 
         Raises ``RuntimeError`` on any non-2xx status with the response
-        body included for debugging.
+        body included for debugging, after removing the API key from it.
         """
-        resp = request_with_retry(session, method, url, params=params, json_body=json_body)
+        resp = request_with_retry(session, method, url, label=label, params=params, json_body=json_body)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Alchemy API error for {label}: {resp.status_code} {resp.text}")
+            body = _scrub(resp.text[:500], url)
+            raise RuntimeError(f"Alchemy API error for {label}: {resp.status_code} {body}")
         try:
             return resp.json()
         except ValueError as exc:
-            raise RuntimeError(
-                f"Alchemy API returned non-JSON for {label}: {resp.text[:200]!r}"
-            ) from exc
+            body = _scrub(resp.text[:200], url)
+            raise RuntimeError(f"Alchemy API returned non-JSON for {label}: {body!r}") from exc
 
 
     # --------------------------------------------------------------------------- #
@@ -1151,16 +1188,25 @@ def register_lakeflow_source(spark):
         return value if value > 0 else None
 
 
-    def parse_networks(table_options: dict[str, str], default_network: str) -> list[str]:
+    def parse_int_option(table_options: dict[str, str], key: str, default: int) -> int:
+        """Parse an integer table option, falling back to ``default``."""
+        raw = table_options.get(key)
+        if raw is None:
+            return default
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return default
+
+
+    def parse_networks(default_network: str) -> list[str]:
         """Return the list of networks the connector will hit for one call.
 
         ``network`` is a connection-level parameter on this connector —
         Databricks strips any table-level override before the framework
         hands us ``table_options`` — so the list is always a single
-        element: the connection-level default. The ``table_options``
-        argument is accepted for call-site symmetry but ignored.
+        element: the connection-level default.
         """
-        del table_options
         return [default_network]
 
 
@@ -1291,6 +1337,17 @@ def register_lakeflow_source(spark):
     # Default historical interval window per Alchemy's documented limits.
     # See alchemy_api_doc.md: 5m → 7d, 1h → 30d, 1d → 365d.
     _HISTORICAL_INTERVAL_DAYS = {"5m": 7, "1h": 30, "1d": 365}
+    _DEFAULT_INTERVAL = "1d"
+    NFTS_DEFAULT_PAGE_SIZE = 100
+
+
+    def _interval(table_options: dict[str, str]) -> str:
+        return table_options.get("interval", _DEFAULT_INTERVAL)
+
+
+    def _interval_window_days(table_options: dict[str, str]) -> int:
+        """Maximum days Alchemy serves in one historical request for the interval."""
+        return _HISTORICAL_INTERVAL_DAYS.get(_interval(table_options), _HISTORICAL_INTERVAL_DAYS["1d"])
 
 
     class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -1311,9 +1368,11 @@ def register_lakeflow_source(spark):
             symbols           — required for token_prices_by_symbol.
             addresses         — required for token_prices_by_address;
                                 ``network:address`` pairs, comma-separated.
-            symbol / network+address
-                               — for token_prices_historical (mutually
-                                 exclusive selectors).
+            symbol / contract_address
+                               — for token_prices_historical: one is required
+                                 (``ValueError`` otherwise); ``symbol`` wins if
+                                 both are set.  ``contract_address`` is looked
+                                 up on the connection-level ``network``.
             start_time / end_time
                                — for token_prices_historical.
             interval          — for token_prices_historical (5m, 1h, 1d).
@@ -1440,10 +1499,8 @@ def register_lakeflow_source(spark):
                 # whose ``is_partitioned`` returns False.
                 return {"cursor": self._init_ts}
 
-            end_time = self._resolve_end_time(table_options)
             # Cap at init time so streaming converges.
-            capped = min(end_time, self._init_ts) if end_time else self._init_ts
-            return {"cursor": capped}
+            return {"cursor": _earliest(self._resolve_end_time(table_options), self._init_ts)}
 
         def get_partitions(
             self,
@@ -1464,28 +1521,27 @@ def register_lakeflow_source(spark):
             if table_name != "token_prices_historical":
                 raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
-            interval = table_options.get("interval", "1d")
             # Default partition size = the interval's maximum API window.
             # Users can override with ``partition_days`` if they want finer
             # granularity (e.g. higher parallelism at the cost of more
             # requests).
-            max_days_per_window = _HISTORICAL_INTERVAL_DAYS.get(interval, 365)
-            partition_days = int(table_options.get("partition_days", str(max_days_per_window)))
+            max_days_per_window = _interval_window_days(table_options)
+            partition_days = parse_int_option(table_options, "partition_days", max_days_per_window)
             partition_days = max(1, min(partition_days, max_days_per_window))
 
             if start_offset is None and end_offset is None:
                 # Batch mode: cover the full user-supplied range.
                 start = self._resolve_start_time(table_options)
-                end = min(self._resolve_end_time(table_options), self._init_ts)
+                end = _earliest(self._resolve_end_time(table_options), self._init_ts)
             else:
                 start = (start_offset or {}).get("cursor")
                 if not start:
                     start = self._resolve_start_time(table_options)
                 end = (end_offset or {}).get("cursor", self._init_ts)
 
-            if not start or not end or start >= end:
+            if not start or not end:
                 return []
-
+            # Empty when ``start`` is not before ``end`` (compared as datetimes).
             return _split_time_range_into_partitions(start, end, partition_days)
 
         def read_partition(
@@ -1497,12 +1553,11 @@ def register_lakeflow_source(spark):
             """Read records for one historical-prices time window."""
             if table_name != "token_prices_historical":
                 raise ValueError(f"Table '{table_name}' does not support partitioned reads")
-            start_time = partition["start"]
-            end_time = partition["end"]
-            records = self._fetch_token_prices_historical(
-                table_options, start_time=start_time, end_time=end_time
+            return iter(
+                self._historical_rows(
+                    table_options, start_time=partition["start"], end_time=partition["end"]
+                )
             )
-            return iter(records)
 
         # ================================================================== #
         # Portfolio API readers
@@ -1513,39 +1568,31 @@ def register_lakeflow_source(spark):
             return f"{PORTFOLIO_PRICES_HOST}{path}"
 
         def _read_tokens_by_wallet(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
-            wallet = require_option(table_options, "wallet_address", "tokens_by_wallet")
-            networks = parse_networks(table_options, self._default_network)
-            body: dict[str, Any] = {
-                "addresses": [{"address": wallet, "networks": networks}],
-                "withMetadata": True,
-                "withPrices": True,
-            }
-            url = self._portfolio_url("tokens_by_wallet")
-            records: list[dict] = []
-            for page in self._paginate_portfolio(url, body, "tokens_by_wallet"):
-                for token in page.get("tokens", []):
-                    rec = dict(token)
-                    # Stamp the queried wallet on the row (Alchemy echoes it
-                    # but the connector is the source of truth for the PK).
-                    rec["address"] = rec.get("address") or wallet
-                    rec["tokenAddress"] = normalise_native_token_address(rec.get("tokenAddress"))
-                    records.append(rec)
-            # Snapshot — no offset.
-            return iter(records), {}
+            return self._read_portfolio_tokens(
+                "tokens_by_wallet", table_options, {"withMetadata": True, "withPrices": True}
+            )
 
         def _read_token_balances_by_wallet(
             self, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
-            wallet = require_option(table_options, "wallet_address", "token_balances_by_wallet")
-            networks = parse_networks(table_options, self._default_network)
+            # No metadata / price enrichment — the cheaper balances-only call.
+            return self._read_portfolio_tokens("token_balances_by_wallet", table_options, {})
+
+        def _read_portfolio_tokens(
+            self, table_name: str, table_options: dict[str, str], flags: dict[str, Any]
+        ) -> tuple[Iterator[dict], dict]:
+            """Shared reader for the two Portfolio token endpoints (snapshot)."""
+            wallet = require_option(table_options, "wallet_address", table_name)
             body: dict[str, Any] = {
-                "addresses": [{"address": wallet, "networks": networks}],
+                "addresses": [{"address": wallet, "networks": parse_networks(self._default_network)}],
+                **flags,
             }
-            url = self._portfolio_url("token_balances_by_wallet")
             records: list[dict] = []
-            for page in self._paginate_portfolio(url, body, "token_balances_by_wallet"):
+            for page in self._paginate_portfolio(self._portfolio_url(table_name), body, table_name):
                 for token in page.get("tokens", []):
                     rec = dict(token)
+                    # Stamp the queried wallet on the row (Alchemy echoes it
+                    # but the connector is the source of truth for the PK).
                     rec["address"] = rec.get("address") or wallet
                     rec["tokenAddress"] = normalise_native_token_address(rec.get("tokenAddress"))
                     records.append(rec)
@@ -1555,7 +1602,7 @@ def register_lakeflow_source(spark):
             self, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             wallet = require_option(table_options, "wallet_address", "nft_collections_by_wallet")
-            networks = parse_networks(table_options, self._default_network)
+            networks = parse_networks(self._default_network)
             body: dict[str, Any] = {
                 "addresses": [{"address": wallet, "networks": networks}],
                 "withMetadata": True,
@@ -1576,16 +1623,26 @@ def register_lakeflow_source(spark):
         def _read_wallet_transactions(
             self, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
-            """Append-only walk forward through transaction history.
+            """Append-only read of a wallet's transaction history.
 
-            Uses Alchemy's ``after`` cursor.  The endpoint does not accept
-            a ``fromBlock`` parameter, so the connector relies on the
-            opaque cursor for resumption.  Once ``timeStamp`` advances past
-            ``_init_ts`` the call stops emitting and returns a terminal
-            offset anchored at ``_init_ts`` so AvailableNow converges.
+            Alchemy does not document the page order of
+            ``transactions/history/by-address`` (and it has no order or
+            ``fromBlock`` parameter), so the read does not depend on it.
+            The offset records, per network, the ``(blockNumber,
+            transactionIndex)`` of the newest transaction already emitted —
+            a strict, tie-free position (many transactions share a
+            ``timeStamp``).  Each call walks the pages and emits only
+            transactions past that position and not after ``_init_ts``,
+            oldest first.  ``max_records_per_batch`` keeps the oldest N new
+            transactions, so the next call continues exactly after them.
+
+            When a page turns out to be newest-first, the walk stops as soon
+            as it reaches already-emitted transactions; otherwise it re-reads
+            the history each call (1,000 CU per page).  An unchanged offset
+            means there is nothing new.
             """
             wallet = require_option(table_options, "wallet_address", "wallet_transactions")
-            networks = parse_networks(table_options, self._default_network)
+            networks = parse_networks(self._default_network)
             unsupported = [n for n in networks if n not in WALLET_TX_ALLOWED_NETWORKS]
             if unsupported:
                 raise ValueError(
@@ -1593,94 +1650,94 @@ def register_lakeflow_source(spark):
                     f"{sorted(WALLET_TX_ALLOWED_NETWORKS)}; got {unsupported}"
                 )
 
-            # Already drained up to init time — terminate immediately.
-            existing_cursor = start_offset.get("cursor")
-            if existing_cursor and existing_cursor >= self._init_ts:
+            emitted_upto = _tx_positions_from_offset(start_offset)
+            limit = parse_int_option(table_options, "limit", WALLET_TX_DEFAULT_LIMIT)
+            new_rows = self._collect_new_transactions(
+                wallet,
+                networks,
+                limit=max(1, min(limit, WALLET_TX_MAX_LIMIT)),
+                emitted_upto=emitted_upto,
+                max_records=parse_max_records(table_options),
+            )
+            if not new_rows:
                 return iter([]), start_offset
 
-            max_records = parse_max_records(table_options)
-            after_token = start_offset.get("after")
+            positions = dict(emitted_upto)
+            for row in new_rows:
+                positions[row["network"]] = max(positions.get(row["network"], (-1, -1)), _tx_key(row))
+            offset = {"positions": {net: list(pos) for net, pos in sorted(positions.items())}}
+            return iter(new_rows), offset
 
+        def _collect_new_transactions(
+            self,
+            wallet: str,
+            networks: list[str],
+            *,
+            limit: int,
+            emitted_upto: dict[str, tuple[int, int]],
+            max_records: int | None,
+        ) -> list[dict]:
+            """Walk every page; return new transactions sorted oldest first.
+
+            With a cap only the ``max_records`` oldest are kept (a bounded
+            max-heap), so memory stays proportional to the cap.
+            """
             url = self._portfolio_url("wallet_transactions")
-            records: list[dict] = []
-            max_ts_seen: str | None = existing_cursor
-            cap_hit = False
-            next_after: str | None = after_token
-
+            init_dt = _parse_iso(self._init_ts)
+            kept: list[tuple[int, int, int, dict]] = []  # (-block, -index, seq, row)
+            seen: set[tuple[str, int, int]] = set()  # pages may repeat rows if new txs land mid-walk
+            seq = 0
+            after: str | None = None
             while True:
                 body: dict[str, Any] = {
                     "addresses": [{"address": wallet, "networks": networks}],
-                    "limit": int(table_options.get("limit", "25")),
+                    "limit": limit,
                 }
-                if next_after:
-                    body["after"] = next_after
-
-                page = api_call(
-                    self._session,
-                    "POST",
-                    url,
-                    "wallet_transactions",
-                    json_body=body,
-                )
-                batch = page.get("transactions", []) or []
-                if not batch:
-                    break
-
+                if after:
+                    body["after"] = after
+                page = api_call(self._session, "POST", url, "wallet_transactions", json_body=body)
+                batch = page.get("transactions") or []
                 for tx in batch:
-                    rec = dict(tx)
-                    rec["address"] = wallet
-                    ts = rec.get("timeStamp")
-                    # Defensive guard against late-arriving rows past init.
-                    if ts and ts > self._init_ts:
+                    row = self._new_transaction_row(tx, wallet, networks[0], emitted_upto, init_dt)
+                    if row is None:
                         continue
-                    records.append(rec)
-                    if ts and (max_ts_seen is None or ts > max_ts_seen):
-                        max_ts_seen = ts
-                    if max_records is not None and len(records) >= max_records:
-                        cap_hit = True
-                        break
-
-                if cap_hit:
+                    block, index = _tx_key(row)
+                    if (row["network"], block, index) in seen:
+                        continue
+                    seen.add((row["network"], block, index))
+                    heapq.heappush(kept, (-block, -index, seq, row))
+                    seq += 1
+                    if max_records is not None and len(kept) > max_records:
+                        heapq.heappop(kept)  # drop the newest
+                after = page.get("after")
+                if not batch or not after or _walk_can_stop(batch, emitted_upto, kept, max_records):
                     break
+            return [entry[3] for entry in sorted(kept, key=lambda e: (-e[0], -e[1], e[2]))]
 
-                next_after = page.get("after")
-                if not next_after:
-                    break
-
-                # If the freshest record in this batch is already past the
-                # cap, the next page would only return more post-cap data —
-                # bail out and let the next trigger handle it.
-                tail_ts = batch[-1].get("timeStamp") if batch else None
-                if tail_ts and tail_ts >= self._init_ts:
-                    break
-
-            if not records and not cap_hit:
-                # No new data — anchor the cursor at init time so the next
-                # call sees ``cursor >= _init_ts`` and short-circuits.
-                terminal = (
-                    {"cursor": self._init_ts, "after": next_after}
-                    if next_after
-                    else {"cursor": self._init_ts}
-                )
-                if start_offset and start_offset == terminal:
-                    return iter([]), start_offset
-                return iter([]), terminal
-
-            if cap_hit:
-                # Mid-walk admission cap — resume from the last cursor.
-                return iter(records), {
-                    "cursor": max_ts_seen or self._init_ts,
-                    "after": next_after,
-                }
-
-            # Walk fully drained — anchor at init_ts to terminate.
-            end_cursor = max_ts_seen if max_ts_seen and max_ts_seen >= self._init_ts else self._init_ts
-            end_offset: dict[str, Any] = {"cursor": end_cursor}
-            # ``after`` cursor isn't needed once drained, but echo it so
-            # equality with start_offset is stable when both are None.
-            if start_offset and start_offset == end_offset:
-                return iter([]), start_offset
-            return iter(records), end_offset
+        @staticmethod
+        def _new_transaction_row(
+            tx: dict,
+            wallet: str,
+            network: str,
+            emitted_upto: dict[str, tuple[int, int]],
+            init_dt: datetime | None,
+        ) -> dict | None:
+            """Return the row for ``tx`` if it is new and before the init cap."""
+            for field in ("blockNumber", "transactionIndex"):
+                if tx.get(field) is None:
+                    # Without both, the transaction has no exact position, and
+                    # guessing one could drop or repeat rows at a cap boundary.
+                    _LOG.warning("Skipping transaction without %s: %s", field, tx.get("hash"))
+                    return None
+            row = dict(tx)
+            row["address"] = wallet
+            row["network"] = row.get("network") or network
+            if _tx_key(row) <= emitted_upto.get(row["network"], (-1, -1)):
+                return None
+            stamp = _parse_iso(row.get("timeStamp"))
+            if stamp is not None and init_dt is not None and stamp > init_dt:
+                return None  # after the init-time cap; the next trigger reads it
+            return row
 
         # ================================================================== #
         # Prices API readers
@@ -1748,52 +1805,63 @@ def register_lakeflow_source(spark):
 
             Used as the ``read_table`` fallback when the framework opts
             out of the partitioned path.  Walks the time range in chunks
-            equal to the maximum window for the interval.
+            equal to the maximum window for the interval.  When
+            ``max_records_per_batch`` stops the walk, the offset is the end
+            of the last window read, so the next call reads the rest; it
+            reaches ``_init_ts`` only once every window has been read.
             """
+            init_dt = _parse_iso(self._init_ts)
             existing_cursor = start_offset.get("cursor")
-            if existing_cursor and existing_cursor >= self._init_ts:
+            existing_dt = _parse_iso(existing_cursor)
+            if existing_dt is not None and existing_dt >= init_dt:
                 return iter([]), start_offset
 
             start_time = existing_cursor or self._resolve_start_time(table_options)
-            end_time = min(self._resolve_end_time(table_options), self._init_ts)
-            if start_time >= end_time:
-                terminal = {"cursor": self._init_ts}
-                if start_offset and start_offset == terminal:
-                    return iter([]), start_offset
-                return iter([]), terminal
+            end_time = _earliest(self._resolve_end_time(table_options), self._init_ts)
+            start_dt = _parse_iso(start_time)
+            if start_dt is None or _parse_iso(end_time) is None:
+                raise ValueError(
+                    "token_prices_historical has an unparseable start_time/end_time: "
+                    f"{start_time!r} / {end_time!r}"
+                )
+            terminal = {"cursor": self._init_ts}
+            if start_dt >= _parse_iso(end_time):
+                return iter([]), start_offset if start_offset == terminal else terminal
 
             max_records = parse_max_records(table_options)
-            interval = table_options.get("interval", "1d")
-            partition_days = _HISTORICAL_INTERVAL_DAYS.get(interval, 365)
-
             records: list[dict] = []
-            windows = _split_time_range_into_partitions(start_time, end_time, partition_days)
             last_window_end = start_time
             cap_hit = False
-            for win in windows:
-                page = self._fetch_token_prices_historical(
-                    table_options, start_time=win["start"], end_time=win["end"]
+            for win in _split_time_range_into_partitions(
+                start_time, end_time, _interval_window_days(table_options)
+            ):
+                records.extend(
+                    self._historical_rows(table_options, start_time=win["start"], end_time=win["end"])
                 )
-                records.extend(page)
                 last_window_end = win["end"]
                 if max_records is not None and len(records) >= max_records:
                     cap_hit = True
                     break
 
-            if not records and not cap_hit:
-                terminal = {"cursor": self._init_ts}
-                if start_offset and start_offset == terminal:
-                    return iter([]), start_offset
-                return iter([]), terminal
-
-            # Walked through every window in this microbatch — anchor to
-            # the last window end (clamped at init_ts) so a follow-up call
-            # short-circuits.
-            end_cursor = last_window_end if last_window_end >= self._init_ts else self._init_ts
-            end_offset: dict[str, Any] = {"cursor": end_cursor}
-            if start_offset and start_offset == end_offset:
+            end_offset = {"cursor": last_window_end} if cap_hit else terminal
+            if start_offset == end_offset:
                 return iter([]), start_offset
             return iter(records), end_offset
+
+        def _historical_rows(
+            self, table_options: dict[str, str], *, start_time: str, end_time: str
+        ) -> list[dict]:
+            """Rows for one window, excluding any after the init-time cap."""
+            init_dt = _parse_iso(self._init_ts)
+            rows = []
+            for rec in self._fetch_token_prices_historical(
+                table_options, start_time=start_time, end_time=end_time
+            ):
+                stamp = _parse_iso(rec.get("timestamp"))
+                if stamp is not None and stamp > init_dt:
+                    continue
+                rows.append(rec)
+            return rows
 
         def _fetch_token_prices_historical(
             self,
@@ -1806,7 +1874,7 @@ def register_lakeflow_source(spark):
             body: dict[str, Any] = {
                 "startTime": start_time,
                 "endTime": end_time,
-                "interval": table_options.get("interval", "1d"),
+                "interval": _interval(table_options),
                 "withMarketData": (table_options.get("with_market_data", "false").lower() == "true"),
             }
             symbol = table_options.get("symbol")
@@ -1834,9 +1902,8 @@ def register_lakeflow_source(spark):
                 json_body=body,
             )
             currency = page.get("currency")
-            out: list[dict] = []
-            for point in page.get("data", []) or []:
-                rec = {
+            return [
+                {
                     "symbol": page.get("symbol") or symbol,
                     "network": page.get("network") or body.get("network"),
                     "address": page.get("address") or address,
@@ -1846,12 +1913,8 @@ def register_lakeflow_source(spark):
                     "marketCap": point.get("marketCap"),
                     "totalVolume": point.get("totalVolume"),
                 }
-                # Filter out post-cap rows defensively.
-                ts = rec.get("timestamp")
-                if ts and ts > self._init_ts:
-                    continue
-                out.append(rec)
-            return out
+                for point in page.get("data", []) or []
+            ]
 
         # ================================================================== #
         # NFT v3 readers
@@ -1861,12 +1924,11 @@ def register_lakeflow_source(spark):
             path = NFT_V3_PATHS[table_name].format(api_key=self._api_key)
             return f"{_nft_v3_base_url(network)}{path}"
 
-        def _resolve_nft_network(self, table_options: dict[str, str], table_name: str) -> str:
+        def _resolve_nft_network(self, table_name: str) -> str:
             # ``network`` is a connection-level parameter — Databricks strips
             # any table-level override before the framework hands us
             # ``table_options`` — so the network for every table is always
             # the connection-level default.
-            del table_options
             if table_name in ETH_MAINNET_ONLY_TABLES:
                 # Floor prices only exist on ETH mainnet; fail fast if the
                 # connection-level network is anything else.
@@ -1881,37 +1943,38 @@ def register_lakeflow_source(spark):
 
         def _read_nfts_by_wallet(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
             wallet = require_option(table_options, "wallet_address", "nfts_by_wallet")
-            network = self._resolve_nft_network(table_options, "nfts_by_wallet")
-            url = self._nft_v3_url("nfts_by_wallet", network)
+            network = self._resolve_nft_network("nfts_by_wallet")
+            # Snapshot; rows are streamed page by page so a wallet with many
+            # NFTs is never held in memory at once.
+            return self._iter_nfts_by_wallet(wallet, network, table_options), {}
 
-            records: list[dict] = []
+        def _iter_nfts_by_wallet(
+            self, wallet: str, network: str, table_options: dict[str, str]
+        ) -> Iterator[dict]:
+            url = self._nft_v3_url("nfts_by_wallet", network)
             page_key: str | None = None
             while True:
                 params: dict[str, Any] = {
                     "owner": wallet,
                     "withMetadata": "true",
-                    "pageSize": int(table_options.get("page_size", "100")),
+                    "pageSize": parse_int_option(table_options, "page_size", NFTS_DEFAULT_PAGE_SIZE),
                 }
                 if page_key:
                     params["pageKey"] = page_key
-
                 body = api_call(self._session, "GET", url, "nfts_by_wallet", params=params)
                 for nft in body.get("ownedNfts", []) or []:
                     rec = normalise_nft_record(dict(nft))
                     rec["owner"] = wallet
                     rec["network"] = network
-                    records.append(rec)
-
+                    yield rec
                 page_key = body.get("pageKey")
                 if not page_key:
-                    break
-
-            return iter(records), {}
+                    return
 
         def _read_nft_metadata(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
             contract = require_option(table_options, "contract_address", "nft_metadata")
             token_id = require_option(table_options, "token_id", "nft_metadata")
-            network = self._resolve_nft_network(table_options, "nft_metadata")
+            network = self._resolve_nft_network("nft_metadata")
             url = self._nft_v3_url("nft_metadata", network)
 
             params: dict[str, Any] = {
@@ -1935,7 +1998,7 @@ def register_lakeflow_source(spark):
             self, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             contract = require_option(table_options, "contract_address", "nft_contract_metadata")
-            network = self._resolve_nft_network(table_options, "nft_contract_metadata")
+            network = self._resolve_nft_network("nft_contract_metadata")
             url = self._nft_v3_url("nft_contract_metadata", network)
 
             body = api_call(
@@ -1961,7 +2024,7 @@ def register_lakeflow_source(spark):
 
         def _read_nft_floor_prices(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
             contract = require_option(table_options, "contract_address", "nft_floor_prices")
-            network = self._resolve_nft_network(table_options, "nft_floor_prices")
+            network = self._resolve_nft_network("nft_floor_prices")
             url = self._nft_v3_url("nft_floor_prices", network)
 
             params: dict[str, Any] = {"contractAddress": contract}
@@ -2030,12 +2093,8 @@ def register_lakeflow_source(spark):
             explicit = table_options.get("start_time")
             if explicit:
                 return explicit
-            interval = table_options.get("interval", "1d")
-            days = _HISTORICAL_INTERVAL_DAYS.get(interval, 365)
-            end = self._resolve_end_time(table_options)
-            end_dt = _parse_iso(end) or datetime.now(timezone.utc)
-            start_dt = end_dt - timedelta(days=days)
-            return start_dt.isoformat()
+            end_dt = _parse_iso(self._resolve_end_time(table_options)) or datetime.now(timezone.utc)
+            return (end_dt - timedelta(days=_interval_window_days(table_options))).isoformat()
 
         def _resolve_end_time(self, table_options: dict[str, str]) -> str:
             explicit = table_options.get("end_time")
@@ -2049,16 +2108,77 @@ def register_lakeflow_source(spark):
     # --------------------------------------------------------------------------- #
 
 
+    def _tx_key(row: dict) -> tuple[int, int]:
+        """Strict, tie-free position of a transaction within its network."""
+        return int(row["blockNumber"]), int(row["transactionIndex"])
+
+
+    def _tx_positions_from_offset(offset: dict) -> dict[str, tuple[int, int]]:
+        """Per-network ``(blockNumber, transactionIndex)`` already emitted."""
+        positions = (offset or {}).get("positions") or {}
+        return {net: (int(pos[0]), int(pos[1])) for net, pos in positions.items()}
+
+
+    def _walk_can_stop(
+        batch: list[dict],
+        emitted_upto: dict[str, tuple[int, int]],
+        kept: list[tuple[int, int, int, dict]],
+        max_records: int | None,
+    ) -> bool:
+        """Whether the remaining pages cannot hold anything still needed.
+
+        Infers the page direction from the first and last rows.  Newest-first:
+        once a page reaches a block strictly older than the emitted position,
+        later pages are older still.  Oldest-first with a full cap: once a
+        page starts at a block strictly newer than everything kept, later
+        pages are newer still.  Whole blocks are compared because the order
+        of transactions within a block is not guaranteed.
+        """
+        keyed = [
+            (row.get("network"), _tx_key(row))
+            for row in batch
+            if row.get("blockNumber") is not None and row.get("transactionIndex") is not None
+        ]
+        if len(keyed) < 2 or keyed[0][1] == keyed[-1][1]:
+            return False
+        if keyed[0][1] > keyed[-1][1]:
+            network, oldest = keyed[-1]
+            return network in emitted_upto and oldest[0] < emitted_upto[network][0]
+        if max_records is None or len(kept) < max_records:
+            return False
+        newest_kept_block = -kept[0][0]
+        return keyed[0][1][0] > newest_kept_block
+
+
     def _parse_iso(value: str | None) -> datetime | None:
-        if not value:
+        """Parse an ISO 8601 value to an aware UTC datetime.
+
+        Offset-less values are taken as UTC, so user-supplied times such as
+        ``2025-01-01T00:00:00`` compare safely with the UTC ``_init_ts``.
+        Returns ``None`` for missing or unparseable input.
+        """
+        if not value or not isinstance(value, str):
             return None
         # Tolerate the trailing-Z form Alchemy uses ("...Z") which Python
         # 3.10's fromisoformat rejects pre-3.11.
         normalised = value.replace("Z", "+00:00") if value.endswith("Z") else value
         try:
-            return datetime.fromisoformat(normalised)
+            parsed = datetime.fromisoformat(normalised)
         except ValueError:
             return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+
+    def _earliest(first: str, second: str) -> str:
+        """Return whichever ISO 8601 time is earlier, compared as datetimes."""
+        first_dt, second_dt = _parse_iso(first), _parse_iso(second)
+        if first_dt is None:
+            return second
+        if second_dt is None:
+            return first
+        return first if first_dt <= second_dt else second
 
 
     def _split_time_range_into_partitions(start: str, end: str, days_per_window: int) -> list[dict]:
