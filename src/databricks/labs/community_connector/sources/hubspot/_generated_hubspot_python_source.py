@@ -1144,16 +1144,15 @@ def register_lakeflow_source(spark):
     )
 
 
-    def _search_resume_boundary(records, after):
+    def _search_cap_timestamp(records, after):
         if not str(after).isdigit() or int(after) < 10_000:
             return None
         if not records:
-            raise RuntimeError("HubSpot search cap page has no resume boundary")
+            raise RuntimeError("HubSpot search cap page has no timestamp boundary")
         updated = records[-1].get("updatedAt")
-        identity = str(records[-1].get("id"))
-        if not updated or identity in {"", "None"}:
-            raise RuntimeError("HubSpot search cap record lacks a resume boundary")
-        return updated, identity
+        if not updated:
+            raise RuntimeError("HubSpot search cap record lacks an updatedAt value")
+        return updated
 
 
     def _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors):
@@ -2071,6 +2070,7 @@ def register_lakeflow_source(spark):
                 incremental
                 and start_offset
                 and start_offset.get("updatedAt", "") >= self._init_ts
+                and not start_offset.get("updatedAtId")
             ):
                 return [], start_offset
 
@@ -2089,29 +2089,88 @@ def register_lakeflow_source(spark):
             raw_records = []
             snapshot_ids, snapshot_cursors = set(), set()
             after = None
-            incremental_boundary = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
+            boundary_id = start_offset.get("updatedAtId") if start_offset else None
+            if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
+                raise RuntimeError("Malformed HubSpot timestamp tie cursor")
+            incremental_boundary = (
+                (checkpoint, str(boundary_id)) if boundary_id is not None else None
+            )
+            request_start_offset = start_offset or {}
+            tie_from_offset = incremental_boundary is not None
             latest_updated = checkpoint
 
             while True:
-                resume_after_cap = None
+                tie_query = incremental and incremental_boundary is not None
+                cap_timestamp = None
+                tie_page_last_id = None
+                tie_search_cap = False
                 if incremental:
                     # Use search API for incremental reads
+                    page_limit = 100
+                    if tie_query and max_records is not None:
+                        page_limit = max(1, min(100, max_records - len(raw_records)))
                     records, after, _ = self._fetch_incremental_batch(
                         table_name,
                         property_names,
                         cursor_property_field,
-                        start_offset,
+                        request_start_offset,
                         after,
                         incremental_boundary,
+                        page_limit,
                     )
-                    resume_after_cap = _search_resume_boundary(records, after)
-                    if checkpoint:
+                    if tie_query:
+                        if records:
+                            identity = records[-1].get("id")
+                            if identity is None or isinstance(identity, bool):
+                                raise RuntimeError(
+                                    "HubSpot timestamp tie record lacks an ID"
+                                )
+                            tie_page_last_id = str(identity)
+                        tie_search_cap = (
+                            str(after).isdigit() and int(after) >= 10_000
+                        )
+                        if tie_search_cap:
+                            if tie_page_last_id is None:
+                                raise RuntimeError(
+                                    "HubSpot timestamp tie cap page has no ID boundary"
+                                )
+                            incremental_boundary = (
+                                incremental_boundary[0], tie_page_last_id
+                            )
+                            after = None
+                        if not tie_from_offset and checkpoint and (
+                            incremental_boundary[0] <= checkpoint
+                        ):
+                            records = []
+                    else:
+                        cap_timestamp = _search_cap_timestamp(records, after)
+                    if not tie_query and checkpoint:
                         records = [
                             record
                             for record in records
                             if (record.get("updatedAt") or "") > checkpoint
                         ]
+                    if cap_timestamp is not None:
+                        raw_records = [
+                            record for record in raw_records
+                            if (record.get("updatedAt") or "") != cap_timestamp
+                        ]
+                        records = [
+                            record for record in records
+                            if (record.get("updatedAt") or "") != cap_timestamp
+                        ]
+                        incremental_boundary = (cap_timestamp, None)
+                        request_start_offset = {"updatedAt": cap_timestamp}
+                        after = None
+                        latest_updated = checkpoint
+                        for record in raw_records + records:
+                            updated_at = record.get("updatedAt")
+                            if updated_at and (
+                                not latest_updated or updated_at > latest_updated
+                            ):
+                                latest_updated = updated_at
+                        tie_from_offset = False
                 else:
                     # Use objects API for full refresh
                     records, after = self._fetch_full_refresh_batch(
@@ -2122,16 +2181,29 @@ def register_lakeflow_source(spark):
                     _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors)
 
                 if not records:
+                    if incremental and tie_query:
+                        if after is None and not tie_search_cap:
+                            checkpoint = incremental_boundary[0]
+                            request_start_offset = {"updatedAt": checkpoint}
+                            incremental_boundary = None
+                            tie_from_offset = False
+                            if not latest_updated or checkpoint > latest_updated:
+                                latest_updated = checkpoint
+                            continue
+                        if after:
+                            time.sleep(0.1)
+                        continue
+                    if incremental and cap_timestamp is not None:
+                        continue
                     if incremental and after:
-                        if resume_after_cap is not None:
-                            incremental_boundary = resume_after_cap
-                            after = None
                         time.sleep(0.1)
                         continue
                     break
 
                 if (
                     incremental
+                    and not tie_query
+                    and cap_timestamp is None
                     and max_records is not None
                     and len(raw_records) >= max_records
                     and latest_updated
@@ -2146,18 +2218,34 @@ def register_lakeflow_source(spark):
                     if updated_at and (not latest_updated or updated_at > latest_updated):
                         latest_updated = updated_at
 
-                if after is None:
-                    break
-
-                if incremental:
-                    if resume_after_cap is not None:
-                        incremental_boundary = resume_after_cap
+                tie_finished = False
+                if tie_query:
+                    if after is None and not tie_search_cap:
+                        checkpoint = incremental_boundary[0]
+                        request_start_offset = {"updatedAt": checkpoint}
+                        incremental_boundary = None
+                        tie_from_offset = False
+                        tie_finished = True
+                    elif max_records is not None and len(raw_records) >= max_records:
+                        if tie_page_last_id is None:
+                            raise RuntimeError(
+                                "HubSpot timestamp tie page has no ID boundary"
+                            )
+                        incremental_boundary = (
+                            incremental_boundary[0], tie_page_last_id
+                        )
                         after = None
-
-                # Stop if we've hit the per-microbatch record cap. The next
-                # microbatch resumes from latest_updated via the cursor filter.
-                if max_records is not None and len(raw_records) >= max_records:
+                elif cap_timestamp is not None:
+                    pass
+                elif after is None:
                     break
+
+                if max_records is not None and len(raw_records) >= max_records:
+                    if tie_query:
+                        if incremental_boundary is not None or tie_finished:
+                            break
+                    elif after is None and cap_timestamp is None:
+                        break
 
                 # Rate limiting
                 time.sleep(0.1)
@@ -2185,6 +2273,8 @@ def register_lakeflow_source(spark):
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
+            if incremental_boundary is not None and incremental_boundary[1] is not None:
+                offset["updatedAtId"] = incremental_boundary[1]
             return all_records, offset
 
         def _hydrate_associations(
@@ -2281,6 +2371,7 @@ def register_lakeflow_source(spark):
             start_offset: dict,
             after: str = None,
             boundary: tuple = None,
+            limit: int = 100,
         ):
             """Fetch a batch of records using incremental search API"""
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
@@ -2294,13 +2385,6 @@ def register_lakeflow_source(spark):
             except:
                 last_updated_ms = 0
 
-            filters = [
-                {
-                    "propertyName": cursor_property_field,
-                    "operator": "GTE",
-                    "value": str(last_updated_ms),
-                }
-            ]
             upper_ms = int(
                 datetime.fromisoformat(self._init_ts.replace("Z", "+00:00")).timestamp()
                 * 1000
@@ -2310,45 +2394,43 @@ def register_lakeflow_source(spark):
                 "operator": "LTE",
                 "value": str(upper_ms),
             }
-            filters.append(upper_filter)
-            filter_groups = [{"filters": filters}]
-            if boundary is not None:
+            if boundary is None:
+                filter_groups = [{"filters": [
+                    {
+                        "propertyName": cursor_property_field,
+                        "operator": "GT" if start_offset.get("updatedAt") else "GTE",
+                        "value": str(last_updated_ms),
+                    },
+                    upper_filter,
+                ]}]
+                sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
+            else:
                 boundary_updated, boundary_id = boundary
                 boundary_ms = int(
                     datetime.fromisoformat(boundary_updated.replace("Z", "+00:00")).timestamp()
                     * 1000
                 )
-                filter_groups = [
-                    {"filters": [
-                        {
-                            "propertyName": cursor_property_field,
-                            "operator": "GT",
-                            "value": str(boundary_ms),
-                        },
-                        upper_filter,
-                    ]},
-                    {"filters": [
-                        {
-                            "propertyName": cursor_property_field,
-                            "operator": "EQ",
-                            "value": str(boundary_ms),
-                        },
-                        {
-                            "propertyName": "hs_object_id",
-                            "operator": "GT",
-                            "value": boundary_id,
-                        },
-                        upper_filter,
-                    ]},
+                filters = [
+                    {
+                        "propertyName": cursor_property_field,
+                        "operator": "EQ",
+                        "value": str(boundary_ms),
+                    },
+                    upper_filter,
                 ]
+                if boundary_id is not None:
+                    filters.insert(1, {
+                        "propertyName": "hs_object_id",
+                        "operator": "GT",
+                        "value": boundary_id,
+                    })
+                filter_groups = [{"filters": filters}]
+                sorts = [{"propertyName": "hs_object_id", "direction": "ASCENDING"}]
 
             search_body = {
                 "filterGroups": filter_groups,
-                "sorts": [
-                    {"propertyName": cursor_property_field, "direction": "ASCENDING"},
-                    {"propertyName": "hs_object_id", "direction": "ASCENDING"},
-                ],
-                "limit": 100,
+                "sorts": sorts,
+                "limit": limit,
                 "properties": property_names or [],
             }
 

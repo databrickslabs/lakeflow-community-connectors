@@ -192,10 +192,14 @@ up to five times and honor numeric or HTTP-date `Retry-After` values.
 Existing meetings and calls behavior remains unchanged by default. Set
 `meetings_sync_mode=snapshot` to reconcile all active meetings with an
 offset-free snapshot, or `calls_deletes=true` to reconcile archived calls.
-Incremental searches resume from an `(updatedAt, id)` boundary when they reach
-HubSpot's 10,000-result paging cap. Searches and returned checkpoints are capped
-at the watermark captured when the connector starts. Archive rows stream page by
-page, with duplicate identities and cursors tracked in temporary on-disk indexes.
+Incremental searches use one sort rule per request. When HubSpot's 10,000-result
+window ends within a timestamp group, the connector replays that group sorted by
+ID and stores both `updatedAt` and `updatedAtId` in a partial checkpoint. A
+configured `max_records_per_batch` can be exceeded to finish a timestamp group;
+the API-cap replay can resume within a group by ID. Searches and returned
+checkpoints are capped at the watermark captured when the connector starts.
+Archive rows stream page by page, with duplicate identities and cursors tracked
+in temporary on-disk indexes.
 
 Numeric properties remain `BIGINT` by default for backward compatibility;
 fractional values retain the shared parser's existing truncation behavior. Set

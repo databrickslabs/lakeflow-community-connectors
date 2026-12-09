@@ -31,11 +31,13 @@ https://api.hubapi.com
 
 ## Pagination
 
-HubSpot CRM v3 paginates with an opaque `paging.next.after` cursor. The
-connector follows it until either:
-1. The endpoint returns no `paging.next.after`, or
-2. The configured `max_records_per_batch` (admission control) is reached, in
-   which case the partial cursor is returned and the next microbatch resumes.
+HubSpot CRM search paginates with an opaque `paging.next.after` cursor and
+permits one sort rule per request. Incremental reads sort by the cursor property.
+If the 10,000-result window ends within a timestamp group, the connector replays
+that group sorted by object ID; a partial tie-group checkpoint carries both
+`updatedAt` and `updatedAtId`. The configured `max_records_per_batch` may be
+exceeded to finish a timestamp group, while an ID-sorted tie-group replay can
+resume at the configured limit.
 
 ## Tables
 
