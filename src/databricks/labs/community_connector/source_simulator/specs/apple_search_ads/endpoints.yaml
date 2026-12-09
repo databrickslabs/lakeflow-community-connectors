@@ -5,9 +5,15 @@
 #   Path params ({campaignId}, {adGroupId}) are not modelled by the simulator, so every
 #   parent returns the same child corpus; the connector de-duplicates by ``id``.
 # * Reports: POST with the filters in the JSON body, which the simulator ignores. The
-#   response is always the same rows (``data.reportingDataResponse.row``); granularity
-#   elements in the corpus carry no ``date`` so the connector assigns the requested day.
+#   response is always the same rows (``data.reportingDataResponse.row``). Each
+#   granularity element carries a ``date``, and the connector keeps only the requested
+#   day, so every simulated day returns a different slice of the corpus. The dates must
+#   stay inside the connector's 90-day report history (MAX_REPORT_HISTORY_DAYS) for the
+#   rows to appear; refresh them when the report simulate tests stop returning rows.
 #   One page (< 1000 rows) terminates the connector's offset loop.
+#   No synthesize_future_records here: the cursor is granularity[].date, which the
+#   simulator cannot rewrite. The connector never requests days after its init date, and
+#   a unit test covers that cap.
 
 endpoints:
   - path: "/auth/oauth2/token"
@@ -66,9 +72,6 @@ endpoints:
         records_key: data.reportingDataResponse.row
         extras: {}
         ignore_extra_keys: true
-    synthesize_future_records:
-      cursor_field: metadata.modificationTime
-      count: 3
 
   - path: "/api/v5/reports/campaigns/{campaignId}/keywords"
     method: POST
@@ -79,7 +82,4 @@ endpoints:
         records_key: data.reportingDataResponse.row
         extras: {}
         ignore_extra_keys: true
-    synthesize_future_records:
-      cursor_field: metadata.modificationTime
-      count: 3
 

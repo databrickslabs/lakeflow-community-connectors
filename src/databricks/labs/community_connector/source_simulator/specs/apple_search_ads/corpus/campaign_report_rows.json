@@ -33,6 +33,49 @@
     },
     "granularity": [
       {
+        "date": "2026-12-07",
+        "impressions": 1000,
+        "taps": 50,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "avgCPM": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "tapInstalls": 5,
+        "tapNewDownloads": 4,
+        "tapRedownloads": 1,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 1,
+        "latOffInstalls": 4,
+        "totalInstalls": 6,
+        "totalNewDownloads": 5,
+        "totalRedownloads": 1,
+        "totalAvgCPI": {
+          "amount": "1.7",
+          "currency": "USD"
+        },
+        "totalInstallRate": 0.12,
+        "viewInstalls": 1,
+        "viewNewDownloads": 1,
+        "viewRedownloads": 0,
+        "tapPreOrdersPlaced": 1,
+        "viewPreOrdersPlaced": 0,
+        "totalPreOrdersPlaced": 1
+      },
+      {
+        "date": "2026-12-08",
         "impressions": 1000,
         "taps": 50,
         "ttr": 0.05,
@@ -110,6 +153,49 @@
     },
     "granularity": [
       {
+        "date": "2026-12-07",
+        "impressions": 2000,
+        "taps": 100,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "20",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "avgCPM": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "tapInstalls": 10,
+        "tapNewDownloads": 8,
+        "tapRedownloads": 2,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 2,
+        "latOffInstalls": 8,
+        "totalInstalls": 6,
+        "totalNewDownloads": 5,
+        "totalRedownloads": 1,
+        "totalAvgCPI": {
+          "amount": "1.7",
+          "currency": "USD"
+        },
+        "totalInstallRate": 0.12,
+        "viewInstalls": 1,
+        "viewNewDownloads": 1,
+        "viewRedownloads": 0,
+        "tapPreOrdersPlaced": 1,
+        "viewPreOrdersPlaced": 0,
+        "totalPreOrdersPlaced": 1
+      },
+      {
+        "date": "2026-12-08",
         "impressions": 2000,
         "taps": 100,
         "ttr": 0.05,
@@ -160,6 +246,49 @@
     },
     "granularity": [
       {
+        "date": "2026-12-07",
+        "impressions": 1000,
+        "taps": 50,
+        "ttr": 0.05,
+        "localSpend": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "avgCPT": {
+          "amount": "0.2",
+          "currency": "USD"
+        },
+        "avgCPM": {
+          "amount": "10",
+          "currency": "USD"
+        },
+        "tapInstalls": 5,
+        "tapNewDownloads": 4,
+        "tapRedownloads": 1,
+        "tapInstallCPI": {
+          "amount": "2",
+          "currency": "USD"
+        },
+        "tapInstallRate": 0.1,
+        "latOnInstalls": 1,
+        "latOffInstalls": 4,
+        "totalInstalls": 6,
+        "totalNewDownloads": 5,
+        "totalRedownloads": 1,
+        "totalAvgCPI": {
+          "amount": "1.7",
+          "currency": "USD"
+        },
+        "totalInstallRate": 0.12,
+        "viewInstalls": 1,
+        "viewNewDownloads": 1,
+        "viewRedownloads": 0,
+        "tapPreOrdersPlaced": 1,
+        "viewPreOrdersPlaced": 0,
+        "totalPreOrdersPlaced": 1
+      },
+      {
+        "date": "2026-12-08",
         "impressions": 1000,
         "taps": 50,
         "ttr": 0.05,

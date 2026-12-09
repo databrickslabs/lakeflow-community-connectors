@@ -2,6 +2,8 @@
 
 This documentation provides setup instructions and reference information for the Apple Search Ads source connector. The connector reads from the Apple Ads Campaign Management API (v5).
 
+> **API v5 sunset.** Apple has announced that the Campaign Management API v5 will be sunset on **January 26, 2027**. After that date this connector stops working. Apple's successor is the **Apple Ads Platform API** (v1, `https://api.ads.apple.com/v1`), which uses ad-account scoping, different endpoints and request shapes, and rate-limit headers. A move to the Platform API is a major version change for this connector: existing pipelines would need a full refresh and possibly a changed connection. No migration date is set yet. The API doc's "Known Quirks / Migration" section has the details.
+
 ## Prerequisites
 
 - An Apple Ads account with API access. The API user must have a role that can read campaigns and reports (for example, API Account Read Only or higher).
@@ -67,7 +69,7 @@ Notes:
 - **Entity tables** (`campaigns`, `ad_groups`, `keywords`, `ads`) are fully re-read on every run. Child tables are discovered by walking every campaign and ad group, so large accounts take more API calls. `ad_groups`, `keywords` and `ads` include `campaignId` (and `adGroupId` where applicable) as columns. Deleted entities are not reported as deletes.
 - **Report tables** return one row per entity, day, and country or region. Metrics include impressions, taps, installs, new downloads, redownloads, latency, conversion rates, spend (`localSpend`, a struct with `amount` and `currency`), and average cost metrics. `campaign_report_daily` also includes extended metrics such as `avgCPM` and a `metadata` struct with campaign details. `keyword_report_daily` also includes a `metadata` struct and an `insights` struct (for example, bid recommendations).
 - Report days are read in windows starting from the earliest allowed date, advancing until the current UTC day. On later runs the connector re-reads the last several days (the lookback window) because Apple can revise recent metrics. Apple only provides about 90 days of report history, so the first run cannot fetch data older than that.
-- Campaigns with no keywords are skipped when reading keyword reports.
+- Campaigns with no keywords are skipped when reading keyword reports. Deleted campaigns are not queried for keywords at all.
 - The `countryOrRegionServingStateReasons` column is stored as a JSON string.
 
 ## Table Configurations
@@ -101,19 +103,19 @@ These options apply to `campaign_report_daily` and `keyword_report_daily` only. 
 | Option | Required | Default | Description |
 |---|---|---|---|
 | `start_date` | No | 90 days ago | First report date to ingest, as `YYYY-MM-DD`. Dates earlier than 90 days ago are ignored. |
-| `window_days` | No | `7` | Number of report days fetched per run. |
-| `lookback_window` | No | `30` | Days (1–30) re-read on each new run to pick up revised metrics. |
-| `timezone` | No | `UTC` | Report time zone: `UTC` or `ORTZ` (the organization's time zone). |
-| `max_records_per_batch` | No | `10000` | Soft cap on rows per batch; fetching stops after the day that reaches it. |
+| `window_days` | No | `7` | Number of report days in one read. A run keeps reading until it reaches the current UTC day. Must be at least 1. |
+| `lookback_window` | No | `30` | Days (1–30) re-read at the start of each run to pick up revised metrics. Values outside 1–30 fail the read. |
+| `timezone` | No | `UTC` | Report time zone: `UTC` or `ORTZ` (the organization's time zone). Any other value fails the read. |
+| `max_records_per_batch` | No | `10000` | Soft cap on rows per batch. For `campaign_report_daily`, fetching stops after the day that reaches it. For `keyword_report_daily`, it stops after the campaign that reaches it, and the next batch resumes from the following campaign. |
 
 ## Data Type Mapping
 
 | Apple Search Ads type | Databricks type |
 |---|---|
-| Integer IDs and counts (`id`, `impressions`, `taps`, `installs`) | `BIGINT` |
+| Integer IDs and counts (`id`, `impressions`, `taps`, `tapInstalls`) | `BIGINT` |
 | String, enum, and date values (`name`, `status`, `date`) | `STRING` |
 | Boolean flags | `BOOLEAN` |
-| Rates and averages (`ttr`, `conversionRate`) | `DOUBLE` |
+| Rates and averages (`ttr`, `tapInstallRate`) | `DOUBLE` |
 | Money (`budgetAmount`, `localSpend`, bids) | `STRUCT<amount: STRING, currency: STRING>` |
 | Lists of strings or IDs | `ARRAY<STRING>` / `ARRAY<BIGINT>` |
 | Targeting dimensions and report metadata | `STRUCT` (nested) |
@@ -168,7 +170,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 - **Start Small**: Begin with `campaigns` and `campaign_report_daily` before enabling `keywords`, `ads` and `keyword_report_daily`, which need many more API calls.
 - **Use Incremental Sync**: The report tables only fetch new and recently revised days.
-- **Backfill Gradually**: A first report run fetches one window per run (`window_days`); schedule the pipeline frequently until it catches up to today.
+- **Backfill Gradually**: Each read covers `window_days` days, and a run keeps reading until it reaches today. A first run that starts 90 days back can take many reads, so schedule the pipeline frequently until it catches up.
 - **Set Appropriate Schedules**: Daily is typically sufficient since reports are daily. The connector retries on rate limits (HTTP 429) and server errors with exponential backoff.
 
 #### Troubleshooting
@@ -179,7 +181,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **403 / permission errors**: The API user lacks access to the organization in `org_id`, or has an insufficient role.
 - **Missing report data for old dates**: Apple retains limited report history (about 90 days). Earlier dates cannot be loaded.
 - **Report rows change after ingestion**: Recent days can be revised by Apple. Increase `lookback_window` (up to 30) if needed.
-- **Rate limiting**: Reduce schedule frequency or `window_days`.
+- **Rate limiting**: Reduce schedule frequency, or lower `lookback_window`, which re-reads fewer days on each run. Lowering `window_days` does not reduce the number of API calls, because the same days are requested either way.
 
 ## References
 

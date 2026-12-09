@@ -6,6 +6,7 @@
 # ==============================================================================
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import (
     date,
     datetime,
@@ -15,6 +16,7 @@ from datetime import (
 from decimal import Decimal
 from typing import (
     Any,
+    Iterable,
     Iterator,
     Optional,
     Sequence,
@@ -937,8 +939,20 @@ def register_lakeflow_source(spark):
     PAGE_LIMIT = 1000
     TIMEOUT = 60
     MAX_REPORT_HISTORY_DAYS = 90
+    MAX_LOOKBACK_DAYS = 30
+    MAX_RETRY_AFTER = 120.0
     NO_KEYWORD_MARKER = "CAMPAIGN DOES NOT CONTAIN KEYWORD"
     REPORT_TABLES = ("campaign_report_daily", "keyword_report_daily")
+    REPORT_TIME_ZONES = ("UTC", "ORTZ")
+
+
+    @dataclass(frozen=True)
+    class _ReportOptions:
+        window_days: int
+        lookback_days: int
+        max_records: int
+        time_zone: str
+        start_date: Optional[date]
 
 
     class AppleSearchAdsLakeflowConnect(LakeflowConnect):
@@ -970,62 +984,78 @@ def register_lakeflow_source(spark):
             )
             if resp.status_code != 200:
                 raise RuntimeError(
-                    f"Apple token request failed ({resp.status_code}). The client secret "
-                    "JWT may have expired (max validity 180 days)."
+                    f"Apple token request failed ({resp.status_code}): {resp.text[:300]}. "
+                    "The client secret JWT may have expired (max validity 180 days), "
+                    "or the client_id is wrong."
                 )
             return resp.json()["access_token"]
 
-        def _request(self, method: str, path: str, params=None, body=None):
-            """Authenticated request with 401 refresh and 429/5xx backoff."""
+        def _request(self, method: str, path: str, params=None, body=None) -> requests.Response:
+            """Authenticated request.
+
+            Refreshes the token once on 401. Retries 429, 5xx and connection errors with
+            exponential backoff, and waits at least as long as a numeric Retry-After.
+            """
             if self._token is None:
                 self._token = self._fetch_token()
             backoff = INITIAL_BACKOFF
             refreshed = False
-            resp = None
-            for attempt in range(MAX_RETRIES):
+            attempt = 0
+            while True:
+                attempt += 1
+                out_of_retries = attempt >= MAX_RETRIES
                 headers = {
                     "Authorization": f"Bearer {self._token}",
                     "X-AP-Context": f"orgId={self._org_id}",
                     "Content-Type": "application/json",
                 }
-                resp = requests.request(
-                    method,
-                    f"{API_BASE}{path}",
-                    params=params,
-                    json=body,
-                    headers=headers,
-                    timeout=TIMEOUT,
-                )
+                try:
+                    resp = requests.request(
+                        method,
+                        f"{API_BASE}{path}",
+                        params=params,
+                        json=body,
+                        headers=headers,
+                        timeout=TIMEOUT,
+                    )
+                except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                    if out_of_retries:
+                        raise
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, MAX_BACKOFF)
+                    continue
                 if resp.status_code == 401 and not refreshed:
                     refreshed = True
                     self._token = self._fetch_token()
                     continue
-                if resp.status_code in RETRIABLE_STATUS_CODES and attempt < MAX_RETRIES - 1:
-                    time.sleep(backoff)
+                if resp.status_code in RETRIABLE_STATUS_CODES and not out_of_retries:
+                    time.sleep(_retry_delay(resp, backoff))
                     backoff = min(backoff * 2, MAX_BACKOFF)
                     continue
                 return resp
-            return resp
 
-        def _list_all(self, path: str, skip_missing: bool = True) -> list[dict]:
-            """Offset-paginate a GET list endpoint.
+        def _iter_pages(self, path: str, skip_missing: bool = True) -> Iterator[list]:
+            """Yields the offset pages of a GET list endpoint.
 
-            A 404 yields [] only for child lists (deleted parent) when ``skip_missing``;
-            the top-level campaigns list must raise so a snapshot never wipes the table.
+            A 404 ends the list only when ``skip_missing``, which child lists use because a
+            deleted parent has no children. The top-level campaigns list must raise, so a
+            snapshot never wipes the table.
             """
-            records: list[dict] = []
             offset = 0
             while True:
                 resp = self._request("GET", path, params={"limit": PAGE_LIMIT, "offset": offset})
                 if resp.status_code == 404 and skip_missing:
-                    return records
+                    return
                 if resp.status_code != 200:
                     raise RuntimeError(f"GET {path} failed: {resp.status_code} {resp.text[:300]}")
                 page = resp.json().get("data") or []
-                records.extend(page)
+                yield page
                 if len(page) < PAGE_LIMIT:
-                    return records
+                    return
                 offset += PAGE_LIMIT
+
+        def _list_all(self, path: str, skip_missing: bool = True) -> list[dict]:
+            return [row for page in self._iter_pages(path, skip_missing) for row in page]
 
         # ------------------------------------------------------------------
         # LakeflowConnect interface
@@ -1053,7 +1083,7 @@ def register_lakeflow_source(spark):
             self._validate_table(table_name)
             if table_name in REPORT_TABLES:
                 return self._read_report(table_name, start_offset or {}, table_options)
-            return iter(self._read_entities(table_name)), {}
+            return _dedupe(self._iter_entities(table_name), ("id",)), {}
 
         # ------------------------------------------------------------------
         # Entity tables (snapshot)
@@ -1061,38 +1091,38 @@ def register_lakeflow_source(spark):
         def _campaigns(self) -> list[dict]:
             return self._list_all("/campaigns", skip_missing=False)
 
-        def _ad_groups(self, campaigns: list[dict]) -> list[dict]:
-            out = []
+        def _iter_ad_groups(self, campaigns: list[dict]) -> Iterator[dict]:
             for camp in campaigns:
-                for row in self._list_all(f"/campaigns/{camp['id']}/adgroups"):
-                    row.setdefault("campaignId", camp["id"])
-                    out.append(row)
-            return out
+                for page in self._iter_pages(f"/campaigns/{camp['id']}/adgroups"):
+                    for row in page:
+                        row.setdefault("campaignId", camp["id"])
+                        yield row
 
-        def _read_entities(self, table_name: str) -> list[dict]:
-            campaigns = self._campaigns()
-            if table_name == "campaigns":
-                rows = campaigns
-            elif table_name == "ad_groups":
-                rows = self._ad_groups(campaigns)
-            else:
-                suffix = "targetingkeywords" if table_name == "keywords" else "ads"
-                rows = []
-                for group in self._ad_groups(campaigns):
-                    cid = group["campaignId"]
-                    path = f"/campaigns/{cid}/adgroups/{group['id']}/{suffix}"
-                    for row in self._list_all(path):
+        def _iter_ad_group_children(self, table_name: str, campaigns: list[dict]) -> Iterator[dict]:
+            suffix = "targetingkeywords" if table_name == "keywords" else "ads"
+            for group in self._iter_ad_groups(campaigns):
+                cid = group["campaignId"]
+                path = f"/campaigns/{cid}/adgroups/{group['id']}/{suffix}"
+                for page in self._iter_pages(path):
+                    for row in page:
                         row.setdefault("campaignId", cid)
                         row.setdefault("adGroupId", group["id"])
-                        rows.append(row)
-            unique: dict = {}
+                        yield row
+
+        def _iter_entities(self, table_name: str) -> Iterator[dict]:
+            campaigns = self._campaigns()
+            if table_name == "campaigns":
+                rows: Iterator[dict] = iter(campaigns)
+            elif table_name == "ad_groups":
+                rows = self._iter_ad_groups(campaigns)
+            else:
+                rows = self._iter_ad_group_children(table_name, campaigns)
             for row in rows:
                 if "countryOrRegionServingStateReasons" in row:
                     row["countryOrRegionServingStateReasons"] = _json_or_none(
                         row["countryOrRegionServingStateReasons"]
                     )
-                unique[row["id"]] = row
-            return list(unique.values())
+                yield _null_empty_dicts(row)
 
         # ------------------------------------------------------------------
         # Report tables (cdc, cursor = date)
@@ -1101,58 +1131,76 @@ def register_lakeflow_source(spark):
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             today = self._init_date
+            opts = _report_options(table_options, today)
             cursor = start_offset.get("cursor")
             mode = start_offset.get("mode", "done")
             if cursor and mode == "done" and date.fromisoformat(cursor) >= today:
                 return iter([]), start_offset
 
-            window_days = max(1, int(table_options.get("window_days", "7")))
-            lookback = min(30, max(1, int(table_options.get("lookback_window", "30"))))
-            max_records = int(table_options.get("max_records_per_batch", "10000"))
-            time_zone = table_options.get("timezone", "UTC")
-
             earliest = today - timedelta(days=MAX_REPORT_HISTORY_DAYS)
-            if table_options.get("start_date"):
-                earliest = max(earliest, date.fromisoformat(table_options["start_date"]))
-
+            if opts.start_date is not None:
+                earliest = max(earliest, opts.start_date)
             if not cursor:
                 first = earliest
             elif mode == "done":
-                # Lookback applies only at the start of a trigger's pass.
-                first = max(earliest, date.fromisoformat(cursor) - timedelta(days=lookback))
+                # The lookback re-reads recently revised days once, at the start of a pass.
+                first = max(earliest, date.fromisoformat(cursor) - timedelta(days=opts.lookback_days))
             else:
                 first = max(earliest, date.fromisoformat(cursor) + timedelta(days=1))
-            last = min(first + timedelta(days=window_days - 1), today)
+            last = min(first + timedelta(days=opts.window_days - 1), today)
+
+            # A batch that stopped inside a day resumes after the last campaign it finished.
+            resume_after = None
+            if cursor and mode == "resume" and first == date.fromisoformat(cursor) + timedelta(days=1):
+                resume_after = start_offset.get("campaign_id")
 
             campaign_ids = None
             if table_name == "keyword_report_daily":
-                campaign_ids = [c["id"] for c in self._campaigns()]
+                campaign_ids = sorted(c["id"] for c in self._campaigns() if not c.get("deleted"))
 
             records: list[dict] = []
-            day = first
             covered = first - timedelta(days=1)
+            partial_campaign = None
+            day = first
             while day <= last:
-                if table_name == "campaign_report_daily":
-                    records.extend(self._campaign_report_day(day, time_zone))
+                if campaign_ids is None:
+                    records.extend(self._campaign_report_day(day, opts.time_zone))
                 else:
-                    for cid in campaign_ids:
-                        records.extend(self._keyword_report_day(cid, day, time_zone))
+                    for position, campaign_id in enumerate(campaign_ids):
+                        if resume_after is not None and campaign_id <= resume_after:
+                            continue
+                        records.extend(self._keyword_report_day(campaign_id, day, opts.time_zone))
+                        if len(records) >= opts.max_records and position < len(campaign_ids) - 1:
+                            partial_campaign = campaign_id
+                            break
+                resume_after = None
+                if partial_campaign is not None:
+                    break
                 covered = day
                 day += timedelta(days=1)
-                if len(records) >= max_records:
+                if len(records) >= opts.max_records:
                     break
 
-            records = _dedupe(records, tuple(TABLE_METADATA[table_name]["primary_keys"]))
-            end_offset = {
+            end_offset: dict = {
                 "cursor": covered.isoformat(),
                 "mode": "done" if covered >= today else "resume",
             }
+            if partial_campaign is not None:
+                end_offset["campaign_id"] = partial_campaign
             if end_offset == start_offset:
                 return iter([]), start_offset
-            return iter(records), end_offset
+            pk_fields = tuple(TABLE_METADATA[table_name]["primary_keys"])
+            return _dedupe(records, pk_fields), end_offset
 
-        def _report_rows(self, path: str, day: date, time_zone: str, id_field: str):
-            """POST a one-day report; yields raw ``row`` dicts, paginating by offset."""
+        def _report_rows(
+            self, path: str, day: date, time_zone: str, skip_missing: bool
+        ) -> Iterator[dict]:
+            """Yields the ``row`` dicts of one day's report, paginated by offset.
+
+            ``skip_missing`` is set only for the keyword report. Apple answers a campaign
+            with no keywords with a 400 or 404 carrying NO_KEYWORD_MARKER. Every other
+            error raises, including a 404 on a retired path.
+            """
             offset = 0
             while True:
                 body = {
@@ -1161,11 +1209,9 @@ def register_lakeflow_source(spark):
                     "granularity": "DAILY",
                     "timeZone": time_zone,
                     "groupBy": ["countryOrRegion"],
+                    # Sort keys stay within the groupBy dimension.
                     "selector": {
-                        "orderBy": [
-                            {"field": "countryOrRegion", "sortOrder": "ASCENDING"},
-                            {"field": id_field, "sortOrder": "ASCENDING"},
-                        ],
+                        "orderBy": [{"field": "countryOrRegion", "sortOrder": "ASCENDING"}],
                         "pagination": {"offset": offset, "limit": PAGE_LIMIT},
                     },
                     "returnRecordsWithNoMetrics": False,
@@ -1173,9 +1219,11 @@ def register_lakeflow_source(spark):
                     "returnGrandTotals": False,
                 }
                 resp = self._request("POST", path, body=body)
-                if resp.status_code in (400, 404) and NO_KEYWORD_MARKER in resp.text.upper():
-                    return
-                if resp.status_code == 404:
+                if (
+                    skip_missing
+                    and resp.status_code in (400, 404)
+                    and NO_KEYWORD_MARKER in resp.text.upper()
+                ):
                     return
                 if resp.status_code != 200:
                     raise RuntimeError(f"POST {path} failed: {resp.status_code} {resp.text[:300]}")
@@ -1188,7 +1236,7 @@ def register_lakeflow_source(spark):
 
         def _campaign_report_day(self, day: date, time_zone: str) -> list[dict]:
             out = []
-            for row in self._report_rows("/reports/campaigns", day, time_zone, "campaignId"):
+            for row in self._report_rows("/reports/campaigns", day, time_zone, skip_missing=False):
                 if row.get("other"):
                     continue
                 meta = dict(row.get("metadata") or {})
@@ -1204,13 +1252,13 @@ def register_lakeflow_source(spark):
                         "metadata": meta,
                     }
                     rec.update({k: metrics.get(k) for k in CAMPAIGN_METRIC_FIELDS})
-                    out.append(rec)
+                    out.append(_null_empty_dicts(rec))
             return out
 
         def _keyword_report_day(self, campaign_id: int, day: date, time_zone: str) -> list[dict]:
             out = []
             path = f"/reports/campaigns/{campaign_id}/keywords"
-            for row in self._report_rows(path, day, time_zone, "keywordId"):
+            for row in self._report_rows(path, day, time_zone, skip_missing=True):
                 if row.get("other"):
                     continue
                 meta = dict(row.get("metadata") or {})
@@ -1224,20 +1272,95 @@ def register_lakeflow_source(spark):
                         "insights": row.get("insights"),
                     }
                     rec.update({k: metrics.get(k) for k in KEYWORD_METRIC_FIELDS})
-                    out.append(rec)
+                    out.append(_null_empty_dicts(rec))
             return out
 
 
-    def _dedupe(records: list[dict], key_fields: tuple) -> list[dict]:
-        """Drop repeated rows with the same primary key (keeps the first)."""
+    def _report_options(table_options: dict[str, str], today: date) -> _ReportOptions:
+        """Parses the report options once per read. Each error names its option."""
+        start_date = None
+        raw_start = _option(table_options, "start_date")
+        if raw_start is not None:
+            try:
+                start_date = date.fromisoformat(raw_start)
+            except ValueError as e:
+                raise ValueError(
+                    f"Option 'start_date' must be a date as YYYY-MM-DD, got '{raw_start}'."
+                ) from e
+            if start_date > today:
+                raise ValueError(
+                    f"Option 'start_date' ({raw_start}) is after the current UTC day "
+                    f"({today.isoformat()})."
+                )
+        time_zone = _option(table_options, "timezone") or "UTC"
+        if time_zone not in REPORT_TIME_ZONES:
+            raise ValueError(f"Option 'timezone' must be 'UTC' or 'ORTZ', got '{time_zone}'.")
+        return _ReportOptions(
+            window_days=_int_option(table_options, "window_days", 7, minimum=1),
+            lookback_days=_int_option(
+                table_options, "lookback_window", 30, minimum=1, maximum=MAX_LOOKBACK_DAYS
+            ),
+            max_records=_int_option(table_options, "max_records_per_batch", 10000, minimum=1),
+            time_zone=time_zone,
+            start_date=start_date,
+        )
+
+
+    def _option(table_options: dict[str, str], name: str) -> Optional[str]:
+        raw = table_options.get(name)
+        if raw is None:
+            return None
+        return str(raw).strip() or None
+
+
+    def _int_option(
+        table_options: dict[str, str],
+        name: str,
+        default: int,
+        minimum: int,
+        maximum: Optional[int] = None,
+    ) -> int:
+        raw = _option(table_options, name)
+        if raw is None:
+            return default
+        try:
+            value = int(raw)
+        except ValueError as e:
+            raise ValueError(f"Option '{name}' must be a whole number, got '{raw}'.") from e
+        if value < minimum or (maximum is not None and value > maximum):
+            bound = f"at least {minimum}" if maximum is None else f"{minimum} to {maximum}"
+            raise ValueError(f"Option '{name}' must be {bound}, got {value}.")
+        return value
+
+
+    def _retry_delay(resp: requests.Response, backoff: float) -> float:
+        """The backoff, raised to a numeric Retry-After and capped at MAX_RETRY_AFTER."""
+        try:
+            advised = float(resp.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            return backoff
+        return max(backoff, min(advised, MAX_RETRY_AFTER))
+
+
+    def _dedupe(records: Iterable[dict], key_fields: tuple) -> Iterator[dict]:
+        """Yields each primary key once, keeping the first row seen."""
         seen = set()
-        out = []
         for rec in records:
             key = tuple(rec.get(f) for f in key_fields)
             if key not in seen:
                 seen.add(key)
-                out.append(rec)
-        return out
+                yield rec
+
+
+    def _null_empty_dicts(value: Any) -> Any:
+        """Maps empty dicts to None: Spark's row conversion rejects a StructType set to {}."""
+        if isinstance(value, dict):
+            if not value:
+                return None
+            return {k: _null_empty_dicts(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_null_empty_dicts(v) for v in value]
+        return value
 
 
     def _json_or_none(value):
