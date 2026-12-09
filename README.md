@@ -13,10 +13,10 @@ Two implementation approaches (see [interface README](src/databricks/labs/commun
   > **Note**: All built-in AI-assisted development workflows (commands, skills, agents) apply exclusively to this approach.
 - **Direct [Python Data Source API](https://spark.apache.org/docs/latest/api/python/tutorial/sql/python_data_source.html)** — Full control over partitioning, schemas, and read logic; requires manual Spark API contract implementation.
 
-Tests run against live source environments (no mocks):
-- **Generic test suite** — End-to-end validation using real credentials
+Tests run against an in-process source simulator by default (no credentials, no network). Live runs against the real source happen on demand (`CONNECTOR_TEST_MODE=live`) to refresh the recorded data or triage regressions:
+- **Generic test suite** — End-to-end validation against the simulator, or against the real source on demand
 - **Unit tests** — For complex connector-specific logic
-- **Write-back testing** *(recommended)* — Write data, read it back, verify incremental reads and deletes
+- **Write-back testing** *(recommended)* — Runs against the real source: write data, read it back, verify incremental reads and deletes
 
 ## Develop a New Connector
 
@@ -97,7 +97,7 @@ lakeflow-community-connectors/
 |       |___ sources/            # Source connectors
 |       |       |___ github/     
 |       |       |___ zendesk/
-|       |       |___ stripe/
+|       |       |___ hubspot/
 |       |       |___ ...         # Each connector: python code, docs, spec and etc. 
 |       |___ sparkpds/           # PySpark Data Source implementation and registry
 |       |___ libs/               # Shared utilities (spec parsing, data types, module loading)
