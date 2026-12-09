@@ -3,41 +3,42 @@
 # Auth is an ``x-api-key`` header and is ignored by the simulator.
 #
 # Connector flow:
-# * ``list_tables``      → GET  /v1/table/                       (page_token paginated)
-# * ``get_table_schema`` → POST /v1/table/{table_name}/describe/ (Arrow-derived schema)
-# * ``read_table``       → POST /v1/table/{table_name}/query/    (Apache Arrow IPC)
+# * ``list_tables``      → GET  /v1/table/                        (page_token paginated)
+# * ``get_table_schema`` → POST /v1/table/{table_name}/describe/  (Arrow field list + version)
+# * ``read_table``       → POST /v1/table/{table_name}/query/     (Arrow IPC file)
 #
-# Discovery endpoints return empty/minimal responses so the connector falls
-# back to its built-in example schemas — the same minimal-fallback pattern
-# HubSpot uses:
-# * GET /v1/table/  → {"tables": [], "page_token": null}; the connector then
-#   falls back to its example table list (documents, embeddings).
-# * POST .../describe/ → {} (no fields); the connector falls back to the
-#   example schema in TABLE_SCHEMAS and uses a length-1 dummy scan vector.
+# Discovery and describe serve static corpora shaped like the live answers:
+# * GET /v1/table/ → ``tables.json``.  Like the live service, it echoes the
+#   last name as ``page_token`` on the final page; the connector stops on the
+#   short page.
+# * POST .../describe/ → ``describe_<table>.json`` via ``handlers/describe.py``
+#   (HTTP 404 for a table the corpus does not have): real Arrow field types
+#   in the live shapes (int64, string, ``timestamp:us:UTC``, a fixed_size_list
+#   of float × 384 and of double × 4) and a table ``version``, which the connector pins on every
+#   query.
 #
-# The query endpoint is vector-first in production and returns Apache Arrow
-# IPC.  It backs all three ingestion modes (``snapshot`` default, ``cdc``,
-# ``append``), selected by the connector via the ``ingestion_type`` table
-# option.  Pagination (offset/k), ``with_row_id``, ordering, and the ``cdc``
-# ``{cursor_field} > {since}`` filter are all sent in the JSON *body*, which the
-# simulator does not interpret — it returns the whole corpus for the table on
-# every call.  Because the simulator ignores the body, it does not synthesize
-# the ``_rowid`` system column that ``with_row_id: true`` would add against the
-# live API, so the corpus rows carry an explicit ``_rowid`` (Long) value.
-# ``_rowid`` is LanceDB's guaranteed-unique row id and is the default merge
-# (primary) key for ``snapshot`` / ``cdc``.  The connector's parser accepts the
-# simulator's plain-JSON array (its Arrow path is only taken against the live
-# API), and termination is driven by the connector:
-# * ``snapshot`` / ``append`` return all rows in one batch with an empty offset,
-#   so the stream stops after one batch.
-# * ``cdc`` tracks the max cursor value and converges once the simulator's
-#   (static) corpus yields nothing newer than the incoming cursor — the
-#   connector returns an empty iterator + unchanged offset.  No init-time cursor
-#   cap is used, so ``synthesize_future_records`` is intentionally NOT set (it
-#   would make the static-corpus cursor advance forever and never converge).
+# The query endpoint uses a custom handler (``handlers/query.py``) because the
+# connector's whole read model lives in the JSON body: ``"vector": {}`` (plain
+# scan), ``k`` (page size), ``filter`` (the ``_rowid > N`` keyset clause, the
+# cdc / append cursor window, and any user ``filter_expression``),
+# ``columns.column_names`` and ``with_row_id``.  The handler applies the
+# filter, orders by ``_rowid``, applies ``k`` and the projection, and answers
+# in Arrow IPC with the describe schema, so the connector's paging, cursor cut
+# and Arrow decoding all run in simulate mode.  The ``version`` field is
+# accepted and ignored (the corpus is a single version).
+#
+# The corpus mirrors the dev project used for record-mode runs, so the live
+# validator compares like with like: ``cdc_demo`` and ``my_table1``-``3`` are
+# copied from it, and ``documents`` / ``embeddings`` were created in it from
+# this corpus.
+#
+# The corpora carry ``_rowid`` explicitly; one ``documents`` row has the
+# second-fragment address ``4294967296`` (1 << 32), and two ``documents`` rows
+# share an ``updated_at`` value so the cdc cut has a tie to keep together.
+# ``synthesize_future_records`` is not set: the static corpus is what makes the
+# incremental modes converge in a test.
 
 endpoints:
-  # ---- list_tables (discovery; empty → connector fallback) ----
   - path: /v1/table/
     method: GET
     corpus: tables
@@ -48,22 +49,10 @@ endpoints:
       limit: {role: ignore}
       page_token: {role: ignore}
 
-  # ---- get_table_schema + vector-dimension probe (empty → fallback) ----
   - path: /v1/table/{table_name}/describe/
     method: POST
-    corpus: describe
-    response:
-      single_entity: true
-      pagination_style: none
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.describe:serve_describe
 
-  # ---- read_table (query; one endpoint per example table) ----
-  - path: /v1/table/documents/query/
+  - path: /v1/table/{table_name}/query/
     method: POST
-    corpus: documents
-    response:
-      pagination_style: none
-  - path: /v1/table/embeddings/query/
-    method: POST
-    corpus: embeddings
-    response:
-      pagination_style: none
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_query

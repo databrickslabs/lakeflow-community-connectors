@@ -10,9 +10,9 @@ Set the `ingestion_type` per-table option to choose how a table syncs (default `
 
 | Mode | When to use | Requires | Behavior |
 |------|-------------|----------|----------|
-| `snapshot` *(default)* | Small/medium tables; you want a mirror of the current table each run | — | Full-table scan every run; rows upserted on the guaranteed-unique `_rowid` (or your `primary_keys`). |
-| `cdc` | Tables with an orderable "last updated" column and you want to sync only new/changed rows | a `cursor_field` column that exists in the table | Each run reads only rows where `cursor_field > last-synced-value`; upserted on the primary key. |
-| `append` | Immutable / log tables where rows are only ever inserted | — | Insert-only: each run appends only rows with a higher `_rowid` than the previous run (no upsert key). Re-running does **not** duplicate rows; updates to existing rows are not captured — see the note below. |
+| `snapshot` *(default)* | Small/medium tables; you want a mirror of the current table each run | — | Full-table scan every run; rows upserted on `_rowid` (or your `primary_keys`). |
+| `cdc` | Tables with an orderable "last updated" column and a column that identifies a row | `cursor_field` and `primary_keys` | Each run reads only rows where `cursor_field > last-synced-value`, in batches, and upserts them on `primary_keys`. |
+| `append` | Immutable / log tables where rows are only ever inserted | `cursor_field` | Insert-only: each run appends only rows whose `cursor_field` is above the last-synced value (no upsert key). |
 
 > **`cdc_with_deletes` is not supported.** LanceDB's REST API exposes no delete or change feed, so deletes cannot be captured incrementally. In `cdc` mode a row deleted in LanceDB simply stops receiving updates; it is not removed downstream. If you need deletes reflected, use `snapshot` mode (a deleted row stops appearing on the next full read).
 
@@ -87,34 +87,27 @@ Run the pipeline from the Databricks UI or schedule it as a recurring job.
 - **Subsequent runs**:
   - `snapshot` (default) — the table is re-read in full and upserted.
   - `cdc` — only rows newer than the last-synced cursor value are read and upserted (no full re-scan).
-  - `append` — only rows newer than the last run (higher `_rowid`) are appended; existing rows are not re-appended (see the append note under [Ingestion modes](#ingestion-modes-at-a-glance)).
+  - `append` — only rows whose `cursor_field` is above the last-synced value are appended.
 
 ---
 
 ## Supported Tables
 
-There is **no fixed table list** — every table in your LanceDB project is discoverable and ingestible. Use the exact table name from LanceDB Cloud as `source_table`.
-
-When table discovery returns nothing (for example in offline test mode), the connector falls back to two built-in **example** tables so the pipeline is still exercisable. These illustrate the two common LanceDB shapes:
-
-| Example table | Shape | How it syncs | Notes |
-|---------------|-------|--------------|-------|
-| `documents` | Text + embedding | Snapshot (full refresh) | Canonical RAG table: `id`, `text`, `category`, `embedding` (vector), `updated_at`. |
-| `embeddings` | Bare vector table | Snapshot (full refresh) | `id`, `source`, `vector` (vector), `created_at`. |
-
-Each real table's schema is read from `POST /v1/table/{name}/describe/`, so your actual columns and types are used automatically — the example schemas above are only fallbacks/seeds.
+There is **no fixed table list** — every table in your LanceDB project is discoverable and ingestible. Use the exact table name from LanceDB Cloud as `source_table`. Each table's schema is read from `POST /v1/table/{name}/describe/`, so your actual columns and types are used automatically. If listing or describing fails (for example a wrong API key), the pipeline stops with the HTTP status and the service's message.
 
 ### How reads work
 
-Under the hood every mode uses the same "full-table scan": because LanceDB's query API is vector-first and top-K, the connector issues a scan using an all-zero dummy vector (sized to the table's embedding dimension, auto-detected from the schema) with `bypass_vector_index` set, and paginates by offset until all rows are returned. This is **not** a similarity search — every matching row comes back.
+Every mode reads with a plain table scan: the connector sends LanceDB's query endpoint an empty vector, which skips the similarity search and returns rows in storage order. It pages through the table `batch_size` rows at a time, asking each time for rows after the last `_rowid` it received, so the order cannot shift between pages. This is **not** a similarity search — every matching row comes back.
+
+The first time a run touches a table, the connector reads the table's current **version** and pins every query of that run to it. A run therefore reads one consistent snapshot, and rows written while it runs are picked up by the next run, so a run on a table that receives writes all the time still finishes.
 
 - **`snapshot` (default):** the scan returns the whole table each run; rows are upserted on `_rowid` (or your `primary_keys`).
-- **`cdc`:** the scan is filtered server-side with `{cursor_field} > {last-synced-value}` (AND-combined with any `filter_expression`), so only new/changed rows are fetched. The connector tracks the max cursor value seen and checkpoints it; when a run finds nothing newer, it stops. `cdc` requires a `cursor_field` — an **orderable column that exists in your table** (e.g. a timestamp such as `updated_at`, or a monotonically increasing id). Rows are upserted on the primary key, so re-fetching a small overlap is de-duplicated safely.
-- **`append`:** insert-only. LanceDB's `_rowid` increases for newly-inserted rows, so the connector checkpoints the highest `_rowid` seen and, on each run, appends only rows above that watermark (no primary key / no upsert). See the note below.
+- **`cdc`:** requires a `cursor_field` — an **orderable column** such as an `updated_at` timestamp or an increasing id — and `primary_keys`. LanceDB's query API cannot sort, so each batch is cut in two steps: the connector first reads only the cursor column of rows newer than the last-synced value and keeps the `max_records_per_batch` smallest values, then reads the full rows up to and including the largest of those. Rows that share that value always land in the same batch, so none are skipped. The filter runs server-side (AND-combined with any `filter_expression`). Rows whose cursor is null are not read.
+- **`append`:** insert-only. Requires a `cursor_field` that only grows for new rows (e.g. `created_at` or an increasing id); batches are cut the same way as `cdc`, and rows are appended with no primary key.
 
 > **`cdc` does not capture deletes.** LanceDB has no delete/change feed, so `cdc_with_deletes` is not supported. A row deleted in LanceDB stops receiving `cdc` updates but is not removed downstream. Use `snapshot` mode if you need deletes reflected (a deleted row stops appearing on the next full read).
 
-> **`append` captures inserts only.** `append` mode tracks LanceDB's `_rowid` as its watermark and appends only newly-inserted rows on each run — so re-running does **not** duplicate existing rows. It does **not** capture *updates* to existing rows (their `_rowid` is unchanged) or deletes. Use it for immutable / append-only tables; use `snapshot` or `cdc` if existing rows change. (`append` scans the table and filters by `_rowid` client-side, so it still reads the table each run even though only new rows are emitted.)
+> **Why `_rowid` is not used for `cdc` or `append`.** `_rowid` is LanceDB's row *address* — `(fragment_id << 32) | offset` — unless the table was created with [stable row IDs](https://lance.org/guide/row_ids/). Updating a row, or compaction rewriting its fragment, gives the row a new `_rowid`. As a `cdc` key, an update would leave the old row behind as a duplicate; as an `append` watermark, compaction would re-append old rows. In `snapshot` mode a changed `_rowid` only means the row is replaced in that run's result, so it is the default merge key there. If your table has a natural key, set `primary_keys` anyway.
 
 ---
 
@@ -133,12 +126,12 @@ These settings are **optional** — all tables work without them. To use them, a
 | Option | Default | Description |
 |--------|---------|-------------|
 | `ingestion_type` | `snapshot` | Ingestion mode: `snapshot`, `cdc`, or `append` (see [Ingestion modes](#ingestion-modes-at-a-glance)). |
-| `cursor_field` | *(none)* | **Required when `ingestion_type=cdc`.** Name of an orderable column that exists in the table (e.g. `updated_at` or a monotonic id) used to fetch only new/changed rows. |
-| `primary_keys` | `["_rowid"]` | JSON array of column names used as the merge/upsert key for `snapshot` and `cdc`, e.g. `["id"]`. Defaults to LanceDB's guaranteed-unique `_rowid`. Ignored for `append`. |
-| `max_records_per_batch` | `1000` | (cdc only) Caps how many rows one microbatch returns to Spark. Safe to truncate because rows carry the primary key and are upserted. |
-| `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. (`_rowid` is always kept.) For `cdc`, keep the `cursor_field` in this list. |
+| `cursor_field` | *(none)* | **Required for `cdc` and `append`.** Name of an orderable column (e.g. an `updated_at` timestamp or an increasing id). For `append`, the column must only grow for new rows. |
+| `primary_keys` | `["_rowid"]` (`snapshot`) | JSON array of column names used as the merge/upsert key, e.g. `["id"]`. **Required for `cdc`** (`_rowid` changes when a row is updated, see above). Ignored for `append`. |
+| `max_records_per_batch` | `1000` | (`cdc` / `append`) Target number of rows per microbatch. A batch can be larger when many rows share the cut-off cursor value, because those rows are always kept together. |
+| `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. (`_rowid` is always kept.) |
 | `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Clamped to the range `1`–`10000`. |
-| `filter_expression` | *(none)* | A Lance SQL filter applied server-side, e.g. `category = 'news'`. For `cdc` it is AND-combined with the cursor filter. |
+| `filter_expression` | *(none)* | A Lance SQL filter applied server-side, e.g. `category = 'news'`. For `cdc` and `append` it is AND-combined with the cursor filter. |
 
 **Full example with options:**
 
@@ -168,6 +161,7 @@ These settings are **optional** — all tables work without them. To use them, a
         "table_configuration": {
           "ingestion_type": "cdc",
           "cursor_field": "updated_at",
+          "primary_keys": "[\"id\"]",
           "max_records_per_batch": "1000"
         }
       }
@@ -175,14 +169,17 @@ These settings are **optional** — all tables work without them. To use them, a
     {
       "table": {
         "source_table": "event_log",
-        "table_configuration": { "ingestion_type": "append" }
+        "table_configuration": {
+          "ingestion_type": "append",
+          "cursor_field": "created_at"
+        }
       }
     }
   ]
 }
 ```
 
-> **Tip — exclude large binary columns to control cost:** Vector (`embedding`/`vector`) and binary columns can be large. For example, a `people` table with an `image_bytes` blob column can be projected to skip that column entirely — `"columns": "[\"id\", \"file_name\", \"gender\", \"age\"]"` — so the large image payloads are never fetched. Since every run re-reads the table in full, excluding columns you don't need downstream substantially reduces transfer size and cost.
+> **Tip — exclude large binary columns to control cost:** Vector (`embedding`/`vector`) and binary columns can be large. For example, a `people` table with an `image_bytes` blob column can be projected to skip that column entirely — `"columns": "[\"id\", \"file_name\", \"gender\", \"age\"]"` — so the large image payloads are never fetched. Since `snapshot` runs re-read the table in full, excluding columns you don't need downstream substantially reduces transfer size and cost.
 
 ---
 
@@ -190,10 +187,11 @@ These settings are **optional** — all tables work without them. To use them, a
 
 ### How columns are read
 
-- **Schema source:** Each table's Spark schema is derived from the LanceDB `describe` endpoint (`POST /v1/table/{name}/describe/`), which returns the table's Arrow field list. If `describe` returns nothing, a built-in example schema is used as a fallback.
-- **Query results:** Rows come back as **Apache Arrow IPC** (the connector tries the streaming sub-format first, then the file sub-format; plain JSON is also accepted for test/simulator paths) and are converted to rows of `column name → value`.
-- **Vector / embedding columns:** A `fixed_size_list` column is your embedding/vector column. It is read as an **array of numbers** (`ArrayType(FloatType)`, or `ArrayType(DoubleType)` when the element type is known to be double-precision). The connector also uses this column's declared dimension to size the dummy vector for full-table scans, so you don't need to know the embedding model's output size.
-- **System columns:** `_distance` (added only for real similarity searches) and `_rowid` (opt-in) are **not** part of a normal table read and are not included in the schema.
+- **Schema source:** Each table's Spark schema is derived from the LanceDB `describe` endpoint (`POST /v1/table/{name}/describe/`), which returns the table's Arrow field list. A failed `describe` stops the pipeline with the error; there is no built-in fallback schema.
+- **Query results:** Rows come back as **Apache Arrow IPC** (the file format; the stream format is also accepted) and are converted to rows of `column name → value`.
+- **Vector / embedding columns:** A `fixed_size_list` column is your embedding/vector column. It is read as an **array of numbers** using the element type `describe` reports (`ArrayType(FloatType)` for `float`, `ArrayType(DoubleType)` for `double`).
+- **System columns:** `_rowid` is always requested and is always part of the schema, even when `columns` is set (it is the default `snapshot` merge key). `_distance` is never returned, because reads are not similarity searches.
+- **Cursor offsets:** For `cdc` / `append`, timestamp and date cursor values are stored in the checkpoint as ISO 8601 strings; numeric cursors are stored as numbers.
 
 ### Data type mapping
 
@@ -220,7 +218,7 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 
 ### Authentication failures (`401` / `403`)
 - Verify the `api_key` is correct and has not been revoked. Generate a new one in the LanceDB Cloud console under **Settings → API Keys** if needed.
-- `401`/`403` are treated as non-retryable — they indicate a bad or under-privileged key, not a transient error.
+- `401`/`403` are treated as non-retryable — they indicate a bad or under-privileged key, not a transient error. The error message names the `api_key`, `project_name` and `region` parameters to check.
 
 ### Connection / host errors
 - Confirm `project_name` and `region` exactly match what LanceDB Cloud shows for your project. The connector builds its host as `https://{project_name}.{region}.api.lancedb.com`; a wrong project or region resolves to the wrong (or nonexistent) host.
@@ -246,6 +244,7 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 | LanceDB Cloud REST — List Tables | https://docs.lancedb.com/api-reference/rest/table/list-all-tables |
 | LanceDB Cloud REST — Describe Table | https://docs.lancedb.com/api-reference/rest/table/describe-information-of-a-table |
 | LanceDB Cloud REST — Query a Table | https://docs.lancedb.com/api-reference/rest/table/query-a-table |
+| Lance row IDs and row addresses | https://lance.org/guide/row_ids/ |
 | LanceDB authentication docs | https://docs.lancedb.com/enterprise/authentication |
 | Connector implementation | `src/databricks/labs/community_connector/sources/lancedb/lancedb.py` |
 | Connector schemas | `src/databricks/labs/community_connector/sources/lancedb/lancedb_schemas.py` |

@@ -1,34 +1,27 @@
-"""Schemas, metadata, constants, and Arrow→Spark type mapping for LanceDB.
+"""Constants and Arrow→Spark type mapping for the LanceDB connector.
 
 LanceDB Cloud tables are **user-defined and fully dynamic** — there is no
-fixed object list.  In production, :meth:`list_tables` discovers tables via
-``GET /v1/table/`` and :meth:`get_table_schema` derives the Spark schema from
-``POST /v1/table/{name}/describe/``.
-
-The ``TABLES`` / ``TABLE_SCHEMAS`` maps below therefore describe a small set of
-*example* tables used only as:
-
-* a fallback when discovery / describe returns nothing (e.g. offline
-  simulate-mode tests, mirroring the HubSpot connector's minimal-schema
-  fallback), and
-* the seed the simulator's ``corpus_from_schema`` tool uses to synthesize a
-  record corpus for those tables.
+fixed object list.  :meth:`list_tables` discovers tables via ``GET /v1/table/``
+and :meth:`get_table_schema` derives the Spark schema from
+``POST /v1/table/{name}/describe/``; both raise on a non-200 answer rather than
+falling back to built-in tables.
 
 Ingestion mode is selected per table via an ``ingestion_type`` table option
 (``snapshot`` — the default, ``cdc``, or ``append``):
 
-* ``snapshot`` — full-table scan on every run (no cursor).
-* ``cdc`` — one incremental microbatch per call, filtered by a user-supplied
-  ``cursor_field`` column (``{cursor_field} > {since}``).  ``cdc_with_deletes``
-  is **not** supported: LanceDB exposes no delete/change feed.
-* ``append`` — full-table scan appended on every run (no primary key, no
-  cursor); re-running duplicates rows.
+* ``snapshot`` — full-table scan of the table version pinned at the start of
+  the run (no cursor).
+* ``cdc`` — incremental microbatches on a user-supplied ``cursor_field``,
+  upserted on a user-supplied ``primary_keys``.  ``cdc_with_deletes`` is
+  **not** supported: LanceDB exposes no delete/change feed.
+* ``append`` — insert-only microbatches on a user-supplied ``cursor_field``
+  (a column that only grows for new rows, e.g. ``created_at``); no primary key.
 
-Because LanceDB declares no natural unique key, the connector always requests
-LanceDB's guaranteed-unique ``_rowid`` system column (via ``with_row_id``) and
-uses it as the default merge (primary) key for ``snapshot`` / ``cdc``.  A user
-may override this with a ``primary_keys`` table option.  ``_rowid``
-(``LongType``) is therefore included in every built-in schema below.
+``_rowid`` is LanceDB's row *address* (``fragment_id << 32 | offset``).  It is
+unique within a table version but changes when a row is updated or when
+compaction rewrites its fragment, so it is only the default merge key for
+``snapshot`` (where a changed id is a delete plus an insert in the next
+snapshot) and is never used as a ``cdc`` key or an ``append`` watermark.
 """
 
 from pyspark.sql.types import (
@@ -61,64 +54,22 @@ DEFAULT_TIMEOUT = 60  # seconds; every request sets an explicit timeout
 DEFAULT_BATCH_SIZE = 1000
 MAX_BATCH_SIZE = 10000
 
-# Caps how many records a single ``cdc`` ``read_table`` call returns to the
-# framework (client-side truncation).  Safe for cdc because rows carry the
-# ``_rowid`` primary key, so a re-fetched overlap is de-duplicated by the
-# framework's merge/upsert.
+# Upper bound on the rows one ``cdc`` / ``append`` ``read_table`` call returns.
+# The connector picks the cut on the server-side cursor values before it reads
+# the full rows, and keeps every row that shares the cut value, so a batch can
+# exceed this when many rows share one cursor value.
 DEFAULT_MAX_RECORDS = 1000
 
 # Ingestion modes selectable via the ``ingestion_type`` table option.
 VALID_INGESTION_TYPES = ("snapshot", "cdc", "append")
 
-# LanceDB's guaranteed-unique row identifier, returned when a query sets
-# ``with_row_id: true``.  LanceDB exposes no natural unique key, so the
-# connector always requests this column and uses it as the sole snapshot merge
-# (primary) key.  It is an int64 → Spark ``LongType``.
+# LanceDB's row address, returned when a query sets ``with_row_id: true``.
+# Unique within a table version (uint64 → Spark ``LongType``); used as the
+# default ``snapshot`` merge key and as the scan's keyset pagination key.
 ROW_ID_COLUMN = "_rowid"
 # Page size for the List Tables endpoint (no documented default/max; 100 is a
 # previously-validated value carried over from the reference implementation).
 LIST_TABLES_LIMIT = 100
-
-# ----- example table catalogue (fallback + corpus seed) ----------------------
-
-TABLES = [
-    "documents",
-    "embeddings",
-]
-
-
-def _documents_schema() -> StructType:
-    """A text-plus-embedding table — the canonical LanceDB RAG shape."""
-    return StructType(
-        [
-            StructField(ROW_ID_COLUMN, LongType(), nullable=False),
-            StructField("id", LongType(), nullable=False),
-            StructField("text", StringType(), nullable=True),
-            StructField("category", StringType(), nullable=True),
-            StructField("embedding", ArrayType(FloatType()), nullable=True),
-            StructField("updated_at", TimestampType(), nullable=True),
-        ]
-    )
-
-
-def _embeddings_schema() -> StructType:
-    """A bare vector table keyed by an integer id."""
-    return StructType(
-        [
-            StructField(ROW_ID_COLUMN, LongType(), nullable=False),
-            StructField("id", LongType(), nullable=False),
-            StructField("source", StringType(), nullable=True),
-            StructField("vector", ArrayType(FloatType()), nullable=True),
-            StructField("created_at", TimestampType(), nullable=True),
-        ]
-    )
-
-
-TABLE_SCHEMAS = {
-    "documents": _documents_schema(),
-    "embeddings": _embeddings_schema(),
-}
-
 
 # ----- Arrow → Spark type mapping --------------------------------------------
 
@@ -165,13 +116,19 @@ def _list_element_type(arrow_type: dict) -> DataType:
     """Resolve the element type of a (fixed-size) list field.
 
     Embedding columns are numeric; default to ``FloatType`` when the inner type
-    is unknown (LanceDB's structured form omits it for ``fixed_size_list``).
+    is unknown.
     """
     inner = (
         arrow_type.get("value_type")
         or arrow_type.get("element_type")
         or arrow_type.get("field")
     )
+    # LanceDB Cloud ``describe`` nests the element as
+    # ``"fields": [{"name": "item", "type": {"type": "float"}}]``.
+    children = arrow_type.get("fields")
+    if inner is None and isinstance(children, list) and children:
+        if isinstance(children[0], dict):
+            inner = children[0].get("type")
     if isinstance(inner, dict):
         return arrow_type_to_spark_type(inner.get("type", inner))
     if isinstance(inner, str):
@@ -217,26 +174,3 @@ def _string_arrow_to_spark(arrow_type: str) -> DataType:
     if lowered.startswith("timestamp"):
         return TimestampType()
     return _scalar_arrow_to_spark(lowered)
-
-
-def vector_dimension(field_type) -> int | None:
-    """Return the fixed-size-list dimension for a ``describe`` field type.
-
-    Used to size the all-zero dummy vector for full-table scans.  Handles the
-    structured (``length``) and flattened (``[N]``) forms; returns ``None`` when
-    the field is not a fixed-size list.
-    """
-    if isinstance(field_type, dict):
-        if str(field_type.get("type", "")).lower() == "fixed_size_list":
-            length = field_type.get("length")
-            if isinstance(length, int) and length > 0:
-                return length
-        return None
-    if isinstance(field_type, str):
-        lowered = field_type.lower()
-        if "fixed_size_list" in lowered and "[" in lowered and "]" in lowered:
-            try:
-                return int(lowered.rsplit("[", 1)[1].split("]", 1)[0])
-            except (ValueError, IndexError):
-                return None
-    return None

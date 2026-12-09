@@ -1,0 +1,224 @@
+"""Unit tests for LanceDB connector paths the simulator does not reach:
+HTTP errors, retries, Arrow formats, pickling and the pager's guard."""
+
+import datetime
+import io
+import json
+import pickle
+
+import pyarrow as pa
+import pytest
+
+from databricks.labs.community_connector.sources.lancedb import lancedb as lancedb_mod
+from databricks.labs.community_connector.sources.lancedb.lancedb import (
+    LancedbLakeflowConnect,
+)
+
+_OPTIONS = {"api_key": "k", "project_name": "proj", "region": "us-east-1"}
+_DESCRIBE = {
+    "version": 3,
+    "schema": {"fields": [{"name": "id", "type": {"type": "int64"}, "nullable": True}]},
+}
+
+
+class _Resp:
+    def __init__(self, status_code=200, body=None, content=b"", headers=None):
+        self.status_code = status_code
+        self._body = body
+        self.content = content
+        self.headers = headers or {}
+        self.text = json.dumps(body) if body is not None else ""
+
+    def json(self):
+        return self._body
+
+
+def _arrow_file(rows, schema):
+    sink = io.BytesIO()
+    with pa.ipc.new_file(sink, schema) as writer:
+        writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+    return sink.getvalue()
+
+
+def _arrow_stream(rows, schema):
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+    return sink.getvalue()
+
+
+@pytest.fixture
+def connector():
+    return LancedbLakeflowConnect(dict(_OPTIONS))
+
+
+def _route(connector, monkeypatch, handler):
+    calls = []
+
+    def fake(method, path, json_data=None, params=None):
+        calls.append((method, path, json_data, params))
+        return handler(method, path, json_data, params)
+
+    monkeypatch.setattr(connector, "_request_with_retry", fake)
+    return calls
+
+
+# ----- errors are raised, not hidden behind example tables -------------------
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_list_tables_auth_error_raises_with_hint(connector, monkeypatch, status):
+    _route(connector, monkeypatch, lambda *a: _Resp(status, {"error": "denied"}))
+    with pytest.raises(RuntimeError, match=f"HTTP {status}.*api_key"):
+        connector.list_tables()
+
+
+def test_get_table_schema_describe_error_raises(connector, monkeypatch):
+    _route(connector, monkeypatch, lambda *a: _Resp(404, {"error": "Table not found"}))
+    with pytest.raises(RuntimeError, match="describe table 'documents' failed: HTTP 404"):
+        connector.get_table_schema("documents", {})
+
+
+def test_get_table_schema_without_fields_raises(connector, monkeypatch):
+    _route(connector, monkeypatch, lambda *a: _Resp(200, {"schema": {"fields": []}}))
+    with pytest.raises(RuntimeError, match="no columns"):
+        connector.get_table_schema("documents", {})
+
+
+def test_failed_describe_is_not_cached(connector, monkeypatch):
+    answers = iter([_Resp(500, {"error": "boom"}), _Resp(200, _DESCRIBE)])
+    calls = _route(connector, monkeypatch, lambda *a: next(answers))
+    with pytest.raises(RuntimeError):
+        connector.get_table_schema("documents", {})
+    assert connector.get_table_schema("documents", {}).fieldNames() == ["id", "_rowid"]
+    # Cached after the first success: no third request.
+    connector.get_table_schema("documents", {})
+    assert len(calls) == 2
+
+
+def test_query_error_raises(connector, monkeypatch):
+    def handler(method, path, json_data, params):
+        if path.endswith("/describe/"):
+            return _Resp(200, _DESCRIBE)
+        return _Resp(400, {"error": "Invalid filter"})
+
+    _route(connector, monkeypatch, handler)
+    iterator, _ = connector.read_table("documents", {}, {})
+    with pytest.raises(RuntimeError, match="query table 'documents' failed: HTTP 400"):
+        list(iterator)
+
+
+# ----- HTTP retry / session ----------------------------------------------------
+
+
+def test_retries_transient_status_then_succeeds(connector, monkeypatch):
+    answers = iter([_Resp(503, headers={"Retry-After": "0"}), _Resp(200, {"tables": []})])
+
+    class _Session:
+        headers = {}
+
+        def request(self, *args, **kwargs):
+            return next(answers)
+
+    monkeypatch.setattr(lancedb_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(connector, "_get_session", lambda: _Session())
+    assert connector._request_with_retry("GET", "/v1/table/").status_code == 200
+
+
+def test_session_is_reused_and_dropped_on_pickle(connector):
+    session = connector._get_session()
+    assert connector._get_session() is session
+    assert session.headers["x-api-key"] == "k"
+    clone = pickle.loads(pickle.dumps(connector))
+    assert clone._session is None
+    assert clone._get_session() is not session
+
+
+# ----- Arrow decoding ----------------------------------------------------------
+
+
+def test_parse_arrow_file_and_stream_formats():
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="UTC")),
+            pa.field("vec", pa.list_(pa.float32(), 3)),
+            pa.field("_rowid", pa.uint64()),
+        ]
+    )
+    ts = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    rows = [{"id": 1, "ts": ts, "vec": [0.5, 1.0, 1.5], "_rowid": 4294967296}]
+    for encoded in (_arrow_file(rows, schema), _arrow_stream(rows, schema)):
+        assert LancedbLakeflowConnect._parse_arrow(encoded) == rows
+    assert LancedbLakeflowConnect._parse_arrow(b"") == []
+
+
+# ----- pager guard / cursor normalization -------------------------------------
+
+
+def test_pager_raises_when_rowid_does_not_advance(connector, monkeypatch):
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("_rowid", pa.uint64())])
+    page = _arrow_file([{"id": 1, "_rowid": 5}, {"id": 2, "_rowid": 5}], schema)
+
+    def handler(method, path, json_data, params):
+        if path.endswith("/describe/"):
+            return _Resp(200, _DESCRIBE)
+        return _Resp(200, content=page)
+
+    _route(connector, monkeypatch, handler)
+    iterator, _ = connector.read_table("documents", {}, {"batch_size": "2"})
+    with pytest.raises(RuntimeError, match="did not advance"):
+        list(iterator)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+         "2024-01-02T03:04:05+00:00"),
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (42, 42),
+        ("abc", "abc"),
+    ],
+)
+def test_normalize_cursor_is_json_serializable(value, expected):
+    normalized = LancedbLakeflowConnect._normalize_cursor(value)
+    assert normalized == expected
+    json.dumps({"cursor": normalized})
+
+
+def test_database_alias_is_not_accepted():
+    with pytest.raises(ValueError):
+        LancedbLakeflowConnect({"api_key": "k", "database": "proj", "region": "us-east-1"})
+
+
+@pytest.mark.parametrize(
+    "value, kind, expected",
+    [
+        (1005, None, "1005"),
+        (1.5, None, "1.5"),
+        ("news", None, "'news'"),
+        ("it's", None, "'it''s'"),
+        ("2024-01-18T14:06:20+00:00", "timestamp", "timestamp '2024-01-18T14:06:20+00:00'"),
+        (datetime.datetime(2024, 1, 18, 14, 6, 20, tzinfo=datetime.timezone.utc),
+         "timestamp", "timestamp '2024-01-18T14:06:20+00:00'"),
+        (datetime.date(2024, 1, 2), "date", "date '2024-01-02'"),
+    ],
+)
+def test_format_cursor_value_uses_typed_literals(value, kind, expected):
+    assert LancedbLakeflowConnect._format_cursor_value(value, kind) == expected
+
+
+@pytest.mark.parametrize(
+    "arrow_type, expected",
+    [
+        ({"type": "timestamp:us:UTC"}, "timestamp"),
+        ({"type": "timestamp", "unit": "us"}, "timestamp"),
+        ({"type": "date32:day"}, "date"),
+        ({"type": "int64"}, None),
+    ],
+)
+def test_temporal_kind_from_describe(connector, monkeypatch, arrow_type, expected):
+    body = {"version": 1, "schema": {"fields": [{"name": "c", "type": arrow_type}]}}
+    _route(connector, monkeypatch, lambda *a: _Resp(200, body))
+    assert connector._temporal_kind("t", "c") == expected

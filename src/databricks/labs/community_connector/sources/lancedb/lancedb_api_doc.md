@@ -136,7 +136,8 @@ Content-Type: application/json
 ```
 
 - `schema.fields[]` is the full column list — each entry has `name`, `type` (an object with a `type` discriminator, e.g. `int64`, `string`, `fixed_size_list` with a `length`, etc. — some SDK/tooling paths render `type` as a bare string like `"fixed_size_list<float32>[384]"` instead of the structured object; the connector should handle **both** shapes defensively), and `nullable`.
-- **Vector dimension detection**: for a `fixed_size_list` field, the `length` (structured form) or the trailing `[N]` (string form) is the embedding dimension. This is how the connector determines the dummy-vector size needed for full-table-scan queries (see Read API below) without the caller having to know the embedding model's output dimension.
+- For `fixed_size_list`, LanceDB Cloud nests the element type as `"fields": [{"name": "item", "type": {"type": "float"}}]` and the dimension as `length` (verified live, 2026-12-09). The connector reads the element type from there (`float` → `FloatType`, `double` → `DoubleType`).
+- The answer also carries the table's current `version` (e.g. `"version": 3`); the connector pins every query of a run to it (see Read API).
 - This same endpoint doubles as the **metadata** source (see next section) — there is no separate "get metadata" endpoint.
 
 ### Python example: discovering schema for all tables
@@ -158,7 +159,7 @@ LanceDB does support an **unenforced, single-column primary key** concept (used 
 - It is a write-path/SDK concept (`set_unenforced_primary_key()` in the Python/JS SDKs), and
 - The REST `describe` endpoint response **does not surface** which column (if any) was designated as the primary key — no `primary_key`/`pk` field was found in the schema or table-description response in current docs or in the production reference implementation.
 
-**Conclusion**: the connector **cannot discover primary keys via the API**, so it uses LanceDB's guaranteed-unique **`_rowid`** system column (requested via `with_row_id: true` on every query) as the default merge/upsert key for `snapshot` and `cdc`. Users may override this with a `primary_keys` table option (validated as a list of column names) when their table has a natural key; it is not auto-detected.
+**Conclusion**: the connector **cannot discover primary keys via the API**, so it uses LanceDB's **`_rowid`** system column (requested via `with_row_id: true` on every query) as the default merge key for `snapshot` only. `_rowid` is a row *address* — `(fragment_id << 32) | offset`, e.g. `4294967296` for the first row of the second fragment (verified live) — unless the table was created with stable row IDs (https://lance.org/guide/row_ids/). An update or a compaction gives the row a new `_rowid` — verified live on 2026-12-09: updating `id = 1001` in a one-fragment table moved it from `_rowid` 1 to `4294967296` — so it is unique within one table version but is not a stable identity: `cdc` therefore requires a user `primary_keys` table option, and `append` does not use `_rowid` at all.
 
 `TBD: if LanceDB Cloud later exposes the unenforced primary key in the describe/table-details response, prefer that over user-supplied config.`
 
@@ -173,7 +174,7 @@ LanceDB Cloud tables are, from the API's perspective, **snapshot** sources by de
 - Therefore:
   - **Default ingestion type: `snapshot`** — full-table read each run, unless the user configures a `cursor_field`.
   - **If the user supplies a `cursor_field`** (any column with mono­tonically increasing values, e.g. an `updated_at` timestamp or a version/sequence integer that the *application* writing to LanceDB maintains): the connector can approximate `cdc`-like incremental reads by appending a `filter` predicate `"{cursor_field} > '{last_cursor_value}'"` to the query request. This is an **append/upsert-only approximation** — it will pick up new rows and rows whose `cursor_field` was bumped on update, but it cannot detect deletes (no `cdc_with_deletes` support) and only works if the user's own write path reliably bumps that column.
-  - **`append`** is a connector-level insert-only mode: it watermarks LanceDB's monotonic `_rowid` (`with_row_id`) and, each run, emits only rows whose `_rowid` exceeds the last checkpoint (no upsert key; inserts only, not updates/deletes). Suitable for immutable/append-only tables.
+  - **`append`** is a connector-level insert-only mode on a user `cursor_field` that only grows for new rows (e.g. `created_at`); no upsert key. It does not watermark `_rowid`, because compaction rewrites row addresses and would push old rows above the watermark.
   - **No delete detection is possible** via this API — there is no tombstone/deleted-records endpoint exposed over REST. Ingestion type is never `cdc_with_deletes` for this source.
 
 The connector selects the mode via an `ingestion_type` table option (default `snapshot`):
@@ -181,8 +182,8 @@ The connector selects the mode via an `ingestion_type` table option (default `sn
 | `ingestion_type` | Behavior |
 |-----------|---------------|
 | `snapshot` (default) | Full-table read each run; upsert on `_rowid` (or user `primary_keys`) |
-| `cdc` (requires `cursor_field`) | Incremental read where `cursor_field > last-synced`; upsert; no delete feed |
-| `append` | Insert-only; watermarked on `_rowid`; captures inserts only |
+| `cdc` (requires `cursor_field` and `primary_keys`) | Incremental read where `cursor_field > last-synced`; upsert on `primary_keys`; no delete feed |
+| `append` (requires `cursor_field`) | Insert-only, incremental on `cursor_field`; captures inserts only |
 
 ---
 
@@ -194,14 +195,14 @@ The connector selects the mode via an `ingestion_type` table option (default `sn
 - **Path**: `/v1/table/{table_name}/query/` (URL-encode `table_name`)
 - **Auth**: `x-api-key` header
 - **Request Content-Type**: `application/json`
-- **Response Content-Type**: `application/vnd.apache.arrow.file` (whole-table-query responses are served as an **Apache Arrow IPC** payload — in practice this may arrive as either the IPC *file* format or the IPC *streaming* format depending on server version/path; the connector should try `pyarrow.ipc.open_stream` first and fall back to `pyarrow.ipc.open_file` on failure, per the production reference implementation. A very small number of edge responses may fall back to plain JSON with a `data` array — check `Content-Type` before choosing a parser.)
+- **Response Content-Type**: `application/vnd.apache.arrow.file` — an Apache Arrow IPC **file** (verified live, 2026-12-09). The connector decodes the file format and falls back to the stream format.
 
 #### Request body fields
 
 | Field | Type | Required | Description |
 |-------|------|----------|--------------|
-| `vector` | object | **Yes** — LanceDB's query model is vector-first | `{"single_vector": [float, ...]}` or `{"multi_vector": [[float,...], ...]}`. For a non-similarity "full scan" read, supply a dummy all-zero vector whose length equals the table's vector-column dimension (discovered via `describe`, see above). |
-| `k` | integer (≥0) | Yes | Number of nearest-neighbor results to return — LanceDB's REST API is fundamentally top-K; use this as the **batch/page size** for full scans (e.g. `k = batch_size`). |
+| `vector` | object | **Yes** — LanceDB's query model is vector-first | `{"single_vector": [float, ...]}` or `{"multi_vector": [[float,...], ...]}`. For a plain table scan send an **empty object `{}`**: the service then skips the similarity search, returns no `_distance` column, and returns rows in storage (`_rowid`) order (verified live). Omitting `vector` entirely is rejected with HTTP 400 (`missing field \`vector\``). |
+| `k` | integer (≥0) | Yes (omitting it is HTTP 400) | Number of nearest-neighbor results to return — LanceDB's REST API is fundamentally top-K; use this as the **batch/page size** for full scans (e.g. `k = batch_size`). |
 | `columns` | object | No | `{"column_names": [...]}` for a plain projection, or `{"column_aliases": {alias: field_path}}` to rename. Used for column pruning/performance. |
 | `filter` | string | No | SQL-like filter expression (Lance field syntax), e.g. `"price > 100 AND category = 'electronics'"`. Combine with a cursor predicate for incremental reads: `"{filter} AND {cursor_field} > '{last_value}'"`. |
 | `vector_column` | string | No | Name of the vector column to search, if the table has more than one or auto-detection is undesired. |
@@ -219,7 +220,7 @@ The connector selects the mode via an `ingestion_type` table option (default `sn
 | `branch` | string | No | Target branch name; defaults to `main`. Only relevant if the table uses Lance branching. |
 | `full_text_query` | object | No | `{"string_query": "..."}` or a structured FTS query, for BM25/keyword search over indexed text columns. Not used by default table-scan reads. |
 
-**Example — full table scan (batch read)**:
+**Example — full table scan, one page (what the connector sends)**:
 ```
 POST /v1/table/documents/query/ HTTP/1.1
 Host: my-lancedb-project.us-east-1.api.lancedb.com
@@ -227,10 +228,11 @@ x-api-key: sk_abc123...
 Content-Type: application/json
 
 {
-  "vector": {"single_vector": [0.0, 0.0, 0.0, 0.0]},
+  "vector": {},
   "k": 1000,
-  "bypass_vector_index": true,
-  "offset": 0
+  "with_row_id": true,
+  "version": 3,
+  "filter": "_rowid > 4294967295"
 }
 ```
 
@@ -245,17 +247,19 @@ Content-Type: application/json
 }
 ```
 
-**Example — incremental read (cursor filter) with column projection**:
+**Example — incremental read (cursor window) with column projection**:
 ```json
 {
-  "vector": {"single_vector": [0.0, 0.0, 0.0, 0.0]},
+  "vector": {},
   "k": 1000,
-  "bypass_vector_index": true,
-  "filter": "updated_at > '2026-07-01T00:00:00Z'",
-  "columns": {"column_names": ["id", "text", "embedding", "updated_at"]},
-  "prefilter": true
+  "with_row_id": true,
+  "version": 3,
+  "filter": "(updated_at > '2026-07-01T00:00:00+00:00') AND (updated_at <= '2026-07-02T00:00:00+00:00')",
+  "columns": {"column_names": ["id", "text", "updated_at"]}
 }
 ```
+
+Filter literals must match the column type: against an `int64` column a quoted literal is rejected (`Received literal Utf8("0") and could not convert to literal of type 'Int64'`, HTTP 400), so numeric cursors are sent bare.
 
 #### Response
 
@@ -266,36 +270,37 @@ import io, pyarrow as pa
 
 resp = session.post(url, json=query_payload)
 try:
-    table = pa.ipc.open_stream(io.BytesIO(resp.content)).read_all()
-except Exception:
     table = pa.ipc.open_file(io.BytesIO(resp.content)).read_all()
+except pa.ArrowInvalid:
+    table = pa.ipc.open_stream(io.BytesIO(resp.content)).read_all()
 records = table.to_pylist()   # list[dict]
 ```
 
 Each returned row is a dict of column name → value, plus system columns when requested:
-- `_distance` (float) — present whenever a real (non-dummy) `vector` similarity search is performed; indicates the query→row distance. Omit/ignore for full-scan reads with a dummy vector, or filter it out downstream if the schema doesn't declare it.
-- `_rowid` (int64) — present only when `with_row_id: true`.
+- `_distance` (float) — present only for a similarity search (a non-empty `vector`); results are then **ordered by distance**, not by row. Not returned for `"vector": {}`.
+- `_rowid` (`uint64`) — present only when `with_row_id: true`.
 
 #### Pagination strategy for full-table reads
 
-LanceDB's query API has no native "get next page" token; the connector must paginate manually:
+LanceDB's query API has no native "get next page" token. `offset` exists, but over a similarity search the order is by `_distance`, so rows with equal distance can change places between pages. The connector instead pages by **keyset on `_rowid`** over a plain scan (all verified live, 2026-12-09):
 
-1. Set `k = batch_size` (e.g. 1,000–10,000; hard practical ceiling ~10,000 rows/request based on production usage) and `offset = current_offset` (starting at `0`).
-2. Issue the request, decode Arrow rows.
-3. If the number of returned rows is `0` or less than `k`, treat this as the last page.
-4. Otherwise, advance `offset += k` and repeat.
-5. Track the connector's own pagination state as `{"offset": <int>, "cursor_value": <last-seen cursor column value or null>}` in the Lakeflow read-offset object.
+1. Send `"vector": {}`, `k = batch_size` (1–10,000), `with_row_id: true`, and `version` pinned to the `describe` version read at the start of the run.
+2. Decode the Arrow rows; they arrive in ascending `_rowid` order.
+3. If fewer than `k` rows came back, this is the last page.
+4. Otherwise AND `_rowid > <largest _rowid on this page>` into the filter and repeat. (Server-side `_rowid` filters work: `_rowid > 1` with `k=2` returns `_rowid` 2 and 3.)
+
+Pinning `version` makes every page — and every batch of an incremental run — read one table snapshot, so concurrent writes or compaction cannot move rows between pages, and rows written during a run are left for the next run. Old versions are eventually cleaned up (`version: 1` on a table at version 3 returned HTTP 404 `Table version not found`), so the pin is held only for one run.
 
 **Column projection caveat**: some LanceDB Cloud API versions may not honor `columns` server-side and instead return all columns. The connector should defensively re-filter the decoded records to the requested column set client-side (a no-op if the server already filtered) — verified necessary by the production reference implementation and its accompanying test (`test_column_projection_api_support`).
 
 #### Incremental read (cursor-based) — endpoint reuse
 
-There is no separate "changes" endpoint. Incremental reads reuse the Query endpoint above with an appended `filter` predicate on the user-supplied `cursor_field`:
+There is no separate "changes" endpoint, and the query API cannot sort. Incremental reads reuse the Query endpoint with a cursor window, chosen in two passes per batch:
 
-```
-filter = "<cursor_field> > '<last_cursor_value>'"
-```
-(AND-combined with any user-supplied `filter_expression`.) The connector must track the maximum observed `cursor_field` value across all rows in a batch and persist it as the next run's `cursor_value`.
+1. Read only `cursor_field` for rows with `cursor_field > <last value>` and keep the `max_records_per_batch` smallest values; the largest of them is the batch's upper bound.
+2. Read the full rows with `<last value> < cursor_field <= <upper bound>`, so every row sharing the upper-bound value is in the batch, and store the upper bound as the next offset (timestamps as ISO 8601 strings).
+
+Both are AND-combined with any user `filter_expression`.
 
 #### Deleted records
 
@@ -309,7 +314,7 @@ No published rate-limit numbers were found in current public LanceDB Cloud docum
 
 | Approach | When to use | Trade-off |
 |----------|-------------|-----------|
-| Full scan (dummy vector + `bypass_vector_index: true` + `offset`/`k` pagination) | Default table sync / snapshot ingestion | Simple, complete; no vector-index acceleration benefit but not needed for a scan. |
+| Plain scan (`"vector": {}` + `k` + keyset on `_rowid`, pinned `version`) | Default table sync / snapshot ingestion | Stable order between pages and one consistent snapshot per run. |
 | Real vector similarity search (`query_vector` + `k`) | User explicitly wants top-K nearest neighbors (rare for a lakehouse-offload use case, but supported) | Not a full-table read — returns only the closest K rows to the given vector, not suitable as the primary sync strategy. |
 | Cursor filter on full scan | Incremental sync when a suitable monotonic column exists and is user-declared | Requires the user to know/declare a cursor column; LanceDB doesn't expose one automatically. |
 
@@ -330,14 +335,14 @@ The `describe` response's `schema.fields[].type` (Arrow-derived) maps to Spark t
 | `binary` | `BinaryType` | Raw bytes (e.g. images/BLOBs). See ingestion-mode caveat below. |
 | `date` | `DateType` | — |
 | `timestamp` | `TimestampType` | — |
-| `fixed_size_list` (with `length` = embedding dimension) | `ArrayType(FloatType)` (reference implementation maps this to `ArrayType(StringType)` generically — prefer `ArrayType(FloatType)`/`ArrayType(DoubleType)` when the inner element type is known, since these columns are numeric embedding vectors) | The **vector/embedding column**. `length` gives the fixed dimension, useful for constructing the dummy query vector for full scans. |
+| `fixed_size_list` (with `length` = embedding dimension) | `ArrayType(FloatType)` (reference implementation maps this to `ArrayType(StringType)` generically — prefer `ArrayType(FloatType)`/`ArrayType(DoubleType)` when the inner element type is known, since these columns are numeric embedding vectors) | The **vector/embedding column**. `length` gives the fixed dimension; the element type is in `fields[0].type`. |
 | `list` | `ArrayType` | Variable-length array; element type should be recursively mapped when available. |
 | *(any unrecognized/unknown type)* | `StringType` | Safe fallback used by the reference implementation; log a warning when this path is hit so gaps can be tracked. |
 
 ### Special field behaviors
 
 - `_distance` (float, query-response-only synthetic column): appended only when a genuine similarity vector is used; not part of the persisted table schema — exclude from the declared Spark schema unless `with_row_id`/similarity mode is explicitly requested by the user.
-- `_rowid` (int64, query-response-only synthetic column, opt-in via `with_row_id`): likewise not part of the persisted schema.
+- `_rowid` (`uint64` → `LongType`, query-response-only system column, requested via `with_row_id`): not part of the persisted table schema, but the connector always requests it and adds it to the Spark schema (it is the `snapshot` merge key and the scan's pagination key).
 - **Binary columns and CDC/SCD ingestion modes**: binary columns (images, large BLOBs) are safe under `APPEND_ONLY` ingestion but should be excluded via the `columns` table option under `SCD_TYPE_1`/`SCD_TYPE_2` ingestion, since CDC row-comparison on large binary payloads can exceed Databricks Serverless's per-UDF memory limit (1024 MB). This is an ingestion-pipeline concern, not an API constraint, but is important enough to flag here since it directly affects which `columns` a table-read should request.
 
 ---
@@ -353,6 +358,8 @@ The `describe` response's `schema.fields[].type` (Arrow-derived) maps to Spark t
 | Official Docs | https://docs.lancedb.com/api-reference/rest/table/list-all-tables.md | 2026-07-09 | High | `GET /v1/table` (also works with trailing slash), `limit`/`page_token`/`delimiter`/`include_declared` query params, response shape `{"tables": [...], "page_token": ...}`, auth options (OAuth2 / Bearer / `x-api-key`), error codes 400/401/403/503. No documented default/max `limit` or sort order found. |
 | Official Docs | https://docs.lancedb.com/api-reference/rest/table/describe-information-of-a-table.md | 2026-07-09 | High | `POST /v1/table/{id}/describe`, request body optional fields (`version`, `tag`, `branch`, `load_detailed_metadata`, etc.), full response shape including `schema.fields[]` (`name`/`type`/`nullable`), `stats` (`num_deleted_rows`, `num_fragments`), confirms no primary-key field in response. |
 | Official Docs | https://docs.lancedb.com/api-reference/rest/table/query-a-table.md | 2026-07-09 | High | `POST /v1/table/{id}/query`, full `QueryTableRequest` field list (`vector`, `k`, `columns`, `filter`, `distance_type`, `nprobes`, `ef`, `refine_factor`, `prefilter`, `offset`, `version`, `with_row_id`, `bypass_vector_index`, `fast_search`, `vector_column`, `full_text_query`, `lower_bound`/`upper_bound`, `branch`), response `Content-Type: application/vnd.apache.arrow.file`. |
+| Live service probe | LanceDB Cloud, server release 1.16.1 | 2026-12-09 | High | Arrow IPC *file* answers; `"vector": {}` plain scan in `_rowid` order without `_distance`; `vector`/`k` are required; server-side `_rowid` filters; `version` pinning and 404 on a cleaned-up version; `_rowid` is a row address (`4294967296` in fragment 1); `describe` nests the list element type in `fields[0]`; quoted literals rejected against `int64`. |
+| Official Docs | https://lance.org/guide/row_ids/ | 2026-12-09 | High | `_rowid` is the row address `(fragment_id << 32) \| offset` unless stable row IDs are enabled; updates and compaction change it. |
 | Official Docs | https://docs.lancedb.com/api-reference/rest/table/analyze-query-execution-plan.md | 2026-07-09 | Medium | Cross-confirmed the same request-body field list as the query endpoint (shared schema), confirming field names/types independently. |
 | Official Docs | https://docs.lancedb.com/enterprise/authentication.md | 2026-07-09 | High | Confirms two supported auth modes (API key, OAuth 2.0) and that API-key auth is the simple/default path; confirms `x-api-key` header usage elsewhere in docs; Enterprise-specific host_override concept not applicable to Cloud. |
 | Third-party (dltHub source docs) | https://dlthub.com/context/source/lancedb | 2026-07-09 | Medium | Independently confirmed base URL pattern `https://{db}.{region}.api.lancedb.com/v1` and `x-api-key` header requirement — cross-checked against reference implementation and official docs. |
@@ -365,4 +372,4 @@ The `describe` response's `schema.fields[].type` (Arrow-derived) maps to Spark t
 - **`limit` default/max on List Tables**: not documented; the reference implementation's value of `100` is carried forward as a validated default.
 - **List Tables sort order**: not documented; do not depend on ordering for diffing.
 - **Primary key discovery**: LanceDB's unenforced primary key (set via SDK, not REST) is not surfaced by the `describe` endpoint; must remain a user-supplied table option.
-- **Exact Arrow IPC sub-format** of query responses (file vs. stream) may vary; implement both-format fallback parsing as the reference implementation does.
+- **Arrow IPC sub-format**: the live service returns the file format (verified 2026-12-09); the connector still accepts the stream format.

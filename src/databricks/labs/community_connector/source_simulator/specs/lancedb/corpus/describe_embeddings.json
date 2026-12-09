@@ -1,0 +1,54 @@
+{
+  "table": "embeddings",
+  "version": 3,
+  "schema": {
+    "fields": [
+      {
+        "name": "id",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": false
+      },
+      {
+        "name": "source",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "vector",
+        "type": {
+          "type": "fixed_size_list",
+          "fields": [
+            {
+              "name": "item",
+              "type": {
+                "type": "double"
+              },
+              "nullable": true
+            }
+          ],
+          "length": 4
+        },
+        "nullable": true
+      },
+      {
+        "name": "created_at",
+        "type": {
+          "type": "timestamp:us:UTC"
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 0,
+    "num_fragments": 1
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.1"
+  }
+}

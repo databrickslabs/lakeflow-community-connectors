@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "text": "alpha",
+    "updated_at": 1,
+    "vector": [
+      0.1,
+      0.2
+    ],
+    "_rowid": 0
+  },
+  {
+    "id": 2,
+    "text": "bravo",
+    "updated_at": 2,
+    "vector": [
+      0.2,
+      0.3
+    ],
+    "_rowid": 1
+  },
+  {
+    "id": 3,
+    "text": "charlie",
+    "updated_at": 3,
+    "vector": [
+      0.3,
+      0.4
+    ],
+    "_rowid": 2
+  },
+  {
+    "id": 4,
+    "text": "delta",
+    "updated_at": 4,
+    "vector": [
+      0.4,
+      0.5
+    ],
+    "_rowid": 3
+  },
+  {
+    "id": 5,
+    "text": "echo",
+    "updated_at": 5,
+    "vector": [
+      0.5,
+      0.6
+    ],
+    "_rowid": 4
+  },
+  {
+    "id": 6,
+    "text": "foxtrot",
+    "updated_at": 6,
+    "vector": [
+      0.6,
+      0.7
+    ],
+    "_rowid": 4294967296
+  }
+]

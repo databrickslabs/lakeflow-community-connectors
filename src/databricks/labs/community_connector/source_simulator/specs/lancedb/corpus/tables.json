@@ -1,4 +1,31 @@
 {
-  "tables": [],
-  "page_token": null
+  "tables": [
+    "cdc_demo",
+    "documents",
+    "embeddings",
+    "my_table1",
+    "my_table2",
+    "my_table3"
+  ],
+  "table_entries": [
+    {
+      "name": "cdc_demo"
+    },
+    {
+      "name": "documents"
+    },
+    {
+      "name": "embeddings"
+    },
+    {
+      "name": "my_table1"
+    },
+    {
+      "name": "my_table2"
+    },
+    {
+      "name": "my_table3"
+    }
+  ],
+  "page_token": "my_table3"
 }
