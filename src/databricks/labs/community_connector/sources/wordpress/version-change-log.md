@@ -1,0 +1,35 @@
+# `wordpress` connector version history
+
+## 0.1.1 — 2026-12-09 - PATCH
+
+### Changes
+- The generated Spark source can be registered without serializing the driver's Spark session.
+
+### Compatibility
+- All tables retain their existing schemas and offsets. Requires `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Downgrading to 0.1.0 restores the previous generated Spark registration code.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/339
+
+## 0.1.0 — 2026-11-12 - INITIAL
+
+### Changes
+- Added WordPress connector for Lakeflow Community Connectors.
+
+### Compatibility
+- Requires `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- Initial release.
+
+### Rollback
+- No earlier release.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/239

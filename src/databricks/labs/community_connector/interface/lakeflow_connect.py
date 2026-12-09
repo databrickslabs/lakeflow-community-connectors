@@ -20,6 +20,15 @@ class LakeflowConnect(ABC):
         """
         self.options = options
 
+    def requires_trigger_available_now(self) -> bool:
+        """Return whether this connector requires Spark Trigger.AvailableNow.
+
+        Streaming readers enforce this hook before the first source read. Opt in
+        when a stream needs a finite target per run. Batch reads (spark.read)
+        are outside the Spark trigger lifecycle and do not consult this hook.
+        """
+        return False
+
     @abstractmethod
     def list_tables(self) -> list[str]:
         """
