@@ -60,7 +60,7 @@ Workflow:
 
 1. Run pytest in record mode:
    ```bash
-   CONNECTOR_TEST_MODE=record \
+   CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
      pytest tests/unit/sources/{source}/ -v
    ```
