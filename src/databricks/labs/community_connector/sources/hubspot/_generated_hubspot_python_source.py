@@ -2852,7 +2852,9 @@ def register_lakeflow_source(spark):
                 raise RuntimeError("Malformed HubSpot archive timestamp timezone")
             return parsed.astimezone(timezone.utc)
 
-        def read_table_deletes(self, table_name, start_offset, table_options):
+        def read_table_deletes(  # pylint: disable=too-many-statements
+            self, table_name, start_offset, table_options
+        ):
             """Drain the frozen archive window before advancing its checkpoint.
 
             Args:
@@ -2865,11 +2867,13 @@ def register_lakeflow_source(spark):
                 Tuple of (deleted_records, new_offset) where updatedAt contains archivedAt value
             """
             start = start_offset or {}
+            # A resource table has no archive; its route fails closed itself.
             resource = self._non_crm_route(table_name)
             if resource is not None:
                 return iter([]), start
-            if table_name not in self.list_tables():
-                raise ValueError(f"Unsupported table: {table_name}")
+            # Gate before any short-circuit: a disabled or caught-up delete flow
+            # must still fail closed on a cached discovery failure.
+            self._validate_supported_table(table_name)
             if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 
@@ -2965,7 +2969,7 @@ def register_lakeflow_source(spark):
 
             return rows(), {"updatedAt": self._init_ts}
 
-        def _read_data(  # pylint: disable=too-many-statements
+        def _read_data(  # pylint: disable=too-many-statements,too-many-locals,too-many-branches
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
             table_options: Dict[str, str] = None
         ):
@@ -3107,7 +3111,7 @@ def register_lakeflow_source(spark):
                         continue
                     break
 
-                if (
+                if (  # pylint: disable=too-many-boolean-expressions
                     incremental
                     and not tie_query
                     and cap_timestamp is None
@@ -3270,7 +3274,7 @@ def register_lakeflow_source(spark):
 
             return records, next_after
 
-        def _fetch_incremental_batch(
+        def _fetch_incremental_batch(  # pylint: disable=too-many-locals
             self,
             table_name: str,
             property_names: List[str],
