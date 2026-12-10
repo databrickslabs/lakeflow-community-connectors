@@ -246,6 +246,12 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 ### Query is slow or times out on large tables
 - Lower or raise `batch_size` (range `1`–`10000`) to tune request size; the default is `1000`.
 - Use the `columns` option to read only the columns you need — excluding large vector/binary columns can substantially reduce transfer size.
+- **`cdc` / `append` first runs on large tables:** each batch first reads the cursor column of every row after the last-synced value, to find where the batch ends. That pass costs more per batch the more rows remain, so a backfill with many small batches does more work than one with fewer, larger ones. Raise `max_records_per_batch` (the default is `1000`) for the first run of a large table. Later runs only see new rows, so they stay cheap.
+- **Tested volume:** a 49,484-row table with a 64-dimension vector, 21 fragments, deleted rows and updated rows was ingested completely on Databricks serverless as both `snapshot` and `cdc` (batches of 5,000). Each run took about 1.5 minutes, and a second run added no rows.
+
+### A read stops with "out of `_rowid` order" or "count_rows reports"
+- Every scan checks that rows arrive in increasing `_rowid` order and that their number matches the service's `count_rows` for the same filter and table version. The read stops rather than skip or invent rows if either check fails.
+- Re-run the pipeline. If the error repeats, report it together with the table's `describe` output (row count, fragments, deleted rows): it means the service returned rows in an order the connector cannot page safely.
 
 ---
 
