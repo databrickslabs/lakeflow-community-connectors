@@ -95,6 +95,14 @@ def _decode_dict_option(option_name: str, value: str | None) -> dict:
     return decoded
 
 
+def _check_stream_trigger(connector: LakeflowConnect, table_name: str, prepared: bool) -> None:
+    if not prepared and connector.requires_trigger_available_now():
+        raise ValueError(
+            f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
+            "Start the stream with .trigger(availableNow=True)."
+        )
+
+
 # PySpark's DataSource API requires camelCase method names and inherits
 # semantics from the parent class, so per-method docstrings are redundant.
 # pylint: disable=invalid-name,missing-function-docstring
@@ -121,11 +129,12 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         return {}
 
     def read(self, start: dict) -> (Iterator[tuple], dict):
-        if (
-            self.lakeflow_connect.requires_trigger_available_now()
-            and not self._available_now_prepared
-        ):
-            raise ValueError("This connector requires Spark Trigger.AvailableNow")
+        _check_stream_trigger(
+            self.lakeflow_connect, self.options[TABLE_NAME], self._available_now_prepared
+        )
+        return self._read_from(start)
+
+    def _read_from(self, start: dict) -> tuple[Iterator[tuple], dict]:
         is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
         # Strip delete flow options before passing to connector
         table_options = {
@@ -149,7 +158,9 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         # start offset will always yield the same set of records.
         # For tables ingested as incremental CDC, it is only necessary that no new changes
         # are missed in the returned records.
-        return self.read(start)[0]
+        # Spark can replay a planned batch on a fresh worker reader. Only the
+        # planning reader receives prepareForTriggerAvailableNow().
+        return self._read_from(start)[0]
 
     def prepareForTriggerAvailableNow(self) -> None:
         self._available_now_prepared = True
@@ -194,11 +205,7 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
                 f"got {type(limit).__name__}. Micro-batch sizing must be controlled "
                 f"by the connector implementation (table_options), not the engine."
             )
-        if (
-            self.lakeflow_connect.requires_trigger_available_now()
-            and not self._available_now_prepared
-        ):
-            raise ValueError("This connector requires Spark Trigger.AvailableNow")
+        _check_stream_trigger(self.lakeflow_connect, self.table_name, self._available_now_prepared)
         return self.lakeflow_connect.latest_offset(
             self.table_name, self.table_options, start
         )

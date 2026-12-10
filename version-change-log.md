@@ -5,7 +5,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 ## 0.2.0 — 2026-12-09 - MINOR
 
 ### Changes
-- Streaming sources can opt in to an AvailableNow check before source I/O.
+- Streaming sources can require AvailableNow during planning. A worker can replay an already planned batch without receiving the planning callback.
 
 ### Compatibility
 - Existing connectors keep their streaming behavior by default. Batch reads use their existing interfaces.
@@ -14,7 +14,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 - No action required.
 
 ### Rollback
-- Sources that require the new hook must keep framework 0.2.0 or later.
+- Downgrading to 0.1.0 is safe for connectors that use the default. Keep 0.2.0 or later for any connector that requires AvailableNow enforcement.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/339

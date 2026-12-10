@@ -6,6 +6,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### Changes
 - The generated Spark source can be registered without serializing the driver's Spark session.
+- The generated reader supports the optional AvailableNow hook. This connector keeps its existing trigger behavior.
 
 ### Compatibility
 - All tables retain their existing schemas and offsets. Requires `lakeflow-community-connectors>=0.1.0`.
@@ -18,6 +19,23 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/339
+
+## 1.0.1 — 2026-11-13 - PATCH
+
+### Changes
+- Convert empty objects in struct fields to null so the pipeline can ingest data products with no attached assets. Log the connector version at startup.
+
+### Compatibility
+- Existing table schemas and checkpoints remain valid. Requires `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Version 1.0.0 can fail on records with empty structs.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/317
 
 ## 1.0.0 — 2026-11-04 - MAJOR
 

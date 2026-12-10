@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 from pyspark.sql.streaming.datasource import ReadAllAvailable
-from pyspark.sql.types import StructType
+from pyspark.sql.types import IntegerType, StructField, StructType
 
 from databricks.labs.community_connector.interface.lakeflow_connect import LakeflowConnect
 from databricks.labs.community_connector.sources.example import _generated_example_python_source
@@ -12,6 +12,8 @@ from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
     LakeflowPartitionedStreamReader,
     LakeflowStreamReader,
 )
+
+_SCHEMA = StructType([StructField("seq", IntegerType())])
 
 
 class _DefaultConnector(LakeflowConnect):
@@ -25,7 +27,8 @@ class _DefaultConnector(LakeflowConnect):
         return {}
 
     def read_table(self, table_name, start_offset, table_options):
-        return iter(()), {}
+        first = start_offset.get("seq", 0) + 1
+        return iter([{"seq": first}, {"seq": first + 1}]), {"seq": first + 1}
 
     def latest_offset(self, table_name, table_options, start_offset):
         return {"seq": 0}
@@ -47,9 +50,9 @@ class _AvailableNowConnector(_DefaultConnector):
     def get_partitions(self, table_name, table_options, start_offset, end_offset):
         return []
 
-    def read_partition(self, table_name, partition, table_options):
+    def read_table(self, table_name, start_offset, table_options):
         self.read_calls += 1
-        return iter(())
+        return super().read_table(table_name, start_offset, table_options)
 
 
 def test_default_connectors_keep_existing_stream_behavior():
@@ -60,11 +63,21 @@ def test_default_connectors_keep_existing_stream_behavior():
     assert reader.latestOffset({}, ReadAllAvailable()) == {"seq": 0}
 
 
+def test_default_simple_reader_returns_rows_and_offset_without_callback():
+    reader = LakeflowStreamReader({"tableName": "events"}, _SCHEMA, _DefaultConnector({}))
+    rows, end = reader.read({"seq": 5})
+    assert [row.seq for row in rows] == [6, 7]
+    assert end == {"seq": 7}
+
+
 def test_opt_in_partitioned_connector_fails_before_io_until_available_now_callback():
     connector = _AvailableNowConnector()
     reader = LakeflowPartitionedStreamReader({"tableName": "events"}, StructType([]), connector)
 
-    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+    with pytest.raises(
+        ValueError,
+        match=r"_AvailableNowConnector table 'events' requires Spark Trigger\.AvailableNow",
+    ):
         reader.latestOffset({}, ReadAllAvailable())
     assert connector.offset_calls == 0
 
@@ -75,14 +88,38 @@ def test_opt_in_partitioned_connector_fails_before_io_until_available_now_callba
 
 def test_opt_in_simple_reader_fails_before_io_until_available_now_callback():
     connector = _AvailableNowConnector()
-    reader = LakeflowStreamReader({"tableName": "events"}, StructType([]), connector)
+    reader = LakeflowStreamReader({"tableName": "events"}, _SCHEMA, connector)
 
-    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+    with pytest.raises(
+        ValueError,
+        match=r"_AvailableNowConnector table 'events' requires Spark Trigger\.AvailableNow",
+    ):
         reader.read({})
     assert connector.read_calls == 0
 
     reader.prepareForTriggerAvailableNow()
-    assert reader.read({})[1] == {}
+    rows, end = reader.read({})
+    assert [row.seq for row in rows] == [1, 2]
+    assert end == {"seq": 2}
+    assert connector.read_calls == 1
+
+
+def test_fresh_simple_reader_replays_planned_rows_without_trigger_callback():
+    options = {"tableName": "events"}
+    start = {"seq": 5}
+    planner = LakeflowStreamReader(options, _SCHEMA, _AvailableNowConnector())
+    planner.prepareForTriggerAvailableNow()
+    rows, end = planner.read(start)
+    assert [row.seq for row in rows] == [6, 7]
+    assert end == {"seq": 7}
+
+    connector = _AvailableNowConnector()
+    worker = LakeflowStreamReader(options, _SCHEMA, connector)
+    assert [row.seq for row in worker.readBetweenOffsets(start, end)] == [6, 7]
+    assert connector.read_calls == 1
+    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+        worker.read(end)
+    assert connector.read_calls == 1
 
 
 def test_generated_simple_reader_enforces_opt_in_before_source_io(monkeypatch):
