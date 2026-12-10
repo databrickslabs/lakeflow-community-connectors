@@ -565,6 +565,54 @@ def test_denied_custom_schema_scope_tolerates_resource_snapshot_reads(generated)
 
 
 @pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", [403, 500, 503])
+def test_discovery_rule_is_unified_across_standard_and_resource_reads(generated, status):
+    """One rule: 403 is tolerated everywhere; any other cached failure fails
+    standard CRM reads, deletes and resource snapshot reads closed."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    stamp = "2024-03-01T00:00:00.000Z"
+    parent = {"id": "1", "updatedAt": stamp, "properties": {}}
+    pipeline = {"id": "p1", "label": "Sales", "displayOrder": 1, "stages": []}
+
+    def get(url, **_kwargs):
+        path = urlparse(url).path
+        if path == "/crm-object-schemas/2026-09/schemas":
+            return _Response(status_code=status)
+        if path == "/crm/properties/2026-09/contacts":
+            return _Response({"results": []})
+        if path == "/crm/objects/2026-09/contacts":
+            return _Response({"results": [parent]})
+        assert path.startswith("/crm/pipelines/2026-09/")
+        return _Response({"results": [pipeline]})
+
+    reads = {
+        "standard schema": lambda: conn.get_table_schema("contacts", {}),
+        "standard metadata": lambda: conn.read_table_metadata("contacts", {}),
+        "standard read": lambda: list(conn.read_table("contacts", {}, {})[0]),
+        "standard deletes": lambda: conn.read_table_deletes("contacts", {}, {}),
+        "resource schema": lambda: conn.get_table_schema("pipelines", {}),
+        "resource metadata": lambda: conn.read_table_metadata("pipelines", {}),
+        "resource read": lambda: list(conn.read_table("pipelines", {}, {})[0]),
+    }
+    with mock.patch("requests.get", side_effect=get), mock.patch(
+        "requests.post", side_effect=_empty_associations
+    ), mock.patch("time.sleep"):
+        if status == 403:
+            assert "pipelines" in conn.list_tables()
+            for name, read in reads.items():
+                assert read() is not None, name
+            assert conn._custom_objects_failure is None
+            return
+        with pytest.warns(RuntimeWarning, match="listing built-in tables only"):
+            conn.list_tables()
+        for name, read in reads.items():
+            with pytest.raises(RuntimeError, match=f"status={status}"):
+                read()
+                pytest.fail(f"{name} read through a cached discovery failure")
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_discovery_rejects_non_dict_json_without_breaking_standard_tables(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._get_custom_schemas = mock.Mock(return_value=_Response([]))
