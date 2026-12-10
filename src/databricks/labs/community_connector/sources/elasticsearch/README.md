@@ -23,7 +23,7 @@ This documentation provides setup instructions and reference information for the
 | `username` | string | one auth method | User name for HTTP Basic authentication; requires `password`. | `lakeflow_reader` |
 | `password` | string | one auth method | Password for `username`. | |
 | `authentication` | string | no | `API_KEY`, `BEARER` or `BASIC`. When omitted, the connector uses the first method whose credentials are set, in the order `api_key`, `token`, `username`/`password`. | `API_KEY` |
-| `verify_ssl` | boolean | no | `false` disables TLS certificate verification, for example for a self-signed certificate. Default `true`. | `true` |
+| `verify_ssl` | boolean | no | `false` disables TLS certificate verification, which exposes credentials and data to interception (see **TLS** below). Default `true`. | `true` |
 | `externalOptionsAllowList` | string | yes | Table options the pipeline may pass to the connector. Must be exactly: `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` | `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` |
 
 `externalOptionsAllowList` is required because the connector supports per-table options (see [Table Configurations](#table-configurations)).
@@ -50,7 +50,9 @@ This documentation provides setup instructions and reference information for the
   Use the `encoded` value of the response as `api_key`.
 - **Bearer token**: create a service account token (`POST /_security/service/<namespace>/<service>/credential/token/<name>`) or obtain an access token from your identity provider, then use it as `token`. The connector does not refresh tokens; use a long-lived token or an API key for scheduled pipelines.
 - **User name and password**: create a user with a role that has the privileges listed in [Prerequisites](#prerequisites).
-- **TLS**: keep `verify_ssl=true` with certificates from a public CA (Elastic Cloud). Set `verify_ssl=false` only for clusters with a self-signed certificate on a network you control.
+- **TLS**: keep `verify_ssl=true`. Elastic Cloud and clusters with a certificate from a public CA work without changes.
+  - **Risk of `verify_ssl=false`**: the connector then accepts any certificate, so it can't tell the real cluster from an impostor. Anyone who can intercept or redirect traffic between Databricks and the cluster (for example through DNS spoofing or a compromised proxy) can capture the API key, token or password, and read or alter the ingested data without either side noticing.
+  - Use `verify_ssl=false` only for testing, or for a cluster with a self-signed certificate on a private network you control. For production, give the cluster a certificate from a public CA.
 
 ### Create a Unity Catalog Connection
 
