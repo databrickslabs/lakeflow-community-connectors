@@ -72,6 +72,12 @@ Tables are discovered from the service root:
 `_`: layer 0 `Park Assets` becomes `layer_0_park_assets`. Group layers are skipped. Columns come
 from each layer's `fields`, plus a `geometry` column for layers with geometry.
 
+**Deletes are not captured.** A feature deleted in ArcGIS stays in the destination table. The
+connector reads through the layer's `query` operation, which only returns features that still
+exist; ArcGIS reports deletes only on services with change tracking (`extractChanges`) or
+archiving (`queryForDeletes`) enabled, which this connector does not use. To drop deleted
+features, run a full refresh of the table.
+
 ## Table Configurations
 
 ### Source & Destination
@@ -112,7 +118,7 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
   was enabled) are read first.
 - **`append`** pages by `OBJECTID` up to the highest `OBJECTID` when the run started. It picks up
   new rows only; updates to existing rows are not seen.
-- Deletes are not captured.
+- Deletes are not captured (see Supported Objects).
 - Reads do not use `resultOffset`, so layers without `supportsPagination` are supported.
 
 ## Data Type Mapping
@@ -188,7 +194,7 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 ### Limitations
 
 - Feature attachments and relationship classes are not ingested.
-- Deletes are not captured.
+- Deletes are not captured (see Supported Objects).
 - Date fields are read as UTC. Layers with a non-UTC `dateFieldsTimeReference` are not adjusted.
 - `cdc` needs edit dates reported to the second or finer; a layer that reports more coarsely fails
   with a clear error.
