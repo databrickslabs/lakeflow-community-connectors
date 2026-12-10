@@ -1,0 +1,69 @@
+{
+  "id": 2,
+  "name": "Inspections",
+  "type": "Table",
+  "objectIdField": "ObjectId",
+  "maxRecordCount": 2000,
+  "advancedQueryCapabilities": {
+    "supportsPagination": true,
+    "supportsOrderBy": true,
+    "supportsQueryWithResultType": true
+  },
+  "editFieldsInfo": {
+    "creationDateField": "CreationDate",
+    "creatorField": "Creator",
+    "editDateField": "EditDate",
+    "editorField": "Editor"
+  },
+  "fields": [
+    {
+      "name": "ObjectId",
+      "type": "esriFieldTypeOID",
+      "alias": "ObjectId",
+      "nullable": false
+    },
+    {
+      "name": "AssetGlobalID",
+      "type": "esriFieldTypeGUID",
+      "alias": "AssetGlobalID",
+      "nullable": true
+    },
+    {
+      "name": "Inspector",
+      "type": "esriFieldTypeString",
+      "alias": "Inspector",
+      "nullable": true
+    },
+    {
+      "name": "Score",
+      "type": "esriFieldTypeInteger",
+      "alias": "Score",
+      "nullable": true
+    },
+    {
+      "name": "InspectedAt",
+      "type": "esriFieldTypeTimestampOffset",
+      "alias": "InspectedAt",
+      "nullable": true
+    },
+    {
+      "name": "Notes",
+      "type": "esriFieldTypeString",
+      "alias": "Notes",
+      "nullable": true
+    },
+    {
+      "name": "CreationDate",
+      "type": "esriFieldTypeDate",
+      "alias": "CreationDate",
+      "nullable": true
+    },
+    {
+      "name": "EditDate",
+      "type": "esriFieldTypeDate",
+      "alias": "EditDate",
+      "nullable": true
+    }
+  ],
+  "_simulator_sub_ms_dates": true
+}

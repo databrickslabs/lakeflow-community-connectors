@@ -1,0 +1,414 @@
+"""Tests for the ArcGIS Feature Service connector.
+
+Two layers:
+
+* ``TestArcgisConnector`` runs the shared ``LakeflowConnectTests`` contract
+  suite against the simulator at ``source_simulator/specs/arcgis/`` (a city
+  parks service with a cdc layer, an append layer and a cdc table), plus
+  multi-batch reads on each cursor path. This is what CI runs.
+
+* The module-level ``@responses.activate`` tests drive edge cases the fixed
+  corpus can't: thousands of rows with one edit date, a server that caps pages
+  below what the connector asked for, token handling, and option parsing.
+  They reuse the simulator's ``run_query`` so the fake server has the same
+  where / orderByFields semantics.
+"""
+
+import json
+import re
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import responses
+
+from databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service import (  # noqa: E501
+    run_query,
+)
+from databricks.labs.community_connector.sources.arcgis import ArcgisLakeflowConnect
+from databricks.labs.community_connector.sources.arcgis.arcgis import _sql_timestamp
+from tests.unit.sources.test_suite import LakeflowConnectTests
+
+SERVICE_URL = "https://services.example.com/arcgis/rest/services/Parks/FeatureServer"
+BULK_EDIT_MS = 1736899200123  # shared by Park Assets rows 3-14 in the corpus
+
+
+def _drain(connector, table, options, max_calls=50):
+    """Call read_table until the offset stops changing. Returns (rows, offsets)."""
+    offset, rows, offsets = {}, [], []
+    for _ in range(max_calls):
+        records, new_offset = connector.read_table(table, offset, options)
+        rows.extend(records)
+        if new_offset == offset:
+            return rows, offsets
+        offsets.append(new_offset)
+        offset = new_offset
+    raise AssertionError(f"{table} did not converge; offsets: {offsets}")
+
+
+class TestArcgisConnector(LakeflowConnectTests):
+    connector_class = ArcgisLakeflowConnect
+    simulator_source = "arcgis"
+    # The simulator never validates these. Keys match the connection
+    # parameters in connector_spec.yaml.
+    replay_config = {
+        "service_url": SERVICE_URL,
+        "token": "simulator-fake-token",
+        "timeout": "30",
+        "max_retries": "5",
+    }
+
+    def test_lists_layers_and_tables_but_not_group_layers(self):
+        assert self.connector.list_tables() == [
+            "layer_0_park_assets",
+            "layer_1_trails",
+            "table_2_inspections",
+        ]
+
+    def test_ingestion_type_follows_editor_tracking(self):
+        meta = {t: self.connector.read_table_metadata(t, {}) for t in self.connector.list_tables()}
+        assert meta["layer_0_park_assets"] == {
+            "primary_keys": ["OBJECTID"],
+            "cursor_field": "last_edited_date",
+            "ingestion_type": "cdc",
+        }
+        assert meta["layer_1_trails"]["ingestion_type"] == "append"
+        assert meta["table_2_inspections"]["cursor_field"] == "EditDate"
+
+    def test_cdc_bulk_edit_reads_every_row_in_small_batches(self):
+        """Rows 3-14 share one edit date; 4-row batches must still page through them."""
+        options = {"max_records_per_batch": "4", "page_size": "4"}
+        rows, offsets = _drain(ArcgisLakeflowConnect(self.config), "layer_0_park_assets", options)
+
+        oids = [r["OBJECTID"] for r in rows]
+        # Every corpus row once, including the two with no edit date, and
+        # none of the future-dated rows the simulator adds past the cap.
+        assert sorted(oids) == list(range(1, 25))
+        assert len(oids) == len(set(oids))
+        # The first two batches both end inside the bulk edit: same cursor,
+        # growing OBJECTID tiebreaker. The old cursor stopped moving here.
+        assert offsets[0] == {"phase": "edits", "cursor": BULK_EDIT_MS, "oid": 6}
+        assert offsets[1] == {"phase": "edits", "cursor": BULK_EDIT_MS, "oid": 10}
+
+    def test_cdc_sub_millisecond_dates_read_every_row(self):
+        """Inspections emulates ArcGIS Online: rows 4-7 share a reported
+        millisecond, and their hidden sub-millisecond order runs against OBJECTID."""
+        options = {"max_records_per_batch": "2", "page_size": "2"}
+        rows, _ = _drain(ArcgisLakeflowConnect(self.config), "table_2_inspections", options)
+        assert sorted(r["ObjectId"] for r in rows) == list(range(1, 9))
+
+    def test_append_reads_server_capped_pages(self):
+        """Trails: maxRecordCount 4, no supportsPagination, 5-record batches."""
+        rows, offsets = _drain(
+            ArcgisLakeflowConnect(self.config), "layer_1_trails", {"max_records_per_batch": "5"}
+        )
+        assert [r["OBJECTID"] for r in rows] == [100 + i * 3 for i in range(1, 11)]
+        # Two full server pages (8 rows) in the first batch, the rest after.
+        assert offsets == [{"oid": 124}, {"oid": 130}]
+
+    def test_start_date_skips_older_rows_and_null_edit_dates(self):
+        start = BULK_EDIT_MS + 1
+        rows, _ = _drain(
+            ArcgisLakeflowConnect(self.config), "layer_0_park_assets", {"start_date": str(start)}
+        )
+        assert sorted(r["OBJECTID"] for r in rows) == list(range(15, 25))
+
+    def test_dates_are_emitted_as_iso_utc(self):
+        records, _ = self.connector.read_table("table_2_inspections", {}, {})
+        first = next(iter(records))
+        assert first["EditDate"].endswith("+00:00")
+        assert first["InspectedAt"] == "2025-03-01T09:30:00.000+11:00"
+
+    def test_geometry_as_geojson_or_esri(self):
+        records, _ = self.connector.read_table("layer_0_park_assets", {}, {})
+        geom = json.loads(next(iter(records))["geometry"])
+        assert geom["type"] == "Point"
+
+        records, _ = self.connector.read_table(
+            "layer_0_park_assets", {}, {"geometry_format": "esri"}
+        )
+        assert set(json.loads(next(iter(records))["geometry"])) == {"x", "y"}
+
+        schema = self.connector.get_table_schema("layer_0_park_assets", {"return_geometry": False})
+        assert "geometry" not in schema.fieldNames()
+
+
+# ---------------------------------------------------------------------------
+# responses-backed tests
+# ---------------------------------------------------------------------------
+
+HOST_URL = "https://gis.example.org/arcgis/rest/services/Assets/FeatureServer"
+
+
+def _layer_info(maxrec=1000, edit_tracking=True, pagination=True):
+    fields = [
+        {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
+        {"name": "Name", "type": "esriFieldTypeString"},
+    ]
+    info = {
+        "id": 0,
+        "name": "Assets",
+        "geometryType": "esriGeometryPoint",
+        "objectIdField": "OBJECTID",
+        "maxRecordCount": maxrec,
+        "advancedQueryCapabilities": {"supportsPagination": pagination, "supportsOrderBy": True},
+        "fields": fields,
+    }
+    if edit_tracking:
+        fields.append({"name": "EditDate", "type": "esriFieldTypeDate"})
+        info["editFieldsInfo"] = {"editDateField": "EditDate"}
+    return info
+
+
+def _rows(n, edit_ms=None):
+    return [
+        {
+            "attributes": {"OBJECTID": i, "Name": f"asset {i}", "EditDate": edit_ms},
+            "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+        }
+        for i in range(1, n + 1)
+    ]
+
+
+def _fake_service(rows, info, *, server_info=None, on_query=None):
+    """Register a one-layer service. ``server_info`` is what the server pages by
+    when it differs from what the layer metadata advertises."""
+    calls = []
+    responses.add(
+        responses.GET,
+        HOST_URL,
+        json={"layers": [{"id": 0, "name": "Assets"}], "tables": []},
+    )
+    responses.add(responses.GET, f"{HOST_URL}/0", json=info)
+
+    def query(request):
+        calls.append(request)
+        params = {k: v[-1] for k, v in parse_qs(urlsplit(request.url).query).items()}
+        body = run_query(rows, server_info or info, params)
+        if on_query:
+            body = on_query(body)
+        return 200, {}, json.dumps(body)
+
+    responses.add_callback(responses.GET, re.compile(re.escape(f"{HOST_URL}/0/query")), query)
+    return calls
+
+
+@responses.activate
+def test_reviewer_case_3000_rows_one_edit_date():
+    """3000 rows with one EditDate and 2000-row batches: every row arrives once."""
+    _fake_service(_rows(3000, edit_ms=1699999999999), _layer_info())
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    rows, offsets = _drain(connector, "layer_0_assets", {"max_records_per_batch": "2000"})
+    assert sorted(r["OBJECTID"] for r in rows) == list(range(1, 3001))
+    # A checkpoint inside the shared edit time carries the OBJECTID; a drained
+    # read ends at the run's start time.
+    assert offsets == [
+        {"phase": "edits", "cursor": 1699999999999, "oid": 2000},
+        {"phase": "edits", "cursor": connector._init_time, "oid": None},
+    ]
+
+
+@responses.activate
+def test_enterprise_dates_reported_to_the_second():
+    """Found live on an ArcGIS Enterprise layer (Wildfire lines): edit dates are
+    reported to the whole second but stored with fractions, so a 1 ms window on
+    the reported value matches nothing and the read looped."""
+    info = {**_layer_info(maxrec=10), "_simulator_sub_ms_dates": True}
+    rows = _rows(30, edit_ms=1782135343000) + [
+        {"attributes": {"OBJECTID": 30 + i, "Name": "later", "EditDate": 1782135343000 + i * 1000},
+         "geometry": None}
+        for i in range(1, 6)
+    ]
+    for row in rows:  # hidden fractions of a second, against OBJECTID order
+        row["_sub_ms"] = 999 - row["attributes"]["OBJECTID"] * 10
+    one_ms = run_query(rows, info, {"where": (
+        f"EditDate >= {_sql_timestamp(1782135343000)} AND EditDate < {_sql_timestamp(1782135343001)}"
+    )})
+    assert one_ms["features"] == [], "fake server must reproduce the live 1 ms miss"
+
+    _fake_service(rows, info)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    got, _ = _drain(connector, "layer_0_assets", {"max_records_per_batch": "20"})
+    assert sorted(r["OBJECTID"] for r in got) == list(range(1, 36))
+
+
+@responses.activate
+def test_arcgis_online_sub_millisecond_edit_dates():
+    """Found live on an ArcGIS Online hosted layer: edit dates are stored below
+    the millisecond JSON reports, so ``EditDate = <reported ms>`` matches nothing
+    and rows sharing a millisecond can sort out of OBJECTID order. That layer
+    had 860 of 873 rows in one millisecond."""
+    info = {**_layer_info(maxrec=100), "_simulator_sub_ms_dates": True}
+    rows = _rows(860, edit_ms=1785869970994) + [
+        {"attributes": {"OBJECTID": 860 + i, "Name": "later", "EditDate": 1785869970994 + i * 1000},
+         "geometry": None}
+        for i in range(1, 14)
+    ]
+    for row in rows[:860]:  # precise order runs against OBJECTID inside the millisecond
+        row["_sub_ms"] = 1 - row["attributes"]["OBJECTID"] / 1000
+    eq = run_query(rows, info, {"where": f"EditDate = {_sql_timestamp(1785869970994)}"})
+    assert eq["features"] == [], "fake server must reproduce the live equality miss"
+
+    _fake_service(rows, info)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    got, _ = _drain(connector, "layer_0_assets", {"max_records_per_batch": "250"})
+    assert sorted(r["OBJECTID"] for r in got) == list(range(1, 874))
+
+
+@pytest.mark.parametrize("edit_tracking", [True, False])
+@responses.activate
+def test_reviewer_case_server_limit_below_request_geojson(edit_tracking):
+    """The server pages at 500 although the layer metadata gives no limit, and
+    GeoJSON reports exceededTransferLimit only under ``properties``."""
+    info = _layer_info(maxrec=None, edit_tracking=edit_tracking)
+
+    def only_properties_flag(body):
+        body.pop("exceededTransferLimit", None)
+        return body
+
+    _fake_service(
+        _rows(1200, edit_ms=1700000000000),
+        info,
+        server_info={**info, "maxRecordCount": 500},
+        on_query=only_properties_flag,
+    )
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    rows, _ = _drain(connector, "layer_0_assets", {})
+    assert sorted(r["OBJECTID"] for r in rows) == list(range(1, 1201))
+
+
+@responses.activate
+def test_token_is_a_header_and_table_options_cannot_redirect_it():
+    calls = _fake_service(_rows(3), _layer_info(edit_tracking=False))
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL, "token": "conn-secret"})
+    hostile = {"service_url": "https://attacker.example.net/FeatureServer", "token": "x"}
+    records, _ = connector.read_table("layer_0_assets", {}, hostile)
+    assert len(list(records)) == 3
+
+    for call in responses.calls:
+        assert call.request.url.startswith(HOST_URL)
+        assert "token" not in parse_qs(urlsplit(call.request.url).query)
+        assert call.request.headers["X-Esri-Authorization"] == "Bearer conn-secret"
+    assert calls
+
+
+@responses.activate
+def test_token_errors_are_reported_clearly():
+    responses.add(
+        responses.GET,
+        HOST_URL,
+        json={"error": {"code": 498, "message": "Invalid Token", "details": []}},
+    )
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL, "token": "expired"})
+    with pytest.raises(PermissionError, match="invalid or expired"):
+        connector.list_tables()
+
+
+def test_transient_errors_are_retried():
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL, "max_retries": "3"})
+    retry = connector._session.get_adapter(HOST_URL).max_retries
+    assert retry.total == 3
+    assert set(retry.status_forcelist) == {429, 500, 502, 503, 504}
+    assert retry.respect_retry_after_header
+
+
+def test_service_url_is_required():
+    with pytest.raises(ValueError, match="service_url"):
+        ArcgisLakeflowConnect({})
+
+
+@responses.activate
+def test_json_typed_table_configs_are_accepted():
+    """tableConfigs keep JSON types, e.g. ``"return_geometry": false``."""
+    _fake_service(_rows(2), _layer_info())
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    options = {"return_geometry": False, "max_records_per_batch": 10}
+    assert "geometry" not in connector.get_table_schema("layer_0_assets", options).fieldNames()
+    assert connector.read_table_metadata("layer_0_assets", options)["ingestion_type"] == "cdc"
+
+
+@responses.activate
+def test_start_date_accepts_iso_and_rejects_garbage():
+    calls = _fake_service(_rows(2, edit_ms=1704067200000), _layer_info())
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+
+    records, _ = connector.read_table("layer_0_assets", {}, {"start_date": "2024-01-01"})
+    assert len(list(records)) == 2
+    where = parse_qs(urlsplit(calls[-1].url).query)["where"][0]
+    assert "TIMESTAMP '2024-01-01 00:00:00.000'" in where
+
+    with pytest.raises(ValueError, match="start_date"):
+        connector.read_table("layer_0_assets", {}, {"start_date": "last tuesday"})
+    with pytest.raises(ValueError, match="cursor"):
+        connector.read_table(
+            "layer_0_assets", {"phase": "edits", "cursor": "2024-01-01", "oid": 1}, {}
+        )
+
+
+@responses.activate
+def test_lookback_rereads_window_once_per_instance():
+    recent = int(time.time() * 1000) - 10_000  # inside the 60 s lookback window
+    _fake_service(_rows(5, edit_ms=recent), _layer_info())
+    options = {"lookback_ms": "60000"}
+
+    first_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    _, offsets = _drain(first_run, "layer_0_assets", options)
+    checkpoint = offsets[-1]
+
+    # A new trigger re-reads the window once and ends at its own start time,
+    # so the re-read rows are committed; the next call converges.
+    second_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    records, offset = second_run.read_table("layer_0_assets", checkpoint, options)
+    assert len(list(records)) == 5
+    assert offset == {"phase": "edits", "cursor": second_run._init_time, "oid": None}
+    records, again = second_run.read_table("layer_0_assets", offset, options)
+    assert list(records) == [] and again == offset
+
+
+@responses.activate
+def test_checkpoint_past_run_start_skips_the_query():
+    calls = _fake_service(_rows(3, edit_ms=1700000000000), _layer_info())
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    ahead = {"phase": "edits", "cursor": connector._init_time + 1, "oid": 7}
+    records, offset = connector.read_table("layer_0_assets", ahead, {})
+    assert list(records) == [] and offset == ahead
+    assert calls == []
+
+
+@responses.activate
+def test_only_objectid_is_non_nullable():
+    """Found live: Shape__Area is declared nullable=false but is null for
+    features without geometry, which made Spark fail reading the column."""
+    info = _layer_info(edit_tracking=False)
+    info["fields"].append({"name": "Shape__Area", "type": "esriFieldTypeDouble", "nullable": False})
+    _fake_service(_rows(1), info)
+    schema = ArcgisLakeflowConnect({"service_url": HOST_URL}).get_table_schema("layer_0_assets", {})
+    assert {f.name: f.nullable for f in schema.fields} == {
+        "OBJECTID": False,
+        "Name": True,
+        "Shape__Area": True,
+        "geometry": True,
+    }
+
+
+@responses.activate
+def test_layer_without_order_by_support_is_rejected():
+    info = _layer_info()
+    info["advancedQueryCapabilities"]["supportsOrderBy"] = False
+    _fake_service(_rows(1), info)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    with pytest.raises(ValueError, match="orderByFields"):
+        connector.read_table_metadata("layer_0_assets", {})
+
+
+def test_sql_timestamp_keeps_milliseconds():
+    assert _sql_timestamp(1796783345123) == "TIMESTAMP '2026-12-09 02:29:05.123'"
+    assert _sql_timestamp(-1) == "TIMESTAMP '1969-12-31 23:59:59.999'"
+
+
+def test_sanitize_name():
+    sanitize = ArcgisLakeflowConnect._sanitize_name
+    assert sanitize("My Layer") == "my_layer"
+    assert sanitize("Layer.Name.123") == "layer_name_123"
+    assert sanitize("Multiple___Underscores") == "multiple_underscores"
+    assert sanitize("  ") == "unnamed"

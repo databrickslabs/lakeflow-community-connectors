@@ -1,0 +1,34 @@
+# ArcGIS Feature Service Community Connector Spec
+# Connection-level options live here; table-level options must appear in
+# external_options_allowlist so the pipeline can pass them through.
+
+display_name: ArcGIS Feature Service
+connection:
+  parameters:
+    - name: service_url
+      type: string
+      required: true
+      description: >
+        Feature Service root URL, e.g.
+        ``https://services.arcgis.com/<org>/arcgis/rest/services/<name>/FeatureServer``.
+        Read only from the connection, never from table options.
+    - name: token
+      type: string
+      required: false
+      secret: true
+      description: >
+        ArcGIS API key or access token. Sent in the ``X-Esri-Authorization``
+        header, never in the URL. Omit for public services.
+    - name: timeout
+      type: string
+      required: false
+      description: HTTP timeout per request, in seconds. Default 30.
+    - name: max_retries
+      type: string
+      required: false
+      description: >
+        Retries for HTTP 429, 500, 502, 503 and 504 and for connection errors,
+        with exponential backoff that honours ``Retry-After``. Default 5.
+
+# Per-table options the pipeline may pass through.
+external_options_allowlist: "where,out_fields,return_geometry,geometry_format,out_sr,page_size,max_records_per_batch,start_date,start_objectid,lookback_ms"

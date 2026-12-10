@@ -1,0 +1,506 @@
+[
+  {
+    "attributes": {
+      "OBJECTID": 1,
+      "GlobalID": "{00000001-0000-4000-8000-000000000001}",
+      "AssetName": "Bin 001",
+      "AssetType": "Bin",
+      "Condition": 2,
+      "HeightM": 0.75,
+      "InstallDate": "2011-02-11",
+      "ExternalId": 9000000000001,
+      "created_date": 1704153600000,
+      "last_edited_date": null
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.961,
+        -37.811
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 2,
+      "GlobalID": "{00000002-0000-4000-8000-000000000002}",
+      "AssetName": "Light 002",
+      "AssetType": "Light",
+      "Condition": 3,
+      "HeightM": 1.0,
+      "InstallDate": "2012-03-12",
+      "ExternalId": 9000000000002,
+      "created_date": 1704240000000,
+      "last_edited_date": null
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.96200000000002,
+        -37.812000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 3,
+      "GlobalID": "{00000003-0000-4000-8000-000000000003}",
+      "AssetName": "Tap 003",
+      "AssetType": "Tap",
+      "Condition": 4,
+      "HeightM": 1.25,
+      "InstallDate": "2013-04-13",
+      "ExternalId": 9000000000003,
+      "created_date": 1704326400000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.963,
+        -37.813
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 4,
+      "GlobalID": "{00000004-0000-4000-8000-000000000004}",
+      "AssetName": "Sign 004",
+      "AssetType": "Sign",
+      "Condition": 5,
+      "HeightM": 1.5,
+      "InstallDate": "2014-05-14",
+      "ExternalId": 9000000000004,
+      "created_date": 1704412800000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.964,
+        -37.814
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 5,
+      "GlobalID": "{00000005-0000-4000-8000-000000000005}",
+      "AssetName": "Shelter 005",
+      "AssetType": "Shelter",
+      "Condition": 1,
+      "HeightM": 1.75,
+      "InstallDate": "2015-06-15",
+      "ExternalId": 9000000000005,
+      "created_date": 1704499200000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.965,
+        -37.815000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 6,
+      "GlobalID": "{00000006-0000-4000-8000-000000000006}",
+      "AssetName": "Bench 006",
+      "AssetType": "Bench",
+      "Condition": 2,
+      "HeightM": 2.0,
+      "InstallDate": "2016-07-16",
+      "ExternalId": 9000000000006,
+      "created_date": 1704585600000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.966,
+        -37.816
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 7,
+      "GlobalID": "{00000007-0000-4000-8000-000000000007}",
+      "AssetName": "Bin 007",
+      "AssetType": "Bin",
+      "Condition": 3,
+      "HeightM": 2.25,
+      "InstallDate": "2017-08-17",
+      "ExternalId": 9000000000007,
+      "created_date": 1704672000000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.967,
+        -37.817
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 8,
+      "GlobalID": "{00000008-0000-4000-8000-000000000008}",
+      "AssetName": "Light 008",
+      "AssetType": "Light",
+      "Condition": 4,
+      "HeightM": 2.5,
+      "InstallDate": "2018-09-18",
+      "ExternalId": 9000000000008,
+      "created_date": 1704758400000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.96800000000002,
+        -37.818000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 9,
+      "GlobalID": "{00000009-0000-4000-8000-000000000009}",
+      "AssetName": "Tap 009",
+      "AssetType": "Tap",
+      "Condition": 5,
+      "HeightM": 2.75,
+      "InstallDate": "2019-01-10",
+      "ExternalId": 9000000000009,
+      "created_date": 1704844800000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.969,
+        -37.819
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 10,
+      "GlobalID": "{00000010-0000-4000-8000-000000000010}",
+      "AssetName": "Sign 010",
+      "AssetType": "Sign",
+      "Condition": 1,
+      "HeightM": 3.0,
+      "InstallDate": "2020-02-11",
+      "ExternalId": 9000000000010,
+      "created_date": 1704931200000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.97,
+        -37.82
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 11,
+      "GlobalID": "{00000011-0000-4000-8000-000000000011}",
+      "AssetName": "Shelter 011",
+      "AssetType": "Shelter",
+      "Condition": 2,
+      "HeightM": 3.25,
+      "InstallDate": "2021-03-12",
+      "ExternalId": 9000000000011,
+      "created_date": 1705017600000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.971,
+        -37.821000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 12,
+      "GlobalID": "{00000012-0000-4000-8000-000000000012}",
+      "AssetName": "Bench 012",
+      "AssetType": "Bench",
+      "Condition": 3,
+      "HeightM": 3.5,
+      "InstallDate": "2022-04-13",
+      "ExternalId": 9000000000012,
+      "created_date": 1705104000000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.972,
+        -37.822
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 13,
+      "GlobalID": "{00000013-0000-4000-8000-000000000013}",
+      "AssetName": "Bin 013",
+      "AssetType": "Bin",
+      "Condition": 4,
+      "HeightM": 3.75,
+      "InstallDate": "2023-05-14",
+      "ExternalId": 9000000000013,
+      "created_date": 1705190400000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.973,
+        -37.823
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 14,
+      "GlobalID": "{00000014-0000-4000-8000-000000000014}",
+      "AssetName": "Light 014",
+      "AssetType": "Light",
+      "Condition": 5,
+      "HeightM": 4.0,
+      "InstallDate": "2010-06-15",
+      "ExternalId": 9000000000014,
+      "created_date": 1705276800000,
+      "last_edited_date": 1736899200123
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.97400000000002,
+        -37.824000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 15,
+      "GlobalID": "{00000015-0000-4000-8000-000000000015}",
+      "AssetName": "Tap 015",
+      "AssetType": "Tap",
+      "Condition": 1,
+      "HeightM": 4.25,
+      "InstallDate": "2011-07-16",
+      "ExternalId": 9000000000015,
+      "created_date": 1705363200000,
+      "last_edited_date": 1736902800138
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.975,
+        -37.825
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 16,
+      "GlobalID": "{00000016-0000-4000-8000-000000000016}",
+      "AssetName": "Sign 016",
+      "AssetType": "Sign",
+      "Condition": 2,
+      "HeightM": 4.5,
+      "InstallDate": "2012-08-17",
+      "ExternalId": 9000000000016,
+      "created_date": 1705449600000,
+      "last_edited_date": 1736906400139
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.976,
+        -37.826
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 17,
+      "GlobalID": "{00000017-0000-4000-8000-000000000017}",
+      "AssetName": "Shelter 017",
+      "AssetType": "Shelter",
+      "Condition": 3,
+      "HeightM": 4.75,
+      "InstallDate": "2013-09-18",
+      "ExternalId": 9000000000017,
+      "created_date": 1705536000000,
+      "last_edited_date": 1736910000140
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.977,
+        -37.827000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 18,
+      "GlobalID": "{00000018-0000-4000-8000-000000000018}",
+      "AssetName": "Bench 018",
+      "AssetType": "Bench",
+      "Condition": 4,
+      "HeightM": 5.0,
+      "InstallDate": "2014-01-10",
+      "ExternalId": 9000000000018,
+      "created_date": 1705622400000,
+      "last_edited_date": 1736913600141
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.978,
+        -37.828
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 19,
+      "GlobalID": "{00000019-0000-4000-8000-000000000019}",
+      "AssetName": "Bin 019",
+      "AssetType": "Bin",
+      "Condition": 5,
+      "HeightM": 5.25,
+      "InstallDate": "2015-02-11",
+      "ExternalId": 9000000000019,
+      "created_date": 1705708800000,
+      "last_edited_date": 1736917200142
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.979,
+        -37.829
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 20,
+      "GlobalID": "{00000020-0000-4000-8000-000000000020}",
+      "AssetName": "Light 020",
+      "AssetType": "Light",
+      "Condition": 1,
+      "HeightM": 5.5,
+      "InstallDate": "2016-03-12",
+      "ExternalId": 9000000000020,
+      "created_date": 1705795200000,
+      "last_edited_date": 1736920800143
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.98000000000002,
+        -37.830000000000005
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 21,
+      "GlobalID": "{00000021-0000-4000-8000-000000000021}",
+      "AssetName": "Tap 021",
+      "AssetType": "Tap",
+      "Condition": 2,
+      "HeightM": 5.75,
+      "InstallDate": "2017-04-13",
+      "ExternalId": 9000000000021,
+      "created_date": 1705881600000,
+      "last_edited_date": 1736924400144
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.981,
+        -37.831
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 22,
+      "GlobalID": "{00000022-0000-4000-8000-000000000022}",
+      "AssetName": "Sign 022",
+      "AssetType": "Sign",
+      "Condition": 3,
+      "HeightM": 6.0,
+      "InstallDate": "2018-05-14",
+      "ExternalId": 9000000000022,
+      "created_date": 1705968000000,
+      "last_edited_date": 1736928000145
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.982,
+        -37.832
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 23,
+      "GlobalID": "{00000023-0000-4000-8000-000000000023}",
+      "AssetName": "Shelter 023",
+      "AssetType": "Shelter",
+      "Condition": 4,
+      "HeightM": 6.25,
+      "InstallDate": "2019-06-15",
+      "ExternalId": 9000000000023,
+      "created_date": 1706054400000,
+      "last_edited_date": 1736931600146
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.983,
+        -37.833000000000006
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 24,
+      "GlobalID": "{00000024-0000-4000-8000-000000000024}",
+      "AssetName": "Bench 024",
+      "AssetType": "Bench",
+      "Condition": 5,
+      "HeightM": 6.5,
+      "InstallDate": "2020-07-16",
+      "ExternalId": 9000000000024,
+      "created_date": 1706140800000,
+      "last_edited_date": 1736935200147
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        144.984,
+        -37.834
+      ]
+    }
+  }
+]
