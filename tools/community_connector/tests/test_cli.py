@@ -2960,18 +2960,28 @@ class TestValidateWheelLayout:
         )
         _validate_wheel_layout(wheel, "my_conn")
 
-    def test_entry_point_name_must_match_source(self, tmp_path):
-        wheel = self._entry_point_wheel(
-            tmp_path, "[lakeflow.connectors]\nother = my_conn:MyDataSource\n"
-        )
-        with pytest.raises(click.ClickException, match="entry point"):
+    @pytest.mark.parametrize(
+        "entry_points_txt",
+        [
+            "[lakeflow.connectors]\nother = my_conn:MyDataSource\n",
+            "[console_scripts]\nmy_conn = my_conn:main\n",
+            "not an ini file",
+        ],
+        ids=["name-mismatch", "other-group", "malformed"],
+    )
+    def test_entry_point_not_declared_for_source_rejected(self, tmp_path, entry_points_txt):
+        wheel = self._entry_point_wheel(tmp_path, entry_points_txt)
+        with pytest.raises(click.ClickException, match="does not declare a 'my_conn' entry point"):
             _validate_wheel_layout(wheel, "my_conn")
 
-    def test_entry_point_in_other_group_rejected(self, tmp_path):
+    def test_nested_entry_points_file_ignored(self, tmp_path):
+        # Only the top-level <dist>.dist-info/entry_points.txt counts, not vendored copies.
         wheel = self._entry_point_wheel(
-            tmp_path, "[console_scripts]\nmy_conn = my_conn:main\n"
+            tmp_path,
+            "[lakeflow.connectors]\nmy_conn = my_conn:MyDataSource\n",
+            dist="my_conn/vendored/x-1.0",
         )
-        with pytest.raises(click.ClickException, match="entry point"):
+        with pytest.raises(click.ClickException, match="does not declare a 'my_conn' entry point"):
             _validate_wheel_layout(wheel, "my_conn")
 
     def test_duplicate_option_in_entry_points_still_accepted(self, tmp_path):
