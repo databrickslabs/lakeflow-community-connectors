@@ -346,7 +346,9 @@ class HubspotLakeflowConnect(LakeflowConnect):
             )
         raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
 
-    def _discover_custom_objects(self) -> List[str]:
+    def _discover_custom_objects(  # pylint: disable=too-many-statements,too-many-branches
+        self,
+    ) -> List[str]:
         """
         Discover custom objects from HubSpot CRM schemas API
         """
