@@ -8,7 +8,13 @@
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Iterator, Sequence
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Optional,
+    Sequence,
+)
 import json
 import time
 
@@ -233,6 +239,169 @@ def register_lakeflow_source(spark):
             raise TypeError(f"Unsupported field type: {field_type}")
         except (ValueError, TypeError) as e:
             raise ValueError(f"Error converting '{value}' ({type(value)}) to {field_type}: {str(e)}")
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/libs/resumable.py
+    ########################################################
+
+    _RESUMABLE_WATERMARK = "watermark"
+    _RESUMABLE_RESUME_TOKEN = "resume_token"
+    _RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
+
+    _RESUMABLE_LOG = logging.getLogger(__name__)
+
+    # A page iterator yields (batch, next_token) per page; a falsy next_token marks
+    # the last page (no resume point after it).
+    ResumablePageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
+
+
+    def resumable_cdc_read(
+        *,
+        start_offset: Optional[dict],
+        snapshot_ts: Any,
+        paginate: Callable[[str], ResumablePageIterator],
+        cursor_of: Callable[[dict], Any],
+        shape: Callable[[dict], dict],
+        max_records: Optional[int],
+        max_pages: Optional[int] = None,
+        lookback: Any = None,
+        label: str = "resumable_cdc_read",
+    ) -> tuple[Iterator[dict], dict]:
+        """Run one resumable incremental batch over a keyset/continuation source.
+
+        Args:
+            start_offset: The checkpointed offset from the previous call (``None``/
+                empty on the first ever call). Uses the ``watermark`` /
+                ``resume_token`` / ``snapshot_ts`` keys.
+            snapshot_ts: Upper bound for a *fresh* pass — the connector's init-time
+                timestamp, so a Trigger.AvailableNow microbatch only drains data
+                that existed when the connector started and therefore terminates.
+            paginate: ``resume_token -> Iterator[(batch, next_token)]``. Begins
+                paging from ``resume_token`` (``""`` = first page). The token must
+                stay valid across triggers.
+            cursor_of: ``raw -> cursor`` (or ``None`` when a record has no
+                comparable cursor; such records are always emitted and never move
+                the watermark).
+            shape: ``raw -> output row``.
+            max_records: Page-granular batch cap, or ``None`` to drain the whole
+                pass in one batch. With ``None`` the whole pass is held in memory,
+                so large collections need a bounded cap (as Collibra does with
+                ``_parse_max_records``).
+            max_pages: Page cap, counted on pages *scanned* whether or not their
+                records fall in the window, or ``None`` for no page cap. Bounds the
+                time of one batch (e.g. inside an access token's lifetime) on a
+                source that must page the whole collection every pass.
+            lookback: Re-read window below the committed watermark, in the cursor's
+                units (``watermark - lookback`` must be valid, e.g. ms for int
+                epoch-ms cursors), or ``None`` for no re-read. See the module
+                docstring for why it exists.
+            label: Name used in log lines (e.g. the table name).
+
+        Returns:
+            ``(records, end_offset)``. On a completed pass the offset carries only
+            the advanced ``watermark``; mid-pass it carries the held watermark plus
+            the ``resume_token`` and frozen ``snapshot_ts``. When already caught up,
+            ``end_offset`` echoes the committed watermark so the trigger converges.
+        """
+        start_offset = start_offset or {}
+        watermark = start_offset.get(_RESUMABLE_WATERMARK)
+        resume_token = start_offset.get(_RESUMABLE_RESUME_TOKEN) or ""
+        pass_ts = start_offset.get(_RESUMABLE_SNAPSHOT_TS)
+
+        # Fresh pass whenever no pass is in flight (no resume token, or no frozen
+        # snapshot bound to resume under). Freeze the bound at the pass start.
+        if not resume_token or pass_ts is None:
+            resume_token = ""
+            pass_ts = snapshot_ts
+
+        # Already caught up: the floor reached the snapshot bound and no pass is in
+        # flight — nothing new can be emitted, so converge (echo the watermark).
+        if not resume_token and watermark is not None and watermark >= pass_ts:
+            return iter([]), {_RESUMABLE_WATERMARK: watermark}
+
+        # Read filter floor: the committed watermark, lowered by ``lookback``.
+        floor = watermark
+        if watermark is not None and lookback:
+            floor = watermark - lookback
+
+        records: list[dict[str, Any]] = []
+        next_resume: Optional[str] = None
+        pass_complete = True
+        pages_read = 0
+        pages = _open_pages(
+            paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
+        )
+        for batch, next_token in pages:
+            pages_read += 1
+            for raw in batch:
+                cursor = cursor_of(raw)
+                # Incremental window: (floor, snapshot_ts].
+                if floor is not None and cursor is not None and cursor <= floor:
+                    continue
+                if cursor is not None and cursor > pass_ts:
+                    continue
+                records.append(shape(raw))
+
+            # Page-granular cap: stop at this boundary and resume here next run.
+            # Only a page with a real next_token is a resume point; a falsy token
+            # (None, or "" passed through from an API's last page) means this was
+            # the last page, so the pass has actually completed. Treating "" as a
+            # resume point would restart the pass from page 1 on every trigger.
+            records_cap = max_records is not None and len(records) >= max_records
+            pages_cap = max_pages is not None and pages_read >= max_pages
+            if (records_cap or pages_cap) and next_token:
+                next_resume = next_token
+                pass_complete = False
+                break
+
+        if pass_complete:
+            # Whole key-space scanned under one snapshot: advance the committed
+            # watermark to the snapshot bound and clear the pass state.
+            new_watermark = pass_ts if watermark is None else max(watermark, pass_ts)
+            _RESUMABLE_LOG.info(
+                "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
+                "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
+            )
+            return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
+
+        # Mid-pass: hold the watermark, persist the resume point + frozen bound.
+        _RESUMABLE_LOG.info(
+            "%s: mid-pass, watermark held at %s (snapshot %s), %d records, %d pages, "
+            "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
+        )
+        return iter(records), {
+            _RESUMABLE_WATERMARK: watermark,
+            _RESUMABLE_RESUME_TOKEN: next_resume,
+            _RESUMABLE_SNAPSHOT_TS: pass_ts,
+        }
+
+
+    def _open_pages(
+        paginate: Callable[[str], ResumablePageIterator], resume_token: str, label: str, state: str
+    ) -> ResumablePageIterator:
+        """Fetch the first page eagerly, then yield it followed by the rest.
+
+        Every trigger replays a saved resume token, so a token that fails on its
+        first page is logged as a warning before the error surfaces.
+        """
+        try:
+            page_iter = iter(paginate(resume_token))
+            first_page = next(page_iter, None)
+        except Exception:
+            if resume_token:
+                _RESUMABLE_LOG.warning(
+                    "%s: resuming from saved token %r failed on its first page (%s)",
+                    label, resume_token, state,
+                )
+            raise
+        return _chain_first([] if first_page is None else [first_page], page_iter)
+
+
+    def _chain_first(first: list, rest: Iterator) -> Iterator:
+        """Yield the already-fetched first page, then the rest of the iterator."""
+        yield from first
+        yield from rest
 
 
     ########################################################
@@ -915,6 +1084,13 @@ def register_lakeflow_source(spark):
 
     DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
+    # Resumable ``assets`` scan limits. /assets has no server-side modified-since
+    # filter, so every pass pages the whole collection: cap the pages scanned per
+    # batch so one batch finishes well inside a ~5-minute access token, and re-read
+    # a short window below the watermark to tolerate clock skew and indexing lag.
+    DEFAULT_MAX_PAGES_PER_BATCH = 50
+    DEFAULT_LOOKBACK_SECONDS = 600
+
 
     def _split_ids(value: str, option: str) -> list[str]:
         """Split a comma-separated option into a list.
@@ -1067,7 +1243,8 @@ def register_lakeflow_source(spark):
             (400); that value is valid only on ``/responsibilities`` and
             ``/relations``. We therefore default to ``ID`` (stable keyset order),
             and the ``lastModifiedOn`` incremental cursor is applied CLIENT-SIDE
-            (see ``_read_cdc_incremental``) rather than relying on server ordering.
+            (see ``_incremental_from_iter`` / ``_incremental_assets_resumable``)
+            rather than relying on server ordering.
             Overridable via the ``sort_field`` table option (NAME/DISPLAY_NAME/ID).
             """
             sort_field = table_options.get("sort_field", "ID")
@@ -1298,98 +1475,71 @@ def register_lakeflow_source(spark):
             """Resumable incremental read for the ID-sorted ``assets`` path.
 
             ``/assets`` is keyset-paginated by ``id`` (its opaque ``nextCursor`` is
-            an ``AFTER:id:<id>`` token), but filtered incrementally on
-            ``lastModifiedOn``. Those are two independent dimensions, so we track
-            them separately in the offset:
+            an ``AFTER:id:<id>`` token) but filtered incrementally on
+            ``lastModifiedOn``. The generic resumable state machine — page by the
+            stable key, advance the watermark only on a provably complete pass, cap
+            at a page boundary and persist the resume token — lives in
+            :func:`resumable.resumable_cdc_read`. This method only adapts Collibra's
+            specifics to it:
 
-              * ``cursor``     — the committed ``lastModifiedOn`` watermark (floor).
-                                 Only advances when a full id-pass completes.
-              * ``page_token`` — the opaque nextCursor to resume an in-progress
-                                 id-pass. Absent ⇒ start a fresh pass.
-              * ``pass_ts``    — ``_init_ts`` frozen at the start of a pass, kept
-                                 across resumes so the pass sees one consistent
-                                 snapshot upper bound.
+              * the persisted offset keeps Collibra's historical keys
+                (``cursor`` / ``page_token`` / ``pass_ts``) rather than the helper's
+                generic ones, so offsets checkpointed by earlier runs keep resuming;
+              * ``lastModifiedOn`` cursors are int64 epoch ms (via ``_as_cursor``),
+                with ``0`` as the "no committed floor yet" sentinel.
 
-            Per run we page by id from ``page_token`` (or the start), emitting rows
-            where ``cursor < lastModifiedOn <= pass_ts``. ``max_records_per_batch``
-            is a page-granular cap: once reached we stop at the page boundary and
-            persist ``page_token`` = that page's nextCursor, leaving the committed
-            watermark UNCHANGED (we haven't proven we've seen everything ≤ any given
-            lastModifiedOn yet). When pagination is exhausted the pass is complete —
-            we advance the committed watermark to ``pass_ts`` and clear
-            ``page_token``/``pass_ts`` so the next run starts a fresh pass from the
-            new floor. A run killed mid-pass (e.g. m2m token expiry) resumes from
-            the last committed ``page_token`` instead of restarting.
-
-            Progress within a pass is by id (the true sort key), so truncation never
-            skips a record; the watermark only moves after a provably complete pass,
-            so the next fresh pass's strict ``> committed`` filter can't skip an
-            un-emitted record.
+            A run killed mid-pass (e.g. m2m token expiry) resumes from the persisted
+            ``page_token`` instead of restarting.
             """
             start_offset = start_offset or {}
+            # Adapt Collibra's persisted offset -> the helper's generic schema,
+            # coercing the epoch-ms cursor and frozen snapshot bound to int.
+            generic_start: dict[str, Any] = {}
             committed = self._as_cursor(start_offset.get("cursor"))
-            page_token = start_offset.get("page_token") or ""
-            # Freeze the snapshot boundary at pass start; keep it across resumes.
-            pass_ts = start_offset.get("pass_ts")
-            if not page_token or pass_ts is None:
-                # Fresh pass.
-                page_token = ""
-                pass_ts = self._init_ts
-            pass_ts = int(pass_ts)
+            if committed is not None:
+                generic_start[_RESUMABLE_WATERMARK] = committed
+            if start_offset.get("page_token"):
+                generic_start[_RESUMABLE_RESUME_TOKEN] = start_offset["page_token"]
+            if start_offset.get("pass_ts") is not None:
+                generic_start[_RESUMABLE_SNAPSHOT_TS] = int(start_offset["pass_ts"])
 
-            # Already caught up: committed floor has reached the snapshot boundary
-            # and no pass is in flight — nothing new to emit, converge.
-            if not page_token and committed is not None and committed >= pass_ts:
-                return iter([]), {"cursor": committed}
-
-            max_records = self._parse_max_records(table_options)
             url = f"{self.base_url}/assets"
+            records, end_offset = resumable_cdc_read(
+                start_offset=generic_start,
+                snapshot_ts=self._init_ts,
+                paginate=lambda token: cursor_paginate_pages(
+                    self._session, url, base_params, "assets", start_cursor=token
+                ),
+                cursor_of=lambda raw: self._as_cursor(raw.get("lastModifiedOn")),
+                shape=self._shape_asset,
+                max_records=self._parse_max_records(table_options),
+                max_pages=self._parse_positive(
+                    table_options, "max_pages_per_batch", DEFAULT_MAX_PAGES_PER_BATCH
+                ),
+                lookback=1000 * (
+                    self._parse_positive(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
+                    or 0
+                ),
+                label="assets",
+            )
+            return records, self._to_collibra_offset(end_offset)
 
-            records: list[dict[str, Any]] = []
-            next_page_token: str | None = None
-            pass_complete = True
-            for batch, next_cursor in cursor_paginate_pages(
-                self._session, url, base_params, "assets", start_cursor=page_token
-            ):
-                for raw in batch:
-                    cursor = self._as_cursor(raw.get("lastModifiedOn"))
-                    # Incremental window: (committed, pass_ts].
-                    if committed is not None and cursor is not None and cursor <= committed:
-                        continue
-                    if cursor is not None and cursor > pass_ts:
-                        continue
-                    records.append(self._shape_asset(raw))
+        @staticmethod
+        def _to_collibra_offset(end_offset: dict) -> dict:
+            """Translate the generic resumable offset back to Collibra's keys.
 
-                # Page-granular cap: stop at this boundary, resume here next run.
-                # Only a page that has a real nextCursor can be a resume point; if
-                # next_cursor is None this was the last page (pass completes).
-                if (
-                    max_records is not None
-                    and len(records) >= max_records
-                    and next_cursor is not None
-                ):
-                    next_page_token = next_cursor
-                    pass_complete = False
-                    break
-            else:
-                # Iterator exhausted without hitting the cap ⇒ pass complete.
-                pass_complete = True
-
-            if pass_complete:
-                # Whole id-space scanned under one snapshot: safe to advance the
-                # committed watermark to the snapshot boundary and clear pass state.
-                new_committed = pass_ts if committed is None else max(committed, pass_ts)
-                end_offset = {"cursor": new_committed}
-            else:
-                # Mid-pass: hold the watermark, persist the id resume point + the
-                # frozen snapshot boundary.
-                end_offset = {
-                    "cursor": committed if committed is not None else 0,
-                    "page_token": next_page_token,
-                    "pass_ts": pass_ts,
+            Mid-pass (``resume_token`` present) → ``{cursor, page_token, pass_ts}``,
+            with ``cursor`` defaulting to ``0`` when no floor has been committed yet.
+            Pass-complete / caught-up → ``{cursor}``.
+            """
+            if _RESUMABLE_RESUME_TOKEN in end_offset:
+                watermark = end_offset.get(_RESUMABLE_WATERMARK)
+                return {
+                    "cursor": watermark if watermark is not None else 0,
+                    "page_token": end_offset[_RESUMABLE_RESUME_TOKEN],
+                    "pass_ts": end_offset[_RESUMABLE_SNAPSHOT_TS],
                 }
-
-            return iter(records), end_offset
+            return {"cursor": end_offset[_RESUMABLE_WATERMARK]}
 
         # ------------------------------------------------------------------ #
         # Record shaping
@@ -1472,6 +1622,19 @@ def register_lakeflow_source(spark):
                 value = int(raw)
             except (TypeError, ValueError):
                 return DEFAULT_MAX_RECORDS_PER_BATCH
+            return value if value > 0 else None
+
+        @staticmethod
+        def _parse_positive(table_options: dict[str, str], key: str, default: int) -> int | None:
+            """Parse a non-negative integer option: missing or invalid -> ``default``,
+            ``0`` or negative -> ``None`` (no limit / no lookback)."""
+            raw = table_options.get(key)
+            if raw is None:
+                return default
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return default
             return value if value > 0 else None
 
         @staticmethod

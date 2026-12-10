@@ -18,6 +18,29 @@ Tests run against live source environments (no mocks):
 - **Unit tests** — For complex connector-specific logic
 - **Write-back testing** *(recommended)* — Write data, read it back, verify incremental reads and deletes
 
+## Reusable incremental-read helpers
+
+A connector that pages a keyset- or continuation-paginated endpoint while filtering incrementally on a modified-since cursor can reuse the **resumable CDC** helper in [`libs/resumable.py`](src/databricks/labs/community_connector/libs/resumable.py) instead of hand-rolling the offset state machine. A run killed partway through a long scan (commonly an m2m OAuth token expiring) then **resumes** from the last page on the next run instead of restarting.
+
+```python
+from databricks.labs.community_connector.libs.resumable import resumable_cdc_read
+
+records, end_offset = resumable_cdc_read(
+    start_offset=start_offset,   # framework-checkpointed offset (may be None)
+    snapshot_ts=self._init_ts,   # frozen upper bound so the microbatch terminates
+    paginate=lambda token: ...,  # token -> Iterator[(batch, next_token)]
+    cursor_of=lambda raw: ...,   # raw -> comparable cursor (or None)
+    shape=self._shape_row,       # raw -> output row
+    max_records=...,             # page-granular cap on records emitted, or None
+    max_pages=...,               # cap on pages scanned per batch, or None
+    lookback=...,                # re-read window below the watermark, or None
+)
+```
+
+The watermark advances **only after a complete pass**, to the pass's snapshot bound, so truncation never skips a record. That's safe only if every record stamped at or below the bound was visible when its page was read, i.e. the source stamps a record no earlier than it becomes visible and the clock that sets the bound doesn't run ahead of the source's. Use `lookback` to re-read a window below the watermark when either may not hold (the CDC merge dedupes the re-read rows), and `max_pages` when the source has no server-side modified-since filter, so a long scan still saves resume points. Cursor values are compared with plain ordering, so any consistent, JSON-serialisable type works (int epoch ms, ISO-8601 strings, …); `lookback` additionally needs cursors that support subtraction, such as epoch ms. See the Collibra `assets` reader for a reference use.
+
+Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py`, list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py), and, so a change to the lib alone also runs the connector tests, add it to `SHARED_INFRA_CHANGED` in `.github/workflows/tests.yml` and to the `merge-python-source` hook in `.pre-commit-config.yaml`. The merged-source workflow already watches every top-level `libs/*.py`. Import it only as `from databricks.labs.community_connector.libs.<name> import ...`; the merge stops on any other form. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
+
 ## Develop a New Connector
 
 Build connectors with AI-assisted workflows using [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Cursor](https://www.cursor.com/). All commands and skills are defined under `.claude/` and auto-discovered by both tools.

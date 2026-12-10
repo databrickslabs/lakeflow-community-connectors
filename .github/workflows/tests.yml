@@ -150,7 +150,7 @@ jobs:
           # silently allowed corpus drift on 6 connectors to be merged
           # before PR #205 surfaced it by changing every source pyproject.
           SHARED_INFRA_CHANGED=false
-          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/utils\.py|interface/)|tests/unit/sources/(test_suite\.py|test_partition_suite\.py|test_utils\.py|lakeflow_connect_test_utils\.py))$'; then
+          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/utils\.py|libs/resumable\.py|interface/)|tests/unit/sources/(test_suite\.py|test_partition_suite\.py|test_utils\.py|lakeflow_connect_test_utils\.py))$'; then
             SHARED_INFRA_CHANGED=true
           fi
 

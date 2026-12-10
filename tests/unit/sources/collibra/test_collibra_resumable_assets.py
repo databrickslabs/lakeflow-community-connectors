@@ -183,7 +183,7 @@ def test_incremental_window_excludes_committed_and_future(monkeypatch):
     monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
     conn = _connector()
 
-    ids, off = _drain(_read(conn, {"cursor": 100}, {}))
+    ids, off = _drain(_read(conn, {"cursor": 100}, {"lookback_seconds": "0"}))
     assert ids == ["a01", "a03"]           # 150 and 200 only
     assert off["cursor"] == _FAR_FUTURE     # pass completed to snapshot boundary
 
@@ -228,3 +228,63 @@ def test_caught_up_converges(monkeypatch):
     assert off == start
     # Should not have paged the API at all.
     assert fake.calls == []
+
+
+def test_resumed_pass_holds_the_committed_cursor_floor(monkeypatch):
+    """Adapter path: a capped pass from {"cursor": 100} keeps the floor on the
+    resumed page, so a record at 50 isn't re-emitted."""
+    assets = [
+        _asset("a00", 150),
+        _asset("a01", 30),   # below the floor, same page
+        _asset("a02", 50),   # below the floor, on the resumed page
+        _asset("a03", 160),
+    ]
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    conn = _connector()
+    opts = {"max_records_per_batch": "1", "lookback_seconds": "0"}
+
+    ids1, off1 = _drain(_read(conn, {"cursor": 100}, opts))
+    assert ids1 == ["a00"]
+    assert off1 == {"cursor": 100, "page_token": "a01", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(conn, off1, opts))
+    assert ids2 == ["a03"]
+    assert off2 == {"cursor": _FAR_FUTURE}
+
+
+def test_lookback_rereads_the_window_below_the_cursor(monkeypatch):
+    """Default 10-minute lookback: a record stamped just below the committed
+    cursor (e.g. it wasn't visible yet last pass) is re-read; older ones aren't.
+    The saved cursor still moves to the snapshot bound."""
+    committed = 10_000_000
+    assets = [
+        _asset("a00", committed - 700_000),  # 11.7 min below: outside the window
+        _asset("a01", committed - 60_000),   # 1 min below: re-read
+        _asset("a02", committed + 5),
+    ]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=10))
+    conn = _connector()
+
+    ids, off = _drain(_read(conn, {"cursor": committed}, {}))
+    assert ids == ["a01", "a02"]
+    assert off == {"cursor": _FAR_FUTURE}
+
+
+def test_page_cap_saves_a_resume_point_even_when_nothing_matches(monkeypatch):
+    """/assets has no server filter: a pass that scans many pages but matches
+    few records must still stop at max_pages_per_batch and save its page."""
+    assets = [_asset(f"a{i:02d}", 50) for i in range(6)]   # all below the floor
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    conn = _connector()
+    opts = {"max_pages_per_batch": "2", "lookback_seconds": "0"}
+
+    ids1, off1 = _drain(_read(conn, {"cursor": 100}, opts))
+    assert ids1 == []
+    assert off1 == {"cursor": 100, "page_token": "a03", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(conn, off1, opts))
+    assert ids2 == []
+    assert off2 == {"cursor": _FAR_FUTURE}   # last page reached: pass complete
+    assert fake.calls == ["", "a03"]

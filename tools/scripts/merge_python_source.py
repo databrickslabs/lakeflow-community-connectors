@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import ast
 import fnmatch
 import json
 import re
@@ -36,6 +37,78 @@ from typing import Dict, List, Optional
 SCRIPT_DIR = Path(__file__).parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
 EXCLUDE_CONFIG_PATH = SCRIPT_DIR / "merge_exclude_config.json"
+
+# Reusable framework helpers under libs/ that are inlined ONLY into sources that
+# import them (unlike libs/utils.py, which is always inlined). Lets connectors
+# share framework code despite SDP's no-import limitation, without bloating the
+# merged file of every source that doesn't use it. Each name maps to
+# src/databricks/labs/community_connector/libs/<name>.py.
+OPTIONAL_SHARED_LIBS = ("resumable",)
+
+
+_LIBS_PACKAGE = "databricks.labs.community_connector.libs"
+
+
+def get_referenced_shared_libs(file_contents: List[str]) -> List[str]:
+    """Return the OPTIONAL_SHARED_LIBS that a source's files import.
+
+    Imports are found with ``ast``, so formatting can't hide one. The only
+    supported form is ``from databricks.labs.community_connector.libs.<name>
+    import ...``: the merge strips exactly that line and inlines the module,
+    so its names resolve in the merged file. Any other form that reaches an
+    optional shared lib (``from ...libs import <name>``, ``import
+    ...libs.<name>``) would leave a package import SDP can't load, so the merge
+    stops with an error naming the supported form.
+
+    No shared lib imports another today, so a single pass is enough. The result
+    keeps OPTIONAL_SHARED_LIBS order.
+    """
+    referenced = set()
+    for content in file_contents:
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for lib in OPTIONAL_SHARED_LIBS:
+                    if node.module == f"{_LIBS_PACKAGE}.{lib}":
+                        referenced.add(lib)
+                    elif node.module == _LIBS_PACKAGE and any(
+                        alias.name == lib for alias in node.names
+                    ):
+                        _unsupported_shared_lib_import(lib, f"from {_LIBS_PACKAGE} import {lib}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for lib in OPTIONAL_SHARED_LIBS:
+                        if alias.name == f"{_LIBS_PACKAGE}.{lib}":
+                            _unsupported_shared_lib_import(lib, f"import {alias.name}")
+    return [lib for lib in OPTIONAL_SHARED_LIBS if lib in referenced]
+
+
+def _check_no_nested_shared_lib_imports(
+    framework_files: Dict[str, str], shared_libs: Dict[str, str]
+) -> None:
+    """Stop the merge if an always-inlined framework file or a shared lib
+    itself imports an optional shared lib.
+
+    Shared libs are only detected in a source and its own library files, and
+    they're inlined in OPTIONAL_SHARED_LIBS order with no dependency walk. A
+    framework file or lib that imported one would leave its names undefined
+    in some merged sources, so fail here instead of at SDP runtime.
+    """
+    for label, content in {**framework_files, **shared_libs}.items():
+        nested = get_referenced_shared_libs([content])
+        if nested:
+            raise SystemExit(
+                f"Error: {label} imports the shared lib(s) {nested}. Shared libs may "
+                "only be imported by connector sources; nested shared-lib imports "
+                "aren't supported by the merge yet."
+            )
+
+
+def _unsupported_shared_lib_import(lib: str, found: str) -> None:
+    raise SystemExit(
+        f"Error: unsupported import of shared lib '{lib}': `{found}`.\n"
+        f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` so the merge can "
+        "inline it; other forms leave a package import that SDP cannot load."
+    )
 
 
 def load_exclude_config() -> Dict:
@@ -440,6 +513,11 @@ def deduplicate_imports(
         "from databricks.labs.community_connector.sparkpds.lakeflow_datasource import",
         "from databricks.labs.community_connector.sources.",
         "from databricks.labs.community_connector.interface",
+    ] + [
+        # Optional shared libs are inlined when a source imports them, so their
+        # imports must be stripped like the always-inlined libs.utils above.
+        f"from databricks.labs.community_connector.libs.{lib} import"
+        for lib in OPTIONAL_SHARED_LIBS
     ]
 
     # Track 'from X import Y' style imports to merge them
@@ -646,6 +724,29 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
         lib_contents = []
         for lib_file in lib_files:
             lib_contents.append((lib_file, read_file_content(lib_file)))
+
+        # Detect and read optional shared libs (libs/<name>.py) imported by the
+        # source or its library files. Only imported ones are inlined.
+        shared_lib_names = get_referenced_shared_libs(
+            [source_content] + [content for _, content in lib_contents]
+        )
+        shared_lib_contents = [
+            (name, read_file_content(src_base / "libs" / f"{name}.py"))
+            for name in shared_lib_names
+        ]
+        _check_no_nested_shared_lib_imports(
+            {
+                "libs/utils.py": utils_content,
+                "interface/lakeflow_connect.py": interface_content,
+                "interface/supports_partition.py": partition_content,
+                "interface/supports_namespaces.py": namespaces_content,
+                "sparkpds/lakeflow_datasource.py": lakeflow_source_content,
+            },
+            {
+                f"libs/{name}.py": read_file_content(src_base / "libs" / f"{name}.py")
+                for name in OPTIONAL_SHARED_LIBS
+            },
+        )
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -679,6 +780,12 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
     for lib_file, content in lib_contents:
         lib_imports, lib_code = extract_imports_and_code(content)
         lib_imports_and_code.append((lib_file, lib_imports, lib_code))
+
+    # Extract imports and code from optional shared libs.
+    shared_lib_imports_and_code = []
+    for name, content in shared_lib_contents:
+        shared_imports, shared_code = extract_imports_and_code(content)
+        shared_lib_imports_and_code.append((name, shared_imports, shared_code))
 
     # Replace the LakeflowConnectImpl alias with the actual implementation class.
     # The placeholder line in lakeflow_datasource.py is:
@@ -720,6 +827,8 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
 
     # Deduplicate and organize all imports
     all_import_lists = [utils_imports, interface_imports, partition_imports, namespaces_imports]
+    for _, shared_imports, _ in shared_lib_imports_and_code:
+        all_import_lists.append(shared_imports)
     for _, lib_imports, _ in lib_imports_and_code:
         all_import_lists.append(lib_imports)
     all_import_lists.extend([source_imports, lakeflow_imports])
@@ -766,6 +875,23 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
             merged_lines.append("")
     merged_lines.append("")
     merged_lines.append("")
+
+    # Section 1b: optional shared libs (inlined only when the source imports
+    # them). Placed after utils.py so their top-level names are defined before
+    # the source code that references them.
+    for name, _, shared_code in shared_lib_imports_and_code:
+        rel_path = f"src/databricks/labs/community_connector/libs/{name}.py"
+        merged_lines.append("    " + "#" * 56)
+        merged_lines.append(f"    # {rel_path}")
+        merged_lines.append("    " + "#" * 56)
+        merged_lines.append("")
+        for line in shared_code.strip().split("\n"):
+            if line.strip():
+                merged_lines.append("    " + line)
+            else:
+                merged_lines.append("")
+        merged_lines.append("")
+        merged_lines.append("")
 
     # Section 2: src/databricks/labs/community_connector/interface/lakeflow_connect.py code
     merged_lines.append("    " + "#" * 56)
