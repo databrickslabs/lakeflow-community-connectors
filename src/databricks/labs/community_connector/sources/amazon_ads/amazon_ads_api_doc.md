@@ -92,8 +92,7 @@ Static (no API):
 | `sp_campaigns` | `snapshot` | The list API is read in full per profile each run; the incremental cursor is not used because the documented list filters (state, ids, name, portfolio) have no updated-since option. Deletes are soft: archived campaigns stay in the list with `state=ARCHIVED`, so a full snapshot that includes `ARCHIVED` captures them. |
 | `sp_ad_groups` | `snapshot` | Same. |
 | `sp_keywords` | `snapshot` | Same. |
-| `sp_campaigns_report_daily` | `append` | Daily rows keyed by `date`; late attribution restates recent days, so re-read a lookback window and upsert on PK (if the framework needs `cdc`, treat as `cdc` with cursor `date`, no deletes). Recommended: `cdc` semantic with PK `profileId,date,campaignId`. |
-| `sp_campaigns_report_daily` | `append` | Daily rows keyed by `date`; cursor `date` with a lookback window (default 3 days) re-read each run. Late attribution can restate recent days, and the PK `profileId,date,campaignId` lets re-read rows overwrite earlier ones. No deletes. |
+| `sp_campaigns_report_daily` | `cdc` | Daily rows keyed by `date`; cursor `date` with a lookback window (default 3 days) re-read each run. Late attribution can restate recent days, and the PK `profileId,date,campaignId` lets re-read rows overwrite earlier ones. No deletes. |
 ## **Read API for Data Retrieval**
 
 ### profiles

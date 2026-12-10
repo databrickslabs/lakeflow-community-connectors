@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import logging
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -19,6 +20,8 @@ from databricks.labs.community_connector.sources.amazon_ads.amazon_ads_schemas i
     TABLE_SCHEMAS,
 )
 
+logger = logging.getLogger(__name__)
+
 TOKEN_URL = "https://api.amazon.com/auth/o2/token"
 TIMEOUT = 60
 MAX_RETRIES = 5
@@ -27,6 +30,47 @@ MAX_REPORT_RETENTION_DAYS = 60  # minimum start clamp for report requests
 DEFAULT_LOOKBACK_DAYS = 3
 DEFAULT_WINDOW_DAYS = 30
 DEFAULT_CHUNK_DAYS = 7
+
+
+def _call_with_retry(send, label, on_unauthorized=None):
+    """Run ``send()`` retrying 429/5xx and connection errors; refresh once on 401."""
+    refreshed = False
+    resp = None
+    for attempt in range(MAX_RETRIES):
+        last = attempt == MAX_RETRIES - 1
+        try:
+            resp = send()
+        except requests.RequestException as exc:
+            if last:
+                raise
+            wait = 2**attempt
+            logger.warning("%s raised %s; retrying in %ss", label, exc.__class__.__name__, wait)
+            time.sleep(wait)
+            continue
+        if resp.status_code == 401 and on_unauthorized and not refreshed:
+            refreshed = True
+            on_unauthorized()
+            continue
+        if resp.status_code in RETRIABLE and not last:
+            try:
+                wait = min(float(resp.headers.get("Retry-After", 2**attempt)), 900)
+            except ValueError:
+                wait = 2**attempt
+            logger.warning("%s: HTTP %s; retrying in %ss", label, resp.status_code, wait)
+            time.sleep(wait)
+            continue
+        break
+    return resp
+
+
+def _chunk_ranges(since: date, until: date, chunk_days: int) -> list[tuple[date, date]]:
+    chunks = []
+    start = since
+    while start <= until:
+        end = min(start + timedelta(days=chunk_days - 1), until)
+        chunks.append((start, end))
+        start = end + timedelta(days=1)
+    return chunks
 
 
 def _csv(value: Optional[str]) -> list[str]:
@@ -43,7 +87,8 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
         self._refresh_token = options.get("refresh_token", "")
         region = (options.get("region") or "NA").upper()
         if region not in REGION_HOSTS:
-            raise ValueError(f"Unsupported region '{region}'. Use one of NA, EU, FE.")
+            supported = ", ".join(REGION_HOSTS)
+            raise ValueError(f"Unsupported region '{region}'. Use one of {supported}.")
         self._host = REGION_HOSTS[region]
         self._access_token: Optional[str] = None
         self._token_expiry = 0.0
@@ -54,15 +99,18 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
     # ------------------------------------------------------------------ auth / http
 
     def _refresh_access_token(self) -> str:
-        resp = requests.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": self._refresh_token,
-                "client_id": self._client_id,
-                "client_secret": self._client_secret,
-            },
-            timeout=TIMEOUT,
+        resp = _call_with_retry(
+            lambda: requests.post(
+                TOKEN_URL,
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._refresh_token,
+                    "client_id": self._client_id,
+                    "client_secret": self._client_secret,
+                },
+                timeout=TIMEOUT,
+            ),
+            "Amazon LWA token refresh",
         )
         if resp.status_code != 200:
             raise RuntimeError(
@@ -93,28 +141,17 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
     def _request(self, method, path, profile_id=None, media_type=None, ok_statuses=(), **kwargs):
         """HTTP call with retry on 429/5xx and one token refresh on 401."""
         url = f"{self._host}{path}"
-        refreshed = False
-        resp = None
-        for attempt in range(MAX_RETRIES):
-            resp = requests.request(
+        resp = _call_with_retry(
+            lambda: requests.request(
                 method,
                 url,
                 headers=self._headers(profile_id, media_type),
                 timeout=TIMEOUT,
                 **kwargs,
-            )
-            if resp.status_code == 401 and not refreshed:
-                refreshed = True
-                self._refresh_access_token()
-                continue
-            if resp.status_code in RETRIABLE and attempt < MAX_RETRIES - 1:
-                try:
-                    wait = min(float(resp.headers.get("Retry-After", 2**attempt)), 900)
-                except ValueError:
-                    wait = 2**attempt
-                time.sleep(wait)
-                continue
-            break
+            ),
+            f"Amazon Ads {method} {path}",
+            on_unauthorized=self._refresh_access_token,
+        )
         if resp.status_code >= 400 and resp.status_code not in ok_statuses:
             raise RuntimeError(
                 f"Amazon Ads {method} {path} failed ({resp.status_code}): {resp.text[:500]}"
@@ -173,8 +210,8 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
     # ------------------------------------------------------------------ list tables
 
     def _read_list_table(self, table_name: str, table_options: dict[str, str]) -> Iterator[dict]:
+        # Generator: sp_keywords can be large, so records stream instead of buffering.
         path, media_type, key = LIST_ENDPOINTS[table_name]
-        records = []
         for profile in self._fetch_profiles(table_options):
             profile_id = profile["profileId"]
             next_token = None
@@ -195,11 +232,10 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
                 payload = resp.json() or {}
                 for rec in payload.get(key) or []:
                     rec["profileId"] = profile_id
-                    records.append(rec)
+                    yield rec
                 next_token = payload.get("nextToken")
                 if not next_token:
                     break
-        return iter(records)
 
     # ------------------------------------------------------------------ report
 
@@ -220,6 +256,15 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
         else:
             configured = table_options.get("start_date")
             since = date.fromisoformat(configured) if configured else end_limit
+        if since < min_start and cursor:
+            logger.warning(
+                "Saved cursor %s is older than the %d-day report retention; days %s to %s "
+                "will not be ingested. Run a full refresh to rebuild history.",
+                cursor,
+                MAX_REPORT_RETENTION_DAYS,
+                since,
+                min_start - timedelta(days=1),
+            )
         since = max(since, min_start)
         first_call = not self._lookback_applied
         self._lookback_applied = True
@@ -231,35 +276,46 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
         window_end = min(since + timedelta(days=window_days - 1), end_limit)
         chunk_days = max(1, int(table_options.get("report_chunk_days", DEFAULT_CHUNK_DAYS)))
         max_records = int(table_options.get("max_records_per_batch", 100000))
-        profiles = self._fetch_profiles(table_options)
+        profile_ids = self._report_profile_ids(table_options)
 
-        # Read the window in chunks and stop once max_records_per_batch is reached;
-        # the cursor only advances over chunks that were fully read, so nothing is
-        # fetched and then discarded.
+        chunks = _chunk_ranges(since, window_end, chunk_days)
+
+        # Reports for the next chunk are requested before the current one is polled so
+        # generation overlaps. If the cap stops the batch, the unread reports come back
+        # through the duplicate-request (425) path on the next read.
         records: list[dict] = []
         until = since - timedelta(days=1)
-        chunk_start = since
-        while chunk_start <= window_end:
-            chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), window_end)
-            records.extend(
-                self._run_reports(
-                    [profile["profileId"] for profile in profiles],
-                    chunk_start,
-                    chunk_end,
-                    table_options,
-                )
+        pending = self._start_reports(profile_ids, *chunks[0])
+        for index, (chunk_start, chunk_end) in enumerate(chunks):
+            upcoming = (
+                self._start_reports(profile_ids, *chunks[index + 1])
+                if index + 1 < len(chunks)
+                else None
             )
+            records.extend(self._collect_reports(pending, chunk_start, chunk_end, table_options))
             until = chunk_end
             if len(records) >= max_records:
                 break
-            chunk_start = chunk_end + timedelta(days=1)
+            pending = upcoming
+        if cursor:
+            # Look-back can start before the cursor; never move the offset backwards.
+            until = max(until, date.fromisoformat(cursor))
 
         # The run marker makes the first read of every trigger yield a new offset,
         # so look-back rows are kept even when the cursor is already at yesterday.
-        end_offset = {"cursor": until.isoformat(), "run": self._init_ts.isoformat()}
-        if start_offset and start_offset == end_offset:
-            return iter(records), start_offset
-        return iter(records), end_offset
+        return iter(records), {"cursor": until.isoformat(), "run": self._init_ts.isoformat()}
+
+    def _report_profile_ids(self, table_options: dict[str, str]) -> list[int]:
+        profiles = self._fetch_profiles(table_options)
+        if not profiles:
+            # One cursor covers all profiles, so advancing it with no profile would
+            # permanently skip those days once the filter is fixed.
+            raise ValueError(
+                "No Amazon Ads profiles matched "
+                f"profile_ids={table_options.get('profile_ids')!r} "
+                f"marketplace_ids={table_options.get('marketplace_ids')!r}."
+            )
+        return [profile["profileId"] for profile in profiles]
 
     def _create_report(self, profile_id: int, since: date, until: date) -> str:
         media_type = "application/vnd.createasyncreportrequest.v3+json"
@@ -303,15 +359,17 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
             raise RuntimeError(f"Duplicate report request without report id: {resp.text[:300]}")
         return match.group(0)
 
-    def _run_reports(
-        self, profile_ids: list[int], since: date, until: date, table_options: dict
-    ) -> list[dict]:
+    def _start_reports(self, profile_ids: list[int], since: date, until: date) -> list[tuple]:
         # Start every profile's report before polling so generation overlaps without
-        # concurrent access to the shared OAuth token. Keep chunks sequential for the cap.
-        pending = [
+        # concurrent access to the shared OAuth token.
+        return [
             (profile_id, self._create_report(profile_id, since, until))
             for profile_id in profile_ids
         ]
+
+    def _collect_reports(
+        self, pending: list[tuple], since: date, until: date, table_options: dict
+    ) -> list[dict]:
         interval = float(table_options.get("poll_interval_seconds", 30))
         timeout = float(table_options.get("report_timeout_seconds", 3600))
         deadline = time.monotonic() + timeout
@@ -331,12 +389,17 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
                     records.extend(rows)
                 elif status == "FAILED":
                     raise RuntimeError(
-                        f"Amazon Ads report {report_id} failed: {payload.get('failureReason')}"
+                        f"Amazon Ads report {report_id} failed for profile {profile_id} "
+                        f"({since} to {until}): {payload.get('failureReason')}. "
+                        "Exclude this profile with profile_ids or marketplace_ids."
                     )
                 else:
                     waiting.append((profile_id, report_id))
             pending = waiting
             if pending:
+                logger.info(
+                    "Amazon Ads reports %s to %s: %d pending", since, until, len(pending)
+                )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"Amazon Ads reports not ready after {timeout}s")
@@ -346,7 +409,7 @@ class AmazonAdsLakeflowConnect(LakeflowConnect):
     @staticmethod
     def _download_report(url: str) -> list[dict]:
         # Pre-signed URL: no Authorization header.
-        resp = requests.get(url, timeout=TIMEOUT)
+        resp = _call_with_retry(lambda: requests.get(url, timeout=TIMEOUT), "Report download")
         if resp.status_code != 200:
             raise RuntimeError(f"Report download failed ({resp.status_code})")
         data = resp.content

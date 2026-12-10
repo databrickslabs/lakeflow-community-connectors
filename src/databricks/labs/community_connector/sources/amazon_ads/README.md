@@ -60,8 +60,8 @@ The connector exposes a static list of tables. Table names are case-sensitive an
 Notes:
 
 - **Snapshot tables** (`profiles`, `sp_campaigns`, `sp_ad_groups`, `sp_keywords`) are fully re-read on every run. Records are iterated across all profiles in the selected region (after any `profile_ids` / `marketplace_ids` filter). The `profileId` column is added to the campaign, ad group and keyword records so they can be tied to a profile.
-- **`sp_campaigns_report_daily`** is read incrementally by report date. The connector requests an asynchronous Amazon Ads report per profile, waits for it to complete, and downloads the rows. The current day is excluded because its data is partial, so the latest ingested date is yesterday (UTC). On each run the connector re-reads a look-back window of recent days (default 3) to pick up late attribution updates; rows are upserted by primary key. Amazon only retains about 60 days of report history, so earlier start dates are clamped to the last 60 days.
-- Some profiles may not support ad groups; those profiles are skipped silently for `sp_ad_groups`.
+- **`sp_campaigns_report_daily`** is read incrementally by report date. The connector requests an asynchronous Amazon Ads report per profile, waits for it to complete, and downloads the rows. The current day is excluded because its data is partial, so the latest ingested date is yesterday (UTC). Report dates follow each profile's timezone, so for profiles west of UTC yesterday (UTC) can still be partial; keep `look_back_window` above `0` so those days are re-read on the next run. On each run the connector re-reads a look-back window of recent days (default 3) to pick up late attribution updates; rows are upserted by primary key. Amazon only retains about 60 days of report history, so earlier start dates are clamped to the last 60 days. A saved cursor older than that (for example after a long pause) is also moved forward, with a warning in the logs, and the skipped days are not ingested. If `profile_ids` / `marketplace_ids` match no profile the read fails instead of advancing the cursor. A profile added later (or newly matched by the filters) only gets data from the current cursor onward; run a full refresh to load its history.
+- Some profiles may not support ad groups; the read of `sp_ad_groups` fails for such a profile (any HTTP status of 400 or above raises). Exclude it with `profile_ids` or `marketplace_ids`.
 - Dates in report rows (`date`) and entity timestamps are returned as strings. Report monetary and attributed-sales columns are doubles; counts are longs.
 
 ## Table Configurations
@@ -98,7 +98,7 @@ All of these are optional and must be listed in `externalOptionsAllowList`.
 | `marketplace_ids` | all tables | Comma-separated marketplace IDs (for example `ATVPDKIKX0DER`) to include. If both `profile_ids` and `marketplace_ids` are set, a profile matching either is included. | all profiles in the region |
 | `start_date` | `sp_campaigns_report_daily` | First report date to ingest on the initial run, `YYYY-MM-DD`. Limited to the last 60 days. | yesterday |
 | `look_back_window` | `sp_campaigns_report_daily` | Number of days re-read before the saved cursor at the start of each run. | `3` |
-| `window_days` | `sp_campaigns_report_daily` | Number of days requested per microbatch. Larger values mean fewer microbatches to catch up but larger reports. | `30` |
+| `window_days` | `sp_campaigns_report_daily` | Number of days requested per microbatch. Larger values mean fewer microbatches to catch up. The size of each report and its generation time depend on `report_chunk_days`, not on this option. | `30` |
 | `poll_interval_seconds` | `sp_campaigns_report_daily` | Seconds between report status checks. | `30` |
 | `report_timeout_seconds` | `sp_campaigns_report_daily` | Maximum seconds to wait for a report to complete before failing. | `3600` |
 | `report_chunk_days` | `sp_campaigns_report_daily` | Days per report request; a batch is built from chunks. | `7` |
@@ -177,7 +177,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Token refresh failed**: Verify `client_id`, `client_secret` and `refresh_token` belong together and the refresh token has not been revoked.
 - **Empty results**: Confirm `region` matches where your profiles live, and that any `profile_ids` / `marketplace_ids` filter matches an existing profile.
 - **401/403 errors**: The authorizing user may lack access to the profile, or the application is not approved for Amazon Ads API access.
-- **Report timeout**: Increase `report_timeout_seconds`, or reduce `window_days`.
+- **Report timeout**: Increase `report_timeout_seconds`, or reduce `report_chunk_days`.
 - **Missing recent days in the report**: Today's data is excluded. Data older than about 60 days is not available from Amazon.
 - **Option ignored or rejected**: Make sure the option name is included in `externalOptionsAllowList` on the connection.
 
