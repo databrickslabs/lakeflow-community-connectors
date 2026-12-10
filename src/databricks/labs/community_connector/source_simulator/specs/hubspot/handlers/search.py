@@ -8,6 +8,10 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
     _build_response,
     _parse_body,
 )
+from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects import (
+    corpus_table,
+    _unknown_type,
+)
 
 
 def _search_value(record, field):
@@ -23,8 +27,11 @@ def _search_value(record, field):
 
 def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
     match = re.search(r"/crm/objects/2026-09/([^/]+)/search", prep.url or "")
+    table = corpus_table(corpus, match.group(1))
+    if table is None:
+        return _unknown_type(prep, match.group(1))
     body = _parse_body(prep.body)
-    records = list(corpus.get(match.group(1)) or [])
+    records = list(corpus.get(table) or [])
     groups = body.get("filterGroups") or [{"filters": []}]
 
     def matches(record, group):
@@ -65,7 +72,10 @@ def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
 def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
     """List active or archived objects with independent offset pagination."""
     parsed = urlparse(prep.url)
-    table = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    object_type = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    table = corpus_table(corpus, object_type)
+    if table is None:
+        return _unknown_type(prep, object_type)
     query = parse_qs(parsed.query)
     archived = query.get("archived", ["false"])[0].lower() == "true"
     records = [record for record in (corpus.get(table) or [])
