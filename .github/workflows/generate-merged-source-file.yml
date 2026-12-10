@@ -6,12 +6,13 @@ on:
     # No workflow-level `paths:` filter on PR events: branch protection
     # requires `Generate Merged Source File / generate-merged-sources`,
     # so the workflow must fire on every PR. The `changed-files` step
-    # below short-circuits when no source/interface files changed; the
+    # below short-circuits when no generator inputs or outputs changed; the
     # job then reports success with no work done.
   push:
     branches:
       - master
     paths:
+      - 'tools/scripts/merge_python_source.py'
       - 'src/databricks/labs/community_connector/sources/**/*.py'
       - 'src/databricks/labs/community_connector/libs/utils.py'
       - 'src/databricks/labs/community_connector/interface/lakeflow_connect.py'
@@ -79,10 +80,8 @@ jobs:
             DIFF=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
           fi
 
-          # Mirror the path filters previously enforced by
-          # tj-actions/changed-files: source/library/interface/registration .py
-          # files, excluding generated outputs and test directories.
-          all_changed=$(echo "$DIFF" | grep -E '^src/databricks/labs/community_connector/(sources/.+\.py|libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py)$' \
+          # Track the generator and its inputs. Generated outputs are handled separately.
+          all_changed=$(echo "$DIFF" | grep -E -e '^tools/scripts/merge_python_source\.py$' -e '^src/databricks/labs/community_connector/(sources/.+\.py|libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py)$' \
               | grep -vE '/sources/.*/_generated_.*\.py$' \
               | grep -vE '/sources/.*/test/' || true)
 
@@ -117,7 +116,8 @@ jobs:
           # Check if shared files changed (affects all sources)
           SHARED_CHANGED="false"
           for file in $ALL_CHANGED_FILES; do
-            if [[ "$file" == "src/databricks/labs/community_connector/libs/utils.py" ]] || \
+            if [[ "$file" == "tools/scripts/merge_python_source.py" ]] || \
+               [[ "$file" == "src/databricks/labs/community_connector/libs/utils.py" ]] || \
                [[ "$file" == "src/databricks/labs/community_connector/interface/lakeflow_connect.py" ]] || \
                [[ "$file" == "src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py" ]]; then
               SHARED_CHANGED="true"
