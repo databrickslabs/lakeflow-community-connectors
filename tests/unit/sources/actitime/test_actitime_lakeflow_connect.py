@@ -14,9 +14,12 @@ from tests.unit.sources.test_suite import (
 class TestActitimeConnector(LakeflowConnectTests):
     connector_class = ActitimeLakeflowConnect
     simulator_source = "actitime"
-    # Known: a full drain returns only part of corpus/<table>.json (possible
-    # truncation). Pending owner confirmation/fix; tracked in #307.
-    completeness_exempt_tables = frozenset({"leavetime"})
+    # leavetime: a full drain returns only part of corpus/leavetime.json
+    # (possible truncation), pending owner confirmation/fix; tracked in #307.
+    # timetrack: not lost data. The corpus holds one envelope per day and
+    # user, the connector returns flattened rows, and the default first run
+    # looks back only 30 days, so the two counts don't measure the same thing.
+    completeness_exempt_tables = frozenset({"leavetime", "timetrack"})
     replay_config = {
         # A real actiTIME Online deployment uses
         # ``https://online.actitime.com/<tenant>`` — the tenant slug is part

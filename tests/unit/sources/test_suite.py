@@ -772,7 +772,7 @@ class LakeflowConnectTests:
                     f"  Fix: {name}() must return (iterator, offset_dict)."
                 )
             iterator, offset = result
-            records = self._consume(iterator, max_records=10**9 if consume_all else None)
+            records = self._consume(iterator, consume_all=consume_all)
             if offset is not None and not isinstance(offset, dict):
                 raise _DrainError(
                     f"[{table}] Offset must be dict or None, got {type(offset).__name__}."
@@ -1036,7 +1036,7 @@ class LakeflowConnectTests:
                     "expected 2-tuple.\n  Fix: read_table() must return "
                     "(iterator, offset_dict)."
                 )
-            seen.update(_key(_as_dict(r)) for r in self._consume(result[0], max_records=10**9))
+            seen.update(_key(_as_dict(r)) for r in self._consume(result[0], consume_all=True))
         else:
             for _i, _start, records, _offset, _end in self._drain_read_offsets(
                 table, consume_all=True
@@ -1383,7 +1383,13 @@ class LakeflowConnectTests:
         except Exception:
             return None
 
-    def _consume(self, iterator, max_records: int = None) -> List[dict]:
+    def _consume(
+        self, iterator, max_records: int = None, consume_all: bool = False
+    ) -> List[dict]:
+        """Read up to ``max_records`` (default ``sample_records``) records,
+        or every record when ``consume_all``."""
+        if consume_all:
+            return list(iterator)
         if max_records is None:
             max_records = self.sample_records
         out: List[dict] = []
