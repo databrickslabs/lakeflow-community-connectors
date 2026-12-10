@@ -1,16 +1,15 @@
 """Custom handler for the Azure DevOps reporting ``workitemrevisions`` endpoint.
 
-Models the real API's watermark behaviour, which the generic spec can't express:
+Models the real API's pagination and watermark behaviour, which the generic
+spec can't express:
 
-* With no ``continuationToken``, return every revision as the last batch. Like
-  Microsoft's documented "first batch" example, the token comes back only
-  inside ``nextLink`` (``...?continuationToken=<token>``), with no top-level
-  ``continuationToken`` field.
-* With that token, return an empty last batch: no revisions are newer than
-  the watermark.
-
-Without this, every call returned the full corpus regardless of the token, so
-the connector could never observe its watermark doing anything.
+* With no ``continuationToken``, return the first half of the revisions with
+  ``isLastBatch: false`` and a page token, so the connector's mid-pagination
+  resume path runs.
+* With that page token, return the rest as the last batch. Like Microsoft's
+  documented example, the watermark token comes back only inside ``nextLink``
+  (``...?continuationToken=<token>``), with no top-level field.
+* With the watermark token, return an empty last batch: no revisions are newer.
 """
 
 from __future__ import annotations
@@ -34,14 +33,22 @@ def serve_workitem_revisions(prep: PreparedRequest, spec, corpus) -> Response:  
     req = request_record_from_prepared(prep)
     revisions: List[dict] = corpus.get("workitem_revisions") or []
     watermark = f"sim-watermark-{len(revisions)}"
-
-    values = [] if req.query.get("continuationToken") == watermark else revisions
+    page_token = "sim-page-2"
+    half = (len(revisions) + 1) // 2
     base = (prep.url or "").split("?", 1)[0]
-    body = {
-        "values": values,
-        "nextLink": f"{base}?{urlencode({'continuationToken': watermark, 'api-version': '7.1'})}",
-        "isLastBatch": True,
-    }
+    token = req.query.get("continuationToken")
+
+    if token == watermark:
+        body = {"values": [], "nextLink": _link(base, watermark), "isLastBatch": True}
+    elif token == page_token:
+        body = {"values": revisions[half:], "nextLink": _link(base, watermark), "isLastBatch": True}
+    else:
+        body = {
+            "values": revisions[:half],
+            "continuationToken": page_token,
+            "nextLink": _link(base, page_token),
+            "isLastBatch": False,
+        }
     rec = ResponseRecord(
         status_code=200,
         headers={"Content-Type": "application/json"},
@@ -51,3 +58,7 @@ def serve_workitem_revisions(prep: PreparedRequest, spec, corpus) -> Response:  
         url=prep.url,
     )
     return response_from_record(rec, prep)
+
+
+def _link(base: str, token: str) -> str:
+    return f"{base}?{urlencode({'continuationToken': token, 'api-version': '7.1'})}"

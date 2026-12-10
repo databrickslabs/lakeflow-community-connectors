@@ -2,6 +2,28 @@
 
 Newest releases first. Versions match `version` in `sources/azure_devops/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.1.1 — 2026-12-10 - PATCH
+
+### Changes
+- `workitems` with the `ids` option now follows the same `System.ChangedDate` watermark as the WIQL path. It used to return the listed items with an unchanged offset, so the first batch of a managed run aborted with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`.
+- `workitems` records the sorted `ids` list in its offset, so changing the list (or switching between `ids` and WIQL) re-reads the selected items once instead of waiting for one of them to change.
+- `System.ChangedDate` values are compared as timestamps, not strings (fractions of different lengths sorted wrongly).
+- `workitem_revisions` reads the watermark token from `nextLink` when the last batch has no top-level `continuationToken`, as in Microsoft's documented example. Without it no watermark was saved, the next run re-read every revision with an unchanged offset, and the run aborted the same way.
+
+### Compatibility
+- Affects `workitems` and `workitem_revisions`. Other tables keep their behavior.
+- Offsets saved by 0.1.0 resume. A `workitems` offset without the `ids` key re-reads the selected items once after the upgrade; the CDC merge on `rev` deduplicates them.
+- Requires framework `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required. The affected runs stopped before landing data, so no table needs a full refresh.
+
+### Rollback
+- Downgrading to 0.1.0 brings back both aborts.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/309
+
 ## 0.1.0 — 2026-11-03 - INITIAL
 
 ### Changes

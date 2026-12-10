@@ -1,6 +1,8 @@
 import base64
 import json
 import logging
+import re
+from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
@@ -24,6 +26,40 @@ from databricks.labs.community_connector.sources.azure_devops.azure_devops_utils
 
 
 _LOG = logging.getLogger(__name__)
+
+
+# ``System.ChangedDate`` split into (seconds, fraction, zone). ADO writes a
+# trailing ``Z`` and a variable number of fractional digits.
+_CHANGED_DATE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})?$"
+)
+
+
+def _changed_date_key(value: str | None) -> tuple[datetime, int] | None:
+    """Sortable ``(utc_second, nanoseconds)`` key for a ``System.ChangedDate``.
+
+    Compared as strings, fractions of different lengths sort wrongly
+    (``10:00:00.5Z`` after ``10:00:00.51Z``). Returns ``None`` for a missing or
+    unparseable value.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _CHANGED_DATE_RE.match(value.strip())
+    if not match:
+        return None
+    base, fraction, zone = match.groups()
+    if zone in (None, "Z", "z"):
+        zone = "+00:00"
+    try:
+        parsed = datetime.fromisoformat(base + zone)
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc), int((fraction or "").ljust(9, "0")[:9])
+
+
+def _id_sort_key(value: str) -> tuple[int, str]:
+    """Sort numeric work item ids numerically, anything else after them."""
+    return (0, f"{int(value):020d}") if value.isdigit() else (1, value)
 
 
 class AzureDevopsLakeflowConnect(LakeflowConnect):
@@ -835,39 +871,41 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         """Read workitems — full fetch with CDC merge for incremental sync.
 
         WIQL's ``[System.ChangedDate]`` comparisons use date-only
-        precision (YYYY-MM-DD) and reject timestamp literals, so we
-        can't do a fine-grained server-side incremental filter. Instead
-        the connector returns the current state of every work item on
-        each call; the framework's CDC merge uses the top-level ``rev``
-        cursor to apply deltas idempotently — new items are inserted,
-        updated items are upserted when their rev moves forward.
+        precision (YYYY-MM-DD) and reject timestamp literals, so there is
+        no fine-grained server-side incremental filter. Each call returns
+        the current state of every work item; the framework's CDC merge
+        uses the top-level ``rev`` cursor to apply deltas idempotently.
 
-        The offset's watermark is the max ``System.ChangedDate`` across
-        returned items. It advances whenever any item in a project
-        changes, which keeps end_offset != start_offset and signals
-        forward progress to the streaming framework.
+        The offset holds, per project, the max ``System.ChangedDate`` seen
+        (compared as a timestamp). A batch is returned only when a
+        project's watermark advances, so a non-empty batch always moves the
+        offset (Spark's SimpleDataSourceStreamReader requires it).
 
-        When the ``ids`` table option is set, only those items are fetched
-        (no WIQL discovery), under the same watermark rule. Returning them with
-        an unchanged offset, as an earlier "snapshot-style" version did, made
-        the first batch of a managed run abort with
-        SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE (the table is cdc).
+        With the ``ids`` table option, only those items are fetched (no
+        WIQL discovery), and rows come back only when one of them changes.
+        The offset also records the sorted ``ids`` list, so changing the
+        list (or switching between ``ids`` and WIQL) forces one batch with
+        the current state of the selected items.
         """
         explicit_ids = table_options.get("ids")
+        id_list = (
+            sorted({i.strip() for i in explicit_ids.split(",") if i.strip()}, key=_id_sort_key)
+            if explicit_ids
+            else None
+        )
+        ids_key = ",".join(id_list) if id_list else None
         projects = self._resolve_projects(table_options)
 
         start_offset = start_offset or {}
         watermarks: dict[str, str] = dict(start_offset.get("watermarks", {}))
         all_records: list[dict[str, Any]] = []
+        # A new id selection (including adding or removing ``ids``) must emit
+        # the selected items even if none changed since the watermark.
+        selection_changed = start_offset.get("ids") != ids_key
         watermarks_advanced = False
 
         for project in projects:
-            if explicit_ids:
-                ids_to_fetch = [
-                    i.strip() for i in explicit_ids.split(",") if i.strip()
-                ]
-            else:
-                ids_to_fetch = self._discover_workitem_ids(project)
+            ids_to_fetch = id_list or self._discover_workitem_ids(project)
             if not ids_to_fetch:
                 continue
 
@@ -875,21 +913,19 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                 project, ids_to_fetch
             )
             all_records.extend(records)
-            # Advance watermark monotonically so the streaming framework
-            # sees end_offset != start_offset whenever any item changed.
-            if max_changed and (
-                not watermarks.get(project)
-                or max_changed > watermarks[project]
-            ):
+            previous = _changed_date_key(watermarks.get(project))
+            current = _changed_date_key(max_changed)
+            if current is not None and (previous is None or current > previous):
                 watermarks[project] = max_changed
                 watermarks_advanced = True
 
-        # If no watermarks advanced, no new changes — return empty to satisfy
-        # Spark's SimpleDataSourceStreamReader contract: a non-empty batch
-        # must always be paired with a strictly advancing end offset.
-        if not watermarks_advanced:
+        if not watermarks_advanced and not selection_changed:
+            # No change: an empty batch with the same offset converges.
             return iter([]), start_offset
-        return iter(all_records), {"watermarks": watermarks}
+        end_offset: dict[str, Any] = {"watermarks": watermarks}
+        if ids_key:
+            end_offset["ids"] = ids_key
+        return iter(all_records), end_offset
 
     def _discover_workitem_ids(self, project: str) -> list[str]:
         """Return all work item IDs belonging to *project* via WIQL.
@@ -951,8 +987,9 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                     changed_date = rec["fields"].get("System.ChangedDate")
                     rec["fields"] = json.dumps(rec["fields"])
                 records.append(rec)
-                if changed_date and (
-                    max_changed is None or changed_date > max_changed
+                if _changed_date_key(changed_date) is not None and (
+                    max_changed is None
+                    or _changed_date_key(changed_date) > _changed_date_key(max_changed)
                 ):
                     max_changed = changed_date
 
@@ -1073,9 +1110,7 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         The last batch can carry the watermark only inside ``nextLink``
         (``...?continuationToken=3;2;1``) with no top-level
         ``continuationToken`` field, as in Microsoft's documented first-batch
-        example. Without this fallback no watermark was saved, so the next run
-        re-read every revision with an unchanged offset and aborted with
-        SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE.
+        example; this reads it from there.
         """
         if not next_link:
             return None

@@ -150,7 +150,7 @@ Each table has different configuration requirements:
 | `refs`                  | None             | `project`, `repository_id`, `filter` | Project and repository auto-discovery supported; `filter` for branches (`heads/`) or tags (`tags/`) |
 | `pushes`                | None             | `project`, `repository_id`  | Project and repository auto-discovery supported |
 | `users`                 | None             | None             | Uses connection-level `organization`; fetches all users in the organization |
-| `workitems`             | None             | `project`, `ids` | Optional `ids` for specific work items; omit to fetch all work items via WIQL |
+| `workitems`             | None             | `project`, `ids` | Optional `ids` for specific work items; omit to fetch all work items via WIQL. With `ids`, rows come back only when a listed item changes; changing the list (or switching to or from WIQL) re-reads the selected items once. |
 | `workitem_revisions`    | None             | `project`        | Fetches all revisions incrementally; project auto-discovery supported |
 | `workitem_types`        | None             | `project`        | Fetches all type definitions; project auto-discovery supported |
 
@@ -607,13 +607,13 @@ Execute your Lakeflow pipeline using the standard Lakeflow workflow. The connect
 
 **Possible causes**:
 1. **Missing PAT scope**: The PAT doesn't have `Work Items (read)` permission.
-2. **Missing IDs**: The `workitems` table requires explicit work item IDs.
+2. **IDs that don't exist in the project**: with `ids` set, only those work items are fetched.
 3. **Project required**: Work items are project-scoped.
+4. **No changes since the last run**: with `ids` set, a run returns rows only when one of the listed items changed (or the list itself changed).
 
 **Solution**:
 - Regenerate your PAT with `Work Items (read)` scope included.
-- For the `workitems` table, always provide the `ids` parameter with comma-separated work item IDs.
-- Use the `workitem_revisions` table first to discover all available work item IDs.
+- Omit `ids` to fetch every work item in the project via WIQL, or check that the listed IDs exist (the `workitem_revisions` table lists the available IDs).
 - Ensure a project is specified (connection-level or table-level) for work item queries.
 
 ## References
