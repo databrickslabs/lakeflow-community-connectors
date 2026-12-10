@@ -677,3 +677,76 @@ def test_no_associations_rejects_unhashable_parent_ids(generated):
     with pytest.raises(RuntimeError, match="Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"):
         helper.read("contacts", "companies", ["a"])
     assert post.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", ["PROCESSING", "PENDING", "CANCELED", None])
+@pytest.mark.parametrize("parents", [[{}], [["a"]], ["a", {"id": "a"}]])
+def test_no_associations_rejects_unhashable_parent_ids_on_incomplete_batch(
+    generated, status, parents
+):
+    """A non-COMPLETE batch still validates NO_ASSOCIATIONS_FOUND parent IDs.
+
+    The batch cannot resolve parents, but a malformed payload must still fail
+    closed with a wrapped RuntimeError rather than a raw TypeError.
+    """
+    malformed = no_links("a")
+    malformed["context"]["fromObjectId"] = parents
+    helper, post, _ = reader(
+        batch(status=status, errors=[malformed], numErrors=1), generated=generated
+    )
+    with pytest.raises(RuntimeError, match="Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", ["COMPLETE", "PROCESSING"])
+@pytest.mark.parametrize(
+    ("context", "message"),
+    [
+        (["a"], "error context"),
+        ("a", "error context"),
+        ({"fromObjectId": "a"}, "parent IDs"),
+        ({"fromObjectId": {"a": 1}}, "parent IDs"),
+    ],
+)
+def test_no_associations_rejects_malformed_context_whatever_status(
+    generated, status, context, message
+):
+    malformed = no_links("a")
+    malformed["context"] = context
+    helper, post, _ = reader(
+        batch(status=status, errors=[malformed], numErrors=1), generated=generated
+    )
+    with pytest.raises(RuntimeError, match=f"Malformed HubSpot NO_ASSOCIATIONS_FOUND {message}"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", ["COMPLETE", "PROCESSING"])
+def test_no_associations_validates_parent_ids_for_any_category(generated, status):
+    """Only OBJECT_NOT_FOUND resolves parents, but every category is validated."""
+    malformed = no_links("a")
+    malformed["category"] = "VALIDATION_ERROR"
+    malformed["context"]["fromObjectId"] = [{}]
+    helper, post, _ = reader(
+        batch(status=status, errors=[malformed], numErrors=1), generated=generated
+    )
+    with pytest.raises(RuntimeError, match="Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_no_associations_with_other_category_does_not_resolve_parents(generated):
+    """A well-formed NO_ASSOCIATIONS_FOUND outside OBJECT_NOT_FOUND still retries."""
+    unexplained = no_links("a")
+    unexplained["category"] = "VALIDATION_ERROR"
+    helper, post, _ = reader(
+        *([batch(errors=[unexplained], numErrors=1)] * 6), generated=generated
+    )
+    with pytest.raises(RuntimeError, match="exhausted retries"):
+        helper.read("contacts", "companies", ["a"])
+    assert post.call_count == 6
