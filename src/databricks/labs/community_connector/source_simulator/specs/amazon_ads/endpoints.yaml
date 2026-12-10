@@ -1,0 +1,69 @@
+# Amazon Ads API (Sponsored Products).
+#
+# * LWA token refresh (POST /auth/o2/token) is stubbed with a custom handler.
+# * /v2/profiles returns a bare JSON array.
+# * SP v3 list endpoints (POST) return {<key>: [...], nextToken: null}; request
+#   bodies are ignored, the full corpus is served in one page.
+# * Reporting v3 is create -> poll -> download; a custom handler pack
+#   synthesises report rows per requested date range (stateless).
+endpoints:
+  - path: "/auth/o2/token"
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.amazon_ads.handlers.reports:serve_token
+
+  - path: "/v2/profiles"
+    method: GET
+    corpus: profiles
+    response:
+      pagination_style: none
+    params:
+      profileTypeFilter: {role: ignore}
+      accessLevel: {role: ignore}
+
+  - path: "/sp/campaigns/list"
+    method: POST
+    corpus: sp_campaigns
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: campaigns
+        extras:
+          nextToken: null
+
+  - path: "/sp/adGroups/list"
+    method: POST
+    corpus: sp_ad_groups
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: adGroups
+        extras:
+          nextToken: null
+
+  - path: "/sp/keywords/list"
+    method: POST
+    corpus: sp_keywords
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: keywords
+        extras:
+          nextToken: null
+
+  - path: "/reporting/reports"
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.amazon_ads.handlers.reports:create_report
+
+  - path: "/reporting/reports/{report_id}"
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.amazon_ads.handlers.reports:poll_report
+
+  - path: "/sim/reports/{report_file}"
+    method: GET
+    corpus: sp_campaigns_report_daily
+    # Future-dated clones for cap validation; create_report also rejects
+    # report ranges that reach today or later.
+    synthesize_future_records:
+      cursor_field: date
+      count: 3
+    handler: databricks.labs.community_connector.source_simulator.specs.amazon_ads.handlers.reports:download_report

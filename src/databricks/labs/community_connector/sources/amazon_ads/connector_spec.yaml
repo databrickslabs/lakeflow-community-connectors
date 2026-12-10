@@ -1,0 +1,33 @@
+# Amazon Ads Community Connector Spec (Sponsored Products)
+display_name: Amazon Ads
+connection:
+  parameters:
+    - name: client_id
+      type: string
+      required: true
+      description: >
+        Login with Amazon (LWA) client ID of your Amazon Ads API application.
+
+    - name: client_secret
+      type: string
+      required: true
+      secret: true
+      description: >
+        Login with Amazon (LWA) client secret of your Amazon Ads API application.
+
+    - name: refresh_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        LWA refresh token authorised for the Amazon Ads API (obtained once,
+        outside the connector, via the Amazon Ads "generate API tokens" guide).
+
+    - name: region
+      type: string
+      required: false
+      description: >
+        Amazon Ads API region: NA (default), EU or FE. Only profiles of the
+        selected region are returned.
+
+external_options_allowlist: "profile_ids,marketplace_ids,start_date,look_back_window,window_days,report_chunk_days,max_records_per_batch,poll_interval_seconds,report_timeout_seconds"
