@@ -274,8 +274,12 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             # Batch mode: cover the full user-supplied range.
             start = self._resolve_start_time(table_options)
             end = _earliest(self._resolve_end_time(table_options), self._init_ts)
+            include_start = True
         else:
             start = (start_offset or {}).get("cursor")
+            # A resumed cursor was the previous batch's inclusive end, so
+            # its point was already emitted.
+            include_start = not start
             if not start:
                 start = self._resolve_start_time(table_options)
             end = (end_offset or {}).get("cursor", self._init_ts)
@@ -283,7 +287,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if not start or not end:
             return []
         # Empty when ``start`` is not before ``end`` (compared as datetimes).
-        return _split_time_range_into_partitions(start, end, partition_days)
+        return _split_time_range_into_partitions(
+            start, end, partition_days, include_start=include_start
+        )
 
     def read_partition(
         self,
@@ -296,7 +302,10 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             raise ValueError(f"Table '{table_name}' does not support partitioned reads")
         return iter(
             self._historical_rows(
-                table_options, start_time=partition["start"], end_time=partition["end"]
+                table_options,
+                start_time=partition["start"],
+                end_time=partition["end"],
+                start_inclusive=partition.get("start_inclusive", False),
             )
         )
 
@@ -565,10 +574,18 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         last_window_end = start_time
         cap_hit = False
         for win in _split_time_range_into_partitions(
-            start_time, end_time, _interval_window_days(table_options)
+            start_time,
+            end_time,
+            _interval_window_days(table_options),
+            include_start=existing_cursor is None,
         ):
             records.extend(
-                self._historical_rows(table_options, start_time=win["start"], end_time=win["end"])
+                self._historical_rows(
+                    table_options,
+                    start_time=win["start"],
+                    end_time=win["end"],
+                    start_inclusive=win["start_inclusive"],
+                )
             )
             last_window_end = win["end"]
             if max_records is not None and len(records) >= max_records:
@@ -581,16 +598,30 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return iter(records), end_offset
 
     def _historical_rows(
-        self, table_options: dict[str, str], *, start_time: str, end_time: str
+        self,
+        table_options: dict[str, str],
+        *,
+        start_time: str,
+        end_time: str,
+        start_inclusive: bool,
     ) -> list[dict]:
-        """Rows for one window, excluding any after the init-time cap."""
+        """Rows for one window, excluding any after the init-time cap.
+
+        Alchemy includes both ``startTime`` and ``endTime``, and adjacent
+        windows share a boundary, so a window that continues an earlier one
+        (``start_inclusive=False``) drops the point at its start; the
+        earlier window already emitted it.
+        """
         init_dt = _parse_iso(self._init_ts)
+        start_dt = _parse_iso(start_time)
         rows = []
         for rec in self._fetch_token_prices_historical(
             table_options, start_time=start_time, end_time=end_time
         ):
             stamp = _parse_iso(rec.get("timestamp"))
             if stamp is not None and stamp > init_dt:
+                continue
+            if not start_inclusive and stamp is not None and stamp <= start_dt:
                 continue
             rows.append(rec)
         return rows
@@ -924,12 +955,17 @@ def _earliest(first: str, second: str) -> str:
     return first if first_dt <= second_dt else second
 
 
-def _split_time_range_into_partitions(start: str, end: str, days_per_window: int) -> list[dict]:
+def _split_time_range_into_partitions(
+    start: str, end: str, days_per_window: int, *, include_start: bool
+) -> list[dict]:
     """Split ``[start, end]`` into fixed-size time windows.
 
-    Each window has ``start`` and ``end`` ISO 8601 strings.  Returns
-    an empty list if the inputs cannot be parsed (the caller will fall
-    back to a single-partition read at the framework level).
+    Each window has ``start`` and ``end`` ISO 8601 strings and a
+    ``start_inclusive`` flag.  Windows share boundaries, so only the
+    first window can include its start, and only when ``include_start``
+    is set.  Returns an empty list if the inputs cannot be parsed (the
+    caller will fall back to a single-partition read at the framework
+    level).
     """
     start_dt = _parse_iso(start)
     end_dt = _parse_iso(end)
@@ -941,6 +977,12 @@ def _split_time_range_into_partitions(start: str, end: str, days_per_window: int
     step = timedelta(days=days_per_window)
     while cursor < end_dt:
         window_end = min(cursor + step, end_dt)
-        partitions.append({"start": cursor.isoformat(), "end": window_end.isoformat()})
+        partitions.append(
+            {
+                "start": cursor.isoformat(),
+                "end": window_end.isoformat(),
+                "start_inclusive": include_start and not partitions,
+            }
+        )
         cursor = window_end
     return partitions

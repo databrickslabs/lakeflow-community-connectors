@@ -318,26 +318,55 @@ def test_wallet_transfers_parse_hex_block_number(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
-def _hourly_points(start: str, end: str) -> list[dict]:
+def _inclusive_daily_points(start: str, end: str) -> list[dict]:
+    """Daily points in ``[start, end]``: the live API includes both bounds.
+
+    The 2026-12-09 live cassette shows a ``2024-01-01T00:00Z`` ..
+    ``2024-01-02T00:00Z`` request returning points at both timestamps.
+    """
     cursor = datetime.fromisoformat(start)
     stop = datetime.fromisoformat(end)
     points = []
-    while cursor < stop:
+    while cursor <= stop:
         points.append({"symbol": "ETH", "timestamp": cursor.isoformat(), "value": "1"})
         cursor += timedelta(days=1)
     return points
 
 
-def test_historical_cap_does_not_skip_remaining_windows(monkeypatch):
-    # Arrange: 1h interval -> 30-day windows; ~90 days of daily points.
+def _patch_inclusive_fetch(monkeypatch) -> None:
     def fake_fetch(_self, _options, *, start_time, end_time):
-        return _hourly_points(start_time, end_time)
+        return _inclusive_daily_points(start_time, end_time)
 
     monkeypatch.setattr(AlchemyLakeflowConnect, "_fetch_token_prices_historical", fake_fetch)
+
+
+HISTORICAL_START = "2026-02-19T00:00:00+00:00"
+# Daily points from HISTORICAL_START through INIT_TS, both included.
+HISTORICAL_POINT_COUNT = 91
+
+
+def test_historical_read_table_emits_each_boundary_point_once(monkeypatch):
+    # Arrange: 1h interval -> 30-day windows, so windows share boundaries.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {"symbol": "ETH", "interval": "1h", "start_time": HISTORICAL_START}
+
+    # Act
+    rows, _ = _drain(_make_connector(), "token_prices_historical", options)
+
+    # Assert
+    stamps = [r["timestamp"] for r in rows]
+    assert len(stamps) == len(set(stamps)) == HISTORICAL_POINT_COUNT
+    assert stamps[0] == HISTORICAL_START
+
+
+def test_historical_read_table_cap_resume_emits_each_point_once(monkeypatch):
+    # Arrange: the cap ends a batch on a window boundary; the next batch
+    # resumes from that boundary.
+    _patch_inclusive_fetch(monkeypatch)
     options = {
         "symbol": "ETH",
         "interval": "1h",
-        "start_time": "2026-02-19T00:00:00+00:00",
+        "start_time": HISTORICAL_START,
         "max_records_per_batch": "10",
     }
 
@@ -346,17 +375,61 @@ def test_historical_cap_does_not_skip_remaining_windows(monkeypatch):
 
     # Assert
     stamps = [r["timestamp"] for r in rows]
-    assert len(stamps) == len(set(stamps)) == 90
+    assert len(stamps) == len(set(stamps)) == HISTORICAL_POINT_COUNT
     assert final_offset == {"cursor": INIT_TS}
+
+
+def test_historical_partitions_emit_each_boundary_point_once(monkeypatch):
+    # Arrange
+    _patch_inclusive_fetch(monkeypatch)
+    connector = _make_connector()
+    options = {"symbol": "ETH", "interval": "1h", "start_time": HISTORICAL_START}
+
+    # Act
+    partitions = connector.get_partitions("token_prices_historical", options)
+    stamps = [
+        row["timestamp"]
+        for part in partitions
+        for row in connector.read_partition("token_prices_historical", part, options)
+    ]
+
+    # Assert
+    assert len(partitions) > 1
+    assert len(stamps) == len(set(stamps)) == HISTORICAL_POINT_COUNT
+    assert stamps[0] == HISTORICAL_START
+
+
+def test_historical_streaming_partitions_skip_the_previous_end_offset(monkeypatch):
+    # Arrange: the previous micro-batch already emitted the point at its
+    # end offset, which is this batch's start offset.
+    _patch_inclusive_fetch(monkeypatch)
+    connector = _make_connector()
+    options = {"symbol": "ETH", "interval": "1h", "start_time": HISTORICAL_START}
+    previous_end = "2026-04-01T00:00:00+00:00"
+
+    # Act
+    partitions = connector.get_partitions(
+        "token_prices_historical",
+        options,
+        start_offset={"cursor": previous_end},
+        end_offset={"cursor": INIT_TS},
+    )
+    stamps = [
+        row["timestamp"]
+        for part in partitions
+        for row in connector.read_partition("token_prices_historical", part, options)
+    ]
+
+    # Assert
+    assert previous_end not in stamps
+    assert len(stamps) == len(set(stamps))
+    assert stamps[-1] == INIT_TS
 
 
 @pytest.mark.parametrize("start_time", ["2026-05-01T00:00:00", "2026-05-01T00:00:00Z"])
 def test_historical_accepts_offset_less_and_z_times(monkeypatch, start_time):
     # Arrange
-    def fake_fetch(_self, _options, *, start_time, end_time):
-        return _hourly_points(start_time, end_time)
-
-    monkeypatch.setattr(AlchemyLakeflowConnect, "_fetch_token_prices_historical", fake_fetch)
+    _patch_inclusive_fetch(monkeypatch)
     connector = _make_connector()
     options = {"symbol": "ETH", "interval": "1d", "start_time": start_time}
 
@@ -366,7 +439,7 @@ def test_historical_accepts_offset_less_and_z_times(monkeypatch, start_time):
 
     # Assert: offset-less values are read as UTC.
     assert partitions[0]["start"].startswith("2026-05-01T00:00:00+00:00")
-    assert len(rows) == 19
+    assert len(rows) == 20
 
 
 def test_historical_compares_times_as_datetimes_not_text(monkeypatch):

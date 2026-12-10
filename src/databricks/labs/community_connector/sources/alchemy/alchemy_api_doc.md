@@ -668,6 +668,8 @@ POST https://api.g.alchemy.com/prices/v1/{apiKey}/tokens/historical
 | `"1h"` | 30 days |
 | `"1d"` | 365 days (1 year) |
 
+**Bounds:** both `startTime` and `endTime` are inclusive. The docs do not say so, but a live `1d` request for `2024-01-01T00:00:00Z` .. `2024-01-02T00:00:00Z` (2026-12-09) returned points at both timestamps.
+
 **Example request (by symbol, daily for 30 days):**
 ```json
 {
@@ -727,7 +729,7 @@ POST https://api.g.alchemy.com/prices/v1/{apiKey}/tokens/historical
 
 **Primary key:** `(symbol, network, address, timestamp)`. Requests select by `symbol` or by `contract_address` on the connection network, so either `symbol` or (`network`, `address`) is null on a given row. `currency` is a column, not a key: one request returns one currency. The table is `append`, written through `append_flow`, which does not key rows, so the nullable key columns do not drop data.
 
-**Cursor field:** `timestamp` — for incremental sync, store the last `endTime` and use it as `startTime` for the next batch.
+**Cursor field:** `timestamp` — for incremental sync, store the last `endTime` and use it as `startTime` for the next batch. Because both bounds are inclusive, the point at that `startTime` was already emitted, so the connector drops it. The same applies where adjacent request windows share a boundary. Only the user's original `start_time` is read inclusively.
 
 **Ingestion type:** `append` — historical price points are immutable once published (though Alchemy may backfill corrections). Sync new intervals going forward.
 
