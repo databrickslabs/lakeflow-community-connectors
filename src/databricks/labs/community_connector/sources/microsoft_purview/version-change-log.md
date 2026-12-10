@@ -2,6 +2,46 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_purview/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 1.0.2 — 2026-12-10 - PATCH
+
+### Changes
+- Compare `systemData.lastModifiedAt` cursors as parsed timestamps with 100-ns precision, not as strings. Purview writes `Z` with 7 fractional digits, which compares wrongly as a string against other ISO-8601 spellings, and Python 3.10's `datetime.fromisoformat` rejects 7 digits.
+- A batch in which no record has a parseable cursor is dropped with a warning, instead of being returned against an unchanged offset (which aborts the pipeline with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`).
+- README: note Microsoft's announcement that Purview Data Governance support ends Nov 12, 2027; correct where table options go for managed and `ingest.py` pipelines.
+
+### Compatibility
+- Affects `data_products` and `terms`. `business_domains` keeps its behavior.
+- Offsets saved by 1.0.1 (raw Purview `Z` strings) resume unchanged.
+- Requires framework `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Downgrading to 1.0.1 is safe and brings back the string compare.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/286
+
+## 1.0.1 — 2026-11-13 - PATCH
+
+### Changes
+- Empty objects (`{}`) in struct fields, such as `additionalProperties` on `data_products`, become null. The framework rejected them, which aborted the pipeline.
+- Log the connector version once per process at INFO, so a pipeline's version can be read from its logs.
+
+### Compatibility
+- Affects `data_products` (empty structs). No offset or schema change.
+- Requires framework `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Downgrading to 1.0.0 brings back the empty-struct failure.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/317
+
 ## 1.0.0 — 2026-11-04 - MAJOR
 
 ### Changes
