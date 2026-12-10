@@ -753,10 +753,12 @@ def register_lakeflow_source(spark):
                     if (not isinstance(errors, list) or isinstance(error_count, bool)
                             or not isinstance(error_count, int) or error_count < 0):
                         raise RuntimeError("Malformed HubSpot association error envelope")
-                    empty = (
-                        self._empty_association_parents(data)
-                        if data.get("status") == "COMPLETE" else set()
-                    )
+                    # Validate every NO_ASSOCIATIONS_FOUND error whatever the batch
+                    # status, so a malformed one always fails closed with a wrapped
+                    # RuntimeError. Only a COMPLETE batch may resolve parents.
+                    empty = self._empty_association_parents(data)
+                    if data.get("status") != "COMPLETE":
+                        empty = set()
                     # NO_ASSOCIATIONS_FOUND errors name their parent in
                     # context.fromObjectId, so this one error kind is reliably
                     # attributable to a parent HubSpot explicitly answered. A
@@ -764,12 +766,7 @@ def register_lakeflow_source(spark):
                     # failure; anything else still sends the batch's parents
                     # through the retry branch.
                     explained = [
-                        error
-                        for error in errors
-                        if isinstance(error, dict)
-                        and "NO_ASSOCIATIONS_FOUND" in str(error.get("subCategory") or "")
-                        and isinstance((error.get("context") or {}).get("fromObjectId"), list)
-                        and set(error["context"]["fromObjectId"]) <= empty
+                        error for error in errors if self._explains_empty_parents(error, empty)
                     ]
                     has_errors = (
                         len(errors) > len(explained) or error_count > len(explained)
@@ -873,6 +870,10 @@ def register_lakeflow_source(spark):
             Only the explicit sub-category is trusted. Any other OBJECT_NOT_FOUND
             (for example a parent that genuinely does not exist) still retries and
             may still fall back to a per-parent read.
+
+            Every NO_ASSOCIATIONS_FOUND error is validated, whatever its category
+            or the batch status, so a malformed context always raises a wrapped
+            RuntimeError instead of reaching code that would hash its values.
             """
             empty = set()
             errors = data.get("errors")
@@ -880,8 +881,6 @@ def register_lakeflow_source(spark):
                 return empty
             for error in errors:
                 if not isinstance(error, dict):
-                    continue
-                if error.get("category") != "OBJECT_NOT_FOUND":
                     continue
                 if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
                     continue
@@ -900,8 +899,26 @@ def register_lakeflow_source(spark):
                         raise RuntimeError(
                             "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
                         )
-                    empty.add(parent)
+                    if error.get("category") == "OBJECT_NOT_FOUND":
+                        empty.add(parent)
             return empty
+
+        @staticmethod
+        def _explains_empty_parents(error, empty: set) -> bool:
+            """Whether an error only names parents already proven empty.
+
+            Never hashes payload values: ``empty`` holds validated strings, so a
+            non-string entry is simply unexplained and keeps the batch retrying.
+            """
+            if not isinstance(error, dict) or error.get("category") != "OBJECT_NOT_FOUND":
+                return False
+            if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
+                return False
+            context = error.get("context")
+            parents = context.get("fromObjectId") if isinstance(context, dict) else None
+            return isinstance(parents, list) and all(
+                isinstance(parent, str) and parent in empty for parent in parents
+            )
 
         @staticmethod
         def _can_reconcile_not_found(data: dict) -> bool:
