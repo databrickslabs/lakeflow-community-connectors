@@ -32,7 +32,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Optional
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 
@@ -278,9 +278,14 @@ class MongoClientFactory:
         self._files.clear()
 
     def _uri_sets(self, option: str) -> bool:
-        """Whether ``connection_uri`` sets ``option`` (URI options are case-insensitive)."""
+        """Whether ``connection_uri`` sets ``option``.
+
+        URI options are case-insensitive, and PyMongo accepts both ``&`` and
+        ``;`` between them.
+        """
         query = urlsplit(self.uri).query
-        return any(k.lower() == option.lower() for k, _ in parse_qsl(query))
+        names = (part.split("=", 1)[0] for part in query.replace(";", "&").split("&"))
+        return any(name.strip().lower() == option.lower() for name in names)
 
     def credentials_expire_soon(self) -> bool:
         """True when a client built earlier must be replaced (new AWS keys)."""
@@ -329,14 +334,16 @@ class MongoClientFactory:
     def create(self):
         import pymongo  # pylint: disable=import-outside-toplevel
 
-        kwargs = self.build_kwargs()
-        if self._files:
-            # PyMongo resolves mongodb+srv:// when the client first connects and
-            # then reads the certificate files again. connect=True (overriding
-            # connect=false in the URI) does that inside the constructor, so the
-            # files can be deleted right after it.
-            kwargs["connect"] = True
         try:
+            # build_kwargs writes the certificate files, and can then fail (for
+            # example fetching AWS keys), so it runs inside the try.
+            kwargs = self.build_kwargs()
+            if self._files:
+                # PyMongo resolves mongodb+srv:// when the client first connects and
+                # then reads the certificate files again. connect=True (overriding
+                # connect=false in the URI) does that inside the constructor, so the
+                # files can be deleted right after it.
+                kwargs["connect"] = True
             return pymongo.MongoClient(self.uri, **kwargs)
         finally:
             # The certificates are in the client's SSL context now.

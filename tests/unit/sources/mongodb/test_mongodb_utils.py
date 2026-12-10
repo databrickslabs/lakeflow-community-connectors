@@ -340,6 +340,8 @@ def test_pem_files_with_lazy_srv_resolution(monkeypatch):
     ("mongodb+srv://u:p@cluster.example.net/db?retryWrites=true", mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS),
     ("mongodb://h:27017/?socketTimeoutMS=5000", None),   # set in the URI: left to PyMongo
     ("mongodb://h:27017/?sockettimeoutms=5000", None),   # URI options are case-insensitive
+    ("mongodb://h:27017/?replicaSet=rs0;socketTimeoutMS=300000", None),  # ';' separates too
+    ("mongodb://h:27017/?appName=socketTimeoutMS", mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS),
 ])
 def test_default_socket_timeout(uri, expected):
     kwargs = MongoClientFactory({"connection_uri": uri}).build_kwargs()
@@ -349,3 +351,17 @@ def test_default_socket_timeout(uri, expected):
 def test_socket_timeout_is_above_the_longest_change_stream_wait():
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
     assert mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS > mongodb.MAX_AWAIT_MS
+
+
+def test_certificate_files_are_removed_when_building_the_client_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(mongodb_auth.tempfile, "tempdir", str(tmp_path))
+    factory = MongoClientFactory({"connection_uri": "mongodb://h:27017/", "tls_ca_pem": "PEM"})
+
+    def fail(_self):
+        factory._file_option("tls_ca_pem", ".pem")  # pylint: disable=protected-access
+        raise RuntimeError("could not fetch keys")
+
+    monkeypatch.setattr(MongoClientFactory, "build_kwargs", fail)
+    with pytest.raises(RuntimeError, match="could not fetch keys"):
+        factory.create()
+    assert not list(tmp_path.iterdir())
