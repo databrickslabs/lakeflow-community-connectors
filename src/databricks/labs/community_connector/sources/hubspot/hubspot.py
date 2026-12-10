@@ -1,5 +1,3 @@
-# pylint: disable=too-many-lines
-
 import hashlib
 import json
 import math
@@ -35,6 +33,11 @@ from databricks.labs.community_connector.sources.hubspot.hubspot_non_crm import 
     NON_CRM_TABLES,
     HubspotNonCrm,
 )
+from databricks.labs.community_connector.sources.hubspot.hubspot_schemas import (
+    _allocate_custom_table_names,
+    _collect_association_edges,
+    _validated_custom_schemas,
+)
 from databricks.labs.community_connector.sources.hubspot.hubspot_cursors import (
     HubspotIncrementalScan,
     _archive_time,
@@ -48,17 +51,6 @@ HUBSPOT_SCHEMA_ROUTES = (
     "/crm-object-schemas/2026-09/schemas",
     "/crm/v3/schemas",
 )
-
-
-def _custom_table_alias(name, object_type, reserved, custom_types):
-    alias = name.lower()
-    if alias in reserved:
-        alias = f"custom_{alias}"
-    if alias in reserved or alias in custom_types:
-        alias = f"{alias}_{object_type.replace('-', '_')}"
-    if alias in reserved or alias in custom_types:
-        raise RuntimeError("HubSpot custom schema has a conflicting identity")
-    return alias
 
 
 class HubspotLakeflowConnect(LakeflowConnect):
@@ -324,14 +316,44 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         if self._custom_objects is not None:
             return list(self._custom_objects)
+        schemas = self._load_custom_schemas()
+        if schemas is None:
+            self._custom_schema_access_denied = True
+            self._custom_objects = []
+            return []
+
+        names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
+        # Only the standard CRM tables are reserved: those names were never
+        # available to custom objects. The resource snapshot tables yield to
+        # a custom object that already owns the name.
+        reserved_names = set(self._object_config)
+        custom_schemas = _validated_custom_schemas(
+            schemas, self._STANDARD_OBJECT_TYPES.values(), names_by_type
+        )
+        custom_types = _allocate_custom_table_names(
+            custom_schemas, names_by_type, reserved_names
+        )
+        configs = self._discovered_object_configs(schemas, names_by_type, custom_types)
+
+        self._custom_object_types = custom_types
+        self._custom_object_configs = {
+            name: configs[name] for name in custom_types
+        }
+        self._object_config = {
+            name: configs[name] for name in self._object_config
+        }
+        self._expose_non_crm_tables(custom_types)
+        self._custom_objects = list(custom_types)
+        return list(self._custom_objects)
+
+    def _load_custom_schemas(self) -> List | None:
+        """Return the validated schema list, or ``None`` when access is denied."""
         try:
             resp = self._get_custom_schemas()
         except requests.RequestException as exc:
             raise RuntimeError("HubSpot schema discovery request failed") from exc
         if resp.status_code == 403:
-            self._custom_schema_access_denied = True
-            self._custom_objects = []
-            return []
+            return None
         if resp.status_code != 200:
             raise RuntimeError(
                 f"HubSpot schema discovery failed: HTTP {resp.status_code}"
@@ -345,57 +367,10 @@ class HubspotLakeflowConnect(LakeflowConnect):
         schemas = payload.get("results")
         if not isinstance(schemas, list):
             raise RuntimeError("Malformed HubSpot schema discovery results")
+        return schemas
 
-        names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
-        custom_types = {}
-        source_names = set()
-        custom_schemas = []
-        # Only the standard CRM tables are reserved: those names were never
-        # available to custom objects. The resource snapshot tables yield to
-        # a custom object that already owns the name.
-        reserved_names = set(self._object_config)
-        for schema in schemas:
-            if not isinstance(schema, dict):
-                raise RuntimeError("Malformed HubSpot custom schema")
-            object_type = schema.get("objectTypeId")
-            name = schema.get("name")
-            if object_type in self._STANDARD_OBJECT_TYPES.values():
-                continue
-            if (
-                not isinstance(object_type, str)
-                or not object_type.startswith("2-")
-                or not isinstance(name, str)
-                or not name
-            ):
-                raise RuntimeError("HubSpot custom schema requires name and objectTypeId")
-            if name.lower() in source_names:
-                raise RuntimeError("HubSpot custom schema has a conflicting identity")
-            source_names.add(name.lower())
-            if object_type in names_by_type:
-                raise RuntimeError("HubSpot custom schema has a conflicting identity")
-            custom_schemas.append(schema)
-
-        # Reserve the plain names of custom schemas first so a schema that
-        # already owns a table name keeps it; only then hand out the prefixed
-        # aliases for names colliding with the standard CRM tables.
-        ordered = sorted(
-            custom_schemas,
-            key=lambda item: (item["name"].lower(), item["objectTypeId"]),
-        )
-        deferred = []
-        for schema in ordered:
-            if schema["name"].lower() in reserved_names:
-                deferred.append(schema)
-                continue
-            custom_types[schema["name"].lower()] = schema["objectTypeId"]
-            names_by_type[schema["objectTypeId"]] = schema["name"].lower()
-        for schema in deferred:
-            alias = _custom_table_alias(
-                schema["name"], schema["objectTypeId"], reserved_names, custom_types,
-            )
-            custom_types[alias] = schema["objectTypeId"]
-            names_by_type[schema["objectTypeId"]] = alias
-
+    def _discovered_object_configs(self, schemas, names_by_type, custom_types) -> Dict:
+        """Object configs for every CRM table, extended with discovered associations."""
         configs = {
             name: {**config, "associations": list(config["associations"])}
             for name, config in self._object_config.items()
@@ -410,24 +385,22 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 for name in custom_types
             }
         )
-        discovered = self._collect_association_edges(
+        discovered = _collect_association_edges(
             schemas, names_by_type, list(configs)
         )
         for name, targets in discovered.items():
             configs[name]["associations"].extend(
                 sorted(targets - set(configs[name]["associations"]))
             )
+        return configs
 
-        self._custom_object_types = custom_types
-        self._custom_object_configs = {
-            name: configs[name] for name in custom_types
-        }
-        self._object_config = {
-            name: configs[name] for name in self._object_config
-        }
-        # A custom object keeps the resource table name it already owns; the
-        # built-in table takes the prefixed alias, or stays hidden when a
-        # custom object owns the alias too.
+    def _expose_non_crm_tables(self, custom_types) -> None:
+        """Expose each resource table under a name no custom object owns.
+
+        A custom object keeps the resource table name it already owns; the
+        built-in table takes the prefixed alias, or stays hidden when a
+        custom object owns the alias too.
+        """
         exposed = {}
         hidden = []
         for builtin in NON_CRM_TABLES:
@@ -439,53 +412,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 hidden.append(builtin)
         self._non_crm_exposed = exposed
         if hidden:
+            # stacklevel=3 names the caller of _discover_custom_objects, the
+            # frame this warning has always been attributed to.
             warnings.warn(
                 "HubSpot resource tables hidden because custom objects own "
                 f"their names and aliases: {', '.join(hidden)}",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
-        self._custom_objects = list(custom_types)
-        return list(self._custom_objects)
-
-    @staticmethod
-    def _collect_association_edges(
-        schemas: List[Dict], names_by_type: Dict[str, str], tables: List[str]
-    ) -> Dict[str, set]:
-        """Map each discovered table to the association targets HubSpot declares."""
-        reserved = {"id", "createdat", "updatedat", "archived", "properties"}
-        discovered = {name: set() for name in tables}
-        for schema in schemas:
-            definitions = schema.get("associations", [])
-            if not isinstance(definitions, list):
-                raise RuntimeError("Malformed HubSpot association definitions")
-            for definition in definitions:
-                if not isinstance(definition, dict):
-                    raise RuntimeError("Malformed HubSpot association definition")
-                source = names_by_type.get(definition.get("fromObjectTypeId"))
-                target = names_by_type.get(definition.get("toObjectTypeId"))
-                if source is None or target is None:
-                    # Internal object types have no destination association column.
-                    unresolved = [
-                        value for value, resolved in (
-                            (definition.get("fromObjectTypeId"), source),
-                            (definition.get("toObjectTypeId"), target),
-                        ) if resolved is None
-                    ]
-                    if all(
-                        isinstance(value, str) and value.startswith("0-")
-                        for value in unresolved
-                    ):
-                        continue
-                    # An unresolved custom type means a schema was dropped or the
-                    # account is mid-provisioning; do not silently lose the edge.
-                    raise RuntimeError("Unsupported HubSpot association object type")
-                if target.lower() in reserved:
-                    raise RuntimeError(
-                        "HubSpot association column conflicts with a base field"
-                    )
-                discovered[source].add(target)
-        return discovered
 
     def _get_api_object_type(self, table_name: str) -> str:
         """Address custom types by objectTypeId while preserving table aliases."""
