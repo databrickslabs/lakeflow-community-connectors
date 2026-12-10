@@ -89,14 +89,14 @@ jobs:
 
           # Otherwise count meaningful source lines changed. README.md
           # and pyproject.toml are excluded so doc / packaging tweaks
-          # don't trip the gate.
+          # don't trip the gate. awk alone parses the counts: a PR that
+          # touches no source prints no shortstat, and a grep there would
+          # exit 1 and fail the job under pipefail.
           LINES=$(git diff --shortstat "$BASE_SHA" "$HEAD_SHA" -- \
             "${SOURCE_PATH}/" \
             ":(exclude)${SOURCE_PATH}/*/README.md" \
             ":(exclude)${SOURCE_PATH}/*/pyproject.toml" \
-            | grep -oE '[0-9]+ insertion|[0-9]+ deletion' \
-            | grep -oE '[0-9]+' \
-            | awk '{s+=$1} END {print s+0}')
+            | awk '{for (i = 2; i <= NF; i++) if ($i ~ /^(insertion|deletion)/) s += $(i-1)} END {print s+0}')
           LINES=${LINES:-0}
           echo "Connector source lines changed (insertions + deletions): $LINES"
 
