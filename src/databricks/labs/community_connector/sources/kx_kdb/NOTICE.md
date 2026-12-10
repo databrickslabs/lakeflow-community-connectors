@@ -19,8 +19,13 @@ lifetime of the node. It does not upload or re-serve the bundle to another
 customer or workspace. The connector contains no shared or Databricks-held KX
 credential or license.
 
-The connector never installs PyKX; it comes from the pipeline environment,
-which installs the connector's declared dependencies.
+PyKX comes from the pipeline environment, which installs the connector's
+declared dependencies. Managed-ingestion analysis workers run the connector
+without that environment; for them the customer stages the `pykx`, `toml`, and
+`dill` wheels in their own Volume, and the connector installs those files on
+the node with pip, without a package index, accepting only the SHA-256 digests
+that PyPI publishes for those releases. The connector does not download or
+redistribute them.
 
 ## Declared dependencies
 

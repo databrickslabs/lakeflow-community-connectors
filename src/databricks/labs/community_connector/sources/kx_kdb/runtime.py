@@ -31,6 +31,28 @@ from databricks.labs.community_connector.sources.kx_kdb.process_local import (
 logger = logging.getLogger(__name__)
 
 PYKX_REQUIREMENT = "pykx==4.0.0b5"
+# Wheels for processes that run without the pipeline environment, such as the
+# managed-ingestion analysis worker: PyKX, plus the two PyKX dependencies the
+# Databricks Runtime image lacks. pip accepts only files with the SHA-256
+# digests that PyPI publishes for these releases.
+PYKX_WHEEL_DIRECTORY_NAME = "pykx"
+PYKX_WHEEL_REQUIREMENTS = (
+    (
+        PYKX_REQUIREMENT,
+        (
+            "cf874651e5c82be38591bdda79a28b2eefc22930d94268bad2ae53ff6f3b3fdd",
+            "5fc209360b2295fb05b1127653e9622e01dfb0a6171268aab94d9fb896c2eca8",
+            "15936b5b7f75cc3633d3e07d62fe1a00c27309e6a70773ae96c3169e1837dc31",
+            "23cb53898f2f7ced86c9e89a052f9f408ae01861331d89ea375dcf1c2b2b3ea7",
+            "abd32cbe757ec35b23bafb60919646d82a2cf40090f58d5a1feece082649789f",
+            "21f3504dc725eca99f308c22e2885c77381f0b17fb3ef165312967a4d4b6b6a6",
+            "646015c2ffb9a88490f188ac5af3e43e39a0a4e0058b90817f0d820378ed3a8f",
+            "49c5cb8e71ecc454bbd9879d0a9d80de13a7657bc84db75931abd085690c0c5a",
+        ),
+    ),
+    ("toml==0.10.2", ("806143ae5bfb6a3c6e736a764057db0e6a0e05e338b5630894a5f779cabb4f9b",)),
+    ("dill==0.4.1", ("1e1ce33e978ae97fcfcff5638477032b801c46c7c65cf717f95fbc2248f79a9d",)),
+)
 DEFAULT_OFFLINE_BUNDLE_NAME = "l64-bundle.zip"
 ARM_OFFLINE_BUNDLE_NAME = "l64arm-bundle.zip"
 
@@ -56,6 +78,7 @@ _PREPARED_RUNTIME_KEYS: set[str] = ProcessLocalSet()
 _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
 _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
 _INSTALL_MARKER = ".kdbx-installed"
+_PYKX_MARKER = ".pykx-installed"
 _INSTALL_WORKDIR = ".install-work"
 _SUBPROCESS_TIMEOUT_SECONDS = 1200
 # Longer than one install, so a waiting process fails only if the installing
@@ -99,7 +122,8 @@ class PyKxRuntimeConfig:
     """Runtime configuration required to initialize PyKX safely.
 
     ``offline_bundle_identity`` is the bundle's ``(size, mtime_ns)`` seen on
-    the driver, so every worker installs the same file.
+    the driver, so every worker installs the same file. ``pykx_wheel_directory``
+    holds the PyKX wheels for processes that cannot import PyKX.
     """
 
     license_directory: str
@@ -108,6 +132,7 @@ class PyKxRuntimeConfig:
     offline_bundle_path: str | None = None
     offline_bundle_identity: tuple[int, int] | None = None
     offline_bundle_sha256: str | None = None
+    pykx_wheel_directory: str | None = None
 
     @property
     def uses_offline_bundle(self) -> bool:
@@ -135,8 +160,10 @@ def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
     Volume of ``license_volume_path``: ``kdbx_offline_bundle_path``, or a
     bundle found next to the license directory. The license is read from
     ``kdbx_license_file_path`` or the license directory in that Volume. PyKX
-    always comes from the pipeline environment. Without a bundle, KDB-X must
-    be there too, and ``QLIC`` points at the license directory.
+    comes from the pipeline environment; a process without it installs the
+    pinned wheels from a ``pykx`` directory next to the license directory in
+    that Volume. Without a bundle, KDB-X must be in the pipeline environment,
+    and ``QLIC`` points at the license directory.
     """
     present = [key for key in UNSUPPORTED_BOOTSTRAP_OPTIONS if key in options]
     if present:
@@ -181,6 +208,7 @@ def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
         offline_bundle_path=bundle_path or None,
         offline_bundle_identity=_file_identity(bundle_path) if bundle_path else None,
         offline_bundle_sha256=expected_sha256,
+        pykx_wheel_directory=_probe_pykx_wheel_directory(license_directory),
     )
 
 
@@ -314,6 +342,23 @@ def _probe_offline_bundle(license_directory: str) -> str:
     return ""
 
 
+def _probe_pykx_wheel_directory(license_directory: str) -> str | None:
+    """Return ``<license_directory>/pykx`` or ``<license_directory>/../pykx`` in the Volume."""
+    root = _license_volume_root(license_directory)
+    if root is None:
+        return None
+    base = Path(license_directory)
+    for candidate in (base / PYKX_WHEEL_DIRECTORY_NAME, base.parent / PYKX_WHEEL_DIRECTORY_NAME):
+        if not _volume_contains(root, str(candidate)):
+            continue
+        try:
+            if candidate.is_dir():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def _offline_bundle_candidates(base: Path) -> tuple[Path, ...]:
     return tuple(
         candidate
@@ -342,6 +387,7 @@ def _runtime_key(config: PyKxRuntimeConfig) -> str:
         config.offline_bundle_path or "",
         repr(config.offline_bundle_identity),
         config.offline_bundle_sha256 or "",
+        config.pykx_wheel_directory or "",
     ):
         digest.update(value.encode("utf-8"))
         digest.update(b"\0")
@@ -395,17 +441,95 @@ def _import_pykx(config: PyKxRuntimeConfig):
     except ModuleNotFoundError as exc:
         if exc.name != "pykx":
             raise
-        setup = (
-            "The KDB-X offline bundle is staged, but PyKX itself must come from the "
-            "pipeline environment."
-            if config.uses_offline_bundle
-            else "PyKX and KDB-X must both come from the pipeline environment."
-        )
+        if not config.pykx_wheel_directory:
+            raise RuntimeError(
+                f"PyKX is not installed in this Python process ({sys.executable}). The "
+                f"connector wheel depends on {PYKX_REQUIREMENT!r}. Managed-ingestion "
+                "analysis workers run the connector without the pipeline environment; "
+                f"for them, stage the wheels of {_wheel_requirement_names()} in a "
+                f"'{PYKX_WHEEL_DIRECTORY_NAME}' directory next to the license directory "
+                "in the license_volume_path Volume."
+            ) from exc
+    _install_pykx_wheels(config, _runtime_home(config))
+    importlib.invalidate_caches()
+    return importlib.import_module("pykx")
+
+
+def _wheel_requirement_names() -> str:
+    return ", ".join(requirement for requirement, _ in PYKX_WHEEL_REQUIREMENTS)
+
+
+def _install_pykx_wheels(config: PyKxRuntimeConfig, home: Path) -> None:
+    """Install the pinned PyKX wheels into ``home`` once per node and make them importable."""
+    target = home / "pykx_pkgs"
+
+    def install() -> None:
+        if target.exists():
+            # Left by an install that did not finish.
+            shutil.rmtree(target)
+        _run_pip_wheel_install(config, home, target)
+
+    _once_per_node(home, _PYKX_MARKER, "PYKX_INSTALL", install)
+    # Appended, so the runtime's own numpy and pandas keep precedence.
+    if str(target) not in sys.path:
+        sys.path.append(str(target))
+    # PyKX initializes embedded q by importing itself in a child Python
+    # process, which sees only PYTHONPATH, not this process's sys.path.
+    current = os.environ.get("PYTHONPATH", "")
+    entries = current.split(os.pathsep) if current else []
+    if str(target) not in entries:
+        os.environ["PYTHONPATH"] = os.pathsep.join([*entries, str(target)])
+
+
+def _run_pip_wheel_install(config: PyKxRuntimeConfig, home: Path, target: Path) -> None:
+    requirements = home / "pykx-requirements.txt"
+    requirements.write_text(
+        "".join(
+            f"{requirement} " + " ".join(f"--hash=sha256:{digest}" for digest in digests) + "\n"
+            for requirement, digests in PYKX_WHEEL_REQUIREMENTS
+        ),
+        encoding="utf-8",
+    )
+    command = [
+        sys.executable,
+        "-I",
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--no-index",
+        "--no-deps",
+        "--only-binary=:all:",
+        "--require-hashes",
+        "--ignore-installed",
+        "--find-links",
+        _fuse_path(config.pykx_wheel_directory or ""),
+        "--target",
+        str(target),
+        "-r",
+        str(requirements),
+    ]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _LICENSE_ENV_VARS
+        and value not in config.secrets
+        and not key.startswith("PIP_")
+        and key not in {"PYTHONPATH", "PYTHONHOME"}
+    }
+    # No pip configuration file can add an index or other wheel locations.
+    env["PIP_CONFIG_FILE"] = os.devnull
+    label = f"PyKX wheel install from {config.pykx_wheel_directory!r}"
+    result = _run_subprocess(
+        command, config=config, label=label, timeout=_SUBPROCESS_TIMEOUT_SECONDS, env=env
+    )
+    if result.returncode != 0:
         raise RuntimeError(
-            f"PyKX is not installed in this Python process ({sys.executable}). The "
-            f"connector wheel depends on {PYKX_REQUIREMENT!r}; install it with the "
-            f"connector on the driver and on every worker. {setup}"
-        ) from exc
+            f"Failed to install {_wheel_requirement_names()} from "
+            f"{config.pykx_wheel_directory!r}. stdout tail: "
+            f"{_command_tail(result.stdout, secrets=config.secrets)}. stderr tail: "
+            f"{_command_tail(result.stderr, secrets=config.secrets)}"
+        )
 
 
 def _runtime_home(config: PyKxRuntimeConfig) -> Path:
@@ -474,13 +598,28 @@ def _node_lock(home: Path, timeout: float = _NODE_LOCK_TIMEOUT_SECONDS):
         os.close(descriptor)
 
 
-def _install_once(config: PyKxRuntimeConfig, home: Path) -> None:
-    """Install KDB-X into ``home`` unless another process on the node already did."""
-    marker = home / _INSTALL_MARKER
+def _once_per_node(home: Path, marker_name: str, label: str, install) -> None:
+    """Run ``install`` under the node lock unless a process on the node already did."""
+    marker = home / marker_name
     with _node_lock(home):
         if marker.is_file():
-            logger.info("KDB_X_INSTALL event=reuse home=%s", home)
+            logger.info("%s event=reuse home=%s", label, home)
             return
+        started = time.perf_counter()
+        install()
+        marker.write_text("installed\n", encoding="utf-8")
+        logger.info(
+            "%s event=install home=%s duration_ms=%s",
+            label,
+            home,
+            round((time.perf_counter() - started) * 1000),
+        )
+
+
+def _install_once(config: PyKxRuntimeConfig, home: Path) -> None:
+    """Install KDB-X into ``home`` unless another process on the node already did."""
+
+    def install() -> None:
         kx_dir = home / ".kx"
         if kx_dir.exists():
             # Left by an install that did not finish.
@@ -488,14 +627,9 @@ def _install_once(config: PyKxRuntimeConfig, home: Path) -> None:
         # The installer picks "$HOME/.kx" and aborts in non-interactive mode
         # if it cannot create that directory.
         kx_dir.mkdir(mode=0o700)
-        started = time.perf_counter()
         _install_kdbx_offline(config, home)
-        marker.write_text("installed\n", encoding="utf-8")
-        logger.info(
-            "KDB_X_INSTALL event=install home=%s duration_ms=%s",
-            home,
-            round((time.perf_counter() - started) * 1000),
-        )
+
+    _once_per_node(home, _INSTALL_MARKER, "KDB_X_INSTALL", install)
 
 
 def _install_kdbx_offline(config: PyKxRuntimeConfig, home: Path) -> None:
@@ -738,7 +872,9 @@ def _dbutils():
         from pyspark.dbutils import DBUtils  # pylint: disable=import-error,no-name-in-module
         from pyspark.sql import SparkSession
 
-        spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+        spark = SparkSession.getActiveSession()
+        if spark is None:
+            spark = SparkSession.builder.getOrCreate()  # pylint: disable=no-member
         return DBUtils(spark)
     except Exception as exc:
         raise RuntimeError("dbutils is not available in this Python process.") from exc

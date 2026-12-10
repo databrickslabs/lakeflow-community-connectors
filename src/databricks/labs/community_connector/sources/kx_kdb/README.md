@@ -26,11 +26,11 @@ supported.
 
 - A Unity Catalog Volume containing the HDB.
 - `READ VOLUME` for the Lakeflow pipeline identity.
-- PyKX (`pykx==4.0.0b5`) in the pipeline environment on the driver and every
-  worker. The connector package declares it, so installing the connector
-  installs it; a merged-source deployment adds it to the pipeline environment
-  dependencies. The connector never installs PyKX itself: a Python process
-  that cannot import it fails with an error that names the requirement.
+- PyKX (`pykx==4.0.0b5`). The connector package declares it, so installing
+  the connector installs it in the pipeline environment. Managed ingestion
+  infers the schema in an analysis worker that runs the connector without the
+  pipeline environment, so also stage the PyKX wheels in the license Volume
+  (see [PyKX wheels](#pykx-wheels)).
 - A customer-provided commercial KX license that permits third-party-cloud use.
 - KDB-X either already in the pipeline environment, or staged as a KDB-X
   offline bundle in the same Unity Catalog Volume as the license. The
@@ -114,6 +114,37 @@ Other Python workers on the node wait for the install and reuse it. A bundle
 that is replaced while an update runs fails that update, so all workers use
 the same KDB-X build.
 
+## PyKX wheels
+
+A Python process that cannot import PyKX installs it from a `pykx` directory
+next to the license directory, in the same Volume:
+
+```text
+/Volumes/<catalog>/<schema>/<volume>/
+├── keys/
+└── pykx/
+    ├── pykx-4.0.0b5-cp312-cp312-manylinux2014_aarch64.whl
+    ├── toml-0.10.2-py2.py3-none-any.whl
+    └── dill-0.4.1-py3-none-any.whl
+```
+
+Download the wheels for the pipeline's Python version and platform (current
+serverless runtimes use Python 3.12 on ARM64):
+
+```bash
+pip download pykx==4.0.0b5 toml==0.10.2 dill==0.4.1 --pre --no-deps \
+  --only-binary=:all: --python-version 3.12 --platform manylinux2014_aarch64 \
+  -d pykx/
+```
+
+The first such process on a node installs them with `pip install --no-index
+--no-deps --require-hashes` into the owner-only install directory, under the
+same lock as KDB-X; later processes reuse that install. pip accepts only files
+whose SHA-256 matches the digests that PyPI publishes for these releases, which
+are fixed in the connector. `toml` and `dill` are the PyKX dependencies that
+the Databricks Runtime image lacks; the image provides the others. Without the
+directory, such a process fails with an error that names the wheels to stage.
+
 ## Security boundaries
 
 - On managed ingestion, pipeline table configuration can supply options that
@@ -126,8 +157,10 @@ the same KDB-X build.
   `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
   bundle is looked for.
 - No option downloads software, chooses a package to install, or reads a
-  Databricks secret, and the connector never runs `pip`. Options that the
-  connector rejects: `kdbx_install_mode`, `kdbx_install_bearer_token`,
+  Databricks secret. The connector runs `pip` only to install the PyKX wheels
+  above, without a package index or pip configuration, and only files that
+  match the digests fixed in the connector. Options that the connector
+  rejects: `kdbx_install_mode`, `kdbx_install_bearer_token`,
   `kdbx_license_b64`, `kdbx_secret_scope`, `kdbx_install_bearer_secret_key`,
   `kdbx_license_b64_secret_key`, and `pykx_install_spec`.
 - Table, column, and date names from the HDB are passed to q as arguments,
@@ -149,9 +182,12 @@ the same KDB-X build.
 - Offline bundle members with absolute paths, `..` components, or symbolic
   links are rejected before extraction.
 - Setup changes only `QLIC`, `QHOME`, `PYKX_LICENSED`, and, once, `PATH` in
-  the Python process. With an offline bundle, `HOME` points at the install
-  only while PyKX is imported, because embedded q reads `$HOME/.kx/config` at
-  startup, and is then restored. The working directory is not changed.
+  the Python process. When the PyKX wheels are installed, their directory is
+  also appended once to `sys.path` and `PYTHONPATH` (PyKX imports itself in a
+  child process while it starts). With an offline bundle, `HOME` points at the
+  install only while PyKX is imported, because embedded q reads
+  `$HOME/.kx/config` at startup, and is then restored. The working directory
+  is not changed.
 
 ## Connection parameters
 

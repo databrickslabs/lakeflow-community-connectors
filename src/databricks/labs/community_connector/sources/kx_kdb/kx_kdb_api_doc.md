@@ -192,10 +192,24 @@ is not parsed into connection options.
 
 ## Runtime setup
 
-The connector never downloads KDB-X and never installs PyKX. PyKX comes from
-the pipeline environment on the driver and every worker; the connector wheel
-declares `pykx==4.0.0b5`, and a process that cannot import it fails with an
-error naming that requirement. KDB-X either:
+The connector never downloads KDB-X or PyKX. The connector wheel declares
+`pykx==4.0.0b5`, so the pipeline environment provides PyKX. Managed ingestion
+infers the schema in an analysis worker that runs the connector code without
+the pipeline environment: its Python path is the Databricks Runtime image
+only, which has numpy, pandas, pytz, and requests but not PyKX, `toml`, or
+`dill`. A process that cannot import PyKX therefore installs
+`pykx==4.0.0b5`, `toml==0.10.2`, and `dill==0.4.1` from a `pykx` directory
+next to the license directory in the license Volume, once per node, under the
+same lock as KDB-X, with `python -I -m pip install --no-index --no-deps
+--only-binary=:all: --require-hashes`. The requirements file pins the SHA-256
+digests that PyPI publishes for the Linux wheels of those releases; pip runs
+with `PIP_CONFIG_FILE` set to `/dev/null` and without other `PIP_*`
+variables, `PYTHONPATH`, `PYTHONHOME`, KDB license variables, or the license
+value. The install directory is appended once to `sys.path`, so the image's
+packages keep precedence, and to `PYTHONPATH`, because PyKX imports itself in
+a child process while it initializes embedded q. Without the `pykx`
+directory, the process fails with an error naming the wheels to stage. KDB-X
+either:
 
 - is already in the pipeline environment, and `QLIC` points
   at `license_volume_path`; or
@@ -246,7 +260,8 @@ Secret handling:
 ## Runtime requirements
 
 - A Lakeflow runtime with Unity Catalog Volume FUSE access.
-- `pykx==4.0.0b5` in the pipeline environment on the driver and every worker.
+- `pykx==4.0.0b5` in the pipeline environment, plus the `pykx`, `toml`, and
+  `dill` wheels in the license Volume for managed-ingestion analysis workers.
 - A customer-provided commercial KX license that permits third-party-cloud use.
 - `READ VOLUME` on the HDB, license, and optional offline-bundle locations.
 

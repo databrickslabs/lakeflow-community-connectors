@@ -13,7 +13,7 @@ Newest releases first. Versions match `version` in `sources/kx_kdb/pyproject.tom
 
 ### Compatibility
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
-- Depends on `pykx==4.0.0b5`, a PyKX pre-release, and a customer-provided commercial KX license that permits third-party-cloud use.
+- Depends on `pykx==4.0.0b5`, a PyKX pre-release, and a customer-provided commercial KX license that permits third-party-cloud use. Managed ingestion also needs the `pykx`, `toml`, and `dill` wheels staged in the license Volume.
 
 ### Upgrade instructions
 - None.
