@@ -1986,8 +1986,9 @@ def register_lakeflow_source(spark):
                 Tuple of (deleted_records, new_offset) where updatedAt contains archivedAt value
             """
             start = start_offset or {}
-            if table_name not in self.list_tables():
-                raise ValueError(f"Unsupported table: {table_name}")
+            # Gate before any short-circuit: a disabled or caught-up delete flow
+            # must still fail closed on a cached discovery failure.
+            self._validate_supported_table(table_name)
             if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 

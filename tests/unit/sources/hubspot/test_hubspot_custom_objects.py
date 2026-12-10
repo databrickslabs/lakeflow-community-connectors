@@ -401,6 +401,35 @@ def test_discovery_failure_fails_standard_reads_closed(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", [403, 500, 503])
+@pytest.mark.parametrize("table, offset", [
+    ("calls", {}),  # calls_deletes defaults to false
+    ("contacts", "init_ts"),  # checkpoint already at the archive upper bound
+])
+def test_discovery_rule_covers_standard_delete_early_returns(
+    generated, status, table, offset
+):
+    """Delete short-circuits must not bypass the cached discovery failure."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    start = {"updatedAt": conn._init_ts} if offset == "init_ts" else offset
+
+    def get(url, **_kwargs):
+        assert url.endswith("/schemas"), url
+        return _Response(status_code=status)
+
+    with mock.patch("requests.get", side_effect=get), mock.patch("time.sleep"):
+        if status == 403:
+            rows, end = conn.read_table_deletes(table, start, {})
+            assert list(rows) == [] and end == start
+            return
+        with pytest.warns(RuntimeWarning, match="tables only"):
+            conn.list_tables()
+        with pytest.raises(RuntimeError, match=f"Refusing to read {table}"):
+            conn.read_table_deletes(table, start, {})
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_unsupported_custom_table_error_names_the_discovery_failure(generated):
     """The pipeline error alone must explain why a custom table is missing."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
