@@ -26,8 +26,12 @@ https://api.hubapi.com
 
 - 100 requests per 10 seconds per token (default).
 - 250,000 requests per day per token (free / starter; varies by plan).
-- 429 responses include a `Retry-After` header — the connector respects this
-  via exponential backoff.
+- 429 responses include a `Retry-After` header. Every connector request
+  (discovery, properties, object list/search, associations) retries HTTP 429,
+  5xx, and request errors up to five times, honouring numeric or HTTP-date
+  `Retry-After` and otherwise backing off exponentially (capped at 30 s).
+  Exhausted retries or other non-200 statuses fail the read before the offset
+  is checkpointed.
 
 ## Pagination
 
@@ -59,7 +63,7 @@ included; they are ID arrays by default and arrays of typed association values
 when `association_value_mode=typed` is selected.
 
 Custom objects are discovered through
-`GET /crm-object-schemas/2026-09/schemas`. The connector retries 429 and 5xx
+`GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429 and 5xx
 responses. Discovery 403 is tolerated and leaves standard CRM reads available
 without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
@@ -125,35 +129,46 @@ complete active snapshots because HubSpot rejects archived listing for meetings.
 Each table's column set is discovered at runtime via:
 
 ```
-GET /properties/v2/{type}/properties
+GET /crm/properties/2026-09/{objectType}
 ```
+
+`{objectType}` is the standard object name (for example `contacts`) or, for
+custom objects, the discovered `objectTypeId` (for example `2-90000001`).
+Each property becomes a field of the nested `properties` struct.
 
 The connector caches the schema per `HubspotLakeflowConnect` instance.
 
 ## Search API request shape
 
 Incremental reads use the search API with a filter on the property-level
-cursor field. Example request body for `contacts`:
+cursor field. Example request body for `contacts` (`_search_body` in
+`hubspot_cursors.py`):
 
 ```json
 {
   "filterGroups": [{
-    "filters": [{
-      "propertyName": "lastmodifieddate",
-      "operator": "BETWEEN",
-      "highValue": "<init_ts>",
-      "value": "<cursor>"
-    }]
+    "filters": [
+      {"propertyName": "lastmodifieddate", "operator": "GT",
+       "value": "<checkpoint, epoch milliseconds>"},
+      {"propertyName": "lastmodifieddate", "operator": "LTE",
+       "value": "<init_ts, epoch milliseconds>"}
+    ]
   }],
   "sorts": [{"propertyName": "lastmodifieddate", "direction": "ASCENDING"}],
   "limit": 100,
+  "properties": ["<discovered property names>"],
   "after": "<paging cursor>"
 }
 ```
 
-The high-value bound (`<init_ts>`) is captured once per connector instance to
-guarantee `Trigger.AvailableNow` termination — without it, the read window
-chases incoming updates forever.
+The lower filter is `GTE` from the epoch on a first read and `GT` once a
+checkpoint exists. The `LTE` upper bound is an init-time timestamp
+(`<init_ts>`) captured once per connector instance, which guarantees
+`Trigger.AvailableNow` termination. When a timestamp walk reaches HubSpot's
+10,000-result search window, the connector re-reads the last timestamp on that
+page as a tie with `EQ <timestamp>` (plus `hs_object_id GT <last id>` once a
+tie page itself reaches the window), sorted by `hs_object_id`. `limit` is lowered to the remaining `max_records_per_batch`
+budget when that option is set.
 
 ## References
 

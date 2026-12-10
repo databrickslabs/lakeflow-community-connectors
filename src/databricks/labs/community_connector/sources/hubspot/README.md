@@ -212,8 +212,8 @@ required to upgrade or to populate associations on newly changed parent rows.
 ### Common Schema Structure
 All objects follow the same base structure:
 - **Base Fields**: `id`, `createdAt`, `updatedAt`, `archived`
-- **Associations**: Arrays of associated object IDs (for standard objects)
-- **Properties**: All object properties flattened with `properties_` prefix
+- **Associations**: One column per association target (standard and discovered custom objects). Arrays of associated object IDs by default; arrays of `{id, typeId, category, label}` structs with `association_value_mode=typed`
+- **Properties**: A single nested `properties` struct column with one field per discovered HubSpot property (not flattened). Query a value as `properties.<property_name>`, for example `properties.email`
 - **Dynamic Discovery**: Schema adapts automatically to your HubSpot configuration
 
 ## Table Configurations
@@ -299,4 +299,4 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Schema Changes**: Update connector code if HubSpot adds new fields
 
 **Error Handling:**
-The connector includes built-in error handling for common scenarios like rate limiting, network issues, and API errors. Check the pipeline logs for detailed error information and recommended actions.
+Every HubSpot read (discovery, properties, object list, search, and association calls) retries HTTP 429 and 5xx responses and request errors up to five times, honouring `Retry-After`. A response that still fails, or any other non-200 status, fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Check the pipeline logs for the failing endpoint and status.
