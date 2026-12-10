@@ -145,7 +145,7 @@ The validation report names every endpoint where the spec disagrees with reality
 - **Filter param mismatch** — adjust `params.<name>.{role, op, field}`.
 - **URL mismatch** — coverage shows requests with no matching spec entry; add the missing endpoint.
 
-Re-run record mode after each spec edit. The cassette + corpus refresh as new requests get exercised.
+Re-run in live mode (`CONNECTOR_TEST_MODE=live`) after each spec edit. The cassette + corpus refresh as new requests get exercised.
 
 ### R5. Table Options (`dev_table_config.json`)
 

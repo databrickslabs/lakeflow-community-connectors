@@ -186,7 +186,7 @@ ran record mode. **They are the evidence.**
 For B11:
 
 1. Look for any `cassettes/*.json.validation.json`. If none → B11 =
-   `fail`: "No record-mode run on file. Run
+   `fail`: "No live run on file. Run
    `CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_PATH=… pytest …`."
 2. Parse the most recent validation report. **If the report has a
    top-level `summary` block with `status: clean | drift`** (the
@@ -197,7 +197,7 @@ For B11:
    `src/.../sources/{{source_name}}/{{source_name}}.py` mtime and
    `endpoints.yaml` mtime. If validation report is older → `warn`:
    "Record run is stale relative to current connector / spec; re-run
-   record mode."
+   in live mode."
 
 For B12: same shape — read `coverage.json`, list endpoints in spec
 that weren't hit (`coverage.endpoints_in_spec − coverage.endpoints_hit`).
@@ -292,7 +292,7 @@ a "## Connector overview" heading, a Mermaid diagram and a table>
    `connector_spec.yaml` lists the parameter as `token`. Real users
    following the README will fail.
    *Fix: align all three on one name.*
-3. **MAJOR** — Last record-mode run was 23 days ago and connector
+3. **MAJOR** — Last live run was 23 days ago and connector
    source has been edited since. Re-run
    `CONNECTOR_TEST_MODE=live pytest …`.
 4. **MINOR** — 3 `requests.get(...)` calls lack `timeout=` —
