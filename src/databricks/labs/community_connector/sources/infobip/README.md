@@ -50,11 +50,13 @@ Delivery reports (`/sms/3/reports`, `/email/1/reports`) are not included. Infobi
 
 **Incremental strategy**
 
-- **Logs (`sms_logs`, `email_logs`)**: read in time windows based on `sentAt`. On the first run the connector starts 48 hours back (the Infobip retention limit), or at `start_timestamp` if you set it. Each run advances through `windows_per_batch` windows and stops at the time the run started, so a run never chases newly arriving data. Windows are read in parallel. At the start of each run the connector re-reads the last `lookback_seconds` (default one hour) so that status, `doneAt`, `error` and `price` of recent messages are refreshed. If a response page is full but has no continuation cursor, the window is split and re-read so no records are silently dropped.
+- **Logs (`sms_logs`, `email_logs`)**: read in time windows based on `sentAt`. On the first run the connector starts 48 hours back (the Infobip retention limit), or at `start_timestamp` if you set it. Each run advances through `windows_per_batch` windows and stops at the time the run started, so a run never chases newly arriving data. A micro-batch has no record cap: on a busy account, lower `window_seconds` or `windows_per_batch` to keep each micro-batch small. Windows are read in parallel. At the start of each run the connector re-reads the last `lookback_seconds` (default one hour) so that status, `doneAt`, `error` and `price` of recent messages are refreshed. If a response page is full but has no continuation cursor, the window is split and re-read so no records are silently dropped.
 
 Delete synchronization is not supported. Log tables are ingested as `cdc` (upsert by `messageId`), so re-read rows replace older versions. Log tables carry a connector-added `_ingested_at` column that orders the versions of a message, because a re-read message keeps its original `sentAt`. All windows of one trigger share one `_ingested_at` value, the time the trigger's connector started, so the order does not depend on the clock of the executor that reads a window.
 
-Notable columns: `status` and `error` are nested structs (group, id, name, description). `price` is a struct with `pricePerMessage` and `currency`. Timestamps such as `sentAt` and `doneAt` are kept as strings in the format returned by Infobip.
+If the stored cursor is older than the 48-hour retention (for example after a long pause), the connector logs a warning with the range that is no longer available and continues from the retention limit.
+
+Notable columns: `status` and `error` are nested structs (group, id, name, description). In `sms_logs`, the message text is `content.text` and the account ids are in the `platform` struct (`entityId`, `applicationId`); the phone numbers are `sender` and `destination`. `price` is a struct with `pricePerMessage` and `currency`. Timestamps such as `sentAt` and `doneAt` are kept as strings in the format returned by Infobip.
 
 ## Table Configurations
 
@@ -90,7 +92,7 @@ All of these are optional. They must be listed in `externalOptionsAllowList` on 
 | `window_seconds` | Log tables | `3600` | Length of each time window, in seconds. |
 | `windows_per_batch` | Log tables | `24` | Number of windows read per pipeline run. This is the only bound on a run: the record count of a run is not capped, because a window's size is not known until it is read. |
 | `start_timestamp` | Log tables | 48 hours before the first run | ISO-8601 timestamp to start the initial load from. Infobip only keeps 48 hours of logs, so earlier values return no extra data. |
-| `lookback_seconds` | Log tables | `3600` | Overlap re-read at the start of each run to refresh the final status of recent messages (never reaches back past the 48-hour retention). |
+| `lookback_seconds` | Log tables | `3600` | Overlap re-read at the start of each run to refresh the final status of recent messages (never reaches back past the 48-hour retention). A message is re-read until it is about `lookback_seconds` old, so set this to at least the time a status takes to become final; a message still `PENDING` when it leaves the window keeps that status. A longer lookback re-reads and rewrites each row about `lookback_seconds` divided by the schedule interval times, so it costs more requests and writes. |
 
 ## Data Type Mapping
 

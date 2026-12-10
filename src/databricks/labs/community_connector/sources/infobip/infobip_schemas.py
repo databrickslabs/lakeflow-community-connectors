@@ -50,25 +50,24 @@ ERROR_STRUCT = StructType(
 PRICE_STRUCT = StructType(
     [StructField("pricePerMessage", DoubleType(), True), _s("currency")]
 )
-SMS_CONTENT_STRUCT = StructType([_l("dataCoding"), _s("hex")])
+SMS_CONTENT_STRUCT = StructType([_s("text"), _l("dataCoding"), _s("hex")])
+PLATFORM_STRUCT = StructType([_s("entityId"), _s("applicationId")])
 
 SMS_LOGS_SCHEMA = StructType(
     [
         _s("messageId"),
         _s("bulkId"),
-        _s("to"),
-        _s("from"),
-        _s("text"),
+        _s("sender"),
+        _s("destination"),
+        _l("messageCount"),
         StructField("content", SMS_CONTENT_STRUCT, True),
         _s("sentAt"),
         _s("doneAt"),
-        _l("smsCount"),
         _s("mccMnc"),
         StructField("price", PRICE_STRUCT, True),
         StructField("status", STATUS_STRUCT, True),
         StructField("error", ERROR_STRUCT, True),
-        _s("entityId"),
-        _s("applicationId"),
+        StructField("platform", PLATFORM_STRUCT, True),
         _s("campaignReferenceId"),
         _s("_ingested_at"),
     ]

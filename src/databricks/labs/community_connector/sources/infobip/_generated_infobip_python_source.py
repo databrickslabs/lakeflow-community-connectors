@@ -636,25 +636,24 @@ def register_lakeflow_source(spark):
     PRICE_STRUCT = StructType(
         [StructField("pricePerMessage", DoubleType(), True), _s("currency")]
     )
-    SMS_CONTENT_STRUCT = StructType([_l("dataCoding"), _s("hex")])
+    SMS_CONTENT_STRUCT = StructType([_s("text"), _l("dataCoding"), _s("hex")])
+    PLATFORM_STRUCT = StructType([_s("entityId"), _s("applicationId")])
 
     SMS_LOGS_SCHEMA = StructType(
         [
             _s("messageId"),
             _s("bulkId"),
-            _s("to"),
-            _s("from"),
-            _s("text"),
+            _s("sender"),
+            _s("destination"),
+            _l("messageCount"),
             StructField("content", SMS_CONTENT_STRUCT, True),
             _s("sentAt"),
             _s("doneAt"),
-            _l("smsCount"),
             _s("mccMnc"),
             StructField("price", PRICE_STRUCT, True),
             StructField("status", STATUS_STRUCT, True),
             StructField("error", ERROR_STRUCT, True),
-            _s("entityId"),
-            _s("applicationId"),
+            StructField("platform", PLATFORM_STRUCT, True),
             _s("campaignReferenceId"),
             _s("_ingested_at"),
         ]
@@ -758,14 +757,22 @@ def register_lakeflow_source(spark):
             if not base_url.lower().startswith("https://"):
                 base_url = "https://" + base_url
             self._base_url = base_url.rstrip("/")
-            self._headers = {
-                "Authorization": f"App {api_key}",
-                "Accept": "application/json",
-            }
+            # One session keeps the connection alive across the many pages of a read.
+            self._session = requests.Session()
+            self._session.headers.update(
+                {"Authorization": f"App {api_key}", "Accept": "application/json"}
+            )
             # Cap offsets at init time so a trigger never chases new data.
             self._init_time = datetime.now(timezone.utc)
-            # The lookback is applied once per trigger (first non-empty read).
-            self._lookback_done = False
+
+        @property
+        def _run(self) -> str:
+            """Identifies this trigger (and is the ``_ingested_at`` value of its rows).
+
+            It travels in the offset so that get_partitions stays a pure function of
+            its inputs while the lookback still applies once per trigger.
+            """
+            return _ingest_stamp(self._init_time)
 
         # ------------------------------------------------------------------
         # Metadata
@@ -785,7 +792,15 @@ def register_lakeflow_source(spark):
         # Incremental stream
         # ------------------------------------------------------------------
         def _window_seconds(self, table_options: dict[str, str]) -> int:
-            return max(1, int(table_options.get("window_seconds", DEFAULT_WINDOW_SECONDS)))
+            return max(1, self._int_option(table_options, "window_seconds", DEFAULT_WINDOW_SECONDS))
+
+        @staticmethod
+        def _int_option(table_options: dict[str, str], name: str, default: int) -> int:
+            raw = table_options.get(name, default)
+            try:
+                return int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Infobip option '{name}' must be an integer, got {raw!r}") from exc
 
         def _initial_start(self, table_options: dict[str, str]) -> datetime:
             configured = table_options.get("start_timestamp")
@@ -803,11 +818,24 @@ def register_lakeflow_source(spark):
         ) -> dict:
             self._validate_table(table_name)
             start = self._start_of(start_offset, table_options)
+            oldest = self._init_time - timedelta(seconds=RETENTION_SECONDS)
+            if start < oldest:
+                _LOG.warning(
+                    "Infobip table '%s': the stored cursor %s is older than the %d-hour log "
+                    "retention; messages sent between %s and %s are no longer available.",
+                    table_name,
+                    _iso(start),
+                    RETENTION_SECONDS // 3600,
+                    _iso(start),
+                    _iso(oldest),
+                )
             if start >= self._init_time:
-                return {"cursor": _iso(start)}
-            windows = max(1, int(table_options.get("windows_per_batch", DEFAULT_WINDOWS_PER_BATCH)))
+                return {"cursor": _iso(start), "run": self._run}
+            windows = max(
+                1, self._int_option(table_options, "windows_per_batch", DEFAULT_WINDOWS_PER_BATCH)
+            )
             span = timedelta(seconds=self._window_seconds(table_options) * windows)
-            return {"cursor": _iso(min(self._init_time, start + span))}
+            return {"cursor": _iso(min(self._init_time, start + span)), "run": self._run}
 
         def get_partitions(
             self,
@@ -824,17 +852,19 @@ def register_lakeflow_source(spark):
                 end = self._init_time
             if start_offset and end_offset and start_offset == end_offset:
                 return []
-            if start_offset and start_offset.get("cursor") and not self._lookback_done and start < end:
+            first_of_trigger = (
+                start_offset and start_offset.get("cursor") and start_offset.get("run") != self._run
+            )
+            if first_of_trigger and start < end:
                 # Re-read recent messages once per trigger so their status, doneAt,
                 # error and price are refreshed (rows are upserted by messageId).
-                lookback = int(table_options.get("lookback_seconds", DEFAULT_LOOKBACK_SECONDS))
+                lookback = self._int_option(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
                 floor = self._init_time - timedelta(seconds=RETENTION_SECONDS)
                 start = max(start - timedelta(seconds=max(0, lookback)), min(start, floor))
-                self._lookback_done = True
             # One value per trigger, taken from the driver-side init time. Partitions must
             # be a pure function of their inputs (Spark may plan them again on retry), so
             # the stamp is not read from a clock here, and executor clocks are not used.
-            ingested_at = _ingest_stamp(self._init_time)
+            ingested_at = self._run
             step = timedelta(seconds=self._window_seconds(table_options))
             partitions = []
             cur = start
@@ -872,7 +902,8 @@ def register_lakeflow_source(spark):
             """Lazily yield one window's records, following cursors page by page.
 
             If the first page is full but carries no cursor, the API may have cut
-            the window off, so the window is split in two and each half re-read.
+            the window off, so the window is split in two and each half re-read. The split costs one
+            extra request: the first page is discarded and read again as part of a half.
             """
             path = TABLE_ENDPOINTS[table_name]
             params = {
@@ -885,7 +916,7 @@ def register_lakeflow_source(spark):
             results = body.get("results") or []
             next_cursor = (body.get("cursor") or {}).get("nextCursor")
             if not next_cursor and len(results) >= limit:
-                if until - since < timedelta(milliseconds=2):
+                if until <= since:
                     raise RuntimeError(
                         f"Infobip returned {len(results)} records without a cursor for table "
                         f"'{table_name}' in the 1 ms window sentSince={_api_ts(since)} "
@@ -935,7 +966,8 @@ def register_lakeflow_source(spark):
         # ------------------------------------------------------------------
         @staticmethod
         def _limit(table_options: dict[str, str]) -> int:
-            return max(1, min(1000, int(table_options.get("limit", DEFAULT_LIMIT))))
+            limit = InfobipLakeflowConnect._int_option(table_options, "limit", DEFAULT_LIMIT)
+            return max(1, min(1000, limit))
 
         @staticmethod
         def _retry_delay(resp: requests.Response, backoff: float) -> float:
@@ -958,12 +990,29 @@ def register_lakeflow_source(spark):
             backoff = INITIAL_BACKOFF
             resp = None
             for attempt in range(1, MAX_RETRIES + 1):
-                resp = requests.get(
-                    self._base_url + path,
-                    headers=self._headers,
-                    params=params,
-                    timeout=REQUEST_TIMEOUT,
-                )
+                try:
+                    resp = self._session.get(
+                        self._base_url + path, params=params, timeout=REQUEST_TIMEOUT
+                    )
+                except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                    if attempt == MAX_RETRIES:
+                        raise RuntimeError(
+                            f"Infobip request to {path} failed after {MAX_RETRIES} attempts "
+                            f"(sentSince={params.get('sentSince')} "
+                            f"sentUntil={params.get('sentUntil')}): {exc}"
+                        ) from exc
+                    delay = min(backoff * random.uniform(0.5, 1.5), MAX_RETRY_DELAY)
+                    _LOG.warning(
+                        "Infobip %s failed (%s); retry %d of %d in %.1f s",
+                        path,
+                        type(exc).__name__,
+                        attempt,
+                        MAX_RETRIES - 1,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    backoff *= 2
+                    continue
                 if resp.status_code not in RETRIABLE_STATUS_CODES or attempt == MAX_RETRIES:
                     break
                 delay = self._retry_delay(resp, backoff)
@@ -978,8 +1027,13 @@ def register_lakeflow_source(spark):
                 time.sleep(delay)
                 backoff *= 2
             if resp.status_code != 200:
+                hint = ""
+                if resp.status_code in (401, 403):
+                    hint = (
+                        " Check 'api_key' and that 'base_url' is the base URL of your Infobip account."
+                    )
                 raise RuntimeError(
-                    f"Infobip request to {path} failed: {resp.status_code} {resp.text[:300]}"
+                    f"Infobip request to {path} failed: {resp.status_code} {resp.text[:300]}.{hint}"
                 )
             return resp.json()
 
