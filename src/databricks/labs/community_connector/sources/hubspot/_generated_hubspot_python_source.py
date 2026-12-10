@@ -1044,6 +1044,332 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_cursors.py
+    ########################################################
+
+    HUBSPOT_SEARCH_PAGE_LIMIT = 100
+    HUBSPOT_SEARCH_RESULT_CAP = 10_000
+
+
+    def _search_cap_timestamp(records, after):
+        if not str(after).isdigit() or int(after) < HUBSPOT_SEARCH_RESULT_CAP:
+            return None
+        if not records:
+            raise RuntimeError("HubSpot search cap page has no timestamp boundary")
+        updated = records[-1].get("updatedAt")
+        if not updated:
+            raise RuntimeError("HubSpot search cap record lacks an updatedAt value")
+        return updated
+
+
+    def _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors):
+        if not records and after is not None:
+            raise RuntimeError("Empty HubSpot snapshot page has pagination")
+        if after is not None:
+            cursor = str(after)
+            if cursor in snapshot_cursors:
+                raise RuntimeError("HubSpot snapshot pagination cursor repeated")
+            snapshot_cursors.add(cursor)
+        for record in records:
+            if not isinstance(record, dict):
+                raise RuntimeError("Malformed HubSpot snapshot record")
+            identity = record.get("id")
+            if (
+                isinstance(identity, bool)
+                or not isinstance(identity, (str, int))
+                or not str(identity).strip()
+                or record.get("archived", False) is not False
+            ):
+                raise RuntimeError("Malformed HubSpot active snapshot identity")
+            identity = str(identity)
+            if identity in snapshot_ids:
+                raise RuntimeError("Duplicate HubSpot snapshot identity")
+            snapshot_ids.add(identity)
+
+
+    def _epoch_ms(timestamp: str) -> int:
+        return int(datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+    def _search_body(
+        cursor_property_field: str,
+        start_offset: dict,
+        init_ts: str,
+        boundary: tuple | None,
+        limit: int,
+        property_names: list | None,
+    ) -> dict:
+        """Build the object-search body for one incremental page.
+
+        Without a boundary the search walks the cursor property upward from the
+        checkpoint. With a ``(timestamp, id)`` boundary it pages one timestamp by
+        object ID, which is how a timestamp tie larger than a page is drained.
+        Both are capped at the connector's init time.
+        """
+        last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
+
+        # Convert to milliseconds for HubSpot
+        try:
+            last_updated_ms = _epoch_ms(last_updated)
+        except:
+            last_updated_ms = 0
+
+        upper_filter = {
+            "propertyName": cursor_property_field,
+            "operator": "LTE",
+            "value": str(_epoch_ms(init_ts)),
+        }
+        if boundary is None:
+            filter_groups = [{"filters": [
+                {
+                    "propertyName": cursor_property_field,
+                    "operator": "GT" if start_offset.get("updatedAt") else "GTE",
+                    "value": str(last_updated_ms),
+                },
+                upper_filter,
+            ]}]
+            sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
+        else:
+            boundary_updated, boundary_id = boundary
+            filters = [
+                {
+                    "propertyName": cursor_property_field,
+                    "operator": "EQ",
+                    "value": str(_epoch_ms(boundary_updated)),
+                },
+                upper_filter,
+            ]
+            if boundary_id is not None:
+                filters.insert(1, {
+                    "propertyName": "hs_object_id",
+                    "operator": "GT",
+                    "value": boundary_id,
+                })
+            filter_groups = [{"filters": filters}]
+            sorts = [{"propertyName": "hs_object_id", "direction": "ASCENDING"}]
+
+        return {
+            "filterGroups": filter_groups,
+            "sorts": sorts,
+            "limit": limit,
+            "properties": property_names or [],
+        }
+
+
+    def _archive_time(value):
+        if not isinstance(value, str):
+            raise RuntimeError("Malformed HubSpot archive timestamp")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise RuntimeError("Malformed HubSpot archive timestamp") from exc
+        if parsed.tzinfo is None:
+            raise RuntimeError("Malformed HubSpot archive timestamp timezone")
+        return parsed.astimezone(timezone.utc)
+
+
+    def _archived_record_identity(record, seen, upper, checkpoint):
+        """Return ``(identity, archivedAt)`` for a new in-window archive record.
+
+        Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
+        window or an exact repeat of one already yielded; a repeat with different
+        content fails the read.
+        """
+        if not isinstance(record, dict) or record.get("archived") is not True:
+            raise RuntimeError("Malformed HubSpot archive record")
+        raw_id = record.get("id")
+        if (
+            isinstance(raw_id, bool)
+            or not isinstance(raw_id, (str, int))
+            or not str(raw_id).strip()
+        ):
+            raise RuntimeError("Malformed HubSpot archive identity")
+        identity = str(raw_id)
+        archived = _archive_time(record.get("archivedAt"))
+        if archived > upper or (
+            checkpoint is not None and archived <= checkpoint
+        ):
+            return None
+        record_hash = hashlib.sha256(
+            json.dumps(
+                record, sort_keys=True, separators=(",", ":"), default=str
+            ).encode("utf-8")
+        ).hexdigest()
+        previous = seen.execute(
+            "SELECT row_hash FROM ids WHERE identity = ?", (identity,)
+        ).fetchone()
+        if previous is not None:
+            if previous[0] != record_hash:
+                raise RuntimeError(
+                    "Conflicting duplicate HubSpot archive identity"
+                )
+            return None
+        seen.execute(
+            "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
+        )
+        return identity, archived
+
+
+    def _remember_archive_cursor(seen, next_after) -> None:
+        cursor = str(next_after)
+        try:
+            seen.execute("INSERT INTO cursors VALUES (?)", (cursor,))
+        except sqlite3.IntegrityError:
+            raise RuntimeError(
+                "HubSpot archive pagination cursor repeated"
+            ) from None
+
+
+    class HubspotIncrementalScan:
+        """Cursor state of one read: checkpoint, tie boundary and buffered rows.
+
+        ``boundary`` is ``(timestamp, last_id)`` while a timestamp tie is paged
+        by object ID, and ``None`` while the search walks timestamps upward.
+        """
+
+        def __init__(self, checkpoint, boundary, request_offset, max_records):
+            self.checkpoint = checkpoint
+            self.boundary = boundary
+            self.request_offset = request_offset
+            self.tie_from_offset = boundary is not None
+            self.latest_updated = checkpoint
+            self.max_records = max_records
+            self.raw_records = []
+            self.after = None
+
+        def full(self) -> bool:
+            return self.max_records is not None and len(self.raw_records) >= self.max_records
+
+        def page_limit(self) -> int:
+            if self.boundary is not None and self.max_records is not None:
+                return max(
+                    1, min(HUBSPOT_SEARCH_PAGE_LIMIT, self.max_records - len(self.raw_records))
+                )
+            return HUBSPOT_SEARCH_PAGE_LIMIT
+
+        def observe(self, records) -> None:
+            """Advance ``latest_updated`` over records' ``updatedAt`` values."""
+            for record in records:
+                updated_at = record.get("updatedAt")
+                if updated_at and (not self.latest_updated or updated_at > self.latest_updated):
+                    self.latest_updated = updated_at
+
+        def finish_tie(self) -> None:
+            """The tie timestamp is drained: resume the walk just past it."""
+            self.checkpoint = self.boundary[0]
+            self.request_offset = {"updatedAt": self.checkpoint}
+            self.boundary = None
+            self.tie_from_offset = False
+
+        def accept_tie_page(self, records):
+            """Return ``(records, last_id, search_cap)`` for a tie page.
+
+            At the search result cap the boundary moves to the page's last ID
+            and paging restarts from it. A tie that no longer lies past the
+            checkpoint carries no new rows.
+            """
+            tie_page_last_id = None
+            if records:
+                identity = records[-1].get("id")
+                if identity is None or isinstance(identity, bool):
+                    raise RuntimeError(
+                        "HubSpot timestamp tie record lacks an ID"
+                    )
+                tie_page_last_id = str(identity)
+            tie_search_cap = (
+                str(self.after).isdigit() and int(self.after) >= HUBSPOT_SEARCH_RESULT_CAP
+            )
+            if tie_search_cap:
+                if tie_page_last_id is None:
+                    raise RuntimeError(
+                        "HubSpot timestamp tie cap page has no ID boundary"
+                    )
+                self.boundary = (self.boundary[0], tie_page_last_id)
+                self.after = None
+            if not self.tie_from_offset and self.checkpoint and (
+                self.boundary[0] <= self.checkpoint
+            ):
+                records = []
+            return records, tie_page_last_id, tie_search_cap
+
+        def accept_search_page(self, records):
+            """Return ``(records, cap_timestamp)`` for a timestamp-walk page.
+
+            At the search result cap, every row at the cap timestamp is dropped
+            from the buffer and the page, and that timestamp is re-read as a tie.
+            """
+            cap_timestamp = _search_cap_timestamp(records, self.after)
+            if self.checkpoint:
+                records = [
+                    record
+                    for record in records
+                    if (record.get("updatedAt") or "") > self.checkpoint
+                ]
+            if cap_timestamp is not None:
+                self.raw_records = [
+                    record for record in self.raw_records
+                    if (record.get("updatedAt") or "") != cap_timestamp
+                ]
+                records = [
+                    record for record in records
+                    if (record.get("updatedAt") or "") != cap_timestamp
+                ]
+                self.boundary = (cap_timestamp, None)
+                self.request_offset = {"updatedAt": cap_timestamp}
+                self.after = None
+                self.latest_updated = self.checkpoint
+                self.observe(self.raw_records + records)
+                self.tie_from_offset = False
+            return records, cap_timestamp
+
+        def empty_page(self, tie_query, tie_search_cap, cap_timestamp):
+            """Return ``(continue_read, pause_first)`` after a page with no rows."""
+            if tie_query:
+                if self.after is None and not tie_search_cap:
+                    self.finish_tie()
+                    if not self.latest_updated or self.checkpoint > self.latest_updated:
+                        self.latest_updated = self.checkpoint
+                    return True, False
+                return True, bool(self.after)
+            if cap_timestamp is not None:
+                return True, False
+            return bool(self.after), bool(self.after)
+
+        def overflows(self, records) -> bool:
+            """A full buffer stops before a page that starts a newer timestamp."""
+            return bool(
+                self.full()
+                and self.latest_updated
+                and (records[0].get("updatedAt") or "") > self.latest_updated
+            )
+
+        def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
+            """Move cursors after a page is buffered; ``False`` ends the read."""
+            tie_finished = False
+            if tie_query:
+                if self.after is None and not tie_search_cap:
+                    self.finish_tie()
+                    tie_finished = True
+                elif self.full():
+                    if tie_page_last_id is None:
+                        raise RuntimeError(
+                            "HubSpot timestamp tie page has no ID boundary"
+                        )
+                    self.boundary = (self.boundary[0], tie_page_last_id)
+                    self.after = None
+            elif cap_timestamp is None and self.after is None:
+                return False
+
+            if self.full():
+                if tie_query:
+                    if self.boundary is not None or tie_finished:
+                        return False
+                elif self.after is None and cap_timestamp is None:
+                    return False
+            return True
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/hubspot/hubspot_http.py
     ########################################################
 
@@ -1166,42 +1492,6 @@ def register_lakeflow_source(spark):
         "/crm-object-schemas/2026-09/schemas",
         "/crm/v3/schemas",
     )
-
-
-    def _search_cap_timestamp(records, after):
-        if not str(after).isdigit() or int(after) < 10_000:
-            return None
-        if not records:
-            raise RuntimeError("HubSpot search cap page has no timestamp boundary")
-        updated = records[-1].get("updatedAt")
-        if not updated:
-            raise RuntimeError("HubSpot search cap record lacks an updatedAt value")
-        return updated
-
-
-    def _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors):
-        if not records and after is not None:
-            raise RuntimeError("Empty HubSpot snapshot page has pagination")
-        if after is not None:
-            cursor = str(after)
-            if cursor in snapshot_cursors:
-                raise RuntimeError("HubSpot snapshot pagination cursor repeated")
-            snapshot_cursors.add(cursor)
-        for record in records:
-            if not isinstance(record, dict):
-                raise RuntimeError("Malformed HubSpot snapshot record")
-            identity = record.get("id")
-            if (
-                isinstance(identity, bool)
-                or not isinstance(identity, (str, int))
-                or not str(identity).strip()
-                or record.get("archived", False) is not False
-            ):
-                raise RuntimeError("Malformed HubSpot active snapshot identity")
-            identity = str(identity)
-            if identity in snapshot_ids:
-                raise RuntimeError("Duplicate HubSpot snapshot identity")
-            snapshot_ids.add(identity)
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1961,18 +2251,6 @@ def register_lakeflow_source(spark):
                 table_options=table_options,
             )
 
-        @staticmethod
-        def _archive_time(value):
-            if not isinstance(value, str):
-                raise RuntimeError("Malformed HubSpot archive timestamp")
-            try:
-                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise RuntimeError("Malformed HubSpot archive timestamp") from exc
-            if parsed.tzinfo is None:
-                raise RuntimeError("Malformed HubSpot archive timestamp timezone")
-            return parsed.astimezone(timezone.utc)
-
         def read_table_deletes(self, table_name, start_offset, table_options):
             """Drain the frozen archive window before advancing its checkpoint.
 
@@ -1992,9 +2270,9 @@ def register_lakeflow_source(spark):
             if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 
-            upper = self._archive_time(self._init_ts)
+            upper = _archive_time(self._init_ts)
             checkpoint = (
-                self._archive_time(start["updatedAt"])
+                _archive_time(start["updatedAt"])
                 if "updatedAt" in start
                 else None
             )
@@ -2003,87 +2281,59 @@ def register_lakeflow_source(spark):
 
             # Get discovered properties (no associations needed for deletes)
             metadata = self.read_table_metadata(table_name, table_options)
-            properties = metadata.get("property_names", [])
-            numeric_mode = metadata.get("numeric_value_mode", "bigint")
-            def rows():
-                with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
-                    seen = sqlite3.connect(f"{directory}/seen.sqlite3")
-                    try:
-                        seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
-                        seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
-                        after = None
-                        page_count = 0
-                        while True:
-                            if page_count >= self._ARCHIVE_MAX_PAGES:
-                                raise RuntimeError("HubSpot archive exceeded the page limit")
-                            records, next_after = self._fetch_full_refresh_batch(
-                                table_name, properties, associations=[], after=after, archived=True
+            rows = self._archive_rows(
+                table_name,
+                metadata.get("property_names", []),
+                metadata.get("numeric_value_mode", "bigint"),
+                upper,
+                checkpoint,
+            )
+            return rows, {"updatedAt": self._init_ts}
+
+        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
+            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+            with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                    seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                    after = None
+                    page_count = 0
+                    while True:
+                        if page_count >= self._ARCHIVE_MAX_PAGES:
+                            raise RuntimeError("HubSpot archive exceeded the page limit")
+                        records, next_after = self._fetch_full_refresh_batch(
+                            table_name, properties, associations=[], after=after, archived=True
+                        )
+                        page_count += 1
+                        if not records and next_after is not None:
+                            raise RuntimeError("Empty HubSpot archive page has pagination")
+                        for record in records:
+                            key = _archived_record_identity(record, seen, upper, checkpoint)
+                            if key is None:
+                                continue
+                            identity, archived = key
+                            row = self._transform_single_record(
+                                {**record, "id": identity},
+                                table_name,
+                                [],
+                                "ids",
+                                properties,
+                                numeric_mode,
                             )
-                            page_count += 1
-                            if not records and next_after is not None:
-                                raise RuntimeError("Empty HubSpot archive page has pagination")
-                            for record in records:
-                                if not isinstance(record, dict) or record.get("archived") is not True:
-                                    raise RuntimeError("Malformed HubSpot archive record")
-                                raw_id = record.get("id")
-                                if (
-                                    isinstance(raw_id, bool)
-                                    or not isinstance(raw_id, (str, int))
-                                    or not str(raw_id).strip()
-                                ):
-                                    raise RuntimeError("Malformed HubSpot archive identity")
-                                identity = str(raw_id)
-                                archived = self._archive_time(record.get("archivedAt"))
-                                if archived > upper or (
-                                    checkpoint is not None and archived <= checkpoint
-                                ):
-                                    continue
-                                record_hash = hashlib.sha256(
-                                    json.dumps(
-                                        record, sort_keys=True, separators=(",", ":"), default=str
-                                    ).encode("utf-8")
-                                ).hexdigest()
-                                previous = seen.execute(
-                                    "SELECT row_hash FROM ids WHERE identity = ?", (identity,)
-                                ).fetchone()
-                                if previous is not None:
-                                    if previous[0] != record_hash:
-                                        raise RuntimeError(
-                                            "Conflicting duplicate HubSpot archive identity"
-                                        )
-                                    continue
-                                seen.execute(
-                                    "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
-                                )
-                                row = self._transform_single_record(
-                                    {**record, "id": identity},
-                                    table_name,
-                                    [],
-                                    "ids",
-                                    properties,
-                                    numeric_mode,
-                                )
-                                row["updatedAt"] = archived.isoformat(
-                                    timespec="milliseconds"
-                                ).replace("+00:00", "Z")
-                                yield row
-                            if next_after is None:
-                                break
-                            cursor = str(next_after)
-                            try:
-                                seen.execute("INSERT INTO cursors VALUES (?)", (cursor,))
-                            except sqlite3.IntegrityError:
-                                raise RuntimeError(
-                                    "HubSpot archive pagination cursor repeated"
-                                ) from None
-                            after = next_after
-                            time.sleep(0.1)
-                    finally:
-                        seen.close()
+                            row["updatedAt"] = archived.isoformat(
+                                timespec="milliseconds"
+                            ).replace("+00:00", "Z")
+                            yield row
+                        if next_after is None:
+                            break
+                        _remember_archive_cursor(seen, next_after)
+                        after = next_after
+                        time.sleep(0.1)
+                finally:
+                    seen.close()
 
-            return rows(), {"updatedAt": self._init_ts}
-
-        def _read_data(  # pylint: disable=too-many-statements
+        def _read_data(
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
             table_options: Dict[str, str] = None
         ):
@@ -2102,205 +2352,116 @@ def register_lakeflow_source(spark):
             # Get discovered properties and object configuration
             metadata = self.read_table_metadata(table_name, table_options)
             property_names = metadata.get("property_names", [])
-            cursor_property_field = metadata.get("cursor_property_field")
             associations = metadata.get("associations", [])
             association_value_mode = metadata.get("association_value_mode", "ids")
-            numeric_value_mode = metadata.get("numeric_value_mode", "bigint")
 
             # Only cap on the incremental path — full-refresh snapshots need
             # to drain everything in a single call to keep the snapshot atomic.
             max_records = self._parse_max_records(table_options) if incremental else None
 
-            raw_records = []
-            snapshot_ids, snapshot_cursors = set(), set()
-            after = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
             boundary_id = start_offset.get("updatedAtId") if start_offset else None
             if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
                 raise RuntimeError("Malformed HubSpot timestamp tie cursor")
-            incremental_boundary = (
-                (checkpoint, str(boundary_id)) if boundary_id is not None else None
+            scan = HubspotIncrementalScan(
+                checkpoint,
+                (checkpoint, str(boundary_id)) if boundary_id is not None else None,
+                start_offset or {},
+                max_records,
             )
-            request_start_offset = start_offset or {}
-            tie_from_offset = incremental_boundary is not None
-            latest_updated = checkpoint
-
-            while True:
-                tie_query = incremental and incremental_boundary is not None
-                cap_timestamp = None
-                tie_page_last_id = None
-                tie_search_cap = False
-                if incremental:
-                    # Use search API for incremental reads
-                    page_limit = 100
-                    if tie_query and max_records is not None:
-                        page_limit = max(1, min(100, max_records - len(raw_records)))
-                    records, after, _ = self._fetch_incremental_batch(
-                        table_name,
-                        property_names,
-                        cursor_property_field,
-                        request_start_offset,
-                        after,
-                        incremental_boundary,
-                        page_limit,
-                    )
-                    if tie_query:
-                        if records:
-                            identity = records[-1].get("id")
-                            if identity is None or isinstance(identity, bool):
-                                raise RuntimeError(
-                                    "HubSpot timestamp tie record lacks an ID"
-                                )
-                            tie_page_last_id = str(identity)
-                        tie_search_cap = (
-                            str(after).isdigit() and int(after) >= 10_000
-                        )
-                        if tie_search_cap:
-                            if tie_page_last_id is None:
-                                raise RuntimeError(
-                                    "HubSpot timestamp tie cap page has no ID boundary"
-                                )
-                            incremental_boundary = (
-                                incremental_boundary[0], tie_page_last_id
-                            )
-                            after = None
-                        if not tie_from_offset and checkpoint and (
-                            incremental_boundary[0] <= checkpoint
-                        ):
-                            records = []
-                    else:
-                        cap_timestamp = _search_cap_timestamp(records, after)
-                    if not tie_query and checkpoint:
-                        records = [
-                            record
-                            for record in records
-                            if (record.get("updatedAt") or "") > checkpoint
-                        ]
-                    if cap_timestamp is not None:
-                        raw_records = [
-                            record for record in raw_records
-                            if (record.get("updatedAt") or "") != cap_timestamp
-                        ]
-                        records = [
-                            record for record in records
-                            if (record.get("updatedAt") or "") != cap_timestamp
-                        ]
-                        incremental_boundary = (cap_timestamp, None)
-                        request_start_offset = {"updatedAt": cap_timestamp}
-                        after = None
-                        latest_updated = checkpoint
-                        for record in raw_records + records:
-                            updated_at = record.get("updatedAt")
-                            if updated_at and (
-                                not latest_updated or updated_at > latest_updated
-                            ):
-                                latest_updated = updated_at
-                        tie_from_offset = False
-                else:
-                    # Use objects API for full refresh
-                    records, after = self._fetch_full_refresh_batch(
-                        table_name, property_names, associations, after, archived=False
-                    )
-
-                if not incremental:
-                    _validate_snapshot_page(records, after, snapshot_ids, snapshot_cursors)
-
-                if not records:
-                    if incremental and tie_query:
-                        if after is None and not tie_search_cap:
-                            checkpoint = incremental_boundary[0]
-                            request_start_offset = {"updatedAt": checkpoint}
-                            incremental_boundary = None
-                            tie_from_offset = False
-                            if not latest_updated or checkpoint > latest_updated:
-                                latest_updated = checkpoint
-                            continue
-                        if after:
-                            time.sleep(0.1)
-                        continue
-                    if incremental and cap_timestamp is not None:
-                        continue
-                    if incremental and after:
-                        time.sleep(0.1)
-                        continue
-                    break
-
-                if (
-                    incremental
-                    and not tie_query
-                    and cap_timestamp is None
-                    and max_records is not None
-                    and len(raw_records) >= max_records
-                    and latest_updated
-                    and (records[0].get("updatedAt") or "") > latest_updated
-                ):
-                    break
-
-                raw_records.extend(records)
-                # Update latest timestamp
-                for record in records:
-                    updated_at = record.get("updatedAt")
-                    if updated_at and (not latest_updated or updated_at > latest_updated):
-                        latest_updated = updated_at
-
-                tie_finished = False
-                if tie_query:
-                    if after is None and not tie_search_cap:
-                        checkpoint = incremental_boundary[0]
-                        request_start_offset = {"updatedAt": checkpoint}
-                        incremental_boundary = None
-                        tie_from_offset = False
-                        tie_finished = True
-                    elif max_records is not None and len(raw_records) >= max_records:
-                        if tie_page_last_id is None:
-                            raise RuntimeError(
-                                "HubSpot timestamp tie page has no ID boundary"
-                            )
-                        incremental_boundary = (
-                            incremental_boundary[0], tie_page_last_id
-                        )
-                        after = None
-                elif cap_timestamp is not None:
-                    pass
-                elif after is None:
-                    break
-
-                if max_records is not None and len(raw_records) >= max_records:
-                    if tie_query:
-                        if incremental_boundary is not None or tie_finished:
-                            break
-                    elif after is None and cap_timestamp is None:
-                        break
-
-                # Rate limiting
-                time.sleep(0.1)
+            if incremental:
+                self._scan_incremental(
+                    table_name, property_names, metadata.get("cursor_property_field"), scan
+                )
+            else:
+                self._scan_full_refresh(table_name, property_names, associations, scan)
 
             # Hydrate once per read, not once per page: the association batch-read
             # API accepts 1000 inputs per POST, so collecting parents across
             # 100-record pages cuts association POST volume by up to 10x. The
             # association reader still chunks and reconciles per parent.
             self._hydrate_associations(
-                table_name, raw_records, associations, association_value_mode
+                table_name, scan.raw_records, associations, association_value_mode
             )
             # Transform records
             all_records = self._transform_records(
-                raw_records,
+                scan.raw_records,
                 table_name,
                 associations,
                 association_value_mode,
                 property_names,
-                numeric_value_mode,
+                metadata.get("numeric_value_mode", "bigint"),
             )
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
+            latest_updated = scan.latest_updated
             if latest_updated and latest_updated > self._init_ts:
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
-            if incremental_boundary is not None and incremental_boundary[1] is not None:
-                offset["updatedAtId"] = incremental_boundary[1]
+            if scan.boundary is not None and scan.boundary[1] is not None:
+                offset["updatedAtId"] = scan.boundary[1]
             return all_records, offset
+
+        def _scan_full_refresh(self, table_name, property_names, associations, scan):
+            """Buffer every active-object page, validating snapshot identities."""
+            snapshot_ids, snapshot_cursors = set(), set()
+            while True:
+                # Use objects API for full refresh
+                records, scan.after = self._fetch_full_refresh_batch(
+                    table_name, property_names, associations, scan.after, archived=False
+                )
+                _validate_snapshot_page(records, scan.after, snapshot_ids, snapshot_cursors)
+                if not records:
+                    break
+                scan.raw_records.extend(records)
+                scan.observe(records)
+                if scan.after is None:
+                    break
+                # Rate limiting
+                time.sleep(0.1)
+
+        def _scan_incremental(self, table_name, property_names, cursor_property_field, scan):
+            """Buffer search pages past the checkpoint, draining timestamp ties."""
+            while True:
+                tie_query = scan.boundary is not None
+                # Use search API for incremental reads
+                records, scan.after, _ = self._fetch_incremental_batch(
+                    table_name,
+                    property_names,
+                    cursor_property_field,
+                    scan.request_offset,
+                    scan.after,
+                    scan.boundary,
+                    scan.page_limit(),
+                )
+                if tie_query:
+                    records, tie_page_last_id, tie_search_cap = scan.accept_tie_page(records)
+                    cap_timestamp = None
+                else:
+                    records, cap_timestamp = scan.accept_search_page(records)
+                    tie_page_last_id, tie_search_cap = None, False
+
+                if not records:
+                    continue_read, pause = scan.empty_page(tie_query, tie_search_cap, cap_timestamp)
+                    if not continue_read:
+                        break
+                    if pause:
+                        time.sleep(0.1)
+                    continue
+
+                if not tie_query and cap_timestamp is None and scan.overflows(records):
+                    break
+
+                scan.raw_records.extend(records)
+                # Update latest timestamp
+                scan.observe(records)
+                if not scan.advance(tie_query, tie_page_last_id, tie_search_cap, cap_timestamp):
+                    break
+
+                # Rate limiting
+                time.sleep(0.1)
 
         def _hydrate_associations(
             self,
@@ -2400,64 +2561,9 @@ def register_lakeflow_source(spark):
         ):
             """Fetch a batch of records using incremental search API"""
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
-
-            # Convert to milliseconds for HubSpot
-            try:
-                last_updated_ms = int(
-                    datetime.fromisoformat(last_updated.replace("Z", "+00:00")).timestamp()
-                    * 1000
-                )
-            except:
-                last_updated_ms = 0
-
-            upper_ms = int(
-                datetime.fromisoformat(self._init_ts.replace("Z", "+00:00")).timestamp()
-                * 1000
+            search_body = _search_body(
+                cursor_property_field, start_offset, self._init_ts, boundary, limit, property_names
             )
-            upper_filter = {
-                "propertyName": cursor_property_field,
-                "operator": "LTE",
-                "value": str(upper_ms),
-            }
-            if boundary is None:
-                filter_groups = [{"filters": [
-                    {
-                        "propertyName": cursor_property_field,
-                        "operator": "GT" if start_offset.get("updatedAt") else "GTE",
-                        "value": str(last_updated_ms),
-                    },
-                    upper_filter,
-                ]}]
-                sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
-            else:
-                boundary_updated, boundary_id = boundary
-                boundary_ms = int(
-                    datetime.fromisoformat(boundary_updated.replace("Z", "+00:00")).timestamp()
-                    * 1000
-                )
-                filters = [
-                    {
-                        "propertyName": cursor_property_field,
-                        "operator": "EQ",
-                        "value": str(boundary_ms),
-                    },
-                    upper_filter,
-                ]
-                if boundary_id is not None:
-                    filters.insert(1, {
-                        "propertyName": "hs_object_id",
-                        "operator": "GT",
-                        "value": boundary_id,
-                    })
-                filter_groups = [{"filters": filters}]
-                sorts = [{"propertyName": "hs_object_id", "direction": "ASCENDING"}]
-
-            search_body = {
-                "filterGroups": filter_groups,
-                "sorts": sorts,
-                "limit": limit,
-                "properties": property_names or [],
-            }
 
             if after is not None:
                 search_body["after"] = after
