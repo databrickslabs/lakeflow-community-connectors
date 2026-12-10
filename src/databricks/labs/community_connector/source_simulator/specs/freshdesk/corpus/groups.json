@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1000,
+    "name": "victor-902",
+    "description": "lima-876",
+    "business_hour_id": 82239,
+    "escalate_to": 92344,
+    "unassigned_for": "xray-533",
+    "auto_ticket_assign": 38418,
+    "group_type": "november-664",
+    "created_at": "2024-01-21T11:51:13Z",
+    "updated_at": "2024-01-12T14:34:45Z"
+  },
+  {
+    "id": 1001,
+    "name": "zulu-483",
+    "description": "india-495",
+    "business_hour_id": 47650,
+    "escalate_to": 15106,
+    "unassigned_for": "bravo-303",
+    "auto_ticket_assign": 82435,
+    "group_type": "india-139",
+    "created_at": "2024-01-13T00:06:06Z",
+    "updated_at": "2024-01-13T05:46:42Z"
+  },
+  {
+    "id": 1002,
+    "name": "kilo-557",
+    "description": "delta-220",
+    "business_hour_id": 64573,
+    "escalate_to": 53012,
+    "unassigned_for": "mike-837",
+    "auto_ticket_assign": 45315,
+    "group_type": "oscar-674",
+    "created_at": "2024-01-02T07:55:27Z",
+    "updated_at": "2024-01-09T10:04:02Z"
+  },
+  {
+    "id": 1003,
+    "name": "zulu-157",
+    "description": "oscar-105",
+    "business_hour_id": 54624,
+    "escalate_to": 88862,
+    "unassigned_for": "lima-504",
+    "auto_ticket_assign": 42662,
+    "group_type": "xray-521",
+    "created_at": "2024-01-31T13:48:30Z",
+    "updated_at": "2024-01-31T19:55:16Z"
+  },
+  {
+    "id": 1004,
+    "name": "golf-940",
+    "description": "quebec-378",
+    "business_hour_id": 61793,
+    "escalate_to": 74520,
+    "unassigned_for": "echo-195",
+    "auto_ticket_assign": 46410,
+    "group_type": "romeo-541",
+    "created_at": "2024-01-22T23:57:36Z",
+    "updated_at": "2024-01-21T11:23:36Z"
+  }
+]

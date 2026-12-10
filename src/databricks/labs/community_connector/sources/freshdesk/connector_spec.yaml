@@ -1,0 +1,24 @@
+# Freshdesk Community Connector Spec
+
+display_name: Freshdesk
+connection:
+  parameters:
+    - name: domain
+      type: string
+      required: true
+      description: >
+        Your Freshdesk helpdesk host, for example 'acme.freshdesk.com'.
+        It must be the Freshdesk domain, not a custom CNAME.
+
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Freshdesk API key, found under Profile settings in the support portal.
+        Access follows the permissions of the user that owns the key.
+
+# Table-specific options that must be passed through the UC connection.
+external_options_allowlist: "max_records_per_batch,start_date,lookback_days"
+
+experimental: true
