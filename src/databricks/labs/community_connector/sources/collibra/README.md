@@ -6,7 +6,7 @@ The connector performs a **read-only** extract of assets, their attributes (desc
 
 ## Prerequisites
 
-- **Collibra Cloud instance**: A Collibra Data Intelligence Platform instance reachable at `https://{org}.collibra.com` (for example `https://databricks.collibra.com`), where `{org}` is your Collibra subdomain.
+- **Collibra Cloud instance**: A Collibra Data Intelligence Platform instance reachable at `https://{org}.collibra.com` (for example `https://acme.collibra.com`), where `{org}` is your Collibra subdomain.
 - **A registered OAuth app (client credentials / m2m)**:
   - An OAuth 2.0 client must be registered on the Collibra instance through the Collibra Console UI or the OAuth 2.0 Client Management REST API (v1). Registration issues a `client_id` and `client_secret`. This is a **one-time admin action** per Collibra environment and typically requires a Collibra system admin role.
   - The client must be granted the **`kg.view-all`** scope — this "view any knowledge graph resource" scope is sufficient for all read endpoints used by this connector (assets, attributes, responsibilities, domains).
@@ -22,7 +22,7 @@ Provide the following **connection-level** options when configuring the connecto
 | Name | Type | Required | Description | Example |
 |------|------|----------|-------------|---------|
 | `org` | string | yes (one of `org` / `base_url`) | Collibra Cloud subdomain — the portion before `.collibra.com`. The connector derives the REST base as `https://{org}.collibra.com/rest/2.0`. | `databricks` |
-| `base_url` | string | yes (one of `org` / `base_url`) | Full REST base URL, as an alternative to `org`. Use for non-standard hosts. When set, `org` is optional and is derived from the host for row disambiguation. | `https://databricks.collibra.com/rest/2.0` |
+| `base_url` | string | yes (one of `org` / `base_url`) | Full REST base URL, as an alternative to `org`. Use for non-standard hosts. When set, `org` is optional and is derived from the host for row disambiguation. | `https://acme.collibra.com/rest/2.0` |
 | `page_size` | int | no | Records requested per API page. Clamped to the range `1`–`1000` (Collibra caps all endpoints at 1000). Defaults to `1000`. | `1000` |
 
 You must supply **either** `org` **or** `base_url`. If neither is provided the connector raises a `ValueError`.
