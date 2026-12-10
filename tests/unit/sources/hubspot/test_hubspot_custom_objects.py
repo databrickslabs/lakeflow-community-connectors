@@ -504,6 +504,28 @@ def test_discovery_rule_covers_standard_delete_early_returns(
 
 
 @pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("status", [200, 403, 500])
+def test_read_table_deletes_rejects_unknown_tables(generated, status):
+    """An unknown table is a ValueError with a stable prefix, whatever discovery did."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+
+    def get(url, **_kwargs):
+        assert url.endswith("/schemas"), url
+        if status == 200:
+            return _Response({"results": []})
+        return _Response(status_code=status)
+
+    with mock.patch("requests.get", side_effect=get), mock.patch("time.sleep"):
+        if status == 500:
+            with pytest.warns(RuntimeWarning, match="tables only"):
+                conn.list_tables()
+        with pytest.raises(ValueError, match=r"^Unsupported table: not_a_table\b") as exc_info:
+            conn.read_table_deletes("not_a_table", {}, {})
+    assert type(exc_info.value) is ValueError
+
+
+@pytest.mark.parametrize("generated", [False, True])
 def test_unsupported_custom_table_error_names_the_discovery_failure(generated):
     """The pipeline error alone must explain why a custom table is missing."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
