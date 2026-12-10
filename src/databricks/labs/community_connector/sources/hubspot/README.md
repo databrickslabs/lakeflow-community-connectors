@@ -240,4 +240,4 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Schema Changes**: Update connector code if HubSpot adds new fields
 
 **Error Handling:**
-Custom-object schema discovery and association reads retry HTTP 429, 500, 502, and 503 (honouring `Retry-After`). CRM object list, search, and property requests are not retried: a non-200 response fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Check the pipeline logs for the failing endpoint and status.
+Every HubSpot read (discovery, properties, object list, search, and association calls) retries HTTP 429 and 5xx responses and request errors up to five times, honouring `Retry-After`. A response that still fails, or any other non-200 status, fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Check the pipeline logs for the failing endpoint and status.
