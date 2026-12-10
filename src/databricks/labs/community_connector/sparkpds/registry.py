@@ -22,17 +22,18 @@ Three ways to register a source with Spark, all valid:
        from databricks.labs.community_connector import register
        register(spark, "gmail")
 
-   This resolves the pre-merged single-file deployment
-   (``_generated_<source>_python_source.py``) and registers the
-   ``lakeflow_connect`` format. It is intentionally limited to that path and
-   will be deprecated — new code should call ``spark.dataSource.register``
-   with the source's ``DataSource`` class (path 1) or :func:`find_data_source`
-   (path 2) instead.
+   This resolves a ``lakeflow.connectors`` entry point of that name, else the
+   pre-merged single-file deployment (``_generated_<source>_python_source.py``),
+   and registers the ``lakeflow_connect`` format. It will be deprecated — new
+   code should call ``spark.dataSource.register`` with the source's
+   ``DataSource`` class (path 1) or :func:`find_data_source` (path 2) instead.
 """
 
 import importlib
 import importlib.metadata
+import importlib.util
 import inspect
+import logging
 import sys
 from types import ModuleType
 from typing import Type
@@ -44,7 +45,17 @@ from databricks.labs.community_connector.sparkpds.lakeflow_datasource import Lak
 
 _BASE_PKG = "databricks.labs.community_connector.sources"
 
+logger = logging.getLogger(__name__)
+
 ENTRY_POINT_GROUP = "lakeflow.connectors"
+
+
+def _in_tree_source_exists(source_name: str) -> bool:
+    """Whether ``sources.<source_name>`` exists in-tree, without importing it."""
+    try:
+        return importlib.util.find_spec(f"{_BASE_PKG}.{source_name}") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _load_entry_point_source(source_name: str):
@@ -71,8 +82,20 @@ def _load_entry_point_source(source_name: str):
             f"Entry point '{source_name}' in group '{ENTRY_POINT_GROUP}' "
             f"({entry_point.value}) must resolve to a LakeflowSource subclass, got {obj!r}."
         )
+    if _in_tree_source_exists(source_name):
+        logger.warning(
+            "Entry point '%s' in group '%s' (%s, from distribution '%s') overrides the "
+            "in-tree source package '%s.%s'.",
+            source_name, ENTRY_POINT_GROUP, entry_point.value,
+            entry_point.dist.name if entry_point.dist else "unknown", _BASE_PKG, source_name,
+        )
     _pickle_by_value(obj)
     return obj
+
+
+# pkgutil-style namespaces have a ``__file__`` and look like regular packages, but
+# pickling one by value would drag in everything under it, e.g. ``databricks.sdk``.
+_SHARED_NAMESPACES = frozenset({"databricks", "databricks.labs"})
 
 
 def _regular_package_root(module_name: str) -> str:
@@ -80,6 +103,8 @@ def _regular_package_root(module_name: str) -> str:
     parts = module_name.split(".")
     for end in range(1, len(parts) + 1):
         name = ".".join(parts[:end])
+        if name in _SHARED_NAMESPACES:
+            continue
         if getattr(sys.modules.get(name), "__file__", None):
             return name
     return module_name
@@ -109,11 +134,15 @@ def find_data_source(source_name: str) -> Type[LakeflowSource]:
     the base ``LakeflowSource`` itself) don't satisfy the search.
 
     Entry points in the ``lakeflow.connectors`` group take precedence over the
-    in-tree package lookup.
+    in-tree package lookup, with a warning when one overrides an in-tree source.
+    Resolving an entry point also registers its package and the framework for
+    pickling by value, which changes process-wide ``cloudpickle`` state.
 
     Raises:
-        ValueError: when no entry point or source package matches, or the
-            package doesn't expose a :class:`LakeflowSource` subclass.
+        ValueError: when no entry point or source package matches, the package
+            doesn't expose a :class:`LakeflowSource` subclass, or the entry
+            point is ambiguous, fails to load, or isn't a :class:`LakeflowSource`
+            subclass.
     """
     from_entry_point = _load_entry_point_source(source_name)
     if from_entry_point is not None:
@@ -178,17 +207,18 @@ def _get_register_function(source_name: str):
 
 
 def register(spark: SparkSession, source: str) -> None:
-    """Register a source by name via its merged ``_generated`` module.
+    """Register a source by name.
 
-    This is a legacy shim that exists only so existing code (pipeline
-    templates, SDP deployments) can register a source by name. It resolves
-    the pre-merged single-file module and registers the ``lakeflow_connect``
-    format.
+    Legacy shim for existing code (pipeline templates, SDP deployments). A
+    ``lakeflow.connectors`` entry point of that name wins, with the same
+    override warning and pickle-by-value side effect as :func:`find_data_source`.
+    Otherwise it resolves the pre-merged single-file module and registers the
+    ``lakeflow_connect`` format.
 
     Deprecated — to register a source directly, call
     ``spark.dataSource.register(<Source>DataSource)`` (or
     ``spark.dataSource.register(find_data_source("<source>"))``). There is
-    intentionally no class-based or :func:`find_data_source` path here.
+    intentionally no class-based path here.
 
     Args:
         spark: The active SparkSession.
@@ -196,7 +226,9 @@ def register(spark: SparkSession, source: str) -> None:
 
     Raises:
         TypeError: If source is not a string.
-        ValueError: If the source name has no source package.
+        ValueError: If the source name has no source package, or its entry
+            point is ambiguous, fails to load, or isn't a :class:`LakeflowSource`
+            subclass.
         ModuleNotFoundError: If the source package has no merged module.
         AttributeError: If the merged module lacks ``register_lakeflow_source``.
 
