@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-10T22:08:00Z",
+  "generated_at": "2026-12-10T22:41:13Z",
   "endpoints": [],
   "summary": {
     "status": "clean",
@@ -10,13 +10,13 @@
     "endpoints_validated": 0,
     "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0,
-    "record_mode_tests_passed": 305,
+    "record_mode_tests_passed": 310,
     "record_mode_tests_skipped": 5,
-    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit a79c55e)",
+    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit b1f0769)",
     "framework_wheel": "wheelhouse/_framework/lakeflow_community_connectors-0.1.0-py3-none-any.whl",
     "runtime": "serverless managed ingestion, DBR 19.16 (PREVIEW channel), Python 3.12, ARM64, KDB-X 5.0 from an offline bundle",
     "pipeline_dependencies": "framework and connector wheels only",
-    "analysis_worker_pykx": "installed from wheels staged in the license Volume (pip --no-index --no-deps --require-hashes)",
+    "analysis_worker_pykx": "installed from wheels staged in the license Volume: copied to an owner-only local directory, digest-checked, then pip --no-index --no-deps --require-hashes",
     "managed_full_read_status": "COMPLETED",
     "managed_full_read_scope": "every date before the first date whose sym column holds an index past the end of the root sym file",
     "q_count_mismatches": 0,
@@ -25,15 +25,17 @@
     "sym_index_guard_managed": "FAILED as expected on the first date with an out-of-range sym index; no rows committed for it",
     "sym_index_guard_q_fixture": "pass",
     "conversion_old_vs_new_mismatches": 0,
-    "header_probe_vs_q_mismatches": 0
+    "header_probe_vs_q_mismatches": 0,
+    "q_timestamp_extremes": "exact: 0Wp, -0Wp and dates after 2262 keep q's value; z (datetime) columns convert"
   },
   "notes": [
     "KX KDB HDB is a filesystem source and makes no HTTP requests.",
     "Record mode exercises the deterministic temporary HDB contract.",
     "q ground truth: per (date, sym) row counts for every date, and null counts for price, size and time on sampled dates. Every (date, sym) count and every sampled null count in the destination table equals q's.",
     "A sampled scan of the test HDB found dates whose sym column holds an index past the end of the root sym file. The previous build ingested those rows with an empty symbol. With the new per-task check, a managed update stops at the first such date and commits nothing for it, so the full read covered the dates before it.",
-    "Managed-ingestion schema analysis runs the connector code in a Python worker without the pipeline environment (only the Databricks Runtime image on sys.path), so it cannot import PyKX from the pipeline dependencies. A diagnostic run showed the image lacks pykx, toml and dill; the connector installed them from wheels staged in the license Volume, hash-checked against the digests PyPI publishes.",
+    "Managed-ingestion schema analysis runs the connector code in a Python worker without the pipeline environment (only the Databricks Runtime image on sys.path), so it cannot import PyKX from the pipeline dependencies. A diagnostic run showed the image lacks pykx, toml and dill; the connector installed them from wheels staged in the license Volume, copied locally and checked against the digests PyPI publishes before pip read them.",
     "Old and new record conversion produced identical values and Python types on sampled dates; the new per-column conversion took about a third of the time.",
+    "On live q, PyKX's own conversion turns 0Wp and timestamps after 2262 into dates in the 1600s and 1700s, and cannot convert z columns; the connector now computes both types from their raw offsets from 2000.01.01, and the old and new paths still agree on sampled dates of the test HDB.",
     "On a partition written by q (.Q.dpft), the sym index check passed with the full sym file and failed with a sym file truncated below the largest index.",
     "Header probes of older dates matched q's partition checks on sampled dates (KDB-X 5.0 writes zero in vector header bytes 8-15).",
     "install_kdb.sh --offline -y rejects a run without --b64lic/--k4b64lic, so the license stays on the installer command line."
