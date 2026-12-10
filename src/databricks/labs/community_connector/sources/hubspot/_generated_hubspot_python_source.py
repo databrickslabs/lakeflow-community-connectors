@@ -1973,7 +1973,9 @@ def register_lakeflow_source(spark):
                 raise RuntimeError("Malformed HubSpot archive timestamp timezone")
             return parsed.astimezone(timezone.utc)
 
-        def read_table_deletes(self, table_name, start_offset, table_options):
+        def read_table_deletes(  # pylint: disable=too-many-statements
+            self, table_name, start_offset, table_options
+        ):
             """Drain the frozen archive window before advancing its checkpoint.
 
             Args:
@@ -2083,7 +2085,7 @@ def register_lakeflow_source(spark):
 
             return rows(), {"updatedAt": self._init_ts}
 
-        def _read_data(  # pylint: disable=too-many-statements
+        def _read_data(  # pylint: disable=too-many-statements,too-many-locals,too-many-branches
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
             table_options: Dict[str, str] = None
         ):
@@ -2225,7 +2227,7 @@ def register_lakeflow_source(spark):
                         continue
                     break
 
-                if (
+                if (  # pylint: disable=too-many-boolean-expressions
                     incremental
                     and not tie_query
                     and cap_timestamp is None
@@ -2388,7 +2390,7 @@ def register_lakeflow_source(spark):
 
             return records, next_after
 
-        def _fetch_incremental_batch(
+        def _fetch_incremental_batch(  # pylint: disable=too-many-locals
             self,
             table_name: str,
             property_names: List[str],
