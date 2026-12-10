@@ -69,6 +69,13 @@ _LOG = logging.getLogger(__name__)
 
 DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
+# Resumable ``assets`` scan limits. /assets has no server-side modified-since
+# filter, so every pass pages the whole collection: cap the pages scanned per
+# batch so one batch finishes well inside a ~5-minute access token, and re-read
+# a short window below the watermark to tolerate clock skew and indexing lag.
+DEFAULT_MAX_PAGES_PER_BATCH = 50
+DEFAULT_LOOKBACK_SECONDS = 600
+
 
 def _split_ids(value: str, option: str) -> list[str]:
     """Split a comma-separated option into a list.
@@ -491,6 +498,14 @@ class CollibraLakeflowConnect(LakeflowConnect):
             cursor_of=lambda raw: self._as_cursor(raw.get("lastModifiedOn")),
             shape=self._shape_asset,
             max_records=self._parse_max_records(table_options),
+            max_pages=self._parse_positive(
+                table_options, "max_pages_per_batch", DEFAULT_MAX_PAGES_PER_BATCH
+            ),
+            lookback=1000 * (
+                self._parse_positive(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
+                or 0
+            ),
+            label="assets",
         )
         return records, self._to_collibra_offset(end_offset)
 
@@ -592,6 +607,19 @@ class CollibraLakeflowConnect(LakeflowConnect):
             value = int(raw)
         except (TypeError, ValueError):
             return DEFAULT_MAX_RECORDS_PER_BATCH
+        return value if value > 0 else None
+
+    @staticmethod
+    def _parse_positive(table_options: dict[str, str], key: str, default: int) -> int | None:
+        """Parse a non-negative integer option: missing or invalid -> ``default``,
+        ``0`` or negative -> ``None`` (no limit / no lookback)."""
+        raw = table_options.get(key)
+        if raw is None:
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return default
         return value if value > 0 else None
 
     @staticmethod

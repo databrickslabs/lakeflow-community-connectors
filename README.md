@@ -31,13 +31,15 @@ records, end_offset = resumable_cdc_read(
     paginate=lambda token: ...,  # token -> Iterator[(batch, next_token)]
     cursor_of=lambda raw: ...,   # raw -> comparable cursor (or None)
     shape=self._shape_row,       # raw -> output row
-    max_records=...,             # page-granular batch cap, or None
+    max_records=...,             # page-granular cap on records emitted, or None
+    max_pages=...,               # cap on pages scanned per batch, or None
+    lookback=...,                # re-read window below the watermark, or None
 )
 ```
 
-The watermark advances **only after a provably complete pass**, so truncation never skips a record and a fresh pass's strict `> watermark` filter can't miss one. Cursor values are compared with plain ordering, so any consistent, JSON-serialisable type works (int epoch ms, ISO-8601 strings, …). See the Collibra `assets` reader for a reference use.
+The watermark advances **only after a complete pass**, to the pass's snapshot bound, so truncation never skips a record. That's safe only if every record stamped at or below the bound was visible when its page was read, i.e. the source stamps a record no earlier than it becomes visible and the clock that sets the bound doesn't run ahead of the source's. Use `lookback` to re-read a window below the watermark when either may not hold (the CDC merge dedupes the re-read rows), and `max_pages` when the source has no server-side modified-since filter, so a long scan still saves resume points. Cursor values are compared with plain ordering, so any consistent, JSON-serialisable type works (int epoch ms, ISO-8601 strings, …); `lookback` additionally needs cursors that support subtraction, such as epoch ms. See the Collibra `assets` reader for a reference use.
 
-Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py`, list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py), and add `libs/<name>.py` in three places in `.github/workflows/generate-merged-source-file.yml`: the `push:` `paths:` filter (so a change to the lib alone starts the workflow), the changed-files pattern, and the shared-file check in the job (so every connector's merged source is regenerated). Import it only as `from databricks.labs.community_connector.libs.<name> import ...`; the merge stops on any other form. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
+Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py`, list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py), and, so a change to the lib alone also runs the connector tests, add it to `SHARED_INFRA_CHANGED` in `.github/workflows/tests.yml` and to the `merge-python-source` hook in `.pre-commit-config.yaml`. The merged-source workflow already watches every top-level `libs/*.py`. Import it only as `from databricks.labs.community_connector.libs.<name> import ...`; the merge stops on any other form. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
 
 ## Develop a New Connector
 

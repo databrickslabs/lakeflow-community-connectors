@@ -34,5 +34,5 @@ repos:
         entry: python3 tools/scripts/merge_python_source.py all
         language: system
         pass_filenames: false
-        files: ^src/databricks/labs/community_connector/(libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py|sources/.+\.py)$
+        files: ^src/databricks/labs/community_connector/(libs/utils\.py|libs/resumable\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py|sources/.+\.py)$
         exclude: _generated_

@@ -27,11 +27,22 @@ only decides *what* to put in the offset so that
 
   * within a pass, progress is by the stable page key, so truncation never
     skips a record;
-  * the modified-since watermark advances ONLY after a provably complete pass,
-    so the next fresh pass's strict ``> watermark`` filter cannot skip an
-    un-emitted record; and
-  * ``max_records`` caps the batch at a *page* boundary and persists the page
-    token, so the next run resumes there instead of restarting.
+  * the modified-since watermark advances ONLY after a complete pass, to the
+    pass's ``snapshot_ts``; and
+  * ``max_records`` (records emitted) and ``max_pages`` (pages scanned) cap the
+    batch at a *page* boundary and persist the page token, so the next run
+    resumes there instead of restarting. The page cap matters for sources
+    without a server-side modified-since filter: a pass that pages the whole
+    collection but emits few records would otherwise save no resume point.
+
+Assumptions behind the watermark. Advancing it to ``snapshot_ts`` is safe only
+if every record with ``cursor <= snapshot_ts`` was visible when its page was
+read: the source stamps a record no earlier than it becomes visible, and the
+clock that sets ``snapshot_ts`` (usually the driver's) does not run ahead of the
+source's. Neither holds exactly in practice (clock skew, indexing lag), so
+``lookback`` re-reads a window below the watermark on the next pass; the CDC
+merge on the primary key deduplicates the re-read rows. ``lookback`` lowers only
+the read filter, never the saved watermark, so the offset still advances.
 
 Offset schema (generic keys; a pre-existing connector may translate to its own
 persisted keys — see the Collibra ``assets`` reader):
@@ -59,17 +70,20 @@ _RESUMABLE_LOG = logging.getLogger(__name__)
 
 # A page iterator yields (batch, next_token) per page; a falsy next_token marks
 # the last page (no resume point after it).
-PageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
+ResumablePageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
 
 
 def resumable_cdc_read(
     *,
     start_offset: Optional[dict],
     snapshot_ts: Any,
-    paginate: Callable[[str], PageIterator],
+    paginate: Callable[[str], ResumablePageIterator],
     cursor_of: Callable[[dict], Any],
     shape: Callable[[dict], dict],
     max_records: Optional[int],
+    max_pages: Optional[int] = None,
+    lookback: Any = None,
+    label: str = "resumable_cdc_read",
 ) -> tuple[Iterator[dict], dict]:
     """Run one resumable incremental batch over a keyset/continuation source.
 
@@ -91,6 +105,15 @@ def resumable_cdc_read(
             pass in one batch. With ``None`` the whole pass is held in memory,
             so large collections need a bounded cap (as Collibra does with
             ``_parse_max_records``).
+        max_pages: Page cap, counted on pages *scanned* whether or not their
+            records fall in the window, or ``None`` for no page cap. Bounds the
+            time of one batch (e.g. inside an access token's lifetime) on a
+            source that must page the whole collection every pass.
+        lookback: Re-read window below the committed watermark, in the cursor's
+            units (``watermark - lookback`` must be valid, e.g. ms for int
+            epoch-ms cursors), or ``None`` for no re-read. See the module
+            docstring for why it exists.
+        label: Name used in log lines (e.g. the table name).
 
     Returns:
         ``(records, end_offset)``. On a completed pass the offset carries only
@@ -114,14 +137,24 @@ def resumable_cdc_read(
     if not resume_token and watermark is not None and watermark >= pass_ts:
         return iter([]), {_RESUMABLE_WATERMARK: watermark}
 
+    # Read filter floor: the committed watermark, lowered by ``lookback``.
+    floor = watermark
+    if watermark is not None and lookback:
+        floor = watermark - lookback
+
     records: list[dict[str, Any]] = []
     next_resume: Optional[str] = None
     pass_complete = True
-    for batch, next_token in paginate(resume_token):
+    pages_read = 0
+    pages = _open_pages(
+        paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
+    )
+    for batch, next_token in pages:
+        pages_read += 1
         for raw in batch:
             cursor = cursor_of(raw)
-            # Incremental window: (watermark, snapshot_ts].
-            if watermark is not None and cursor is not None and cursor <= watermark:
+            # Incremental window: (floor, snapshot_ts].
+            if floor is not None and cursor is not None and cursor <= floor:
                 continue
             if cursor is not None and cursor > pass_ts:
                 continue
@@ -132,11 +165,9 @@ def resumable_cdc_read(
         # (None, or "" passed through from an API's last page) means this was
         # the last page, so the pass has actually completed. Treating "" as a
         # resume point would restart the pass from page 1 on every trigger.
-        if (
-            max_records is not None
-            and len(records) >= max_records
-            and next_token
-        ):
+        records_cap = max_records is not None and len(records) >= max_records
+        pages_cap = max_pages is not None and pages_read >= max_pages
+        if (records_cap or pages_cap) and next_token:
             next_resume = next_token
             pass_complete = False
             break
@@ -146,18 +177,45 @@ def resumable_cdc_read(
         # watermark to the snapshot bound and clear the pass state.
         new_watermark = pass_ts if watermark is None else max(watermark, pass_ts)
         _RESUMABLE_LOG.info(
-            "resumable_cdc_read: pass complete, watermark %s -> %s (snapshot %s), "
-            "%d records", watermark, new_watermark, pass_ts, len(records),
+            "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
+            "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
         )
         return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
 
     # Mid-pass: hold the watermark, persist the resume point + frozen bound.
     _RESUMABLE_LOG.info(
-        "resumable_cdc_read: mid-pass, watermark held at %s (snapshot %s), "
-        "%d records, resuming next trigger", watermark, pass_ts, len(records),
+        "%s: mid-pass, watermark held at %s (snapshot %s), %d records, %d pages, "
+        "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
     )
     return iter(records), {
         _RESUMABLE_WATERMARK: watermark,
         _RESUMABLE_RESUME_TOKEN: next_resume,
         _RESUMABLE_SNAPSHOT_TS: pass_ts,
     }
+
+
+def _open_pages(
+    paginate: Callable[[str], ResumablePageIterator], resume_token: str, label: str, state: str
+) -> ResumablePageIterator:
+    """Fetch the first page eagerly, then yield it followed by the rest.
+
+    Every trigger replays a saved resume token, so a token that fails on its
+    first page is logged as a warning before the error surfaces.
+    """
+    try:
+        page_iter = iter(paginate(resume_token))
+        first_page = next(page_iter, None)
+    except Exception:
+        if resume_token:
+            _RESUMABLE_LOG.warning(
+                "%s: resuming from saved token %r failed on its first page (%s)",
+                label, resume_token, state,
+            )
+        raise
+    return _chain_first([] if first_page is None else [first_page], page_iter)
+
+
+def _chain_first(first: list, rest: Iterator) -> Iterator:
+    """Yield the already-fetched first page, then the rest of the iterator."""
+    yield from first
+    yield from rest

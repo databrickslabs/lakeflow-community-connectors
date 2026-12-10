@@ -82,6 +82,27 @@ def get_referenced_shared_libs(file_contents: List[str]) -> List[str]:
     return [lib for lib in OPTIONAL_SHARED_LIBS if lib in referenced]
 
 
+def _check_no_nested_shared_lib_imports(
+    framework_files: Dict[str, str], shared_libs: Dict[str, str]
+) -> None:
+    """Stop the merge if an always-inlined framework file or a shared lib
+    itself imports an optional shared lib.
+
+    Shared libs are only detected in a source and its own library files, and
+    they're inlined in OPTIONAL_SHARED_LIBS order with no dependency walk. A
+    framework file or lib that imported one would leave its names undefined
+    in some merged sources, so fail here instead of at SDP runtime.
+    """
+    for label, content in {**framework_files, **shared_libs}.items():
+        nested = get_referenced_shared_libs([content])
+        if nested:
+            raise SystemExit(
+                f"Error: {label} imports the shared lib(s) {nested}. Shared libs may "
+                "only be imported by connector sources; nested shared-lib imports "
+                "aren't supported by the merge yet."
+            )
+
+
 def _unsupported_shared_lib_import(lib: str, found: str) -> None:
     raise SystemExit(
         f"Error: unsupported import of shared lib '{lib}': `{found}`.\n"
@@ -713,6 +734,19 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
             (name, read_file_content(src_base / "libs" / f"{name}.py"))
             for name in shared_lib_names
         ]
+        _check_no_nested_shared_lib_imports(
+            {
+                "libs/utils.py": utils_content,
+                "interface/lakeflow_connect.py": interface_content,
+                "interface/supports_partition.py": partition_content,
+                "interface/supports_namespaces.py": namespaces_content,
+                "sparkpds/lakeflow_datasource.py": lakeflow_source_content,
+            },
+            {
+                f"libs/{name}.py": read_file_content(src_base / "libs" / f"{name}.py")
+                for name in OPTIONAL_SHARED_LIBS
+            },
+        )
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

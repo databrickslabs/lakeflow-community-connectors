@@ -253,17 +253,20 @@ def register_lakeflow_source(spark):
 
     # A page iterator yields (batch, next_token) per page; a falsy next_token marks
     # the last page (no resume point after it).
-    PageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
+    ResumablePageIterator = Iterator[tuple[list[dict[str, Any]], Optional[str]]]
 
 
     def resumable_cdc_read(
         *,
         start_offset: Optional[dict],
         snapshot_ts: Any,
-        paginate: Callable[[str], PageIterator],
+        paginate: Callable[[str], ResumablePageIterator],
         cursor_of: Callable[[dict], Any],
         shape: Callable[[dict], dict],
         max_records: Optional[int],
+        max_pages: Optional[int] = None,
+        lookback: Any = None,
+        label: str = "resumable_cdc_read",
     ) -> tuple[Iterator[dict], dict]:
         """Run one resumable incremental batch over a keyset/continuation source.
 
@@ -285,6 +288,15 @@ def register_lakeflow_source(spark):
                 pass in one batch. With ``None`` the whole pass is held in memory,
                 so large collections need a bounded cap (as Collibra does with
                 ``_parse_max_records``).
+            max_pages: Page cap, counted on pages *scanned* whether or not their
+                records fall in the window, or ``None`` for no page cap. Bounds the
+                time of one batch (e.g. inside an access token's lifetime) on a
+                source that must page the whole collection every pass.
+            lookback: Re-read window below the committed watermark, in the cursor's
+                units (``watermark - lookback`` must be valid, e.g. ms for int
+                epoch-ms cursors), or ``None`` for no re-read. See the module
+                docstring for why it exists.
+            label: Name used in log lines (e.g. the table name).
 
         Returns:
             ``(records, end_offset)``. On a completed pass the offset carries only
@@ -308,14 +320,24 @@ def register_lakeflow_source(spark):
         if not resume_token and watermark is not None and watermark >= pass_ts:
             return iter([]), {_RESUMABLE_WATERMARK: watermark}
 
+        # Read filter floor: the committed watermark, lowered by ``lookback``.
+        floor = watermark
+        if watermark is not None and lookback:
+            floor = watermark - lookback
+
         records: list[dict[str, Any]] = []
         next_resume: Optional[str] = None
         pass_complete = True
-        for batch, next_token in paginate(resume_token):
+        pages_read = 0
+        pages = _open_pages(
+            paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
+        )
+        for batch, next_token in pages:
+            pages_read += 1
             for raw in batch:
                 cursor = cursor_of(raw)
-                # Incremental window: (watermark, snapshot_ts].
-                if watermark is not None and cursor is not None and cursor <= watermark:
+                # Incremental window: (floor, snapshot_ts].
+                if floor is not None and cursor is not None and cursor <= floor:
                     continue
                 if cursor is not None and cursor > pass_ts:
                     continue
@@ -326,11 +348,9 @@ def register_lakeflow_source(spark):
             # (None, or "" passed through from an API's last page) means this was
             # the last page, so the pass has actually completed. Treating "" as a
             # resume point would restart the pass from page 1 on every trigger.
-            if (
-                max_records is not None
-                and len(records) >= max_records
-                and next_token
-            ):
+            records_cap = max_records is not None and len(records) >= max_records
+            pages_cap = max_pages is not None and pages_read >= max_pages
+            if (records_cap or pages_cap) and next_token:
                 next_resume = next_token
                 pass_complete = False
                 break
@@ -340,21 +360,48 @@ def register_lakeflow_source(spark):
             # watermark to the snapshot bound and clear the pass state.
             new_watermark = pass_ts if watermark is None else max(watermark, pass_ts)
             _RESUMABLE_LOG.info(
-                "resumable_cdc_read: pass complete, watermark %s -> %s (snapshot %s), "
-                "%d records", watermark, new_watermark, pass_ts, len(records),
+                "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
+                "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
             )
             return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
 
         # Mid-pass: hold the watermark, persist the resume point + frozen bound.
         _RESUMABLE_LOG.info(
-            "resumable_cdc_read: mid-pass, watermark held at %s (snapshot %s), "
-            "%d records, resuming next trigger", watermark, pass_ts, len(records),
+            "%s: mid-pass, watermark held at %s (snapshot %s), %d records, %d pages, "
+            "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
         )
         return iter(records), {
             _RESUMABLE_WATERMARK: watermark,
             _RESUMABLE_RESUME_TOKEN: next_resume,
             _RESUMABLE_SNAPSHOT_TS: pass_ts,
         }
+
+
+    def _open_pages(
+        paginate: Callable[[str], ResumablePageIterator], resume_token: str, label: str, state: str
+    ) -> ResumablePageIterator:
+        """Fetch the first page eagerly, then yield it followed by the rest.
+
+        Every trigger replays a saved resume token, so a token that fails on its
+        first page is logged as a warning before the error surfaces.
+        """
+        try:
+            page_iter = iter(paginate(resume_token))
+            first_page = next(page_iter, None)
+        except Exception:
+            if resume_token:
+                _RESUMABLE_LOG.warning(
+                    "%s: resuming from saved token %r failed on its first page (%s)",
+                    label, resume_token, state,
+                )
+            raise
+        return _chain_first([] if first_page is None else [first_page], page_iter)
+
+
+    def _chain_first(first: list, rest: Iterator) -> Iterator:
+        """Yield the already-fetched first page, then the rest of the iterator."""
+        yield from first
+        yield from rest
 
 
     ########################################################
@@ -1037,6 +1084,13 @@ def register_lakeflow_source(spark):
 
     DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
+    # Resumable ``assets`` scan limits. /assets has no server-side modified-since
+    # filter, so every pass pages the whole collection: cap the pages scanned per
+    # batch so one batch finishes well inside a ~5-minute access token, and re-read
+    # a short window below the watermark to tolerate clock skew and indexing lag.
+    DEFAULT_MAX_PAGES_PER_BATCH = 50
+    DEFAULT_LOOKBACK_SECONDS = 600
+
 
     def _split_ids(value: str, option: str) -> list[str]:
         """Split a comma-separated option into a list.
@@ -1459,6 +1513,14 @@ def register_lakeflow_source(spark):
                 cursor_of=lambda raw: self._as_cursor(raw.get("lastModifiedOn")),
                 shape=self._shape_asset,
                 max_records=self._parse_max_records(table_options),
+                max_pages=self._parse_positive(
+                    table_options, "max_pages_per_batch", DEFAULT_MAX_PAGES_PER_BATCH
+                ),
+                lookback=1000 * (
+                    self._parse_positive(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
+                    or 0
+                ),
+                label="assets",
             )
             return records, self._to_collibra_offset(end_offset)
 
@@ -1560,6 +1622,19 @@ def register_lakeflow_source(spark):
                 value = int(raw)
             except (TypeError, ValueError):
                 return DEFAULT_MAX_RECORDS_PER_BATCH
+            return value if value > 0 else None
+
+        @staticmethod
+        def _parse_positive(table_options: dict[str, str], key: str, default: int) -> int | None:
+            """Parse a non-negative integer option: missing or invalid -> ``default``,
+            ``0`` or negative -> ``None`` (no limit / no lookback)."""
+            raw = table_options.get(key)
+            if raw is None:
+                return default
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return default
             return value if value > 0 else None
 
         @staticmethod

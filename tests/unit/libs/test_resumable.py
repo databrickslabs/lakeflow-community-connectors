@@ -248,3 +248,70 @@ def test_empty_string_next_token_marks_the_last_page():
     ids2, off2 = _run(paginate, off1, snapshot_ts=999, max_records=1)
     assert ids2 == ["b"]
     assert off2 == {WATERMARK: 100}
+
+
+
+def test_cap_inside_a_page_keeps_the_rest_of_the_page():
+    pages = [
+        ([_rec("a", 10), _rec("b", 10), _rec("c", 10)], "t1"),
+        ([_rec("d", 10)], None),
+    ]
+    paginate = _paginator(pages)
+    ids1, off1 = _run(paginate, None, snapshot_ts=100, max_records=2)
+    ids2, _ = _run(paginate, off1, snapshot_ts=999, max_records=2)
+    assert ids1 + ids2 == ["a", "b", "c", "d"]
+
+
+def _run_with(paginate, start_offset, snapshot_ts, **kwargs):
+    records, end_offset = resumable_cdc_read(
+        start_offset=start_offset, snapshot_ts=snapshot_ts, paginate=paginate,
+        cursor_of=lambda r: r.get("ts"), shape=lambda r: r, **kwargs,
+    )
+    return [r["id"] for r in records], end_offset
+
+
+def test_page_cap_stops_at_a_page_boundary_with_no_matching_records():
+    pages = [
+        ([_rec("a", 5)], "t1"),
+        ([_rec("b", 5)], "t2"),
+        ([_rec("c", 5)], None),
+    ]
+    paginate = _paginator(pages)
+    ids1, off1 = _run_with(paginate, {WATERMARK: 100}, 200, max_records=None, max_pages=2)
+    assert ids1 == []
+    assert off1 == {WATERMARK: 100, RESUME_TOKEN: "t2", SNAPSHOT_TS: 200}
+    ids2, off2 = _run_with(paginate, off1, 999, max_records=None, max_pages=2)
+    assert ids2 == []
+    assert off2 == {WATERMARK: 200}
+
+
+def test_lookback_lowers_the_read_floor_not_the_saved_watermark():
+    pages = [([_rec("old", 50), _rec("late", 95), _rec("new", 150)], None)]
+    ids, off = _run_with(_paginator(pages), {WATERMARK: 100}, 200, max_records=None, lookback=10)
+    assert ids == ["late", "new"]   # 95 is within 10 below the watermark
+    assert off == {WATERMARK: 200}  # the offset still advances
+
+
+def test_lookback_applies_on_a_resumed_pass_too():
+    pages = [([_rec("a", 150)], "t1"), ([_rec("late", 95), _rec("b", 160)], None)]
+    paginate = _paginator(pages)
+    _, off1 = _run_with(paginate, {WATERMARK: 100}, 200, max_records=1, lookback=10)
+    ids2, off2 = _run_with(paginate, off1, 999, max_records=1, lookback=10)
+    assert ids2 == ["late", "b"]
+    assert off2 == {WATERMARK: 200}
+
+
+def test_failing_resume_token_logs_a_warning(caplog):
+    def paginate(token):
+        raise RuntimeError("cursor expired")
+        yield  # pragma: no cover
+
+    start = {WATERMARK: 100, RESUME_TOKEN: "stale", SNAPSHOT_TS: 200}
+    with caplog.at_level("WARNING"):
+        try:
+            _run_with(paginate, start, 999, max_records=1, label="assets")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the paginate error must propagate")
+    assert "assets: resuming from saved token 'stale' failed" in caplog.text
