@@ -30,9 +30,9 @@ Collections are schemaless. The connector does not sample documents; every colle
 | `_id` | string | document `_id` (ObjectId → hex, other types → canonical Extended JSON) |
 | `document` | variant (or string) | full document as relaxed Extended JSON |
 | `_cdc_operation` | string | `snapshot` or change event `operationType` |
-| `_cdc_sequence` | string | change event `_id._data` (resume token) |
-| `_cdc_cluster_time` | timestamp | change event `clusterTime`; snapshot rows: the time the snapshot started (local clock) |
-| `_cdc_wall_time` | timestamp | change event `wallTime` (MongoDB 6.0+); snapshot rows: the time the snapshot started |
+| `_cdc_sequence` | string | change event `_id._data` (resume token); `ingestion_type=snapshot`: the constant `"0"` |
+| `_cdc_cluster_time` | timestamp | change event `clusterTime`; snapshot rows: the time the snapshot started (local clock); null with `ingestion_type=snapshot` |
+| `_cdc_wall_time` | timestamp | change event `wallTime` (MongoDB 6.0+); snapshot rows: the time the snapshot started; null with `ingestion_type=snapshot` |
 | `_cdc_namespace` | string | `<database>.<collection>` |
 
 ## **Get Object Primary Keys**

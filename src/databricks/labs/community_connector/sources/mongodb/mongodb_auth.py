@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Optional
+from urllib.parse import parse_qsl, urlsplit
 
 import requests
 
@@ -41,6 +42,10 @@ HTTP_TIMEOUT_SECONDS = 30
 # keys that were issued earlier, so the remaining lifetime is often well under
 # an hour; the refresh decision must be based on the reported expiry time.
 DEFAULT_REFRESH_MARGIN_SECONDS = 600
+# PyMongo waits forever on a socket by default; a half-open connection would then
+# hang a batch without an error. Must be larger than the longest change stream
+# wait (mongodb.MAX_AWAIT_MS). Used only when connection_uri does not set it.
+DEFAULT_SOCKET_TIMEOUT_MS = 120_000
 # Temporary keys from Unity Catalog last at most one hour, and an issued key
 # can be returned again with part of its lifetime used (about 46 minutes left
 # was observed), so a margin above 30 minutes would refresh on every batch.
@@ -195,8 +200,7 @@ def _write_private_file(content: str, suffix: str) -> str:
     try:
         os.write(fd, content.encode("utf-8"))
     finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+        os.close(fd)  # mkstemp creates the file with mode 0600
     return path
 
 
@@ -261,10 +265,8 @@ class MongoClientFactory:
         pem = self.options.get(key)
         if not pem:
             return None
-        path = self._files.get(key)
-        if not path or not os.path.exists(path):
-            path = _write_private_file(pem, suffix)
-            self._files[key] = path
+        path = _write_private_file(pem, suffix)
+        self._files[key] = path
         return path
 
     def _remove_files(self) -> None:
@@ -274,6 +276,11 @@ class MongoClientFactory:
             except FileNotFoundError:
                 pass
         self._files.clear()
+
+    def _uri_sets(self, option: str) -> bool:
+        """Whether ``connection_uri`` sets ``option`` (URI options are case-insensitive)."""
+        query = urlsplit(self.uri).query
+        return any(k.lower() == option.lower() for k, _ in parse_qsl(query))
 
     def credentials_expire_soon(self) -> bool:
         """True when a client built earlier must be replaced (new AWS keys)."""
@@ -295,6 +302,8 @@ class MongoClientFactory:
             ) or "strict",
             "tz_aware": True,
         }
+        if not self._uri_sets("socketTimeoutMS"):
+            kwargs["socketTimeoutMS"] = DEFAULT_SOCKET_TIMEOUT_MS
         kwargs.update(self.client_kwargs)
         ca = self._file_option("tls_ca_pem", ".pem")
         if ca:
