@@ -1,12 +1,16 @@
 # HubSpot CRM API 2026-09.
 #
 # Connector flow:
-# * ``list_tables`` → GET ``/crm-object-schemas/2026-09/schemas`` to discover custom objects
-#   (we return empty results so the connector falls back to the standard
-#   set of 9 CRM objects).
+# * ``list_tables`` → GET ``/crm-object-schemas/2026-09/schemas`` to discover custom objects.
+#   The corpus declares one custom object, ``lfcc_asset`` (objectTypeId
+#   ``2-90000001``), associated with contacts in both directions, so list_tables
+#   returns the 9 standard CRM objects plus ``lfcc_asset``. Its schema also
+#   carries edges to an internal type (0-116 postal mail) the connector skips.
 # * ``get_table_schema`` → GET ``/crm/properties/2026-09/{type}`` to
-#   discover field types (we return an empty results wrapper so the connector builds a minimal
-#   schema with just id/createdAt/updatedAt/archived/associations/properties).
+#   discover field types. Standard objects share the minimal ``properties``
+#   corpus; the custom object has its own ``lfcc_asset_properties`` corpus.
+# * Custom objects are addressed by objectTypeId on every route. Corpus files
+#   are keyed by the schema ``name``; the handlers resolve ids via ``schemas``.
 # * ``read_table`` → GET ``/crm/objects/2026-09/{table}`` first call;
 #   POST ``/crm/objects/2026-09/{table}/search`` for incremental reads.
 #
@@ -14,7 +18,7 @@
 # with paging empty so the connector terminates after one page.
 
 endpoints:
-  # Discovery — empty schemas → no custom objects.
+  # Discovery — one custom object (lfcc_asset) plus the standard set.
   - path: /crm-object-schemas/2026-09/schemas
     method: GET
     corpus: schemas
@@ -29,6 +33,14 @@ endpoints:
     response:
       single_entity: true
       pagination_style: none
+
+  # Custom-object property definitions; must precede the generic route.
+  - path: /crm/properties/2026-09/2-90000001
+    method: GET
+    corpus: lfcc_asset_properties
+    response:
+      pagination_style: none
+      wrapper: {records_key: results}
 
   # Discovery — properties per object type. The connector handles an empty
   # list by building the minimal base schema.
@@ -88,6 +100,16 @@ endpoints:
     method: GET
     corpus: notes
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
+  # Custom object lfcc_asset, addressed by its objectTypeId.
+  - path: /crm/objects/2026-09/2-90000001
+    method: GET
+    corpus: lfcc_asset
+    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
+  # Any other custom objectTypeId: served via the schemas mapping, or HubSpot's
+  # 400 "Unable to infer object type" for ids the corpus does not declare.
+  - path: /crm/objects/2026-09/{object_type}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects:serve_custom_objects
 
   # Search endpoint (POST) — used for incremental reads. Same wrapper.
   - path: /crm/objects/2026-09/contacts/search
@@ -135,3 +157,11 @@ endpoints:
     corpus: notes
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
     synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/2-90000001/search
+    method: POST
+    corpus: lfcc_asset
+    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/{object_type}/search
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects:serve_custom_search
