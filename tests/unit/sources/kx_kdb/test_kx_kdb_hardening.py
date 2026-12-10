@@ -9,7 +9,7 @@ import pickle
 import stat
 import subprocess
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -62,7 +62,7 @@ def _reset_caches(monkeypatch, tmp_path):
     filesystem.clear_discovery_cache()
     monkeypatch.setenv(runtime_mod._RUNTIME_ROOT_ENV, str(tmp_path / "runtime-root"))
     monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath(tmp_path / "Volumes"))
-    for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH"):
+    for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH", "PYTHONPATH"):
         monkeypatch.setenv(name, os.environ.get(name, ""))
     yield
     runtime_mod._PREPARED_RUNTIME_KEYS.clear()
@@ -270,6 +270,24 @@ class _TypedVector:
 
     def py(self, raw=False):
         return self._raw if raw else self._converted
+
+
+def test_q_timestamps_and_datetimes_convert_exactly_over_the_whole_q_range():
+    epoch = datetime(2000, 1, 1)
+    nanos = [0, -(2**63), 2**63 - 1, -(2**63) + 1, 280 * 365 * 86_400 * 10**9, 1_999]
+    # PyKX's own conversion wraps values after 2262; the raw offsets must be used.
+    timestamps = sym_reader._vector_to_values(_TypedVector(12, nanos, converted=["wrapped"] * 6))
+
+    assert timestamps == [epoch, None] + [
+        epoch + timedelta(microseconds=value // 1000) for value in nanos[2:]
+    ]
+    assert (timestamps[2].year, timestamps[3].year, timestamps[4].year) == (2292, 1707, 2279)
+    assert timestamps[5] == datetime(2000, 1, 1, 0, 0, 0, 1)
+
+    days = [0.5, float("nan"), float("inf"), -float("inf"), 1.25]
+    datetimes = sym_reader._vector_to_values(_TypedVector(15, days, converted=["wrapped"] * 5))
+
+    assert datetimes == [datetime(2000, 1, 1, 12), None, None, None, datetime(2000, 1, 2, 6)]
 
 
 def test_every_q_type_reaches_spark_with_its_schema_type():

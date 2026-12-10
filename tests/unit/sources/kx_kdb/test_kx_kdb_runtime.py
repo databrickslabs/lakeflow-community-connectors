@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -43,7 +44,7 @@ def _reset_runtime_state(monkeypatch, tmp_path):
     runtime_mod._RUNTIME_HOMES.clear()
     monkeypatch.setenv(runtime_mod._RUNTIME_ROOT_ENV, str(tmp_path / "runtime-root"))
     monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath(tmp_path / "Volumes"))
-    for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH"):
+    for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH", "PYTHONPATH"):
         if name in os.environ:
             monkeypatch.setenv(name, os.environ[name])
         else:
@@ -440,10 +441,42 @@ def _stub_import_missing_until_installed(monkeypatch):
     return fake_pykx
 
 
-def _wheel_config(tmp_path):
+def _wheel_config(tmp_path, monkeypatch, *, extra=()):
+    """Stage fake pykx, toml and dill wheels and pin their digests."""
     wheels = _volume_root(tmp_path) / "pykx"
     wheels.mkdir(parents=True, exist_ok=True)
+    pinned = []
+    for requirement in ("pykx==4.0.0b5", "toml==0.10.2", "dill==0.4.1"):
+        name = requirement.replace("==", "-") + "-py3-none-any.whl"
+        (wheels / name).write_bytes(name.encode())
+        pinned.append((requirement, (hashlib.sha256(name.encode()).hexdigest(),)))
+    for name, content in extra:
+        (wheels / name).write_bytes(content)
+    monkeypatch.setattr(runtime_mod, "PYKX_WHEEL_REQUIREMENTS", tuple(pinned))
     return _offline_config(tmp_path, pykx_wheel_directory=str(wheels))
+
+
+class _FakePip:
+    """Fake ``subprocess.run`` for pip: records each call and what it could install."""
+
+    def __init__(self, results):
+        self._results = list(results)
+        self.calls: list[dict] = []
+
+    def __call__(self, args, **kwargs):
+        rc, stdout, stderr = self._results.pop(0)
+        links = Path(args[args.index("--find-links") + 1])
+        self.calls.append(
+            {
+                "args": list(args),
+                "offered": sorted(p.name for p in links.iterdir()),
+                "requirements": Path(args[args.index("-r") + 1]).read_text().splitlines(),
+                **kwargs,
+            }
+        )
+        if rc == 0:
+            (Path(args[args.index("--target") + 1]) / "pykx").mkdir(parents=True)
+        return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
 
 
 def test_staged_pykx_wheels_install_once_per_node_without_an_index(monkeypatch, tmp_path):
@@ -454,9 +487,9 @@ def test_staged_pykx_wheels_install_once_per_node_without_an_index(monkeypatch, 
     monkeypatch.setenv("PIP_INDEX_URL", "https://index.example/simple")
     monkeypatch.setenv("PIP_FIND_LINKS", "/tmp/other-wheels")
     monkeypatch.setenv("KDB_LICENSE_B64", _LICENSE_B64)
-    recorder = _SubprocessRecorder([(0, "", "")])
-    monkeypatch.setattr(runtime_mod.subprocess, "run", recorder)
-    config = _wheel_config(tmp_path)
+    pip = _FakePip([(0, "", "")])
+    monkeypatch.setattr(runtime_mod.subprocess, "run", pip)
+    config = _wheel_config(tmp_path, monkeypatch)
 
     assert runtime_mod.prepare_pykx(config) is fake_pykx
     # A second Python worker on the same node.
@@ -465,42 +498,107 @@ def test_staged_pykx_wheels_install_once_per_node_without_an_index(monkeypatch, 
     monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.endswith("pykx_pkgs")])
     assert runtime_mod.prepare_pykx(config) is fake_pykx
 
-    assert len(recorder.calls) == 1
-    args = recorder.calls[0]["args"]
+    assert len(pip.calls) == 1
+    call = pip.calls[0]
+    args = call["args"]
     home = runtime_mod._runtime_home(config)
     assert args[:4] == [sys.executable, "-I", "-m", "pip"]
     for flag in ("--no-index", "--no-deps", "--only-binary=:all:", "--require-hashes"):
         assert flag in args
-    assert args[args.index("--find-links") + 1] == config.pykx_wheel_directory
+    # pip reads owner-only local copies, never the Volume directory itself.
+    assert args[args.index("--find-links") + 1] == str(home / runtime_mod._PYKX_WHEEL_WORKDIR)
+    assert not (home / runtime_mod._PYKX_WHEEL_WORKDIR).exists()
+    assert len(call["offered"]) == 3
     assert args[args.index("--target") + 1] == str(home / "pykx_pkgs")
-    requirements = Path(args[args.index("-r") + 1]).read_text(encoding="utf-8").splitlines()
-    assert [line.split()[0] for line in requirements] == [
+    assert [line.split()[0] for line in call["requirements"]] == [
         requirement for requirement, _ in runtime_mod.PYKX_WHEEL_REQUIREMENTS
     ]
-    assert all(" --hash=sha256:" in line for line in requirements)
-    env = recorder.calls[0]["env"]
+    assert all(" --hash=sha256:" in line for line in call["requirements"])
+    env = call["env"]
     assert env["PIP_CONFIG_FILE"] == os.devnull
     assert not {"PIP_INDEX_URL", "PIP_FIND_LINKS", "PYTHONPATH", "PYTHONHOME"} & set(env)
     assert "KDB_LICENSE_B64" not in env and _LICENSE_B64 not in env.values()
-    assert recorder.calls[0]["stdin"] is subprocess.DEVNULL
+    assert call["stdin"] is subprocess.DEVNULL
     target = str(home / "pykx_pkgs")
     assert sys.path[-1] == target
     # PyKX imports itself in a child process while it initializes embedded q.
     assert os.environ["PYTHONPATH"] == f"/databricks/jars/protected.jar{os.pathsep}{target}"
 
 
+def test_staged_wheels_with_an_unpinned_digest_are_never_offered_to_pip(
+    monkeypatch, tmp_path, caplog
+):
+    _stub_import_missing_until_installed(monkeypatch)
+    monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: None)
+    pip = _FakePip([(0, "", "")])
+    monkeypatch.setattr(runtime_mod.subprocess, "run", pip)
+    config = _wheel_config(
+        tmp_path,
+        monkeypatch,
+        extra=[
+            ("pykx-4.0.0b5-cp312-cp312-manylinux2014_aarch64.whl", b"tampered"),
+            ("numpy-2.0.0-py3-none-any.whl", b"unrelated"),
+        ],
+    )
+
+    with caplog.at_level("WARNING"):
+        runtime_mod.prepare_pykx(config)
+
+    assert pip.calls[0]["offered"] == [
+        "dill-0.4.1-py3-none-any.whl",
+        "pykx-4.0.0b5-py3-none-any.whl",
+        "toml-0.10.2-py3-none-any.whl",
+    ]
+    assert "skip_unpinned_wheel file=pykx-4.0.0b5-cp312" in caplog.text
+
+
+def test_a_pykx_install_missing_from_disk_is_installed_again(monkeypatch, tmp_path):
+    _stub_import_missing_until_installed(monkeypatch)
+    monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: None)
+    pip = _FakePip([(0, "", ""), (0, "", "")])
+    monkeypatch.setattr(runtime_mod.subprocess, "run", pip)
+    config = _wheel_config(tmp_path, monkeypatch)
+    runtime_mod.prepare_pykx(config)
+    home = runtime_mod._runtime_home(config)
+
+    shutil.rmtree(home / "pykx_pkgs")
+    runtime_mod._PREPARED_RUNTIME_KEYS.clear()
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.endswith("pykx_pkgs")])
+    runtime_mod.prepare_pykx(config)
+
+    assert len(pip.calls) == 2
+
+
+def test_changing_the_pinned_wheels_changes_the_install_directory(monkeypatch, tmp_path):
+    config = _wheel_config(tmp_path, monkeypatch)
+    before = runtime_mod._runtime_key(config)
+
+    monkeypatch.setattr(
+        runtime_mod,
+        "PYKX_WHEEL_REQUIREMENTS",
+        (("pykx==4.0.1", ("0" * 64,)), *runtime_mod.PYKX_WHEEL_REQUIREMENTS[1:]),
+    )
+
+    assert runtime_mod._runtime_key(config) != before
+
+
 def test_a_failed_pykx_wheel_install_is_reported_and_retried(monkeypatch, tmp_path):
     _stub_import_missing_until_installed(monkeypatch)
     monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: None)
-    recorder = _SubprocessRecorder([(1, "", "hash mismatch"), (0, "", "")])
-    monkeypatch.setattr(runtime_mod.subprocess, "run", recorder)
-    config = _wheel_config(tmp_path)
+    pip = _FakePip([(1, "", "hash mismatch"), (0, "", "")])
+    monkeypatch.setattr(runtime_mod.subprocess, "run", pip)
+    config = _wheel_config(tmp_path, monkeypatch)
 
     with pytest.raises(RuntimeError, match="Failed to install pykx==4.0.0b5.*hash mismatch"):
         runtime_mod.prepare_pykx(config)
     runtime_mod.prepare_pykx(config)
 
-    assert len(recorder.calls) == 2
+    assert len(pip.calls) == 2
+
+
+def test_a_missing_license_file_fails_early():
+    with pytest.raises(ValueError, match="does not exist"):
+        normalize_license_directory("/Volumes/main/kx/files/keys/kc.lic")
 
 
 def test_failed_install_is_retried_on_the_next_call(monkeypatch, tmp_path):
@@ -596,7 +694,9 @@ def test_a_process_waiting_on_the_lock_sees_the_marker_written_meanwhile(
         runtime_mod, "_install_kdbx_offline", lambda _config, home: installs.append(home)
     )
     monkeypatch.setattr(
-        runtime_mod, "_run_pip_wheel_install", lambda _config, home, _t: installs.append(home)
+        runtime_mod,
+        "_run_pip_wheel_install",
+        lambda _config, home, _wheels, _target: installs.append(home),
     )
     monkeypatch.setattr(sys, "path", list(sys.path))
     waiting = threading.Event()
@@ -607,7 +707,7 @@ def test_a_process_waiting_on_the_lock_sees_the_marker_written_meanwhile(
         real_sleep(0.01)
 
     monkeypatch.setattr(runtime_mod.time, "sleep", _sleep)
-    config = _wheel_config(tmp_path)
+    config = _wheel_config(tmp_path, monkeypatch)
     home = runtime_mod._runtime_home(config)
     install, marker = {
         "kdbx": (runtime_mod._install_once, runtime_mod._INSTALL_MARKER),
@@ -619,6 +719,8 @@ def test_a_process_waiting_on_the_lock_sees_the_marker_written_meanwhile(
     try:
         worker.start()
         assert waiting.wait(timeout=10), "the worker never waited on the node lock"
+        # Another process completes its install while this one waits.
+        (home / "pykx_pkgs" / "pykx").mkdir(parents=True)
         (home / marker).write_text("installed\n", encoding="utf-8")
     finally:
         os.close(holder)

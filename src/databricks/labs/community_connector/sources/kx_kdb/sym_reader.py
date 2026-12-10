@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 import stat
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from datetime import time as time_of_day
 from decimal import Decimal
 from typing import Iterable, Iterator, List
@@ -521,21 +522,28 @@ def _check_symbol_indexes(
     """Fail when an enumerated column points past the end of the loaded ``sym``.
 
     q decodes such an index as a null symbol, which would be committed as an
-    empty string. Failing the batch lets it be retried once ``sym`` has caught
-    up with the partition.
+    empty string. The range is checked in the same chunks as the read, before
+    any row is yielded, so q never holds more than one chunk of indexes.
     """
     if not positions:
         return
-    sym_count, highest = to_python(
-        kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset), int(row_count))
-    )
-    sym_count = int(to_python(sym_count))
-    for name, index in zip(names, _int_list(highest)):
+    highest = [-1] * len(positions)
+    sym_count = 0
+    for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
+        count, chunk_highest = to_python(
+            kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset + offset), int(size))
+        )
+        sym_count = int(to_python(count))
+        highest = [max(a, b) for a, b in zip(highest, _int_list(chunk_highest))]
+    for name, index in zip(names, highest):
         if index >= sym_count:
             raise RuntimeError(
                 f"Table partition {partition_path} column {name!r} has symbol index "
-                f"{index}, but the HDB sym file has {sym_count} symbols. The sym file "
-                "is behind this partition; retry once it is fully written."
+                f"{index}, but the HDB sym file has {sym_count} symbols, so these rows "
+                "have no symbol to read. If sym is still being copied, the batch "
+                "succeeds once it is complete. Otherwise repair the root sym file "
+                "(for example, copy it again from the source HDB), or set start_date "
+                "after this date to skip it."
             )
 
 
@@ -573,6 +581,7 @@ def _column_values(
 
 
 _Q_INTEGER_NULLS = {5: -(2**15), 6: -(2**31), 7: -(2**63)}
+_Q_EPOCH = datetime(2000, 1, 1)
 
 
 def _raw_integer_values(vector):
@@ -593,10 +602,39 @@ def _raw_integer_values(vector):
     return [None if value == null else int(value) for value in values]
 
 
+def _raw_temporal_values(vector):
+    """Return q timestamp (p) and datetime (z) values as datetimes, q nulls as None.
+
+    PyKX converts these through nanoseconds since 1970, which wraps values
+    after 2262, including the 0Wp infinities. The raw offsets from 2000.01.01
+    convert exactly over q's whole range; a z infinity has no datetime and
+    becomes None.
+    """
+    q_type = getattr(vector, "t", None)
+    if q_type not in (12, 15):
+        return None
+    values = to_python(vector, raw=True)
+    if values is vector:
+        return None
+    if q_type == 12:
+        null = _Q_INTEGER_NULLS[7]
+        return [
+            None if value == null else _Q_EPOCH + timedelta(microseconds=int(value) // 1000)
+            for value in values
+        ]
+    return [
+        _Q_EPOCH + timedelta(days=float(value)) if math.isfinite(value) else None
+        for value in values
+    ]
+
+
 def _vector_to_values(vector):
     raw_integers = _raw_integer_values(vector)
     if raw_integers is not None:
         return raw_integers
+    raw_temporals = _raw_temporal_values(vector)
+    if raw_temporals is not None:
+        return raw_temporals
     vector = to_python(vector)
     if isinstance(vector, (bytes, bytearray)):
         # A q char vector (type c) converts to one bytes object; each byte is a row.

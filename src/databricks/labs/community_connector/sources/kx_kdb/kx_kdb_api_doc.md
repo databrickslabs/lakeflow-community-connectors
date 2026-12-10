@@ -61,12 +61,15 @@ Common mappings include:
 | real | `FloatType` |
 | float | `DoubleType` |
 | char, string, symbol | `StringType` |
-| timestamp/datetime | `TimestampType` (microsecond precision) |
+| timestamp/datetime | `TimestampType` (microsecond precision, exact over q's whole range) |
 | timespan | `LongType` (nanoseconds) |
 | date/month/minute/second/time | `StringType` in q format, such as `2024.01.31` or `09:30:00.123` |
 
 Null integer, float, timestamp, and temporal values become Spark nulls. q
-integer infinities (`0W`) keep their integer value. The null symbol is
+integer infinities (`0W`) keep their integer value. Timestamps and datetimes
+are computed from their raw offsets from 2000.01.01, because PyKX's own
+conversion wraps values after 2262; `0Wp` and `-0Wp` arrive as q's extreme
+dates (2292 and 1707), and datetime infinities become nulls. The null symbol is
 ingested as an empty string; null chars and null GUIDs keep their q values
 (a space and the all-zero GUID).
 
@@ -154,10 +157,12 @@ so a task touches only its own rows and does not need the whole date in
 Python memory. Each task maps its column files once. Rows keep their on-disk
 order, and every row of the date is read exactly once. Null symbols are
 ingested as an empty string. Before reading, each task compares the largest
-index of every enumerated column in its range with `count sym` and fails if
-an index is past the end of the loaded `sym`, so the batch is retried once
-`sym` is complete instead of committing empty symbols. Copy or sync the root
-`sym` file before the date directories that use it. Each column is converted
+index of every symbol column in its range, chunk by chunk, with `count sym`
+and fails if an index is past the end of the loaded root `sym`, so the batch
+fails instead of committing empty symbols. If `sym` is still being copied, a
+later attempt succeeds; if it is short for good, the stream stops at that date
+until `sym` is repaired or `start_date` is moved past it. Copy or sync the
+root `sym` file before the date directories that use it. Each column is converted
 once to its schema type, without pandas.
 `read_partition()` yields one Python `dict` per row, keyed by the schema
 column names.
@@ -199,10 +204,12 @@ the pipeline environment: its Python path is the Databricks Runtime image
 only, which has numpy, pandas, pytz, and requests but not PyKX, `toml`, or
 `dill`. A process that cannot import PyKX therefore installs
 `pykx==4.0.0b5`, `toml==0.10.2`, and `dill==0.4.1` from a `pykx` directory
-next to the license directory in the license Volume, once per node, under the
-same lock as KDB-X, with `python -I -m pip install --no-index --no-deps
---only-binary=:all: --require-hashes`. The requirements file pins the SHA-256
-digests that PyPI publishes for the Linux wheels of those releases; pip runs
+inside or next to the license directory in the license Volume, once per node,
+under the same lock as KDB-X. It copies the staged wheels whose SHA-256 is one
+of the digests that PyPI publishes for the Linux wheels of those releases to
+an owner-only local directory, and installs only those copies with
+`python -I -m pip install --no-index --no-deps --only-binary=:all:
+--require-hashes` and a requirements file that pins the same digests; pip runs
 with `PIP_CONFIG_FILE` set to `/dev/null` and without other `PIP_*`
 variables, `PYTHONPATH`, `PYTHONHOME`, KDB license variables, or the license
 value. The install directory is appended once to `sys.path`, so the image's

@@ -8,7 +8,12 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import date, datetime, time as time_of_day
+from datetime import (
+    date,
+    datetime,
+    time as time_of_day,
+    timedelta,
+)
 from decimal import Decimal
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -1253,6 +1258,7 @@ def register_lakeflow_source(spark):
     _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
     _INSTALL_MARKER = ".kdbx-installed"
     _PYKX_MARKER = ".pykx-installed"
+    _PYKX_WHEEL_WORKDIR = ".pykx-wheels"
     _INSTALL_WORKDIR = ".install-work"
     _SUBPROCESS_TIMEOUT_SECONDS = 1200
     # Longer than one install, so a waiting process fails only if the installing
@@ -1324,6 +1330,8 @@ def register_lakeflow_source(spark):
             is_file = candidate.is_file()
         except OSError:
             is_file = False
+        if not is_file and candidate.suffix == ".lic":
+            raise ValueError(f"License file {str(value).strip()!r} does not exist or cannot be read.")
         return str(candidate.parent if is_file else candidate)
 
 
@@ -1562,6 +1570,7 @@ def register_lakeflow_source(spark):
             repr(config.offline_bundle_identity),
             config.offline_bundle_sha256 or "",
             config.pykx_wheel_directory or "",
+            repr(PYKX_WHEEL_REQUIREMENTS) if config.pykx_wheel_directory else "",
         ):
             digest.update(value.encode("utf-8"))
             digest.update(b"\0")
@@ -1638,12 +1647,25 @@ def register_lakeflow_source(spark):
         target = home / "pykx_pkgs"
 
         def install() -> None:
-            if target.exists():
-                # Left by an install that did not finish.
-                shutil.rmtree(target)
-            _run_pip_wheel_install(config, home, target)
+            workdir = home / _PYKX_WHEEL_WORKDIR
+            for leftover in (target, workdir):
+                if leftover.exists():
+                    # Left by an install that did not finish.
+                    shutil.rmtree(leftover)
+            workdir.mkdir(mode=0o700)
+            try:
+                _copy_pinned_wheels(config, workdir)
+                _run_pip_wheel_install(config, home, workdir, target)
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
 
-        _once_per_node(home, _PYKX_MARKER, "PYKX_INSTALL", install)
+        _once_per_node(
+            home,
+            _PYKX_MARKER,
+            "PYKX_INSTALL",
+            install,
+            installed=lambda: (target / "pykx").is_dir(),
+        )
         # Appended, so the runtime's own numpy and pandas keep precedence.
         if str(target) not in sys.path:
             sys.path.append(str(target))
@@ -1655,7 +1677,50 @@ def register_lakeflow_source(spark):
             os.environ["PYTHONPATH"] = os.pathsep.join([*entries, str(target)])
 
 
-    def _run_pip_wheel_install(config: PyKxRuntimeConfig, home: Path, target: Path) -> None:
+    def _copy_pinned_wheels(config: PyKxRuntimeConfig, workdir: Path) -> None:
+        """Copy the staged wheels into ``workdir`` and keep only files with a pinned digest.
+
+        pip then reads only these owner-only copies, so a wheel replaced in the
+        Volume after its digest was checked cannot be installed.
+        """
+        source = Path(_fuse_path(config.pykx_wheel_directory or ""))
+        prefixes = tuple(
+            requirement.replace("==", "-") + "-" for requirement, _ in PYKX_WHEEL_REQUIREMENTS
+        )
+        pinned = {digest for _, digests in PYKX_WHEEL_REQUIREMENTS for digest in digests}
+        try:
+            entries = sorted(source.iterdir())
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot list the PyKX wheel directory {config.pykx_wheel_directory!r}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        for entry in entries:
+            if not (entry.name.startswith(prefixes) and entry.name.endswith(".whl")):
+                continue
+            if not _path_is_file(entry):
+                continue
+            local = workdir / entry.name
+            shutil.copyfile(entry, local)
+            if _file_sha256(local) not in pinned:
+                local.unlink()
+                logger.warning(
+                    "PYKX_INSTALL event=skip_unpinned_wheel file=%s reason=digest not pinned",
+                    entry.name,
+                )
+
+
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+
+    def _run_pip_wheel_install(
+        config: PyKxRuntimeConfig, home: Path, wheels: Path, target: Path
+    ) -> None:
         requirements = home / "pykx-requirements.txt"
         requirements.write_text(
             "".join(
@@ -1677,7 +1742,7 @@ def register_lakeflow_source(spark):
             "--require-hashes",
             "--ignore-installed",
             "--find-links",
-            _fuse_path(config.pykx_wheel_directory or ""),
+            str(wheels),
             "--target",
             str(target),
             "-r",
@@ -1772,13 +1837,17 @@ def register_lakeflow_source(spark):
             os.close(descriptor)
 
 
-    def _once_per_node(home: Path, marker_name: str, label: str, install) -> None:
-        """Run ``install`` under the node lock unless a process on the node already did."""
+    def _once_per_node(home: Path, marker_name: str, label: str, install, installed=None) -> None:
+        """Run ``install`` under the node lock unless a process on the node already did.
+
+        ``installed`` optionally checks that a completed install is still on disk.
+        """
         marker = home / marker_name
         with _node_lock(home):
-            if marker.is_file():
+            if marker.is_file() and (installed is None or installed()):
                 logger.info("%s event=reuse home=%s", label, home)
                 return
+            marker.unlink(missing_ok=True)
             started = time.perf_counter()
             install()
             marker.write_text("installed\n", encoding="utf-8")
@@ -1994,11 +2063,7 @@ def register_lakeflow_source(spark):
                 f"{expected[0]} bytes when the pipeline update started."
             )
         if config.offline_bundle_sha256:
-            digest = hashlib.sha256()
-            with local_path.open("rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(block)
-            if digest.hexdigest() != config.offline_bundle_sha256:
+            if _file_sha256(local_path) != config.offline_bundle_sha256:
                 raise RuntimeError(
                     f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
                     f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."
@@ -2614,21 +2679,28 @@ def register_lakeflow_source(spark):
         """Fail when an enumerated column points past the end of the loaded ``sym``.
 
         q decodes such an index as a null symbol, which would be committed as an
-        empty string. Failing the batch lets it be retried once ``sym`` has caught
-        up with the partition.
+        empty string. The range is checked in the same chunks as the read, before
+        any row is yielded, so q never holds more than one chunk of indexes.
         """
         if not positions:
             return
-        sym_count, highest = to_python(
-            kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset), int(row_count))
-        )
-        sym_count = int(to_python(sym_count))
-        for name, index in zip(names, _int_list(highest)):
+        highest = [-1] * len(positions)
+        sym_count = 0
+        for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
+            count, chunk_highest = to_python(
+                kx.q(_SYMBOL_INDEX_RANGE_Q, columns, positions, int(row_offset + offset), int(size))
+            )
+            sym_count = int(to_python(count))
+            highest = [max(a, b) for a, b in zip(highest, _int_list(chunk_highest))]
+        for name, index in zip(names, highest):
             if index >= sym_count:
                 raise RuntimeError(
                     f"Table partition {partition_path} column {name!r} has symbol index "
-                    f"{index}, but the HDB sym file has {sym_count} symbols. The sym file "
-                    "is behind this partition; retry once it is fully written."
+                    f"{index}, but the HDB sym file has {sym_count} symbols, so these rows "
+                    "have no symbol to read. If sym is still being copied, the batch "
+                    "succeeds once it is complete. Otherwise repair the root sym file "
+                    "(for example, copy it again from the source HDB), or set start_date "
+                    "after this date to skip it."
                 )
 
 
@@ -2666,6 +2738,7 @@ def register_lakeflow_source(spark):
 
 
     _Q_INTEGER_NULLS = {5: -(2**15), 6: -(2**31), 7: -(2**63)}
+    _Q_EPOCH = datetime(2000, 1, 1)
 
 
     def _raw_integer_values(vector):
@@ -2686,10 +2759,39 @@ def register_lakeflow_source(spark):
         return [None if value == null else int(value) for value in values]
 
 
+    def _raw_temporal_values(vector):
+        """Return q timestamp (p) and datetime (z) values as datetimes, q nulls as None.
+
+        PyKX converts these through nanoseconds since 1970, which wraps values
+        after 2262, including the 0Wp infinities. The raw offsets from 2000.01.01
+        convert exactly over q's whole range; a z infinity has no datetime and
+        becomes None.
+        """
+        q_type = getattr(vector, "t", None)
+        if q_type not in (12, 15):
+            return None
+        values = to_python(vector, raw=True)
+        if values is vector:
+            return None
+        if q_type == 12:
+            null = _Q_INTEGER_NULLS[7]
+            return [
+                None if value == null else _Q_EPOCH + timedelta(microseconds=int(value) // 1000)
+                for value in values
+            ]
+        return [
+            _Q_EPOCH + timedelta(days=float(value)) if math.isfinite(value) else None
+            for value in values
+        ]
+
+
     def _vector_to_values(vector):
         raw_integers = _raw_integer_values(vector)
         if raw_integers is not None:
             return raw_integers
+        raw_temporals = _raw_temporal_values(vector)
+        if raw_temporals is not None:
+            return raw_temporals
         vector = to_python(vector)
         if isinstance(vector, (bytes, bytearray)):
             # A q char vector (type c) converts to one bytes object; each byte is a row.
@@ -3199,7 +3301,7 @@ def register_lakeflow_source(spark):
                 self._unread_columns_logged.add(table_name.lower())
                 logger.warning(
                     "KX KDB table=%s date %s has columns %s that are not in the schema "
-                    "inferred from the table's oldest date; they are not read.",
+                    "inferred from the first selected date; they are not read.",
                     table_name,
                     partition,
                     unread,

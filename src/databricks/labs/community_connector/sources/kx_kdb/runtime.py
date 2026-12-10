@@ -79,6 +79,7 @@ _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
 _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
 _INSTALL_MARKER = ".kdbx-installed"
 _PYKX_MARKER = ".pykx-installed"
+_PYKX_WHEEL_WORKDIR = ".pykx-wheels"
 _INSTALL_WORKDIR = ".install-work"
 _SUBPROCESS_TIMEOUT_SECONDS = 1200
 # Longer than one install, so a waiting process fails only if the installing
@@ -150,6 +151,8 @@ def normalize_license_directory(value: str) -> str:
         is_file = candidate.is_file()
     except OSError:
         is_file = False
+    if not is_file and candidate.suffix == ".lic":
+        raise ValueError(f"License file {str(value).strip()!r} does not exist or cannot be read.")
     return str(candidate.parent if is_file else candidate)
 
 
@@ -388,6 +391,7 @@ def _runtime_key(config: PyKxRuntimeConfig) -> str:
         repr(config.offline_bundle_identity),
         config.offline_bundle_sha256 or "",
         config.pykx_wheel_directory or "",
+        repr(PYKX_WHEEL_REQUIREMENTS) if config.pykx_wheel_directory else "",
     ):
         digest.update(value.encode("utf-8"))
         digest.update(b"\0")
@@ -464,12 +468,25 @@ def _install_pykx_wheels(config: PyKxRuntimeConfig, home: Path) -> None:
     target = home / "pykx_pkgs"
 
     def install() -> None:
-        if target.exists():
-            # Left by an install that did not finish.
-            shutil.rmtree(target)
-        _run_pip_wheel_install(config, home, target)
+        workdir = home / _PYKX_WHEEL_WORKDIR
+        for leftover in (target, workdir):
+            if leftover.exists():
+                # Left by an install that did not finish.
+                shutil.rmtree(leftover)
+        workdir.mkdir(mode=0o700)
+        try:
+            _copy_pinned_wheels(config, workdir)
+            _run_pip_wheel_install(config, home, workdir, target)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
-    _once_per_node(home, _PYKX_MARKER, "PYKX_INSTALL", install)
+    _once_per_node(
+        home,
+        _PYKX_MARKER,
+        "PYKX_INSTALL",
+        install,
+        installed=lambda: (target / "pykx").is_dir(),
+    )
     # Appended, so the runtime's own numpy and pandas keep precedence.
     if str(target) not in sys.path:
         sys.path.append(str(target))
@@ -481,7 +498,50 @@ def _install_pykx_wheels(config: PyKxRuntimeConfig, home: Path) -> None:
         os.environ["PYTHONPATH"] = os.pathsep.join([*entries, str(target)])
 
 
-def _run_pip_wheel_install(config: PyKxRuntimeConfig, home: Path, target: Path) -> None:
+def _copy_pinned_wheels(config: PyKxRuntimeConfig, workdir: Path) -> None:
+    """Copy the staged wheels into ``workdir`` and keep only files with a pinned digest.
+
+    pip then reads only these owner-only copies, so a wheel replaced in the
+    Volume after its digest was checked cannot be installed.
+    """
+    source = Path(_fuse_path(config.pykx_wheel_directory or ""))
+    prefixes = tuple(
+        requirement.replace("==", "-") + "-" for requirement, _ in PYKX_WHEEL_REQUIREMENTS
+    )
+    pinned = {digest for _, digests in PYKX_WHEEL_REQUIREMENTS for digest in digests}
+    try:
+        entries = sorted(source.iterdir())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot list the PyKX wheel directory {config.pykx_wheel_directory!r}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    for entry in entries:
+        if not (entry.name.startswith(prefixes) and entry.name.endswith(".whl")):
+            continue
+        if not _path_is_file(entry):
+            continue
+        local = workdir / entry.name
+        shutil.copyfile(entry, local)
+        if _file_sha256(local) not in pinned:
+            local.unlink()
+            logger.warning(
+                "PYKX_INSTALL event=skip_unpinned_wheel file=%s reason=digest not pinned",
+                entry.name,
+            )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _run_pip_wheel_install(
+    config: PyKxRuntimeConfig, home: Path, wheels: Path, target: Path
+) -> None:
     requirements = home / "pykx-requirements.txt"
     requirements.write_text(
         "".join(
@@ -503,7 +563,7 @@ def _run_pip_wheel_install(config: PyKxRuntimeConfig, home: Path, target: Path) 
         "--require-hashes",
         "--ignore-installed",
         "--find-links",
-        _fuse_path(config.pykx_wheel_directory or ""),
+        str(wheels),
         "--target",
         str(target),
         "-r",
@@ -598,13 +658,17 @@ def _node_lock(home: Path, timeout: float = _NODE_LOCK_TIMEOUT_SECONDS):
         os.close(descriptor)
 
 
-def _once_per_node(home: Path, marker_name: str, label: str, install) -> None:
-    """Run ``install`` under the node lock unless a process on the node already did."""
+def _once_per_node(home: Path, marker_name: str, label: str, install, installed=None) -> None:
+    """Run ``install`` under the node lock unless a process on the node already did.
+
+    ``installed`` optionally checks that a completed install is still on disk.
+    """
     marker = home / marker_name
     with _node_lock(home):
-        if marker.is_file():
+        if marker.is_file() and (installed is None or installed()):
             logger.info("%s event=reuse home=%s", label, home)
             return
+        marker.unlink(missing_ok=True)
         started = time.perf_counter()
         install()
         marker.write_text("installed\n", encoding="utf-8")
@@ -820,11 +884,7 @@ def _verify_local_bundle(config: PyKxRuntimeConfig, local_path: Path) -> None:
             f"{expected[0]} bytes when the pipeline update started."
         )
     if config.offline_bundle_sha256:
-        digest = hashlib.sha256()
-        with local_path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(block)
-        if digest.hexdigest() != config.offline_bundle_sha256:
+        if _file_sha256(local_path) != config.offline_bundle_sha256:
             raise RuntimeError(
                 f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
                 f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."

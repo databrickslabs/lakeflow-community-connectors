@@ -117,7 +117,7 @@ the same KDB-X build.
 ## PyKX wheels
 
 A Python process that cannot import PyKX installs it from a `pykx` directory
-next to the license directory, in the same Volume:
+inside the license directory, or next to it, in the same Volume:
 
 ```text
 /Volumes/<catalog>/<schema>/<volume>/
@@ -137,11 +137,11 @@ pip download pykx==4.0.0b5 toml==0.10.2 dill==0.4.1 --pre --no-deps \
   -d pykx/
 ```
 
-The first such process on a node installs them with `pip install --no-index
---no-deps --require-hashes` into the owner-only install directory, under the
-same lock as KDB-X; later processes reuse that install. pip accepts only files
-whose SHA-256 matches the digests that PyPI publishes for these releases, which
-are fixed in the connector. `toml` and `dill` are the PyKX dependencies that
+The first such process on a node copies the wheels whose SHA-256 matches the
+digests that PyPI publishes for these releases, which are fixed in the
+connector, to an owner-only directory on local disk, and installs those copies
+with `pip install --no-index --no-deps --require-hashes`, under the same lock
+as KDB-X. Later processes reuse that install. `toml` and `dill` are the PyKX dependencies that
 the Databricks Runtime image lacks; the image provides the others. Without the
 directory, such a process fails with an error that names the wheels to stage.
 
@@ -265,8 +265,8 @@ Example table selection:
    exists and has `total_rows` rows, and reads only its rows, in slices of at
    most 10,000 rows. Records are emitted as Python dictionaries, and null
    symbols are ingested as empty strings. A task whose symbol columns hold an
-   index past the end of the loaded root `sym` file fails instead, so the
-   batch is retried once `sym` is complete.
+   index past the end of the loaded root `sym` file fails instead, before it
+   yields a row, so nothing from that date is committed.
 5. The committed date offset prevents completed HDB dates from being read
    again.
 
@@ -285,8 +285,11 @@ Example table selection:
   place is detected only with `min_partition_age_minutes`, or when a column
   length differs from the planned row count.
 - Copy or sync the root `sym` file before the date directories that use it.
-  A batch that reads symbol indexes past the end of `sym` fails and is
-  retried; it does not commit empty symbols.
+  A batch that reads symbol indexes past the end of `sym` fails instead of
+  committing empty symbols. If `sym` is still being copied, a later attempt
+  succeeds; if the HDB's `sym` is short for good, the stream stops at that date
+  until `sym` is repaired (for example, copied again from the source HDB) or
+  `start_date` is moved past the affected dates.
 - An older date whose `.d` lists a column without a file (q cannot select
   that partition either) stops ingestion until the partition is repaired, for
   example with dbmaint's `addcol`, or `missing_columns` is set to `null`.

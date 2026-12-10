@@ -542,17 +542,19 @@ def test_row_range_fails_when_a_symbol_index_is_past_the_loaded_sym(monkeypatch,
     assert not any(query == sym_reader._READ_ROWS_Q for query, _ in fake_kx.calls)
 
 
-def test_symbol_indexes_are_checked_once_over_the_task_range(monkeypatch, tmp_path):
+def test_symbol_indexes_are_checked_in_read_chunks_before_any_row(monkeypatch, tmp_path):
     _partition(tmp_path)
     monkeypatch.setattr(sym_reader, "_ROW_CHUNK_SIZE", 1)
     fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, highest={"sym": 1}))
 
     assert len(_rows(tmp_path, row_offset=1, row_count=2)) == 2
 
-    checks = [
-        args[1:] for query, args in fake_kx.calls if query == sym_reader._SYMBOL_INDEX_RANGE_Q
-    ]
-    assert checks == [([0], 1, 2)]
+    queries = [(query, args[1:]) for query, args in fake_kx.calls]
+    checks = [args for query, args in queries if query == sym_reader._SYMBOL_INDEX_RANGE_Q]
+    assert checks == [([0], 1, 1), ([0], 2, 1)]
+    first_read = next(i for i, (query, _) in enumerate(queries) if query == sym_reader._READ_ROWS_Q)
+    last_check = max(i for i, (q, _) in enumerate(queries) if q == sym_reader._SYMBOL_INDEX_RANGE_Q)
+    assert last_check < first_read
 
 
 def test_null_symbols_become_empty_strings(monkeypatch, tmp_path):

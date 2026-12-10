@@ -329,7 +329,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             self._unread_columns_logged.add(table_name.lower())
             logger.warning(
                 "KX KDB table=%s date %s has columns %s that are not in the schema "
-                "inferred from the table's oldest date; they are not read.",
+                "inferred from the first selected date; they are not read.",
                 table_name,
                 partition,
                 unread,
