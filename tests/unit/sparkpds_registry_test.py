@@ -238,7 +238,7 @@ def _registered_by_value(cls):
 
 def test_pickle_by_value_registers_connector_and_framework_modules():
     top = _EpDataSource.__module__.split(".")[0]
-    assert _registered_by_value(_EpDataSource) >= {"databricks.labs.community_connector"}
+    assert _registered_by_value(_EpDataSource) == {top, "databricks.labs.community_connector"}
     assert top in sys.modules
 
 
@@ -258,3 +258,66 @@ def test_pickle_by_value_skips_namespace_package_prefixes(monkeypatch):
     assert _registered_by_value(NsDataSource) == {
         "nsx.acme.pkg", "databricks.labs.community_connector",
     }
+
+
+def test_pickle_by_value_skips_pkgutil_style_shared_namespaces(monkeypatch):
+    # The real "databricks" and "databricks.labs" have a __file__ (pkgutil-style).
+    for name in ("databricks", "databricks.labs"):
+        assert getattr(sys.modules[name], "__file__", None)
+    for name in ("databricks.labs.acme", "databricks.labs.acme.src"):
+        module = types.ModuleType(name)
+        module.__file__ = f"/fake/{name}.py"
+        monkeypatch.setitem(sys.modules, name, module)
+
+    class AcmeDataSource(LakeflowSource):
+        _lakeflow_connect_cls = DummyLakeflowConnect
+
+    AcmeDataSource.__module__ = "databricks.labs.acme.src"
+    assert _registered_by_value(AcmeDataSource) == {
+        "databricks.labs.acme", "databricks.labs.community_connector",
+    }
+
+
+def test_entry_point_overriding_in_tree_source_logs_warning(caplog):
+    ep = _fake_entry_point(_EpDataSource, value="pkg.mod:Cls", dist_name="stray-dist")
+    with _patch_entry_points([ep]), caplog.at_level("WARNING", logger=registry.logger.name):
+        assert registry.find_data_source("example") is _EpDataSource
+    assert "overrides the in-tree source" in caplog.text
+    assert "pkg.mod:Cls" in caplog.text
+    assert "stray-dist" in caplog.text
+
+
+def test_entry_point_without_in_tree_source_does_not_warn(caplog):
+    with _patch_entry_points([_fake_entry_point(_EpDataSource)]), caplog.at_level(
+        "WARNING", logger=registry.logger.name
+    ):
+        assert registry.find_data_source("nonexistent_source_xyz") is _EpDataSource
+    assert caplog.text == ""
+
+
+def test_pickle_by_value_survives_package_removal(tmp_path, monkeypatch):
+    from pyspark import cloudpickle
+
+    pkg = tmp_path / "byval_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "class Conn:\n    def hello(self):\n        return 'hi'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    module = importlib.import_module("byval_pkg")
+    try:
+        _real_pickle_by_value(module.Conn)
+        payload = cloudpickle.dumps(module.Conn)
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+        cloudpickle.unregister_pickle_by_value(
+            sys.modules["databricks.labs.community_connector"]
+        )
+        monkeypatch.delitem(sys.modules, "byval_pkg", raising=False)
+        monkeypatch.setattr(sys, "path", [p for p in sys.path if p != str(tmp_path)])
+        importlib.invalidate_caches()
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("byval_pkg")
+    assert cloudpickle.loads(payload)().hello() == "hi"
