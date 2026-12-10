@@ -620,6 +620,13 @@ def test_discovery_rule_is_unified_across_standard_and_resource_reads(generated,
         "standard metadata": lambda: conn.read_table_metadata("contacts", {}),
         "standard read": lambda: list(conn.read_table("contacts", {}, {})[0]),
         "standard deletes": lambda: conn.read_table_deletes("contacts", {}, {}),
+        # Short-circuits must not bypass the gate: calls deletes are disabled
+        # by default, and a checkpoint at _init_ts has nothing left to read.
+        "standard deletes disabled": lambda: conn.read_table_deletes("calls", {}, {}),
+        "standard deletes caught up": lambda: conn.read_table_deletes(
+            "contacts", {"updatedAt": conn._init_ts}, {}
+        ),
+        "resource deletes": lambda: conn.read_table_deletes("pipelines", {}, {}),
         "resource schema": lambda: conn.get_table_schema("pipelines", {}),
         "resource metadata": lambda: conn.read_table_metadata("pipelines", {}),
         "resource read": lambda: list(conn.read_table("pipelines", {}, {})[0]),
