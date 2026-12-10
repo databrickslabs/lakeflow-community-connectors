@@ -97,7 +97,8 @@ OPTIONS (
 
 The bundle is found in `license_volume_path` or its sibling `kdbx` directory;
 set `kdbx_offline_bundle_path` to use another file in the Volume. Compute the
-digest with `sha256sum l64arm-bundle.zip`. Without a bundle, `QLIC` points at
+digest with `sha256sum l64arm-bundle.zip`; it is required with a bundle,
+because the bundle's installer runs on every node. Without a bundle, `QLIC` points at
 `license_volume_path` and PyKX and KDB-X must already be installed.
 
 ## KDB-X installation
@@ -106,8 +107,8 @@ When a bundle is configured, the first Python worker on each node:
 
 1. copies the bundle from the Volume to an owner-only directory on local disk,
 2. checks that the bundle still has the size and modification time the driver
-   saw when the pipeline update started, and that the copy matches the
-   configured SHA-256 if set,
+   saw when the pipeline update started, and that the copy matches
+   `kdbx_offline_bundle_sha256`,
 3. runs `install_kdb.sh --offline -y` from the bundle with the license.
 
 Other Python workers on the node wait for the install and reuse it. A bundle
@@ -196,7 +197,7 @@ directory, such a process fails with an error that names the wheels to stage.
 | `hdb_root_path` | Yes | HDB root containing `sym` and date directories |
 | `license_volume_path` | Yes | Directory (or license file) holding `kc.lic` or `k4.lic`. Must be inside a Unity Catalog Volume to use an offline bundle or `kdbx_license_file_path`; every bootstrap file must be in that Volume |
 | `kdbx_offline_bundle_path` | No | KDB-X offline bundle in the license Volume; use `l64arm-bundle.zip` on current serverless ARM64 and `l64-bundle.zip` on x86_64. Defaults to a bundle in `license_volume_path` or its sibling `kdbx` directory |
-| `kdbx_offline_bundle_sha256` | No | Recommended SHA-256 of the offline bundle, checked on every node before installing |
+| `kdbx_offline_bundle_sha256` | With a bundle | SHA-256 of the offline bundle, checked on every node before installing; required whenever a bundle is used |
 | `kdbx_license_file_path` | No | License file or directory in the license Volume; defaults to `license_volume_path`. `k4.lic` selects a commercial k4 license |
 | `kdbx_license_kind` | No | `k4` (commercial `k4.lic`) or `kc` (`kc.lic`); defaults to the license file name, otherwise `kc` |
 | `discovery_sample_dates` | No | Dates sampled during discovery; `0` scans all |

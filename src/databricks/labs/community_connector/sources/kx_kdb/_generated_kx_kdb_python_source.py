@@ -1373,6 +1373,12 @@ def register_lakeflow_source(spark):
                 f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION} is set, but no offline KDB-X bundle "
                 "was found in the license_volume_path Volume."
             )
+        if bundle_path and not expected_sha256:
+            raise ValueError(
+                f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION} is required with an offline KDB-X bundle "
+                f"({bundle_path!r}), because its install_kdb.sh runs on every node. Set it on "
+                "the connection to the bundle's SHA-256, for example from `sha256sum <bundle>`."
+            )
 
         license_b64, detected_license_name = "", None
         if license_path or bundle_path:
@@ -2062,12 +2068,16 @@ def register_lakeflow_source(spark):
                 f"Offline KDB-X bundle copy has {size} bytes, but the bundle had "
                 f"{expected[0]} bytes when the pipeline update started."
             )
-        if config.offline_bundle_sha256:
-            if _file_sha256(local_path) != config.offline_bundle_sha256:
-                raise RuntimeError(
-                    f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
-                    f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."
-                )
+        if not config.offline_bundle_sha256:
+            raise RuntimeError(
+                f"Offline KDB-X bundle {config.offline_bundle_path!r} has no pinned "
+                f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}; it is not installed."
+            )
+        if _file_sha256(local_path) != config.offline_bundle_sha256:
+            raise RuntimeError(
+                f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
+                f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."
+            )
 
 
     def _bundle_path_status(path: Path) -> str:

@@ -54,9 +54,10 @@ connection:
       type: string
       required: false
       description: >
-        Recommended SHA-256 digest (64 hexadecimal characters) of the offline
-        bundle. Each node verifies its copy of the bundle against it before
-        installing.
+        SHA-256 digest (64 hexadecimal characters) of the offline bundle.
+        Required when an offline bundle is used, explicitly or found next to
+        the license directory. Each node verifies its copy of the bundle
+        against it before installing.
 
     - name: discovery_sample_dates
       type: integer

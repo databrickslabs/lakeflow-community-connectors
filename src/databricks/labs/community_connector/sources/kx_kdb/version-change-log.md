@@ -7,7 +7,7 @@ Newest releases first. Versions match `version` in `sources/kx_kdb/pyproject.tom
 ### Changes
 - First version published as a prebuilt wheel under `wheelhouse/`.
 - **Source:** KX KDB+ historical database (HDB) of splayed, date-partitioned tables in a Unity Catalog Volume, read through PyKX without a running q process.
-- **Connection:** `hdb_root_path` and `license_volume_path` (a commercial KX license); KDB-X either preinstalled or staged as an offline bundle in the license Volume.
+- **Connection:** `hdb_root_path` and `license_volume_path` (a commercial KX license); KDB-X either preinstalled or staged as an offline bundle in the license Volume, with its `kdbx_offline_bundle_sha256`.
 - **Tables:** every table directory found under the HDB date partitions.
 - **Ingestion types:** `append` (all tables), admitted one complete date partition at a time.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pickle
@@ -391,6 +392,7 @@ def _merged_options(tmp_path, **table_options):
     return {
         "hdb_root_path": str(tmp_path / "hdb"),
         "license_volume_path": str(keys),
+        "kdbx_offline_bundle_sha256": _digest(keys / "l64-bundle.zip"),
         **table_options,
     }
 
@@ -821,7 +823,14 @@ def _offline_config(tmp_path, **overrides):
         "offline_bundle_path": str(_bundle(tmp_path / "bundle.zip")),
     }
     values.update(overrides)
+    values.setdefault("offline_bundle_sha256", _digest(values["offline_bundle_path"]))
     return PyKxRuntimeConfig(**values)
+
+
+def _digest(path) -> str | None:
+    """Return the SHA-256 of ``path``, or None if it is not a file."""
+    path = Path(str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
 def _install(config):
@@ -947,6 +956,7 @@ def test_commercial_k4_license_file_uses_k4_installer_flag(monkeypatch, tmp_path
             "license_volume_path": str(license_dir),
             "kdbx_license_file_path": str(license_dir / "k4.lic"),
             "kdbx_offline_bundle_path": str(bundle),
+            "kdbx_offline_bundle_sha256": _digest(bundle),
         }
     )
     assert config.license_file_name == "k4.lic"

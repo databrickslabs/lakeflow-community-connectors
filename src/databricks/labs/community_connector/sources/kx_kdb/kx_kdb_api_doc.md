@@ -178,7 +178,7 @@ nested-column companion files), and `sym`.
 | `hdb_root_path` | Yes | Absolute FUSE path containing `sym` and date directories |
 | `license_volume_path` | Yes | Directory (or license file) holding `kc.lic` or `k4.lic`; bounds every bootstrap file to its Unity Catalog Volume, which must be `/Volumes/<catalog>/<schema>/<volume>` |
 | `kdbx_offline_bundle_path` | No | KDB-X offline bundle in the license Volume: `l64arm-bundle.zip` for current serverless ARM64, `l64-bundle.zip` for x86_64; defaults to a bundle in `license_volume_path` or its sibling `kdbx` directory |
-| `kdbx_offline_bundle_sha256` | No | Recommended SHA-256 of the offline bundle |
+| `kdbx_offline_bundle_sha256` | With a bundle | SHA-256 of the offline bundle; required whenever a bundle is used |
 | `kdbx_license_file_path` | No | KX license file or directory in the license Volume; defaults to `license_volume_path`; `k4.lic` selects a commercial k4 license |
 | `kdbx_license_kind` | No | `k4` or `kc`; selects `--k4b64lic`/`k4.lic` or `--b64lic`/`kc.lic`; defaults to the license file name, otherwise `kc` |
 | `discovery_sample_dates` | No | Date count used for table discovery; `0` scans all |
@@ -224,7 +224,7 @@ either:
   the bundle's size and modification time. On each node, the first Python
   process takes a file lock in an owner-only directory under the temporary
   directory, copies the bundle to local disk, checks it against the recorded
-  size and modification time and the optional SHA-256, and runs
+  size and modification time and `kdbx_offline_bundle_sha256`, and runs
   `install_kdb.sh --offline -y`. Later processes on the node reuse the
   install. A directory that is not owner-only, or is a symbolic link, is not
   reused; a private directory is used instead.

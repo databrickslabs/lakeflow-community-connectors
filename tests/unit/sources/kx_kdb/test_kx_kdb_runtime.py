@@ -98,7 +98,14 @@ def _offline_config(tmp_path, **overrides) -> PyKxRuntimeConfig:
         "offline_bundle_identity": (info.st_size, info.st_mtime_ns),
     }
     values.update(overrides)
+    values.setdefault("offline_bundle_sha256", _digest(values["offline_bundle_path"]))
     return PyKxRuntimeConfig(**values)
+
+
+def _digest(path) -> str | None:
+    """Return the SHA-256 of ``path``, or None if it is not a file."""
+    path = Path(str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +191,7 @@ def test_explicit_bundle_pins_its_identity_and_reads_the_license_directory(tmp_p
         {
             "license_volume_path": str(keys),
             KDBX_OFFLINE_BUNDLE_PATH_OPTION: str(bundle),
+            KDBX_OFFLINE_BUNDLE_SHA256_OPTION: _digest(bundle),
         }
     )
 
@@ -196,10 +204,30 @@ def test_explicit_bundle_pins_its_identity_and_reads_the_license_directory(tmp_p
 
 def test_bundle_without_a_license_is_an_error(tmp_path):
     keys = _volume(tmp_path)
-    _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
+    bundle = _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
 
     with pytest.raises(ValueError, match="No KX license file"):
+        build_runtime_config(
+            {"license_volume_path": str(keys), KDBX_OFFLINE_BUNDLE_SHA256_OPTION: _digest(bundle)}
+        )
+
+
+def test_a_bundle_without_its_sha256_is_rejected(tmp_path):
+    keys = _volume(tmp_path)
+    (keys / "kc.lic").write_bytes(_LICENSE)
+    _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
+
+    with pytest.raises(ValueError, match="kdbx_offline_bundle_sha256 is required"):
         build_runtime_config({"license_volume_path": str(keys)})
+
+
+def test_an_install_without_a_pinned_digest_is_refused(tmp_path):
+    config = _offline_config(tmp_path, offline_bundle_sha256=None)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    with pytest.raises(RuntimeError, match="no pinned kdbx_offline_bundle_sha256"):
+        runtime_mod._localize_offline_bundle(config, workdir)
 
 
 def test_bundle_is_probed_next_to_the_license_directory(tmp_path):
@@ -207,7 +235,9 @@ def test_bundle_is_probed_next_to_the_license_directory(tmp_path):
     (keys / "kc.lic").write_bytes(_LICENSE)
     bundle = _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
 
-    config = build_runtime_config({"license_volume_path": str(keys)})
+    config = build_runtime_config(
+        {"license_volume_path": str(keys), KDBX_OFFLINE_BUNDLE_SHA256_OPTION: _digest(bundle)}
+    )
 
     assert config.offline_bundle_path == str(bundle)
 
@@ -217,7 +247,9 @@ def test_bundle_is_probed_in_the_sibling_kdbx_directory(tmp_path):
     (keys / "kc.lic").write_bytes(_LICENSE)
     bundle = _make_bundle(_volume_root(tmp_path) / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
 
-    config = build_runtime_config({"license_volume_path": str(keys)})
+    config = build_runtime_config(
+        {"license_volume_path": str(keys), KDBX_OFFLINE_BUNDLE_SHA256_OPTION: _digest(bundle)}
+    )
 
     assert config.offline_bundle_path == str(bundle)
 
@@ -280,9 +312,11 @@ def test_sha256_without_a_bundle_is_an_error(tmp_path):
 def test_k4_license_file_selects_the_k4_license_name(tmp_path):
     keys = _volume(tmp_path)
     (keys / "k4.lic").write_bytes(_LICENSE)
-    _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
+    bundle = _make_bundle(keys / DEFAULT_OFFLINE_BUNDLE_NAME)
 
-    config = build_runtime_config({"license_volume_path": str(keys)})
+    config = build_runtime_config(
+        {"license_volume_path": str(keys), KDBX_OFFLINE_BUNDLE_SHA256_OPTION: _digest(bundle)}
+    )
 
     assert config.license_file_name == "k4.lic"
 
@@ -921,22 +955,26 @@ def test_bundle_sha256_is_verified(tmp_path):
 
 def test_bundle_falls_back_to_dbutils_when_fuse_is_not_visible(monkeypatch, tmp_path):
     source = "/Volumes/main/kx/files/kdbx/l64-bundle.zip"
+    reference = _make_bundle(tmp_path / "reference" / "l64-bundle.zip")
     copied = []
 
     def fake_copy(src, dst):
         copied.append((src, dst))
-        _make_bundle(Path(dst.removeprefix("file:")))
+        Path(dst.removeprefix("file:")).write_bytes(reference.read_bytes())
 
     monkeypatch.setattr(runtime_mod, "_copy_with_dbutils", fake_copy)
     config = PyKxRuntimeConfig(
         license_directory="/Volumes/main/kx/files/keys",
         license_b64=_LICENSE_B64,
         offline_bundle_path=source,
+        offline_bundle_sha256=_digest(reference),
     )
+    local = tmp_path / "local"
+    local.mkdir()
 
-    localized = runtime_mod._localize_offline_bundle(config, tmp_path)
+    localized = runtime_mod._localize_offline_bundle(config, local)
 
-    assert localized == tmp_path / "l64-bundle.zip"
+    assert localized == local / "l64-bundle.zip"
     assert copied == [(f"file:{source}", f"file:{localized}")]
 
 
