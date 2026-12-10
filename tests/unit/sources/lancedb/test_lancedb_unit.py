@@ -156,19 +156,52 @@ def test_parse_arrow_file_and_stream_formats():
 # ----- pager guard / cursor normalization -------------------------------------
 
 
-def test_pager_raises_when_rowid_does_not_advance(connector, monkeypatch):
+def _pager_route(connector, monkeypatch, pages, count=None):
+    """Serve describe, then the given Arrow pages in order, then count_rows."""
     schema = pa.schema([pa.field("id", pa.int64()), pa.field("_rowid", pa.uint64())])
-    page = _arrow_file([{"id": 1, "_rowid": 5}, {"id": 2, "_rowid": 5}], schema)
+    queue = [_arrow_file(rows, schema) for rows in pages]
 
     def handler(method, path, json_data, params):
         if path.endswith("/describe/"):
             return _Resp(200, _DESCRIBE)
-        return _Resp(200, content=page)
+        if path.endswith("/count_rows/"):
+            return _Resp(200, count)
+        return _Resp(200, content=queue.pop(0))
 
-    _route(connector, monkeypatch, handler)
+    return _route(connector, monkeypatch, handler)
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        [[{"id": 1, "_rowid": 5}, {"id": 2, "_rowid": 5}]],   # repeated id in a page
+        [[{"id": 1, "_rowid": 9}, {"id": 2, "_rowid": 3}]],   # descending in a page
+        [[{"id": 1, "_rowid": 1}, {"id": 2, "_rowid": 8}],
+         [{"id": 3, "_rowid": 4}]],                           # next page goes backwards
+    ],
+)
+def test_pager_raises_on_rows_out_of_rowid_order(connector, monkeypatch, pages):
+    _pager_route(connector, monkeypatch, pages, count=99)
     iterator, _ = connector.read_table("documents", {}, {"batch_size": "2"})
-    with pytest.raises(RuntimeError, match="did not advance"):
+    with pytest.raises(RuntimeError, match="out of '_rowid' order"):
         list(iterator)
+
+
+def test_pager_raises_when_count_rows_disagrees(connector, monkeypatch):
+    pages = [[{"id": 1, "_rowid": 1}, {"id": 2, "_rowid": 2}], [{"id": 3, "_rowid": 7}]]
+    calls = _pager_route(connector, monkeypatch, pages, count=4)
+    iterator, _ = connector.read_table("documents", {}, {"batch_size": "2"})
+    with pytest.raises(RuntimeError, match="returned 3 rows but count_rows reports 4"):
+        list(iterator)
+    count_call = [c for c in calls if c[1].endswith("/count_rows/")][0]
+    assert count_call[2] == {"version": 3}  # same pinned version as the scan
+
+
+def test_pager_passes_when_count_rows_agrees(connector, monkeypatch):
+    pages = [[{"id": 1, "_rowid": 1}, {"id": 2, "_rowid": 2}], [{"id": 3, "_rowid": 7}]]
+    _pager_route(connector, monkeypatch, pages, count=3)
+    iterator, _ = connector.read_table("documents", {}, {"batch_size": "2"})
+    assert [r["id"] for r in iterator] == [1, 2, 3]
 
 
 @pytest.mark.parametrize(

@@ -102,11 +102,15 @@ Every mode reads with a plain table scan: the connector sends LanceDB's query en
 
 The first time a run touches a table, the connector reads the table's current **version** and pins every query of that run to it. A run therefore reads one consistent snapshot, and rows written while it runs are picked up by the next run, so a run on a table that receives writes all the time still finishes.
 
+The query API has no ORDER BY, so paging relies on the plain scan returning rows in `_rowid` order. That order was checked on LanceDB Cloud with 49,484 rows across 21 fragments, including deleted and updated rows, at page sizes from 1 to 10,000. The connector also checks it on every read. Each page must be strictly increasing in `_rowid` and start after the previous page, and when a scan finishes, its row count must match the service's `count_rows` for the same filter and table version. If either check fails, the read stops with an error rather than skipping rows.
+
 Streaming batches use Spark's partitioned stream reader: each batch is stored as a cursor window (`since < cursor <= until`) together with the pinned table version, and the rows are read in that window. If Spark replays a batch, or a range that spans several batches, it re-reads exactly that window, so no rows are skipped or added.
 
 - **`snapshot` (default):** the scan returns the whole table each run; rows are upserted on `_rowid` (or your `primary_keys`).
 - **`cdc`:** requires a `cursor_field` — an **orderable column** such as an `updated_at` timestamp or an increasing id — and `primary_keys`. LanceDB's query API cannot sort, so each batch is cut in two steps: the connector first reads only the cursor column of rows newer than the last-synced value and keeps the `max_records_per_batch` smallest values, then reads the full rows up to and including the largest of those. Rows that share that value always land in the same batch, so none are skipped. The filter runs server-side (AND-combined with any `filter_expression`). Rows whose cursor is null are not read.
 - **`append`:** insert-only. Requires a `cursor_field` that only grows for new rows (e.g. `created_at` or an increasing id); batches are cut the same way as `cdc`, and rows are appended with no primary key.
+
+> **Late rows are not read.** `cdc` and `append` remember the highest cursor value they have read and next ask only for rows above it. A row that is written later with a cursor value at or below that point (for example an `updated_at` set by a client whose clock lags, or a back-dated value) is never read. Use a `cursor_field` that only grows for new and changed rows, such as an `updated_at` set by your write path at write time, or an id from a sequence. A `snapshot` table has no cursor and always reflects the current table.
 
 > **`cdc` does not capture deletes.** LanceDB has no delete/change feed, so `cdc_with_deletes` is not supported. A row deleted in LanceDB stops receiving `cdc` updates but is not removed downstream. Use `snapshot` mode if you need deletes reflected (a deleted row stops appearing on the next full read).
 

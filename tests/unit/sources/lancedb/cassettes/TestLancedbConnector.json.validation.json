@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-09T09:28:44.438672Z",
+  "generated_at": "2026-12-10T04:15:02.954062Z",
   "endpoints": [
     {
       "method": "GET",
@@ -15,11 +15,22 @@
     },
     {
       "method": "POST",
+      "spec_path": "/v1/table/{table_name}/count_rows/",
+      "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table1/count_rows/",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
       "spec_path": "/v1/table/{table_name}/describe/",
       "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/cdc_demo/describe/",
       "status": "validated",
-      "calls": 6,
-      "matched": 6,
+      "calls": 7,
+      "matched": 7,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -29,16 +40,16 @@
       "spec_path": "/v1/table/{table_name}/query/",
       "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/cdc_demo/query/",
       "status": "validated",
-      "calls": 12,
-      "matched": 12,
+      "calls": 14,
+      "matched": 14,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
     }
   ],
   "summary": {
-    "endpoints_total": 3,
-    "endpoints_validated": 3,
+    "endpoints_total": 4,
+    "endpoints_validated": 4,
     "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0
   }

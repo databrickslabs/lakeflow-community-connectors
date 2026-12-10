@@ -5,7 +5,8 @@
     "embeddings",
     "my_table1",
     "my_table2",
-    "my_table3"
+    "my_table3",
+    "volume_test"
   ],
   "table_entries": [
     {
@@ -25,7 +26,10 @@
     },
     {
       "name": "my_table3"
+    },
+    {
+      "name": "volume_test"
     }
   ],
-  "page_token": "my_table3"
+  "page_token": "volume_test"
 }

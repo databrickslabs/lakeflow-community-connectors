@@ -102,6 +102,7 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
         """The service echoes page_token on the last page; a short page ends listing."""
         assert self.connector.list_tables() == [
             "cdc_demo", "documents", "embeddings", "my_table1", "my_table2", "my_table3",
+            "volume_test",
         ]
 
     # ------------------------------------------------------------------
@@ -136,6 +137,22 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
             assert p["k"] == 2
             assert p["with_row_id"] is True
             assert p["version"] == 7  # describe_documents.json
+
+    def test_scan_is_checked_against_count_rows(self, monkeypatch):
+        """After the last page, the scan asks count_rows for the same filter at
+        the same pinned version (and raises if the numbers differ)."""
+        calls = []
+        original = self.connector._request_with_retry
+
+        def spy(method, path, json_data=None, params=None):
+            calls.append((path, json_data))
+            return original(method, path, json_data=json_data, params=params)
+
+        monkeypatch.setattr(self.connector, "_request_with_retry", spy)
+        opts = {"batch_size": "2", "filter_expression": "category = 'golf'"}
+        assert len(self._read_whole("documents", opts)) == 2
+        counts = [body for path, body in calls if path.endswith("/count_rows/")]
+        assert counts == [{"version": 7, "predicate": "category = 'golf'"}]
 
     def test_snapshot_user_filter_is_combined_with_keyset(self, monkeypatch):
         payloads = self._spy_queries(monkeypatch)

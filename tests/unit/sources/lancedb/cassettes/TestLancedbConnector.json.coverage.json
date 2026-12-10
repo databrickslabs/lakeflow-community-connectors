@@ -61,6 +61,14 @@
     },
     {
       "method": "POST",
+      "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table1/count_rows/",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table1/describe/",
       "count": 1,
       "param_shapes": [
@@ -70,6 +78,14 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table1/query/",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table2/count_rows/",
       "count": 2,
       "param_shapes": [
         []
@@ -102,6 +118,22 @@
     {
       "method": "POST",
       "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/my_table3/query/",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/volume_test/describe/",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://your-project.us-east-1.api.lancedb.com/v1/table/volume_test/query/",
       "count": 2,
       "param_shapes": [
         []

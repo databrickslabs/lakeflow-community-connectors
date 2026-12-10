@@ -96,6 +96,40 @@ def serve_query(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # n
     return _arrow_response(prep, rows, out_fields)
 
 
+_COUNT_PATH_RE = re.compile(r"/v1/table/(?P<table>[^/]+)/count_rows/?$")
+
+
+def serve_count_rows(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
+    """``POST .../count_rows/``: the number of corpus rows matching ``predicate``,
+    answered as a bare JSON integer like the live service.  ``version`` is
+    accepted and ignored (the corpus is a single version)."""
+    match = _COUNT_PATH_RE.search(urlsplit(prep.url or "").path)
+    table = match.group("table") if match else ""
+    records = corpus.get(table)
+    describe = corpus.get(f"describe_{table}")
+    if not isinstance(records, list) or not isinstance(describe, dict):
+        return _json_response(prep, 404, {"error": f"Table not found: {table}"})
+    ts_columns = {
+        f["name"]
+        for f in describe["schema"]["fields"]
+        if str(f["type"].get("type", "")).lower().startswith("timestamp")
+    }
+    try:
+        clauses = _parse_filter(_json_body(prep).get("predicate"))
+    except _BadFilter as exc:
+        return _json_response(prep, 400, {"error": f"Invalid filter: {exc}"})
+    count = sum(1 for r in records if all(_matches(r, c, ts_columns) for c in clauses))
+    rec = ResponseRecord(
+        status_code=200,
+        headers={"Content-Type": "application/json"},
+        body_text=json.dumps(count),
+        body_b64=None,
+        encoding="utf-8",
+        url=prep.url,
+    )
+    return response_from_record(rec, prep)
+
+
 # ----- filter evaluation -----------------------------------------------------
 
 

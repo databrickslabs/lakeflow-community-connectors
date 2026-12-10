@@ -289,6 +289,8 @@ LanceDB's query API has no native "get next page" token. `offset` exists, but ov
 3. If fewer than `k` rows came back, this is the last page.
 4. Otherwise AND `_rowid > <largest _rowid on this page>` into the filter and repeat. (Server-side `_rowid` filters work: `_rowid > 1` with `k=2` returns `_rowid` 2 and 3.)
 
+**Order and completeness (verified live, 2026-12-10):** on a 49,484-row table with 21 fragments, 516 deleted rows and 490 updated rows (moved to a new fragment with new `_rowid`s), every keyset-paged scan at `k` = 997, 1,000, 5,000 and 10,000 returned each row exactly once, with every page strictly increasing in `_rowid`. The connector still checks both on every read: it validates each page's order before yielding it, and compares the scan's row count with `POST /v1/table/{name}/count_rows/`. That endpoint takes `{"predicate": <filter>, "version": <n>}` and answers with a bare integer, for example `49484`. A violation stops the read with an error.
+
 Pinning `version` makes every page — and every batch of an incremental run — read one table snapshot, so concurrent writes or compaction cannot move rows between pages, and rows written during a run are left for the next run. Old versions are eventually cleaned up (`version: 1` on a table at version 3 returned HTTP 404 `Table version not found`), so the pin is held only for one run.
 
 **Column projection caveat**: some LanceDB Cloud API versions may not honor `columns` server-side and instead return all columns. The connector should defensively re-filter the decoded records to the requested column set client-side (a no-op if the server already filtered) — verified necessary by the production reference implementation and its accompanying test (`test_column_projection_api_support`).

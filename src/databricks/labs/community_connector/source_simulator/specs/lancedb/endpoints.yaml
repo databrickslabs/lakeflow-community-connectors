@@ -6,6 +6,7 @@
 # * ``list_tables``      → GET  /v1/table/                        (page_token paginated)
 # * ``get_table_schema`` → POST /v1/table/{table_name}/describe/  (Arrow field list + version)
 # * ``read_table``       → POST /v1/table/{table_name}/query/     (Arrow IPC file)
+# * scan completeness   → POST /v1/table/{table_name}/count_rows/ (bare JSON integer)
 #
 # Discovery and describe serve static corpora shaped like the live answers:
 # * GET /v1/table/ → ``tables.json``.  Like the live service, it echoes the
@@ -56,3 +57,8 @@ endpoints:
   - path: /v1/table/{table_name}/query/
     method: POST
     handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_query
+
+  # ---- completeness check after every scan (same filter, same version) ----
+  - path: /v1/table/{table_name}/count_rows/
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_count_rows
