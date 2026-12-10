@@ -26,8 +26,11 @@ https://api.hubapi.com
 
 - 100 requests per 10 seconds per token (default).
 - 250,000 requests per day per token (free / starter; varies by plan).
-- 429 responses include a `Retry-After` header — the connector respects this
-  via exponential backoff.
+- 429 responses include a `Retry-After` header. Custom-object schema discovery
+  and association reads honour it (falling back to exponential backoff) and
+  retry HTTP 429, 500, 502, and 503. CRM object list/search and property
+  requests are not retried; a non-200 response fails the read before the
+  offset is checkpointed.
 
 ## Pagination
 
@@ -57,7 +60,7 @@ included; they are ID arrays by default and arrays of typed association values
 when `association_value_mode=typed` is selected.
 
 Custom objects are discovered through
-`GET /crm-object-schemas/2026-09/schemas`. The connector retries 429 and 5xx
+`GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429, 500, 502, and 503
 responses. Discovery 403 is tolerated and leaves standard CRM reads available
 without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
@@ -82,16 +85,20 @@ connector emits these via `read_table_deletes`:
 
 - `contacts`, `companies`, `deals`, `tickets`, `emails`, `tasks`, `notes`
 
-`calls` and `meetings` do not support archived queries and are append-only
-incremental.
+`calls` and `meetings` do not support archived queries, so they use `cdc`
+(upserts without delete tracking) instead of `cdc_with_deletes`.
 
 ## Schema discovery
 
 Each table's column set is discovered at runtime via:
 
 ```
-GET /properties/v2/{type}/properties
+GET /crm/properties/2026-09/{objectType}
 ```
+
+`{objectType}` is the standard object name (for example `contacts`) or, for
+custom objects, the discovered `objectTypeId` (for example `2-90000001`).
+Each property becomes a field of the nested `properties` struct.
 
 The connector caches the schema per `HubspotLakeflowConnect` instance.
 
@@ -105,20 +112,22 @@ cursor field. Example request body for `contacts`:
   "filterGroups": [{
     "filters": [{
       "propertyName": "lastmodifieddate",
-      "operator": "BETWEEN",
-      "highValue": "<init_ts>",
-      "value": "<cursor>"
+      "operator": "GTE",
+      "value": "<cursor, epoch milliseconds>"
     }]
   }],
   "sorts": [{"propertyName": "lastmodifieddate", "direction": "ASCENDING"}],
   "limit": 100,
+  "properties": ["<discovered property names>"],
   "after": "<paging cursor>"
 }
 ```
 
-The high-value bound (`<init_ts>`) is captured once per connector instance to
-guarantee `Trigger.AvailableNow` termination — without it, the read window
-chases incoming updates forever.
+The request has no upper bound. Termination under `Trigger.AvailableNow` comes
+from an init-time timestamp (`<init_ts>`) captured once per connector
+instance: the returned `updatedAt` offset is capped at `<init_ts>`, and a read
+whose start offset has already reached `<init_ts>` returns no records and the
+same offset.
 
 ## References
 
