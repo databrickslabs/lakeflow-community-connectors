@@ -1,4 +1,3 @@
-# pylint: disable=too-many-lines
 import json
 import hashlib
 import math
@@ -841,9 +840,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             raise RuntimeError("Malformed HubSpot archive timestamp timezone")
         return parsed.astimezone(timezone.utc)
 
-    def read_table_deletes(  # pylint: disable=too-many-statements
-        self, table_name, start_offset, table_options
-    ):
+    def read_table_deletes(self, table_name, start_offset, table_options):
         """Drain the frozen archive window before advancing its checkpoint.
 
         Args:
@@ -953,7 +950,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
         return rows(), {"updatedAt": self._init_ts}
 
-    def _read_data(  # pylint: disable=too-many-statements,too-many-locals,too-many-branches
+    def _read_data(  # pylint: disable=too-many-statements
         self, table_name: str, start_offset: dict = None, incremental: bool = False,
         table_options: Dict[str, str] = None
     ):
@@ -1095,7 +1092,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     continue
                 break
 
-            if (  # pylint: disable=too-many-boolean-expressions
+            if (
                 incremental
                 and not tie_query
                 and cap_timestamp is None
@@ -1258,7 +1255,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
         return records, next_after
 
-    def _fetch_incremental_batch(  # pylint: disable=too-many-locals
+    def _fetch_incremental_batch(
         self,
         table_name: str,
         property_names: List[str],
