@@ -49,7 +49,7 @@ The agent will:
 3. Re-seed the corpus from the cassette via `tools.cassette_to_corpus`.
 4. Re-run in default simulate mode to confirm everything still works offline.
 
-After the subagent returns, run a final synchronous record-mode pass yourself to confirm:
+After the subagent returns, run a final synchronous live-mode pass yourself to confirm:
 
 ```bash
 CONNECTOR_TEST_MODE=live \

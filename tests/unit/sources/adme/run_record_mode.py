@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run record-mode tests for the ADME connector against a live ADME instance.
+"""Run live-mode tests for the ADME connector against a live ADME instance.
 
 This script is designed to be run on a Databricks cluster that has
 Managed Identity access to an ADME (Azure Data Manager for Energy) instance.
@@ -9,7 +9,7 @@ Usage (on a Databricks cluster terminal or notebook %sh cell):
     pip install -e ".[dev]" -e "src/databricks/labs/community_connector/sources/adme[dev,azure-identity]"
 
     # Option A: Using environment variables
-    export CONNECTOR_TEST_MODE=record
+    export CONNECTOR_TEST_MODE=live
     export CONNECTOR_TEST_CONFIG_PATH=tests/unit/sources/adme/configs/dev_config.json
     PYTHONPATH=src pytest tests/unit/sources/adme/ -q
 
@@ -69,7 +69,7 @@ def main():
         print()
 
     env = os.environ.copy()
-    env["CONNECTOR_TEST_MODE"] = "record"
+    env["CONNECTOR_TEST_MODE"] = "live"
     env["CONNECTOR_TEST_CONFIG_PATH"] = str(CONFIG_PATH)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
 
@@ -79,7 +79,7 @@ def main():
         "-v", "--tb=short",
     ]
 
-    print(f"Running: CONNECTOR_TEST_MODE=record pytest ...")
+    print("Running: CONNECTOR_TEST_MODE=live pytest ...")
     print(f"Config: {CONFIG_PATH}")
     print()
 

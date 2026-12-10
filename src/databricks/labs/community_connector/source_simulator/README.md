@@ -25,8 +25,8 @@ Set `CONNECTOR_TEST_MODE` to one of:
 
 | Mode     | Behavior                                                        |
 | -------- | --------------------------------------------------------------- |
-| `live`   | (default) tests hit the real source; no cassettes involved      |
-| `record` | tests hit the real source **and** write a cassette              |
+| `live`   | (default) tests hit the real source, write a cassette, and write the drift report (`*.validation.json`) when the connector has a simulator spec |
+| `record` | deprecated alias of `live`; still writes a cassette but **skips the drift report** — use `live` |
 | `replay` | tests serve responses from the cassette; no network traffic     |
 
 ```bash
@@ -233,7 +233,7 @@ mode until that lands.
 ## Re-recording after a source-API change
 
 1. Delete the old cassette: `rm tests/unit/sources/{source}/cassettes/*.json`
-2. Re-run in record mode with live creds: `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/`
+2. Re-run in `live` mode with live creds: `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/`
 3. Inspect the diff in the cassette JSON — it should reflect the API change
 4. Commit the new cassette alongside the connector change
 

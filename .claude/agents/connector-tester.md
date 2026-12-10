@@ -58,7 +58,7 @@ or `CONNECTOR_TEST_CONFIG_*` env var supplied by the caller.
 
 Workflow:
 
-1. Run pytest in record mode:
+1. Run pytest as a live run:
    ```bash
    CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
@@ -70,7 +70,7 @@ Workflow:
    simulator `endpoints.yaml` (and optionally re-seed the corpus from
    the cassette via `tools.cassette_to_corpus`). Only fix the connector
    if a request actually fails, not merely diffs.
-4. Re-run record mode after each spec edit. The cassette refreshes as
+4. Re-run the live run after each spec edit. The cassette refreshes as
    new requests are exercised.
 5. Iterate until validator drift is gone, coverage is complete, and all
    tests pass.

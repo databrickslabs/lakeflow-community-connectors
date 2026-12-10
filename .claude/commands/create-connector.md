@@ -75,7 +75,7 @@ times out, do NOT increase the timeout — instead tighten
 report failure to user.
 
 Gate: confirm all tests pass in default (simulate) mode and the spec
-validation report from the record-mode run had no unresolved drift.
+validation report from the live-mode run had no unresolved drift.
 
 ---
 
