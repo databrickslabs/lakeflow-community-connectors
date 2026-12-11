@@ -96,10 +96,10 @@ def _decode_dict_option(option_name: str, value: str | None) -> dict:
 
 
 def _check_stream_trigger(connector: LakeflowConnect, table_name: str, prepared: bool) -> None:
-    if not prepared and connector.requires_trigger_available_now():
+    if not prepared and connector.requires_trigger_available_now(table_name):
         raise ValueError(
             f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
-            "Start the stream with .trigger(availableNow=True)."
+            "Use .trigger(availableNow=True) or run the Lakeflow pipeline in triggered mode."
         )
 
 
@@ -128,7 +128,7 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
     def initialOffset(self):
         return {}
 
-    def read(self, start: dict) -> (Iterator[tuple], dict):
+    def read(self, start: dict) -> tuple[Iterator[tuple], dict]:
         _check_stream_trigger(
             self.lakeflow_connect, self.options[TABLE_NAME], self._available_now_prepared
         )

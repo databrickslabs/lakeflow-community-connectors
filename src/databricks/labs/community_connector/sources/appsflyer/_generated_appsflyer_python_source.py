@@ -261,14 +261,13 @@ def _build_lakeflow_source():
             """
             self.options = options
 
-        def requires_trigger_available_now(self) -> bool:
-            """Return whether this connector requires Spark Trigger.AvailableNow.
+        def requires_trigger_available_now(self, table_name: str) -> bool:
+            """Return whether streaming this table requires Spark Trigger.AvailableNow.
 
-            This applies to every streaming table on the connector. For example, a
-            source that pins a target at startup would silently stop advancing once
-            another trigger reaches that target. Return True in that case. The hook
-            is checked during stream planning, so keep it cheap and free of I/O.
-            Batch reads (spark.read) do not consult it.
+            Return True if the table pins a target for the reader's lifetime and
+            would stop advancing after reaching it under a long-running trigger.
+            With True, planning under another trigger raises ValueError before reading.
+            Keep this check cheap and free of I/O. Batch reads do not consult it.
             """
             return False
 
@@ -1309,10 +1308,10 @@ def _build_lakeflow_source():
 
 
     def _check_stream_trigger(connector: LakeflowConnect, table_name: str, prepared: bool) -> None:
-        if not prepared and connector.requires_trigger_available_now():
+        if not prepared and connector.requires_trigger_available_now(table_name):
             raise ValueError(
                 f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
-                "Start the stream with .trigger(availableNow=True)."
+                "Use .trigger(availableNow=True) or run the Lakeflow pipeline in triggered mode."
             )
 
 
@@ -1341,7 +1340,7 @@ def _build_lakeflow_source():
         def initialOffset(self):
             return {}
 
-        def read(self, start: dict) -> (Iterator[tuple], dict):
+        def read(self, start: dict) -> tuple[Iterator[tuple], dict]:
             _check_stream_trigger(
                 self.lakeflow_connect, self.options[TABLE_NAME], self._available_now_prepared
             )

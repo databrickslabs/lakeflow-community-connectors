@@ -13,6 +13,7 @@ from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
     LakeflowStreamReader,
 )
 
+_REQUIRES_AVAILABLE_NOW = r"requires Spark Trigger\.AvailableNow"
 _SCHEMA = StructType([StructField("seq", IntegerType())])
 
 
@@ -40,8 +41,8 @@ class _AvailableNowConnector(_DefaultConnector):
         self.offset_calls = 0
         self.read_calls = 0
 
-    def requires_trigger_available_now(self):
-        return True
+    def requires_trigger_available_now(self, table_name):
+        return table_name == "events"
 
     def latest_offset(self, table_name, table_options, start_offset):
         self.offset_calls += 1
@@ -57,7 +58,7 @@ class _AvailableNowConnector(_DefaultConnector):
 
 def test_default_connectors_keep_existing_stream_behavior():
     connector = _DefaultConnector({})
-    assert connector.requires_trigger_available_now() is False
+    assert connector.requires_trigger_available_now("events") is False
 
     reader = LakeflowPartitionedStreamReader({"tableName": "events"}, StructType([]), connector)
     assert reader.latestOffset({}, ReadAllAvailable()) == {"seq": 0}
@@ -76,7 +77,7 @@ def test_opt_in_partitioned_connector_fails_before_io_until_available_now_callba
 
     with pytest.raises(
         ValueError,
-        match=r"_AvailableNowConnector table 'events' requires Spark Trigger\.AvailableNow",
+        match=rf"_AvailableNowConnector table 'events' {_REQUIRES_AVAILABLE_NOW}",
     ):
         reader.latestOffset({}, ReadAllAvailable())
     assert connector.offset_calls == 0
@@ -92,7 +93,7 @@ def test_opt_in_simple_reader_fails_before_io_until_available_now_callback():
 
     with pytest.raises(
         ValueError,
-        match=r"_AvailableNowConnector table 'events' requires Spark Trigger\.AvailableNow",
+        match=rf"_AvailableNowConnector table 'events' {_REQUIRES_AVAILABLE_NOW}",
     ):
         reader.read({})
     assert connector.read_calls == 0
@@ -102,6 +103,17 @@ def test_opt_in_simple_reader_fails_before_io_until_available_now_callback():
     assert [row.seq for row in rows] == [1, 2]
     assert end == {"seq": 2}
     assert connector.read_calls == 1
+
+
+def test_other_table_on_same_connector_can_stream_without_callback():
+    connector = _AvailableNowConnector()
+    options = {"tableName": "other"}
+    simple = LakeflowStreamReader(options, _SCHEMA, connector)
+    rows, end = simple.read({})
+    assert [row.seq for row in rows] == [1, 2]
+    assert end == {"seq": 2}
+    partitioned = LakeflowPartitionedStreamReader(options, _SCHEMA, connector)
+    assert partitioned.latestOffset({}, ReadAllAvailable()) == {"seq": 1}
 
 
 def test_fresh_simple_reader_replays_planned_rows_without_trigger_callback():
@@ -117,7 +129,7 @@ def test_fresh_simple_reader_replays_planned_rows_without_trigger_callback():
     worker = LakeflowStreamReader(options, _SCHEMA, connector)
     assert [row.seq for row in worker.readBetweenOffsets(start, end)] == [6, 7]
     assert connector.read_calls == 1
-    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+    with pytest.raises(ValueError, match=_REQUIRES_AVAILABLE_NOW):
         worker.read(end)
     assert connector.read_calls == 1
 
@@ -128,12 +140,14 @@ def test_generated_simple_reader_enforces_opt_in_before_source_io(monkeypatch):
     (source_class,) = spark.dataSource.register.call_args.args
     source = source_class({"tableName": "events"})
     connector = source.lakeflow_connect
-    monkeypatch.setattr(connector, "requires_trigger_available_now", lambda: True)
+    monkeypatch.setattr(
+        connector, "requires_trigger_available_now", lambda table_name: table_name == "events"
+    )
     read_table = Mock(return_value=(iter(()), {"seq": 1}))
     monkeypatch.setattr(connector, "read_table", read_table)
     reader = source.simpleStreamReader(StructType([]))
 
-    with pytest.raises(ValueError, match="requires Spark Trigger.AvailableNow"):
+    with pytest.raises(ValueError, match=_REQUIRES_AVAILABLE_NOW):
         reader.read({})
     read_table.assert_not_called()
 

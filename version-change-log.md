@@ -5,7 +5,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 ## 0.2.0 — 2026-12-09 - MINOR
 
 ### Changes
-- Streaming sources can require AvailableNow during planning. A worker can replay an already planned batch without receiving the planning callback.
+- Streaming sources can require AvailableNow per table during planning. A worker can replay an already planned batch without receiving the planning callback.
 
 ### Compatibility
 - Existing connectors keep their streaming behavior by default. Batch reads use their existing interfaces.

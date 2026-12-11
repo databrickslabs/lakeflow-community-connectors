@@ -20,14 +20,13 @@ class LakeflowConnect(ABC):
         """
         self.options = options
 
-    def requires_trigger_available_now(self) -> bool:
-        """Return whether this connector requires Spark Trigger.AvailableNow.
+    def requires_trigger_available_now(self, table_name: str) -> bool:
+        """Return whether streaming this table requires Spark Trigger.AvailableNow.
 
-        This applies to every streaming table on the connector. For example, a
-        source that pins a target at startup would silently stop advancing once
-        another trigger reaches that target. Return True in that case. The hook
-        is checked during stream planning, so keep it cheap and free of I/O.
-        Batch reads (spark.read) do not consult it.
+        Return True if the table pins a target for the reader's lifetime and
+        would stop advancing after reaching it under a long-running trigger.
+        With True, planning under another trigger raises ValueError before reading.
+        Keep this check cheap and free of I/O. Batch reads do not consult it.
         """
         return False
 

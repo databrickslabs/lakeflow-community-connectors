@@ -31,7 +31,7 @@ For incremental ingestion of tables (`cdc` and `append_only`), the framework cal
 
 **This termination condition is critical for Trigger AvailableNow.** The connector runs under `Trigger.AvailableNow`, which issues microbatches until the source reports "no more data available" — signalled by `read_table` returning `end_offset == start_offset`. If the connector keeps advancing the offset (e.g. by chasing continuously-arriving new data), the trigger never terminates and the pipeline hangs. Every incremental connector must guarantee this condition is reached — see **Guaranteeing Termination** below.
 
-A connector that pins a target for its entire lifetime can stall under other triggers. Override `requires_trigger_available_now()` when every streaming table needs AvailableNow. The default allows other triggers. The hook applies only during stream planning and must perform no I/O.
+Use `requires_trigger_available_now(table_name)` for tables whose streaming contract requires a new target on every run. A fixed `_init_ts` counts as such a target if the reader can never advance beyond it. Using a timestamp to bound one page or micro-batch alone does not require opting in. The example uses the default `False`, so its cutoff is not enforced as a trigger requirement. Returning `True` makes planning under other triggers raise `ValueError`. Keep the hook free of I/O.
 
 ### Admission Control: `max_records_per_batch` 
 

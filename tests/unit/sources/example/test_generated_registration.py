@@ -22,7 +22,7 @@ class Driver:
         raise AssertionError("Spark driver captured during source registration")
 
 
-def test_generated_source_can_be_serialized_without_the_driver():
+def test_generated_example_registry_round_trip():
     driver = Driver()
     registry.register(driver, "example")
     assert issubclass(driver.dataSource.registered, DataSource)

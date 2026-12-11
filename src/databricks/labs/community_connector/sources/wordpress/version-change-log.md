@@ -1,5 +1,7 @@
 # `wordpress` connector version history
 
+Newest releases first. Versions match `version` in `sources/wordpress/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
+
 ## 0.1.1 — 2026-12-09 - PATCH
 
 ### Changes

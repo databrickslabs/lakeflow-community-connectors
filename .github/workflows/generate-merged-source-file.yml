@@ -2,7 +2,9 @@ name: Generate Merged Source File
 # This is needed because SDP does not support module imports for Python Data Source implementations.
 
 on:
-  pull_request:
+  pull_request_target:
+    branches: [master]
+    types: [opened, synchronize, reopened, labeled]
     # No workflow-level `paths:` filter on PR events: branch protection
     # requires `Generate Merged Source File / generate-merged-sources`,
     # so the workflow must fire on every PR. The `changed-files` step
@@ -28,12 +30,37 @@ jobs:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest
     steps:
+      - name: Authorize
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "OK: push to master."
+            exit 0
+          fi
+          if [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            echo "OK: same-repo PR ($HEAD_REPO)."
+            exit 0
+          fi
+          if [ "$ACTION" = "labeled" ] && [ "$LABEL_NAME" = "safe-to-test" ]; then
+            echo "OK: fork PR was just labeled 'safe-to-test'."
+            exit 0
+          fi
+          echo "::error title=Fork PR not authorized::Apply (or re-apply) the 'safe-to-test' label to authorize CI on this commit. See CONTRIBUTING.md."
+          exit 1
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Need full history so the diff between base and head SHAs is
           # reachable (the default shallow clone does not include the base).
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
 
       # setup-uv instead of actions/setup-python: on runners with no cached Python,
       # setup-python upgrades pip from pypi.org, which the protected runners can't reach.
@@ -61,7 +88,7 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PUSH_AFTER_SHA: ${{ github.event.after }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "pull_request_target" ]; then
             BASE_SHA="$PR_BASE_SHA"
             HEAD_SHA="$PR_HEAD_SHA"
           else
