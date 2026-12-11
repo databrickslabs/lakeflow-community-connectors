@@ -5,10 +5,12 @@ import datetime
 import io
 import json
 import pickle
+import re
 
 import pyarrow as pa
 import pytest
 
+from databricks.labs.community_connector.interface import SupportsPartitionedStream
 from databricks.labs.community_connector.sources.lancedb import lancedb as lancedb_mod
 from databricks.labs.community_connector.sources.lancedb.lancedb import (
     LancedbLakeflowConnect,
@@ -202,6 +204,99 @@ def test_pager_passes_when_count_rows_agrees(connector, monkeypatch):
     _pager_route(connector, monkeypatch, pages, count=3)
     iterator, _ = connector.read_table("documents", {}, {"batch_size": "2"})
     assert [r["id"] for r in iterator] == [1, 2, 3]
+
+
+# ----- AvailableNow terminates on a table that keeps growing -----------------
+
+
+def _growing_table_route(connector, monkeypatch):
+    """A fake table that gains two rows (a new version) on every request, up to
+    200 rows, as if a writer were appending while the stream runs.  Queries and count_rows
+    answer from the version they ask for, as LanceDB does."""
+    schema = pa.schema([
+        pa.field("id", pa.int64()), pa.field("c", pa.int64()), pa.field("_rowid", pa.uint64()),
+    ])
+    describe = {
+        "schema": {"fields": [
+            {"name": "id", "type": {"type": "int64"}, "nullable": False},
+            {"name": "c", "type": {"type": "int64"}, "nullable": True},
+        ]},
+    }
+    state = {"version": 3, "rows": [{"id": i, "c": i, "_rowid": i} for i in range(6)]}
+    snapshots = {3: list(state["rows"])}
+    clause = re.compile(r"(\w+) (>|<=) (\d+)")
+
+    def matches(row, flt):
+        for col, op, val in clause.findall(flt or ""):
+            if not (row[col] > int(val) if op == ">" else row[col] <= int(val)):
+                return False
+        return True
+
+    def handler(method, path, json_data, params):
+        body = json_data or {}
+        if path.endswith("/describe/"):
+            resp = _Resp(200, {**describe, "version": state["version"]})
+        else:
+            flt = body.get("predicate") if path.endswith("/count_rows/") else body.get("filter")
+            rows = [r for r in snapshots[body["version"]] if matches(r, flt)]
+            if path.endswith("/count_rows/"):
+                resp = _Resp(200, len(rows))
+            else:
+                resp = _Resp(200, content=_arrow_file(rows[: body["k"]], schema))
+        n = len(state["rows"])  # the writer appends after every request
+        if n < 200:  # finite, so a broken pin fails the asserts instead of hanging
+            state["rows"] += [{"id": i, "c": i, "_rowid": i} for i in (n, n + 1)]
+            state["version"] += 1
+            snapshots[state["version"]] = list(state["rows"])
+        return resp
+
+    return _route(connector, monkeypatch, handler)
+
+
+_GROWING_CDC = {"ingestion_type": "cdc", "cursor_field": "c", "primary_keys": '["id"]',
+                "max_records_per_batch": "2", "batch_size": "2"}
+
+
+def _versions_queried(calls):
+    return {c[2]["version"] for c in calls if "version" in (c[2] or {})}
+
+
+def test_streaming_never_falls_back_to_read_table(connector):
+    """The framework streams through the simple reader (read_table) only when
+    is_partitioned() is False; it is True for every LanceDB table."""
+    assert isinstance(connector, SupportsPartitionedStream)
+    assert connector.is_partitioned("any_table") is True
+
+
+def test_partitioned_stream_terminates_on_growing_table(connector, monkeypatch):
+    calls = _growing_table_route(connector, monkeypatch)
+    start, ids = {}, []
+    for _ in range(50):
+        end = connector.latest_offset("t", _GROWING_CDC, start_offset=start)
+        if end == start:
+            break
+        for part in connector.get_partitions("t", _GROWING_CDC, start, end):
+            ids += [r["id"] for r in connector.read_partition("t", part, _GROWING_CDC)]
+        start = end
+    else:
+        pytest.fail("latest_offset never repeated: AvailableNow would not terminate")
+    assert sorted(ids) == list(range(6))  # exactly the rows of the pinned version
+    assert _versions_queried(calls) == {3}
+
+
+def test_read_table_terminates_on_growing_table(connector, monkeypatch):
+    calls = _growing_table_route(connector, monkeypatch)
+    start, ids = {}, []
+    for _ in range(50):
+        rows, end = connector.read_table("t", start, _GROWING_CDC)
+        ids += [r["id"] for r in rows]
+        if end == start:
+            break
+        start = end
+    else:
+        pytest.fail("read_table offset never repeated: AvailableNow would not terminate")
+    assert sorted(ids) == list(range(6))
+    assert _versions_queried(calls) == {3}
 
 
 @pytest.mark.parametrize(
