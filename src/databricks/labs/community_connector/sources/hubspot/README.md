@@ -411,8 +411,8 @@ the API-cap replay can resume within a group by ID. Searches and returned
 checkpoints are capped at the watermark captured when the connector starts.
 A checkpoint whose timestamp group is complete carries `updatedAtExclusive`, and
 the next read starts after that timestamp. A checkpoint with neither key comes
-from 0.2.0, which could stop inside a group; the first read after the upgrade
-re-reads that exact timestamp by ID, then continues after it.
+from 0.2.0, which could stop inside a group; the initial reads after upgrading
+re-read that exact timestamp by ID, then continue after it.
 Archive rows stream page by page, with duplicate identities and cursors tracked
 in temporary on-disk indexes.
 
