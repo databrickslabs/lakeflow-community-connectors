@@ -16,7 +16,7 @@ class SnapshotAPI(ActivityAPI):
         self.active_calls = 0
 
     def get(self, url, **kwargs):
-        if urlparse(url).path != f"/crm/objects/2026-09/{self.table}":
+        if urlparse(url).path != f"/crm/v3/objects/{self.table}":
             return super().get(url, **kwargs)
         query = parse_qs(urlparse(url).query)
         assert query["archived"] == ["false"], "meetings cannot list archives"
@@ -107,7 +107,7 @@ def test_numeric_zero_cursor_is_followed_not_treated_as_end(generated):
     calls = []
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/objects/2026-09/meetings":
+        if urlparse(url).path != "/crm/v3/objects/meetings":
             return api.get(url, **kwargs)
         calls.append(url)
         payload = ({"results": [api.parent()], "paging": {"next": {"after": 0}}}
@@ -132,7 +132,7 @@ def test_error_envelope_never_becomes_authoritative_snapshot(generated, envelope
     api = SnapshotAPI()
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/objects/2026-09/meetings":
+        if urlparse(url).path != "/crm/v3/objects/meetings":
             return api.get(url, **kwargs)
         payload = {"results": [api.parent()] if nonempty else [], **envelope}
         return Mock(status_code=200, json=lambda: copy.deepcopy(payload))

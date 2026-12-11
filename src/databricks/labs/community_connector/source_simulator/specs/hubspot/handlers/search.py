@@ -4,6 +4,9 @@ import re
 from urllib.parse import parse_qs, urlparse
 from datetime import datetime
 
+from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers import (
+    associations,
+)
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.batch_read import (
     _build_response,
     _parse_body,
@@ -39,7 +42,7 @@ def _search_value(record, field):
 
 
 def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
-    match = re.search(r"/crm/objects/2026-09/([^/]+)/search", prep.url or "")
+    match = re.search(r"/crm/v3/objects/([^/]+)/search", prep.url or "")
     table = corpus_table(corpus, match.group(1))
     if table is None:
         return _unknown_type(prep, match.group(1))
@@ -76,7 +79,12 @@ def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
 
 
 def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
-    """List active or archived objects with independent offset pagination."""
+    """List active or archived objects with independent offset pagination.
+
+    Like HubSpot, ``associations=a,b`` embeds each listed object's links as
+    ``{"associations": {"a": {"results": [...]}}}`` (targets with no links
+    are omitted).
+    """
     parsed = urlparse(prep.url)
     object_type = parsed.path.rstrip("/").rsplit("/", 1)[-1]
     table = corpus_table(corpus, object_type)
@@ -106,6 +114,13 @@ def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
             name: value for name, value in (record.get("properties") or {}).items()
             if name in selected} if record.get("properties") is not None else None}
                    for record in results]
+    targets = [name for name in ",".join(query.get("associations", [])).split(",") if name]
+    if targets:
+        results = [dict(record) for record in results]
+        for record in results:
+            embedded = associations.embedded_associations(corpus, object_type, targets, record)
+            if embedded:
+                record["associations"] = embedded
     paging = {}
     if start + len(results) < len(records):
         paging = {"next": {"after": str(start + len(results))}}

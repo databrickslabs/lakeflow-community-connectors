@@ -33,9 +33,7 @@ https://api.hubapi.com
   Exhausted retries or other unexpected or unhandled statuses fail the read
   before the offset is checkpointed. Handled exceptions: association batch
   reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
-  association GET 404 means the parent is gone, discovery tolerates 403, and
-  a 404/410 from the date-versioned schema route falls back to
-  `/crm/v3/schemas`.
+  association GET 404 means the parent is gone, and discovery tolerates 403.
 
 ## Pagination
 
@@ -51,45 +49,58 @@ resume at the configured limit.
 
 | Table        | Endpoint (full refresh)                  | Endpoint (incremental search)                  | Primary Key | Cursor Field |
 |--------------|------------------------------------------|------------------------------------------------|-------------|--------------|
-| `contacts`   | `GET /crm/objects/2026-09/contacts`           | `POST /crm/objects/2026-09/contacts/search`         | `id`        | `updatedAt`  |
-| `companies`  | `GET /crm/objects/2026-09/companies`          | `POST /crm/objects/2026-09/companies/search`        | `id`        | `updatedAt`  |
-| `deals`      | `GET /crm/objects/2026-09/deals`              | `POST /crm/objects/2026-09/deals/search`            | `id`        | `updatedAt`  |
-| `tickets`    | `GET /crm/objects/2026-09/tickets`            | `POST /crm/objects/2026-09/tickets/search`          | `id`        | `updatedAt`  |
-| `calls`      | `GET /crm/objects/2026-09/calls`              | `POST /crm/objects/2026-09/calls/search`            | `id`        | `updatedAt`  |
-| `emails`     | `GET /crm/objects/2026-09/emails`             | `POST /crm/objects/2026-09/emails/search`           | `id`        | `updatedAt`  |
-| `meetings`   | `GET /crm/objects/2026-09/meetings`           | `POST /crm/objects/2026-09/meetings/search`         | `id`        | `updatedAt`  |
-| `tasks`      | `GET /crm/objects/2026-09/tasks`              | `POST /crm/objects/2026-09/tasks/search`            | `id`        | `updatedAt`  |
-| `notes`      | `GET /crm/objects/2026-09/notes`              | `POST /crm/objects/2026-09/notes/search`            | `id`        | `updatedAt`  |
+| `contacts`   | `GET /crm/v3/objects/contacts`           | `POST /crm/v3/objects/contacts/search`         | `id`        | `updatedAt`  |
+| `companies`  | `GET /crm/v3/objects/companies`          | `POST /crm/v3/objects/companies/search`        | `id`        | `updatedAt`  |
+| `deals`      | `GET /crm/v3/objects/deals`              | `POST /crm/v3/objects/deals/search`            | `id`        | `updatedAt`  |
+| `tickets`    | `GET /crm/v3/objects/tickets`            | `POST /crm/v3/objects/tickets/search`          | `id`        | `updatedAt`  |
+| `calls`      | `GET /crm/v3/objects/calls`              | `POST /crm/v3/objects/calls/search`            | `id`        | `updatedAt`  |
+| `emails`     | `GET /crm/v3/objects/emails`             | `POST /crm/v3/objects/emails/search`           | `id`        | `updatedAt`  |
+| `meetings`   | `GET /crm/v3/objects/meetings`           | `POST /crm/v3/objects/meetings/search`         | `id`        | `updatedAt`  |
+| `tasks`      | `GET /crm/v3/objects/tasks`              | `POST /crm/v3/objects/tasks/search`            | `id`        | `updatedAt`  |
+| `notes`      | `GET /crm/v3/objects/notes`              | `POST /crm/v3/objects/notes/search`            | `id`        | `updatedAt`  |
 
 Every CRM object schema includes `id`, `createdAt`, `updatedAt`, `archived`,
 and a nested `properties` struct. Discovered association columns are also
 included; they are ID arrays by default and arrays of typed association values
 when `association_value_mode=typed` is selected.
 
-Custom objects are discovered through
-`GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429 and 5xx
+Associations (`association_hydration`):
+
+- `legacy` (default, identical to v0.1.0): full reads request built-in targets
+  embedded in the list call, `GET /crm/v3/objects/{type}?associations=a,b`, and
+  copy `associations.<target>.results[].id` in HubSpot's order. Custom-object
+  targets and typed values are read per parent (below) on full reads only.
+  Incremental search reads and delete reads write `[]`.
+- `complete`: every target on every read path is read per parent with
+  `POST /crm/v4/associations/{fromType}/{toType}/batch/read` (1000 inputs per
+  call, per-parent `paging.next.after`). Parents the batch cannot resolve fall
+  back to `GET /crm/v4/objects/{fromType}/{id}/associations/{toType}`, and an
+  empty or 404 answer is confirmed with `GET /crm/v3/objects/{fromType}/{id}`.
+  Run a one-time full refresh after switching to repair rows written with `[]`.
+
+Custom objects are discovered through `GET /crm/v3/schemas`. The connector retries HTTP 429 and 5xx
 responses. Discovery 403 is tolerated and leaves standard CRM reads available
 without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
 columns. Explicit custom-object reads also fail closed when discovery is
-unavailable. If the date-versioned route reports 404 or 410, the connector
-falls back to `GET /crm/v3/schemas` for tenant compatibility.
+unavailable.
 
 ### Custom object tables
 
 Each schema returned by discovery becomes a table named after the schema `name`
-(lowercased); every request for it uses the canonical `objectTypeId`. A name
+(lowercased); object, search, and association requests use the canonical
+`objectTypeId`, while property discovery uses the table name. A name
 that collides with another table fails discovery. Required scopes:
 `crm.objects.custom.read` and `crm.schemas.custom.read`.
 
 | Table | Endpoint (full refresh) | Endpoint (incremental search) | Primary Key | Cursor Field | Ingestion type |
 |---|---|---|---|---|---|
-| `<custom object name>` | `GET /crm/objects/2026-09/{objectTypeId}` | `POST /crm/objects/2026-09/{objectTypeId}/search` | `id` | `updatedAt` | `cdc` (`cdc_with_deletes` with `custom_object_deletes=true`) |
-| `lfcc_asset` (simulator corpus example, `2-90000001`) | `GET /crm/objects/2026-09/2-90000001` | `POST /crm/objects/2026-09/2-90000001/search` | `id` | `updatedAt` | `cdc` |
+| `<custom object name>` | `GET /crm/v3/objects/{objectTypeId}` | `POST /crm/v3/objects/{objectTypeId}/search` | `id` | `updatedAt` | `cdc` (`cdc_with_deletes` with `custom_object_deletes=true`) |
+| `lfcc_asset` (simulator corpus example, `2-90000001`) | `GET /crm/v3/objects/2-90000001` | `POST /crm/v3/objects/2-90000001/search` | `id` | `updatedAt` | `cdc` |
 
 Columns: `id`, `createdAt`, `updatedAt`, `archived`, one association column per
 target declared in the schema's association definitions, and the nested
-`properties` struct from `GET /crm/properties/2026-09/{objectTypeId}`. For
+`properties` struct from `GET /properties/v2/{table}/properties`. For
 `lfcc_asset` those are `id`, `createdAt`, `updatedAt`, `archived`, `contacts`, and
 `properties` (`asset_name`, `asset_tier`, `asset_value`, `hs_createdate`,
 `hs_lastmodifieddate`, `hs_object_id`); `contacts` gains an `lfcc_asset` column.
@@ -128,12 +139,13 @@ complete active snapshots because HubSpot rejects archived listing for meetings.
 Each table's column set is discovered at runtime via:
 
 ```
-GET /crm/properties/2026-09/{objectType}
+GET /properties/v2/{table}/properties
 ```
 
-`{objectType}` is the standard object name (for example `contacts`) or, for
-custom objects, the discovered `objectTypeId` (for example `2-90000001`).
-Each property becomes a field of the nested `properties` struct.
+`{table}` is the table name: the standard object name (for example `contacts`)
+or a custom object's lowercased schema name (for example `lfcc_asset`), as in
+v0.1.0. The response is a bare JSON array of property definitions. Each
+property becomes a field of the nested `properties` struct.
 
 The connector caches the schema per `HubspotLakeflowConnect` instance.
 

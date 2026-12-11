@@ -28,7 +28,7 @@ class ArchiveAPI(ActivityAPI):
         return {**self.parent(), "id": identity, "archived": True, "archivedAt": stamp}
 
     def get(self, url, **kwargs):
-        if urlparse(url).path != f"/crm/objects/2026-09/{self.table}":
+        if urlparse(url).path != f"/crm/v3/objects/{self.table}":
             return super().get(url, **kwargs)
         query = parse_qs(urlparse(url).query)
         assert query["archived"] == ["true"]
@@ -174,7 +174,7 @@ def test_archive_fresh_cursors_have_a_total_page_bound(generated):
     api = ArchiveAPI("calls")
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/objects/2026-09/calls":
+        if urlparse(url).path != "/crm/v3/objects/calls":
             return api.get(url, **kwargs)
         index = api.archive_calls
         api.archive_calls += 1

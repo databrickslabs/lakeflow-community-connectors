@@ -48,13 +48,13 @@ class ActivityAPI:
         self.requests.append(("GET", url, kwargs))
         if url.endswith("/schemas"):
             payload = {"results": []}
-        elif "/crm/properties/2026-09/" in url:
-            payload = {"results": [{"name": name, "type": (
+        elif "/properties/v2/" in url:
+            payload = [{"name": name, "type": (
                 "number" if name in {"custom_decimal_metric", "hs_call_duration"} else
                 "bool" if name == "custom_boolean" else "string"
-            )} for name in self.properties]}
+            )} for name in self.properties]
         else:
-            assert urlparse(url).path == f"/crm/objects/2026-09/{self.table}"
+            assert urlparse(url).path == f"/crm/v3/objects/{self.table}"
             payload = {"results": [self.parent()]}
         return Mock(status_code=200, json=lambda: copy.deepcopy(payload))
 
@@ -67,7 +67,7 @@ class ActivityAPI:
         if url.endswith("/search"):
             payload = {"results": [self.parent()]}
         else:
-            assert "/crm/associations/2026-09/" in url
+            assert "/crm/v4/associations/" in url
             payload = {"status": "COMPLETE", "results": [
                 {"from": {"id": item["id"]}, "to": []} for item in kwargs["json"]["inputs"]
             ]}
@@ -121,7 +121,7 @@ def test_nonempty_activity_fields_survive_reader(table, incremental, generated):
                        for group in body["filterGroups"] for item in group["filters"])
         else:
             url = next(url for method, url, _ in api.requests
-                       if urlparse(url).path == f"/crm/objects/2026-09/{table}")
+                       if urlparse(url).path == f"/crm/v3/objects/{table}")
             requested = parse_qs(urlparse(url).query)["properties"][0].split(",")
             assert set(api.properties) <= set(requested)
 
@@ -356,9 +356,7 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
 @pytest.mark.parametrize("generated", [False, True])
 def test_property_fetch_initializes_decimal_sanitization(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    response = Mock(status_code=200, json=lambda: {
-        "results": [{"name": "amount", "type": "number"}]
-    })
+    response = Mock(status_code=200, json=lambda: [{"name": "amount", "type": "number"}])
     with patch("requests.get", return_value=response):
         assert conn._get_object_properties("meetings") == [
             {"name": "amount", "type": "number"}

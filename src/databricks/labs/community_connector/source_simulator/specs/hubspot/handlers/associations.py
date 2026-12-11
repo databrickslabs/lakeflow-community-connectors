@@ -101,7 +101,7 @@ def _no_associations_error(corpus, from_type, to_type, parent_id):
 
 
 def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
-    """POST /crm/associations/2026-09/{from}/{to}/batch/read, shaped like HubSpot.
+    """POST /crm/v4/associations/{from}/{to}/batch/read, shaped like HubSpot.
 
     Linked parents appear in ``results``. Each parent with no links gets its own
     NO_ASSOCIATIONS_FOUND error instead of an empty ``to`` list; any such
@@ -109,7 +109,7 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     where no parent is linked returns ``results: []``. A fully linked batch is
     HTTP 200 without ``errors``.
     """
-    match = re.search(r"/crm/associations/2026-09/([^/]+)/([^/]+)/batch/read", prep.url or "")
+    match = re.search(r"/crm/v4/associations/([^/]+)/([^/]+)/batch/read", prep.url or "")
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, to_type = match.groups()
@@ -148,7 +148,7 @@ def _parent(corpus, from_type, parent_id):
 
 def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argument
     match = re.search(
-        r"/crm/objects/2026-09/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
+        r"/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
     )
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
@@ -163,7 +163,7 @@ def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argum
 
 def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
     match = re.search(
-        r"/crm/objects/2026-09/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
+        r"/crm/v3/objects/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
     )
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
@@ -172,3 +172,19 @@ def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
     return _build_response(prep, status=200, payload=parent)
+
+
+def embedded_associations(corpus, from_type, targets, parent):
+    """HubSpot v3 list ``associations=...`` payload for one parent record."""
+    from_name = _identity(corpus, from_type)[1]
+    embedded = {}
+    for target in targets:
+        links = _links(parent, target, corpus)
+        if not links:
+            continue
+        type_name = f"{from_name}_to_{_identity(corpus, target)[1]}"
+        embedded[target] = {"results": [
+            {"id": str(link["id"] if isinstance(link, dict) else link), "type": type_name}
+            for link in links
+        ]}
+    return embedded

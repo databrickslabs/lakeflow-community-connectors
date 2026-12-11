@@ -60,6 +60,11 @@ def _association_identifier(value, kind: str) -> str:
     raise RuntimeError(f"Malformed HubSpot association {kind}")
 
 
+def _association_id_order(value: str) -> tuple:
+    """Order HubSpot's numeric IDs numerically (``9`` before ``10``)."""
+    return (0, int(value), "") if value.isdigit() else (1, 0, value)
+
+
 def _association_edge(kind: dict) -> tuple[int, str, str | None]:
     """Return a validated association type, category and optional label."""
     type_id = kind.get("typeId") if isinstance(kind, dict) else None
@@ -117,7 +122,7 @@ class HubspotAssociations:
         *,
         with_types: bool = False,
     ) -> dict[str, list]:
-        """Return sorted unique target IDs or typed edges.
+        """Return unique target IDs (numeric order) or typed edges.
 
         Five additional attempts are allowed for each unresolved parent/page.
         Successful pages reset that budget, so legitimate page counts are unlimited.
@@ -130,7 +135,7 @@ class HubspotAssociations:
             raise RuntimeError("Duplicate HubSpot association requested parent ID")
         targets = {parent: set() for parent in parents}
         url = (
-            f"{self.base_url}/crm/associations/2026-09/"
+            f"{self.base_url}/crm/v4/associations/"
             f"{from_type}/{to_type}/batch/read"
         )
         for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
@@ -231,7 +236,10 @@ class HubspotAssociations:
                 if unresolved:
                     self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
         if not with_types:
-            return {parent: sorted(ids) for parent, ids in targets.items()}
+            return {
+                parent: sorted(ids, key=_association_id_order)
+                for parent, ids in targets.items()
+            }
 
         def edge(item):
             object_id, type_id, category, label = item
@@ -246,7 +254,7 @@ class HubspotAssociations:
             parent: sorted(
                 (edge(item) for item in found),
                 key=lambda item: (
-                    item["id"],
+                    _association_id_order(item["id"]),
                     -1 if item["typeId"] is None else item["typeId"],
                     item["category"] or "",
                     item["label"] or "",
@@ -338,8 +346,11 @@ class HubspotAssociations:
     ) -> set:
         encoded_from = quote(from_type, safe="")
         encoded_parent = quote(parent, safe="")
-        base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
-        url = f"{base}/associations/{quote(to_type, safe='')}"
+        base = f"{self.base_url}/crm/v3/objects/{encoded_from}/{encoded_parent}"
+        url = (
+            f"{self.base_url}/crm/v4/objects/{encoded_from}/{encoded_parent}"
+            f"/associations/{quote(to_type, safe='')}"
+        )
         targets, seen = set(), set()
         cursor = None
         pages = 0
