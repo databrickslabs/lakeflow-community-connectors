@@ -75,6 +75,26 @@ columns. Explicit custom-object reads also fail closed when discovery is
 unavailable. If the date-versioned route reports 404 or 410, the connector
 falls back to `GET /crm/v3/schemas` for tenant compatibility.
 
+### Custom object tables
+
+Each schema returned by discovery becomes a table named after the schema `name`
+(lowercased); every request for it uses the canonical `objectTypeId`. A name
+that collides with another table fails discovery. Required scopes:
+`crm.objects.custom.read` and `crm.schemas.custom.read`.
+
+| Table | Endpoint (full refresh) | Endpoint (incremental search) | Primary Key | Cursor Field | Ingestion type |
+|---|---|---|---|---|---|
+| `<custom object name>` | `GET /crm/objects/2026-09/{objectTypeId}` | `POST /crm/objects/2026-09/{objectTypeId}/search` | `id` | `updatedAt` | `cdc` (`cdc_with_deletes` with `custom_object_deletes=true`) |
+| `lfcc_asset` (simulator corpus example, `2-90000001`) | `GET /crm/objects/2026-09/2-90000001` | `POST /crm/objects/2026-09/2-90000001/search` | `id` | `updatedAt` | `cdc` |
+
+Columns: `id`, `createdAt`, `updatedAt`, `archived`, one association column per
+target declared in the schema's association definitions, and the nested
+`properties` struct from `GET /crm/properties/2026-09/{objectTypeId}`. For
+`lfcc_asset` those are `id`, `createdAt`, `updatedAt`, `archived`, `contacts`, and
+`properties` (`asset_name`, `asset_tier`, `asset_value`, `hs_createdate`,
+`hs_lastmodifieddate`, `hs_object_id`); `contacts` gains an `lfcc_asset` column.
+The search cursor property is `hs_lastmodifieddate`.
+
 ### Cursor property mapping
 
 The search API filters on the property-level cursor field, which differs from
