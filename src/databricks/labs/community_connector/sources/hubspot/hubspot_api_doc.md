@@ -73,7 +73,8 @@ responses. Discovery 403 is tolerated with a `RuntimeWarning` and leaves standar
 CRM reads available without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
 columns. Explicit custom-object reads also fail closed when discovery is
-unavailable. If the date-versioned route reports 404 or 410, the connector
+unavailable; a requested custom table name stays listed and its read raises
+the cached discovery error. If the date-versioned route reports 404 or 410, the connector
 falls back to `GET /crm/v3/schemas` for tenant compatibility.
 
 ### Custom object tables

@@ -47,7 +47,7 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 ### Compatibility
 - Standard tables gain one nullable association column per discovered custom object associated with them (for example `contacts.<custom_object>`). Existing columns keep their names and types.
 - Custom-object tables stay `cdc` unless `custom_object_deletes=true`.
-- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns. A 403 lists standard tables only and emits a `RuntimeWarning`.
+- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns; a custom table name the caller requests stays listed and its read raises the discovery error. A 403 lists standard tables only and emits a `RuntimeWarning`.
 - Switching `association_sync_mode` on an existing table changes its ingestion type and needs a full refresh of that table.
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 
