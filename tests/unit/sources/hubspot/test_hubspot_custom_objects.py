@@ -1,6 +1,7 @@
 """Custom table aliases must resolve to objectTypeId on every API read path."""
 
 import runpy
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest import mock
 import pytest
 import requests
 import yaml
+from pyspark import cloudpickle
 from pyspark.sql.types import ArrayType, StringType, StructType, _make_type_verifier
 
 from databricks.labs.community_connector.sources.hubspot import hubspot as hubspot_module
@@ -583,6 +585,80 @@ def test_named_custom_table_stays_listed_after_discovery_failure(generated, read
                 calls[read](table)
             assert "Unsupported table" not in str(exc_info.value)
         assert conn.list_tables() == standard + ["cars"] + resources
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_concurrent_reads_register_a_named_custom_table_once(generated):
+    """Two reads naming the same table at once must list it once.
+
+    Codex reproduced ["cars", "cars"]: each read captured the table list,
+    saw "cars" missing, then both registered it. The barrier forces that
+    interleaving: both threads hold their snapshot before either registers.
+    """
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    with mock.patch("requests.get", return_value=_Response(status_code=500)):
+        with pytest.warns(RuntimeWarning, match="tables only"):
+            baseline = conn.list_tables()
+        snapshot = conn.list_tables
+        barrier = threading.Barrier(2)
+
+        def racing_list_tables():
+            tables = snapshot()
+            if threading.current_thread() is not threading.main_thread():
+                barrier.wait(timeout=10)
+            return tables
+
+        conn.list_tables = racing_list_tables
+        errors = []
+
+        def read():
+            try:
+                conn.read_table_metadata("cars", {})
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=read) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert not any(thread.is_alive() for thread in threads)
+        assert len(errors) == 2 and all("status=500" in error for error in errors)
+        tables = snapshot()
+    assert list(conn._named_custom_tables) == ["cars"]
+    assert tables.count("cars") == 1
+    # Here named custom tables sit before the exposed resource tables.
+    resources = conn._non_crm.list_tables()
+    assert baseline == list(conn._STANDARD_OBJECT_TYPES) + resources
+    assert tables == list(conn._STANDARD_OBJECT_TYPES) + ["cars"] + resources
+
+
+@pytest.mark.parametrize("generated", [
+    False,
+    pytest.param(True, marks=pytest.mark.xfail(
+        strict=True, raises=AttributeError,
+        reason=(
+            "pre-existing on 1dac449: HubspotNonCrm.get_table_schema uses "
+            "@lru_cache, which cloudpickle pickles by qualified name, and in the "
+            "generated single-file source that class is local to "
+            "register_lakeflow_source"
+        ),
+    )),
+])
+def test_connector_with_named_custom_tables_still_pickles(generated):
+    """Spark ships the connector to executors: the lock must not block pickling."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = lambda _seconds: None  # a Mock would not pickle
+    with mock.patch("requests.get", return_value=_Response(status_code=500)):
+        with pytest.warns(RuntimeWarning, match="tables only"):
+            conn.list_tables()
+        with pytest.raises(RuntimeError, match="status=500"):
+            conn.get_table_schema("cars", {})
+    copy = cloudpickle.loads(cloudpickle.dumps(conn))
+    assert copy.list_tables() == conn.list_tables()
+    with copy._named_custom_tables_lock:
+        pass
 
 
 @pytest.mark.parametrize("generated", [False, True])
