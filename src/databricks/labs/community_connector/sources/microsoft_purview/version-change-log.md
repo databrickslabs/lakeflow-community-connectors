@@ -10,7 +10,8 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### Compatibility
 - Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.1. A read that got an empty page with a `nextLink` now continues to the next page.
-- The `dq_*` tables need a Purview role that can read data quality, and read access to the domains' data products and data assets. Tested against the source simulator only (`needs-live-testing`).
+- The `dq_*` tables need a data quality role on each governance domain they read. The read-only roles Microsoft documents are Data Quality Metadata Reader and Data Quality Reader, each with Governance Domain Reader and Global or Local Catalog Reader. Live, a user with only Data Catalog Reader got `DataQualityEntityAccessForbidden` on domains without a data quality role, and read everything with Data Quality Steward and Data Product Owner on the domain. The reader roles were not tried live.
+- Validated live on 2026-12-11 against a test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types through both paths, with `continuationToken` paging on the domain asset list. `dq_rule_results` was not validated live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0` (adds the upper cap).
 
 ### Upgrade instructions
@@ -20,7 +21,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - Safe: downgrading to 1.0.2 removes the three tables and restores the old paging.
 
 ### References
-- PR: <link>
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/362
 
 ## 1.0.2 — 2026-12-16 - PATCH
 

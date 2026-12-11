@@ -209,7 +209,9 @@ The `dq_*` tables read the Purview Data Quality API (`api-version=2026-01-12-pre
 
 Rows are deduplicated on the primary key. A 404 on a rules or snapshots call means the asset has no rules or no run yet and is skipped; any other error fails the read. All three tables are full snapshots: the latest-run call has no timestamp, so `dq_rule_results` holds only the latest run, and a run that both starts and is replaced between two pipeline updates is not kept.
 
-**Permissions.** Besides reading the catalog, the principal needs a Purview role that can read data quality, and must be able to read the domains' data products and data assets.
+**Permissions.** Besides reading the catalog, the principal needs a data quality role on each governance domain it reads. Microsoft documents two read-only ones, assigned on the domain's **Roles** tab: **Data Quality Metadata Reader** (rule definitions and rule-level scores, no error records) and **Data Quality Reader** (all data quality insights and rule definitions). Each also needs **Governance Domain Reader** and either **Global Catalog Reader** or **Local Catalog Reader** ([roles and permissions](https://learn.microsoft.com/en-us/purview/data-governance-roles-permissions)). In the live test, a user with only Data Catalog Reader read the catalog but got `403 DataQualityEntityAccessForbidden` on the data quality calls for domains where it had no data quality role; with **Data Quality Steward** and **Data Product Owner** on the domain, it read everything. The two reader roles were not tried live.
+
+**Call volume.** Each `dq_*` table walks domains, data products and assets on its own, so reading all three tables makes that walk three times. One table's read makes these GET calls, one at a time: the `businessdomains` list; per domain, the `dataProducts` list and the list of assets outside data products; per data product, its relationships list; then one call per asset (`rules` for `dq_rules`, `snapshots` for `dq_rule_results`, and for `dq_assets` a `dataAssets` call per data-product asset). Each list is one call per page. With D domains, P data products and A assets, that is roughly 1 + 2D + P + A calls per table. On a large tenant, set `domain_id` to read one domain and its subdomains, or put the `dq_*` tables in a pipeline that runs less often than the catalog tables.
 
 **Subdomains.** Data products made in a subdomain are listed only under that subdomain (the `domainId` filter on data products is exact). The DQ tables follow `parentId` down from each domain, so `domain_id` set to a parent reaches them. On the `data_products` table, `domain_id` stays exact.
 
@@ -227,9 +229,11 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 - The injected bearer token expired or the UC connection could not mint one (bad `client_id` / `client_secret`, wrong `tenant_id`).
 - The service principal is not assigned a Purview Unified Catalog data-plane reader role.
 - A `403` typically means the token is valid but the principal lacks the governance-domain read permission.
+- A `403 DataQualityEntityAccessForbidden` on a `dq_*` table means the principal has no data quality role on one of the domains it reads (see [Data quality](#data-quality)). The read fails rather than skipping that domain.
 
 **Fix:**
 - Confirm the service principal is assigned a Data Catalog Reader (or equivalent) role in the Purview governance portal at the appropriate scope.
+- For the `dq_*` tables, assign a data quality reader role on each domain, or set `domain_id` to a domain where the principal has one.
 - Verify `tenant_id` and that the token is minted with scope `https://purview.azure.net/.default`.
 
 ### Empty results / no data
@@ -256,7 +260,7 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 - **No count-based batching yet (`max_records_per_batch` not honored on cdc tables)** — because `orderBy` on the nested cursor path (`systemData/lastModifiedAt`) is unverified against a live tenant, records are treated as unordered and the full collection is drained per run (bounded by the init-time cap). Once ordered reads are confirmed live, a soft, tie-group-aware count cap can be enabled. See the connector docstring.
 - **No delete feed** — these list endpoints do not expose a deletion feed. Soft-deleted entities may surface via `systemData.provisioningState = SoftDeleted` / `expiredAt`, but the connector does not emit tombstones; the `cdc` tables use `cdc` (not `cdc_with_deletes`). Use the framework's full-refresh option to drop stale rows.
 - **No partitioned reads** — a single sequential driver-side reader (see [Why not partitioned reads?](#why-not-partitioned-reads)).
-- **Data quality is preview and opt-in** — the `dq_*` tables need `include_data_quality`. They have been tested against the source simulator, with response shapes taken from a live tenant.
+- **Data quality is preview and opt-in** — the `dq_*` tables need `include_data_quality`. On 2026-12-11 the connector read a live test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types through both paths, with `continuationToken` paging on the domain asset list. `dq_rule_results` has not been read live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
 - **Six tables** — the older Atlas Data Map surface (entities/assets, classifications, entity-level term assignments) is **not** covered by this connector. OKRs and critical data elements in the Unified Catalog are deferred.
 - **Contact IDs are unresolved Entra GUIDs** — `contacts.*[].id` are Entra user object IDs; resolving them to names/emails requires a separate Microsoft Graph call, left to the hydration layer.
 
@@ -268,7 +272,7 @@ A few behaviors must be confirmed against a live Purview tenant (flagged in code
 - **`nextLink` semantics** — confirm the `nextLink` URL is absolute and self-contained (embeds `api-version` + `$skipToken`/`skip`) across all three endpoints, as assumed by `next_link_paginate`.
 - **Soft-delete surfacing** — whether soft-deleted products/terms appear with `provisioningState = SoftDeleted` and whether `lastModifiedAt` advances on deletion (needed before enabling `cdc_with_deletes`).
 - **Rate-limit behavior** — actual `429` / `Retry-After` behavior on a small tenant during large first-loads.
-- **Data quality** — that the data-product path returns portal-made rules end to end through the connector; the asset-list `continuationToken` across several pages and the `dataProductId` all-zeros filter; the fields of live asset-list records (the live response seen was empty); whether a never-run asset answers 404 or an empty snapshot.
+- **Data quality** — `dq_rule_results` against a real scan run; whether a never-run asset answers 404 or an empty snapshot; the data quality calls with a service principal token (the live read used a user token); the two data quality reader roles.
 
 ## References
 
