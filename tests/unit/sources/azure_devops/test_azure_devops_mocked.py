@@ -9,7 +9,7 @@ Each test targets a specific past bug or contract so a future regression
 surfaces here instead of being reported by a user.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import patch, MagicMock
 
 import pytest
 
@@ -194,6 +194,192 @@ def test_workitems_wiql_scoped_to_project(conn):
 
     query = conn._session.post.call_args.kwargs["json"]["query"]
     assert "[System.TeamProject] = 'projA'" in query
+
+
+# ---------------------------------------------------------------------------
+# Offset must advance on every non-empty batch (#307). Spark's
+# SimpleDataSourceStreamReader aborts a managed run with
+# SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE otherwise.
+# ---------------------------------------------------------------------------
+
+
+def _items(*pairs):
+    """Work items as the bulk GET returns them: ``fields`` is a dict."""
+    return {
+        "count": len(pairs),
+        "value": [
+            {"id": i, "rev": 1, "fields": {"System.Id": i, "System.ChangedDate": changed}}
+            for i, changed in pairs
+        ],
+    }
+
+
+def test_workitems_explicit_ids_first_call_advances_offset(conn):
+    """With the ``ids`` option, the first call used to return the items with the
+    unchanged offset ``{}``, aborting the first batch of a managed run."""
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-01T10:00:00Z"), (2, "2024-01-03T10:00:00Z"))
+    )
+
+    records, offset = conn._read_workitems({}, {"project": "proj1", "ids": "1,2"})
+
+    assert [r["id"] for r in records] == [1, 2]
+    assert offset == {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "1,2"}
+    conn._session.post.assert_not_called()  # explicit ids skip WIQL discovery
+
+
+def test_workitems_explicit_ids_unchanged_returns_empty_batch(conn):
+    """Nothing changed since the watermark: empty batch, same offset (converges)."""
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-01T10:00:00Z"), (2, "2024-01-03T10:00:00Z"))
+    )
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "1,2"}
+
+    records, offset = conn._read_workitems(start, {"project": "proj1", "ids": "2, 1"})
+
+    assert list(records) == []
+    assert offset == start  # same selection, in any order or spacing
+
+
+def test_workitems_new_ids_list_forces_one_batch(conn):
+    """Adding item 15, which last changed before the watermark, must still land:
+    a changed selection emits the selected items once, then converges."""
+    conn._session.get.return_value = _response(
+        json_body=_items(
+            (2, "2024-01-01T10:00:00Z"), (10, "2024-01-03T10:00:00Z"), (15, "2023-06-01T10:00:00Z")
+        )
+    )
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "2,10"}
+
+    records, offset = conn._read_workitems(start, {"project": "proj1", "ids": "2,10,15"})
+    assert sorted(r["id"] for r in records) == [2, 10, 15]
+    assert offset == {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "2,10,15"}
+
+    again, offset2 = conn._read_workitems(offset, {"project": "proj1", "ids": "2,10,15"})
+    assert list(again) == []
+    assert offset2 == offset
+
+
+def test_workitems_ids_across_projects_emit_each_item_once(conn):
+    """With ``ids`` and no ``project``, every project is read and the bulk GET
+    returns the listed items whatever project is in the URL. Each item must
+    land once, under its own project, and only its project's watermark moves."""
+    body = {
+        "count": 2,
+        "value": [
+            {"id": 1, "rev": 1, "fields": {"System.Id": 1, "System.TeamProject": "ProjA",
+                                           "System.ChangedDate": "2024-01-01T10:00:00Z"}},
+            {"id": 2, "rev": 1, "fields": {"System.Id": 2, "System.TeamProject": "projB",
+                                           "System.ChangedDate": "2024-02-01T10:00:00Z"}},
+        ],
+    }
+    conn._session.get.return_value = _response(json_body=body)
+
+    with patch.object(conn, "_resolve_projects", return_value=["projA", "projB"]):
+        records, offset = conn._read_workitems({}, {"ids": "1,2"})
+
+    records = list(records)
+    assert sorted(r["id"] for r in records) == [1, 2]
+    assert {r["id"]: r["project_name"] for r in records} == {1: "projA", 2: "projB"}
+    assert offset["watermarks"] == {
+        "projA": "2024-01-01T10:00:00Z", "projB": "2024-02-01T10:00:00Z",
+    }
+
+
+def test_workitems_switch_from_ids_to_wiql_forces_one_batch(conn):
+    conn._session.post.return_value = _response(json_body={"workItems": [{"id": 2}, {"id": 10}]})
+    conn._session.get.return_value = _response(
+        json_body=_items((2, "2024-01-01T10:00:00Z"), (10, "2024-01-03T10:00:00Z"))
+    )
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "2,10"}
+
+    records, offset = conn._read_workitems(start, {"project": "proj1"})
+    assert sorted(r["id"] for r in records) == [2, 10]
+    assert offset == {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}}
+
+
+def test_workitems_offset_saved_before_ids_tracking_emits_once(conn):
+    """A 0.1.0-era offset has no ``ids`` key: one batch re-reads the selection
+    (CDC dedupes it on ``rev``), then the run converges."""
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-01T10:00:00Z"), (2, "2024-01-03T10:00:00Z"))
+    )
+    old = {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}}
+
+    records, offset = conn._read_workitems(old, {"project": "proj1", "ids": "1,2"})
+    assert [r["id"] for r in records] == [1, 2]
+    assert offset == {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}, "ids": "1,2"}
+
+
+def test_workitems_changed_date_compares_as_timestamp(conn):
+    """As strings, ``.5Z`` sorts after ``.51Z``; as timestamps, .51 is later."""
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-03T10:00:00.51Z"))
+    )
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00.5Z"}, "ids": "1"}
+
+    records, offset = conn._read_workitems(start, {"project": "proj1", "ids": "1"})
+    assert [r["id"] for r in records] == [1]
+    assert offset["watermarks"]["proj1"] == "2024-01-03T10:00:00.51Z"
+
+
+def test_workitems_max_changed_date_uses_timestamp_order(conn):
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-03T10:00:00.51Z"), (2, "2024-01-03T10:00:00.5Z"))
+    )
+    _, offset = conn._read_workitems({}, {"project": "proj1", "ids": "1,2"})
+    assert offset["watermarks"]["proj1"] == "2024-01-03T10:00:00.51Z"
+
+
+def test_workitem_revisions_watermark_taken_from_next_link(conn):
+    """Microsoft's documented last batch can carry the token only inside
+    ``nextLink``. It used to be dropped, so no watermark was saved and the next
+    run re-read everything with an unchanged offset."""
+    conn._session.get.return_value = _response(
+        json_body={
+            "values": [{"id": 1, "rev": 1, "fields": {}}],
+            "isLastBatch": True,
+            "nextLink": (
+                "https://dev.azure.com/testorg/proj1/_apis/wit/reporting/"
+                "workItemRevisions?continuationToken=3;2;1&api-version=7.1"
+            ),
+        }
+    )
+
+    records, offset = conn._read_workitem_revisions({}, {"project": "proj1"})
+
+    assert len(list(records)) == 1
+    assert offset == {"watermarks": {"proj1": "3;2;1"}}
+
+
+def test_workitem_revisions_next_run_passes_watermark_and_converges(conn):
+    """The saved watermark is sent back; no newer revisions means an empty batch
+    with the same offset."""
+    conn._session.get.return_value = _response(
+        json_body={
+            "values": [],
+            "isLastBatch": True,
+            "nextLink": (
+                "https://dev.azure.com/testorg/proj1/_apis/wit/reporting/"
+                "workItemRevisions?continuationToken=3;2;1&api-version=7.1"
+            ),
+        }
+    )
+    start = {"watermarks": {"proj1": "3;2;1"}}
+
+    records, offset = conn._read_workitem_revisions(start, {"project": "proj1"})
+
+    assert list(records) == []
+    assert offset == start
+    params = conn._session.get.call_args.kwargs.get("params") or conn._session.get.call_args.args[1]
+    assert params["continuationToken"] == "3;2;1"
+
+
+def test_token_from_next_link_handles_missing_and_absent_param():
+    extract = AzureDevopsLakeflowConnect._token_from_next_link
+    assert extract(None) is None
+    assert extract("https://x/y?api-version=7.1") is None
+    assert extract("https://x/y?continuationToken=abc&api-version=7.1") == "abc"
 
 
 # ---------------------------------------------------------------------------

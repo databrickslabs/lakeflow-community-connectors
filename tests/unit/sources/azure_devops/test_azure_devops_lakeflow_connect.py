@@ -9,6 +9,21 @@ from tests.unit.sources.test_suite import LakeflowConnectTests
 class TestAzureDevopsConnector(LakeflowConnectTests):
     connector_class = AzureDevopsLakeflowConnect
     simulator_source = "azure_devops"
+    # The connector stamps the repository/project (and, for PR children, the
+    # parent PR) it iterated into the primary key, while the corpus records
+    # carry their own made-up parent IDs. Compare completeness on the record's
+    # own ID instead, which the connector passes through unchanged.
+    completeness_key_fields = {
+        "commits": ["commitId"],
+        "pullrequests": ["pullRequestId"],
+        "refs": ["name"],
+        "pushes": ["pushId"],
+        "pullrequest_threads": ["id"],
+        "pullrequest_workitems": ["id"],
+        "pullrequest_commits": ["commitId"],
+        "pullrequest_reviewers": ["id"],
+        "workitem_types": ["referenceName"],
+    }
     replay_config = {
         "organization": "simulator-org",
         "project": "simulator-project",
