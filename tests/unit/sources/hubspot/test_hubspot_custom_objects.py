@@ -642,7 +642,8 @@ def test_denied_custom_schema_scope_tolerates_resource_snapshot_reads(generated)
         return _Response({"results": [pipeline]})
 
     with mock.patch("requests.get", side_effect=get):
-        assert "pipelines" in conn.list_tables()
+        with pytest.warns(RuntimeWarning, match="HTTP 403"):
+            assert "pipelines" in conn.list_tables()
         rows, _ = conn.read_table("pipelines", {}, {})
         assert {row["objectTypeId"] for row in rows} == {"0-3", "0-5", "0-27"}
 
@@ -689,7 +690,8 @@ def test_discovery_rule_is_unified_across_standard_and_resource_reads(generated,
         "requests.post", side_effect=_empty_associations
     ), mock.patch("time.sleep"):
         if status == 403:
-            assert "pipelines" in conn.list_tables()
+            with pytest.warns(RuntimeWarning, match="HTTP 403"):
+                assert "pipelines" in conn.list_tables()
             for name, read in reads.items():
                 assert read() is not None, name
             assert conn._custom_objects_failure is None

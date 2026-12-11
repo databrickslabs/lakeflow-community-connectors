@@ -1,6 +1,7 @@
 """Offline snapshot protocol and consumer-schema tests for non-CRM resources."""
 
 import json
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
@@ -242,7 +243,9 @@ def test_empty_valid_snapshots_and_metadata(table):
     read, _, _ = helper(
         list_page() if table in {"contact_lists", "contact_list_memberships"} else page()
     )
-    with patch(NON_CRM_TEST_GET, return_value=response(page())):
+    # contact_lists' optional legacy-ID enrichment has no catalog here.
+    expected = pytest.warns(RuntimeWarning, match="legacyListId will be null") if table == "contact_lists" else nullcontext()
+    with patch(NON_CRM_TEST_GET, return_value=response(page())), expected:
         assert list(read.read_table(table, {})) == []
     metadata = read.read_table_metadata(table)
     assert metadata["ingestion_type"] == "snapshot"
@@ -297,7 +300,7 @@ def test_list_offsets_must_advance(offsets):
     read, _, _ = helper(
         *(list_page(offset=value, has_more=True, total=3) for value in offsets)
     )
-    with pytest.raises(RuntimeError, match="offset"):
+    with pytest.warns(RuntimeWarning, match="legacyListId will be null"), pytest.raises(RuntimeError, match="offset"):
         list(read.read_table("contact_lists", {}))
 
 
@@ -310,7 +313,7 @@ def test_list_offsets_must_advance(offsets):
 ])
 def test_malformed_list_offset_paging(payload):
     read, _, _ = helper(payload)
-    with pytest.raises(RuntimeError, match="offset"):
+    with pytest.warns(RuntimeWarning, match="legacyListId will be null"), pytest.raises(RuntimeError, match="offset"):
         list(read.read_table("contact_lists", {}))
 
 
@@ -421,10 +424,12 @@ def test_post_failure_after_page_and_noncontact_inventory_fail():
         list_page(contact_list(), offset=1, has_more=True, total=2),
         RuntimeError("transport failed"),
     )
-    with pytest.raises(RuntimeError, match="transport failed"):
+    with pytest.warns(RuntimeWarning, match="legacyListId will be null"), pytest.raises(RuntimeError, match="transport failed"):
         list(read.read_table("contact_lists", {}))
     read, _, _ = helper(list_page(contact_list(objectTypeId="0-2")))
-    with pytest.raises(RuntimeError, match="Non-contact"):
+    with pytest.warns(RuntimeWarning, match="legacyListId will be null"), pytest.raises(
+        RuntimeError, match="Non-contact"
+    ):
         list(read.read_table("contact_lists", {}))
 
 
@@ -448,7 +453,7 @@ def test_injected_partition_cannot_overwrite_conflicting_source_identity():
 
 def test_post_missing_results_is_not_empty_snapshot():
     read, _, _ = helper({})
-    with pytest.raises(RuntimeError, match="Malformed"):
+    with pytest.warns(RuntimeWarning, match="legacyListId will be null"), pytest.raises(RuntimeError, match="Malformed"):
         list(read.read_table("contact_lists", {}))
 
 
@@ -494,7 +499,7 @@ def test_contact_lists_include_current_and_legacy_ids():
 @pytest.mark.parametrize("status", [403, 404, 410])
 def test_unavailable_legacy_catalog_leaves_legacy_id_empty(status):
     read, post, _ = helper(list_page(contact_list("7856")))
-    with patch(NON_CRM_TEST_GET, return_value=response(status=status)):
+    with patch(NON_CRM_TEST_GET, return_value=response(status=status)), pytest.warns(RuntimeWarning, match="legacyListId will be null"):
         rows = list(read.read_table("contact_lists", {}))
     assert rows[0]["legacyListId"] is None
     assert post.call_count == 1
@@ -558,6 +563,6 @@ def test_optional_malformed_mapping_leaves_ids_empty():
     )
     with patch(NON_CRM_TEST_GET, return_value=response({
         "lists": [{"listId": "1"}], "has-more": False,
-    })):
+    })), pytest.warns(RuntimeWarning, match="legacyListId will be null"):
         rows = list(read.read_table("contact_lists", {}))
     assert rows[0]["legacyListId"] is None
