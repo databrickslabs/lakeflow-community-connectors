@@ -203,7 +203,8 @@ Data Governance REST API (`api.purview-service.microsoft.com/datagovernance/cata
 - Data products — ✅ ingested (`data_products`)
 - Glossary terms — ✅ ingested (`terms`)
 - OKRs (Objectives and Key Results) — not yet ingested
-- Critical data elements — not yet ingested (customer-requested; candidate enhancement)
+- Critical data elements — not yet ingested (candidate enhancement)
+- Data quality assets, rules and latest results — ✅ ingested, opt-in (`dq_assets`, `dq_rules`, `dq_rule_results`); see "Data Quality API" below
 
 ---
 
@@ -867,9 +868,25 @@ However, the connector should still handle token refresh defensively for very la
 | Object | Status |
 |---|---|
 | OKRs | Not yet ingested by this connector. |
-| Critical Data Elements | Not yet ingested; requested by customers (e.g. Altria) — candidate enhancement. |
+| Critical Data Elements | Not yet ingested — candidate enhancement. |
 
 ---
+
+## Data Quality API (`dq_assets`, `dq_rules`, `dq_rule_results`)
+
+Purview Data Quality has its own REST API, versioned apart from the catalog API (`api-version=2026-01-12-preview`, preview), on the same host. The connector reads two families of calls per business domain, subdomains included (`parentId`):
+
+| Step | Call | Response |
+|---|---|---|
+| Data products of a domain | `GET /datagovernance/catalog/dataProducts?domainId={d}` (`skip`/`top`) | `{value, count}`. Live: the filter is exact, so subdomain products need the subdomain's ID. |
+| Data assets of a product | `GET /datagovernance/catalog/dataProducts/{p}/relationships?entityType=DATAASSET` | `{value: [{entityId, relationshipType, ...}], nextLink}`; `entityId` is the catalog data asset ID. |
+| Catalog data asset | `GET /datagovernance/catalog/dataAssets/{a}?includeExtendedProperties=false&includeLineage=false` | `source.fqn`, `source.assetId` (Data Map ID), `source.assetType`. |
+| Rules (data product) | `GET /datagovernance/quality/business-domains/{d}/data-products/{p}/data-assets/{a}/rules` | Bare `RuleEntity[]` (confirmed live). Rules made in the portal are stored here, keyed by the catalog data asset ID; the "for asset DQ" calls return nothing for them. |
+| Latest run (data product) | `.../data-products/{p}/data-assets/{a}/snapshots` | `ScoreSnapshot`: `assetScore`, `rules[]` with `totalRows`, `passedRows`, `failedRows`, `emptyRows`, `miscastRows`, `score`; `job.jobId`. No timestamp. |
+| Assets outside data products | `GET /datagovernance/quality/business-domains/{d}/assets?dataProductId=00000000-0000-0000-0000-000000000000` | Documented `{value, nextLink}`; live `{"continuationToken": null, "response": []}`. Paged by sending `continuationToken` back as a query parameter. |
+| Rules / latest run (domain) | `.../business-domains/{d}/data-assets/{a}/rules` and `/snapshots`, with the same `dataProductId` | As above, keyed by the DQ asset ID. |
+
+A 404 on a rules or snapshots call means no rules or no run yet. Rule types (API enum, from a live validation error): `Timeliness`, `Unique`, `Regex`, `ReferenceCheck`, `Enumeration`, `CustomSQL`, `Like`, `CustomTruth`, `Duplicate`, `TypeMatch`, `NotNull`. `typeProperties` keys seen live: `column`; `columns`; `pattern` (Regex); `dataType` (TypeMatch); `condition` (CustomTruth, CustomSQL); and `referenceAsset`, `referenceDataProduct`, `referenceColumn` (ReferenceCheck). Portal rules also carry `filters`, `isClonedRule` and `threshold` on the rule itself, beside `typeProperties`; the connector does not ingest them. A Unity Catalog table's FQN is `databricks://<metastore-id>/catalogs/<catalog>/schemas/<schema>/tables/<table>`.
 
 ## Open Questions for Live Testing
 

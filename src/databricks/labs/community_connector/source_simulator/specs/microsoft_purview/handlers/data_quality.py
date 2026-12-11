@@ -1,0 +1,130 @@
+"""Custom handlers for the Purview Data Quality endpoints the dq_* tables read.
+
+These endpoints are scoped by path parameters (and, on the domain path, the
+``dataProductId`` query parameter), which the declarative params can't
+express, so the handlers read the ids from the URL and filter the corpus.
+Pages hold ``PAGE_SIZE`` records.
+
+* ``GET /datagovernance/catalog/dataProducts/{p}/relationships`` ->
+  ``{"value": [...], "nextLink"?}``: the ``data_product_relationships`` rows
+  of product ``p``, paged by an absolute ``nextLink``.
+* ``GET /datagovernance/catalog/dataAssets/{a}`` -> the ``data_assets`` record,
+  or 404.
+* ``GET .../business-domains/{d}/assets`` -> ``{"continuationToken": ...,
+  "response": [...]}``, the live shape (Microsoft documents ``{value,
+  nextLink}``): the ``dq_assets`` rows of domain ``d`` and ``dataProductId``.
+  The token is the next offset; null on the last page.
+* ``.../rules`` -> a bare list of ``dq_rules`` rows; ``.../snapshots`` -> the
+  ``dq_snapshots`` record, or 404. Both for ``.../data-products/{p}/data-assets/{a}/``
+  (data-product path) and ``.../data-assets/{a}/?dataProductId=`` (domain path).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+
+from requests.models import PreparedRequest, Response
+
+from databricks.labs.community_connector.source_simulator.cassette import ResponseRecord
+from databricks.labs.community_connector.source_simulator.interceptor import response_from_record
+
+PAGE_SIZE = 2
+ZERO = "00000000-0000-0000-0000-000000000000"
+_SCOPE = re.compile(r"/business-domains/([^/?]+)(?:/data-products/([^/?]+))?/data-assets/([^/?]+)/")
+
+
+def _respond(prep: PreparedRequest, body: Any, status: int = 200) -> Response:
+    rec = ResponseRecord(
+        status_code=status,
+        headers={"Content-Type": "application/json"},
+        body_text=json.dumps(body),
+        body_b64=None,
+        encoding="utf-8",
+        url=prep.url,
+    )
+    return response_from_record(rec, prep)
+
+
+def _not_found(prep: PreparedRequest) -> Response:
+    return _respond(prep, {"error": {"code": "NotFound", "message": "Not found"}}, 404)
+
+
+def _query(prep: PreparedRequest) -> dict[str, str]:
+    return {k: v[0] for k, v in parse_qs(urlsplit(prep.url or "").query).items()}
+
+
+def _segment(prep: PreparedRequest, after: str) -> str:
+    parts = urlsplit(prep.url or "").path.split("/")
+    return parts[parts.index(after) + 1]
+
+
+def _scope(prep: PreparedRequest) -> tuple[str, str, str]:
+    """``(domain, product, asset)``: the product from the path, or the query."""
+    domain, product, asset = _SCOPE.search(prep.url or "").groups()
+    return domain, product or _query(prep).get("dataProductId") or ZERO, asset
+
+
+def serve_relationships(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
+    product = _segment(prep, "dataProducts")
+    rows = [
+        {k: v for k, v in r.items() if k != "dataProductId"}
+        for r in corpus.get("data_product_relationships") or []
+        if r["dataProductId"] == product
+    ]
+    query = _query(prep)
+    start = int(query.get("continuationToken") or 0)
+    body: dict[str, Any] = {"value": rows[start : start + PAGE_SIZE]}
+    if start + PAGE_SIZE < len(rows):
+        next_query = urlencode(dict(query, continuationToken=start + PAGE_SIZE))
+        body["nextLink"] = urlunsplit(urlsplit(prep.url or "")._replace(query=next_query))
+    return _respond(prep, body)
+
+
+def serve_data_asset(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
+    asset = _segment(prep, "dataAssets")
+    for row in corpus.get("data_assets") or []:
+        if row["id"] == asset:
+            return _respond(prep, row)
+    return _not_found(prep)
+
+
+def serve_assets(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
+    domain = _segment(prep, "business-domains")
+    query = _query(prep)
+    rows = [
+        r
+        for r in corpus.get("dq_assets") or []
+        if r["businessDomainId"] == domain
+        and r["dataProductId"] == query.get("dataProductId", r["dataProductId"])
+    ]
+    start = int(query.get("continuationToken") or 0)
+    more = start + PAGE_SIZE < len(rows)
+    return _respond(
+        prep,
+        {
+            "continuationToken": str(start + PAGE_SIZE) if more else None,
+            "response": rows[start : start + PAGE_SIZE],
+        },
+    )
+
+
+def serve_rules(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
+    scope = _scope(prep)
+    rows = [
+        r
+        for r in corpus.get("dq_rules") or []
+        if tuple(r[k]["referenceId"] for k in ("businessDomain", "dataProduct", "dataAsset"))
+        == scope
+    ]
+    return _respond(prep, rows)
+
+
+def serve_snapshot(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
+    scope = _scope(prep)
+    for snap in corpus.get("dq_snapshots") or []:
+        if (snap["businessDomainId"], snap["dataProductId"], snap["assetId"]) == scope:
+            return _respond(prep, snap)
+    return _not_found(prep)

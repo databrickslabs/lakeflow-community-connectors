@@ -15,11 +15,15 @@ models across the endpoints this connector uses:
 Both list shapes wrap records in a ``value`` array. ``next_link_paginate``
 handles the ``nextLink`` continuation; ``skip_top_paginate`` handles
 ``skip``/``top`` (and still follows a ``nextLink`` if one is ever returned).
+The Data Quality "for asset DQ" asset list pages differently, by a
+``continuationToken`` sent back as a query parameter (``token_paginate``).
+Every page must hold its records in a list (``page_records``).
 
 All requests carry an explicit ``timeout`` and retry on 429/5xx with
 exponential backoff (honouring ``Retry-After`` when present).
 """
 
+import json
 import time
 from typing import Any, Iterator
 
@@ -71,15 +75,36 @@ def api_get(
     params: dict[str, str] | None,
     label: str,
     timeout: int = DEFAULT_TIMEOUT,
-) -> dict:
-    """GET and return parsed JSON, raising RuntimeError on non-200 responses."""
+    missing_ok: bool = False,
+) -> Any:
+    """GET and return parsed JSON, raising RuntimeError on non-200 responses.
+
+    With ``missing_ok``, a 404 returns ``None``: the Data Quality API answers
+    404 for an asset with no rules or no run yet.
+    """
     response = request_with_retry(session, url, params, timeout=timeout)
+    if missing_ok and response.status_code == 404:
+        return None
     if response.status_code != 200:
         raise RuntimeError(
             f"Microsoft Purview API error for {label}: "
             f"{response.status_code} {response.text}"
         )
     return response.json()
+
+
+def page_records(body: Any, records_key: str | None, label: str) -> list:
+    """The records of a page: ``body[records_key]``, or ``body`` itself when
+    ``records_key`` is None. Raises unless that is a list, so a response shape
+    the connector doesn't know fails the read instead of reading as empty."""
+    records = body.get(records_key) if records_key and isinstance(body, dict) else body
+    if not isinstance(records, list):
+        found = sorted(body) if isinstance(body, dict) else type(body).__name__
+        raise RuntimeError(
+            f"Microsoft Purview API returned an unrecognized {label} response: expected "
+            f"a list{f' under {records_key!r}' if records_key else ''}, got {found}"
+        )
+    return records
 
 
 def next_link_paginate(
@@ -97,7 +122,9 @@ def next_link_paginate(
     the absolute ``nextLink`` URL from the previous ``PagedX`` body (which
     already embeds ``api-version``, ``$skipToken``/``skip``, and any filters),
     so ``params`` is only applied to the first call. Stops when ``nextLink`` is
-    absent or a page is empty.
+    absent. An empty page with a ``nextLink`` is followed (the link, not the
+    page, says whether more records exist); a ``nextLink`` already followed
+    raises instead of looping.
 
     Used for ``businessdomains`` (``$skipToken`` continuation), ``dataProducts``
     and ``terms`` (``skip``/``top``) — all three share the ``{value, nextLink}``
@@ -105,16 +132,17 @@ def next_link_paginate(
     """
     page_params: dict[str, str] | None = dict(params)
     next_url: str | None = url
+    seen: set[str] = set()
     while next_url:
         body = api_get(session, next_url, page_params, label, timeout=timeout)
-        batch = body.get(records_key) or []
-        yield from batch
+        yield from page_records(body, records_key, label)
 
         next_url = body.get("nextLink")
         # nextLink is a fully-formed absolute URL; don't re-apply query params.
         page_params = None
-        if not batch:
-            break
+        if next_url in seen:
+            raise RuntimeError(f"Microsoft Purview API repeated the nextLink for {label}")
+        seen.add(next_url)
 
 
 def skip_top_paginate(
@@ -135,8 +163,8 @@ def skip_top_paginate(
     * ``skip`` advances by the number of records actually returned (not by
       ``top``), so a server that caps ``top`` below the requested size still
       pages correctly instead of stopping early.
-    * Stops on an empty page, or once ``skip`` reaches ``count`` when the
-      response reports it.
+    * Stops on an empty page without a ``nextLink``, or once ``skip`` reaches
+      ``count`` when the response reports it.
     * If a response ever does carry a ``nextLink``, it is followed instead
       (it already embeds ``skip``/``top``), so the helper works with either
       continuation shape.
@@ -154,8 +182,11 @@ def skip_top_paginate(
             page_params["skip"] = str(skip)
             body = api_get(session, url, page_params, label, timeout=timeout)
 
-        batch = body.get(records_key) or []
+        batch = page_records(body, records_key, label)
+        next_url = body.get("nextLink") or None
         if not batch:
+            if next_url:
+                continue
             return
         first_id = batch[0].get("id") if isinstance(batch[0], dict) else None
         if first_id is not None and first_id == prev_first_id:
@@ -165,12 +196,65 @@ def skip_top_paginate(
         yield from batch
         skip += len(batch)
 
-        next_url = body.get("nextLink") or None
         if next_url:
             continue
         count = body.get("count")
         if isinstance(count, int) and skip >= count:
             return
+
+
+def token_paginate(
+    session: requests.Session,
+    url: str,
+    params: dict[str, str],
+    label: str,
+    records_key: str = "response",
+    token_key: str = "continuationToken",
+    *,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> Iterator[dict[str, Any]]:
+    """Yield records from an endpoint paged by a continuation token.
+
+    The live Data Quality asset list answers ``{"continuationToken": ...,
+    "response": [...]}``. The token goes back as the ``continuationToken``
+    query parameter with the original ``params``; paging ends at a null or
+    empty token. A token already sent raises instead of looping.
+    """
+    page_params = dict(params)
+    seen: set[str] = set()
+    while True:
+        body = api_get(session, url, page_params, label, timeout=timeout)
+        yield from page_records(body, records_key, label)
+        token = body.get(token_key)
+        if not token:
+            return
+        if token in seen:
+            raise RuntimeError(f"Microsoft Purview API repeated the {token_key} for {label}")
+        seen.add(token)
+        page_params = dict(params, **{token_key: token})
+
+
+def type_properties_columns(props: Any) -> dict[str, Any]:
+    """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
+
+    ``column``/``columns`` are ``{type, value}`` objects, kept as names. Settings
+    the portal puts beside ``typeProperties`` (``filters``, ``threshold``) are
+    not ingested.
+    """
+    props = props if isinstance(props, dict) else {}
+    column = props.get("column")
+    columns = props.get("columns")
+    return {
+        "typeProperties": json.dumps(props, sort_keys=True) if props else None,
+        "column": column.get("value") if isinstance(column, dict) else None,
+        "columns": (
+            [c.get("value") for c in columns if isinstance(c, dict)]
+            if isinstance(columns, list)
+            else None
+        ),
+        "condition": props.get("condition"),
+        "pattern": props.get("pattern"),
+    }
 
 
 def empty_structs_to_none(record: dict[str, Any], schema: Any) -> dict[str, Any]:
