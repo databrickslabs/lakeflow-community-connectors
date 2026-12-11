@@ -284,6 +284,19 @@ class TestSkipTopPaginate:
         out = list(skip_top_paginate(session, "https://x/t", {"top": "2"}, "t"))
         assert [r["id"] for r in out] == ["a"]
 
+    def test_repeated_empty_next_link_raises(self):
+        # Review repro: every page is {"value": [], "nextLink": X} with the same X.
+        class _Repeating:
+            calls = 0
+
+            def get(self, url, params=None, timeout=None):
+                self.calls += 1
+                assert self.calls < 10, "still looping"
+                return _Resp(json_body={"value": [], "nextLink": "https://x/next"})
+
+        with pytest.raises(RuntimeError, match="repeated the nextLink for terms"):
+            list(skip_top_paginate(_Repeating(), "https://x", {"top": "2"}, "terms"))
+
     def test_stops_on_empty_page_when_no_count(self):
         session = _Session([
             _Resp(json_body={"value": self._recs("a", "b")}),

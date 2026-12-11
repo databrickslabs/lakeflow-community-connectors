@@ -1042,13 +1042,14 @@ def register_lakeflow_source(spark):
           ``count`` when the response reports it.
         * If a response ever does carry a ``nextLink``, it is followed instead
           (it already embeds ``skip``/``top``), so the helper works with either
-          continuation shape.
+          continuation shape. A ``nextLink`` already followed raises.
         * Guard: if a page repeats the previous page's first record (a server
           ignoring ``skip``), stop rather than loop forever re-reading it.
         """
         skip = 0
         prev_first_id: Any = None
         next_url: str | None = None
+        seen: set[str] = set()
         while True:
             if next_url:
                 body = api_get(session, next_url, None, label, timeout=timeout)
@@ -1059,6 +1060,10 @@ def register_lakeflow_source(spark):
 
             batch = page_records(body, records_key, label)
             next_url = body.get("nextLink") or None
+            if next_url in seen:
+                raise RuntimeError(f"Microsoft Purview API repeated the nextLink for {label}")
+            if next_url:
+                seen.add(next_url)
             if not batch:
                 if next_url:
                     continue
