@@ -22,12 +22,13 @@ def _links(parent, to_type, corpus):
 
 
 # Standard object names, their objectTypeIds, and the singular names HubSpot
-# uses in NO_ASSOCIATIONS_FOUND messages and context.
+# uses in NO_ASSOCIATIONS_FOUND messages and context (as observed in live
+# responses; meetings are "meeting_event", custom objects use the schema name).
 _STANDARD_TYPES = {
     "contacts": ("0-1", "contact"), "companies": ("0-2", "company"),
     "deals": ("0-3", "deal"), "tickets": ("0-5", "ticket"),
     "calls": ("0-48", "call"), "emails": ("0-49", "email"),
-    "meetings": ("0-47", "meeting"), "tasks": ("0-27", "task"),
+    "meetings": ("0-47", "meeting_event"), "tasks": ("0-27", "task"),
     "notes": ("0-46", "note"),
 }
 # HUBSPOT_DEFINED default typeIds, only those confirmed in HubSpot's

@@ -5,6 +5,7 @@ mocks: discovery, property schema, metadata, the objectTypeId-addressed
 listing, and association hydration in both directions.
 """
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -258,3 +259,24 @@ def test_typed_associations_read_through_207_batches(generated):
     assert contacts["1000"][CUSTOM_TABLE] == [
         {"id": "5001", "typeId": 2, "category": "USER_DEFINED", "label": None}]
     assert contacts["1001"][CUSTOM_TABLE] == []
+
+
+# Singular object-type names HubSpot puts in NO_ASSOCIATIONS_FOUND errors, as
+# recorded from a live portal. Meetings are "meeting_event", not "meeting".
+LIVE_CONTEXT_NAMES = {
+    "contacts": "contact", "companies": "company", "deals": "deal",
+    "tickets": "ticket", "calls": "call", "emails": "email",
+    "meetings": "meeting_event", "tasks": "task", "notes": "note",
+}
+
+
+@pytest.mark.usefixtures("simulated")
+@pytest.mark.parametrize("table", sorted(LIVE_CONTEXT_NAMES))
+def test_no_associations_error_context_uses_live_type_names(table):
+    corpus = json.loads((SPEC_DIR / "corpus" / f"{table}.json").read_text())
+    parent = next(r["id"] for r in corpus if not r.get(CUSTOM_TABLE))
+    name = LIVE_CONTEXT_NAMES[table]
+    outbound = _batch_read(table, CUSTOM_TYPE_ID, parent).json()
+    assert outbound["errors"] == [_no_associations(CUSTOM_TABLE, name, parent)]
+    inbound = _batch_read(CUSTOM_TYPE_ID, table, "5002").json()  # 5002 has no links
+    assert inbound["errors"] == [_no_associations(name, CUSTOM_TABLE, "5002")]
