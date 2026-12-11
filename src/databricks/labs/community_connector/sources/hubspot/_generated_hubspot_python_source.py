@@ -55,11 +55,9 @@ import base64
 import hashlib
 import math
 import requests
-import shutil
 import sqlite3
 import tempfile
 import warnings
-import weakref
 
 
 def register_lakeflow_source(spark):
@@ -663,11 +661,6 @@ def register_lakeflow_source(spark):
         raise RuntimeError(f"Malformed HubSpot association {kind}")
 
 
-    def _association_id_order(value: str) -> tuple:
-        """Order HubSpot's numeric IDs numerically (``9`` before ``10``)."""
-        return (0, int(value), "") if value.isdigit() else (1, 0, value)
-
-
     def _association_edge(kind: dict) -> tuple[int, str, str | None]:
         """Return a validated association type, category and optional label."""
         type_id = kind.get("typeId") if isinstance(kind, dict) else None
@@ -717,7 +710,7 @@ def register_lakeflow_source(spark):
             self._sleep = sleep
             self._get = get
 
-        def read(
+        def read(  # pylint: disable=too-many-locals,too-many-nested-blocks,too-many-statements
             self,
             from_type: str,
             to_type: str,
@@ -725,7 +718,7 @@ def register_lakeflow_source(spark):
             *,
             with_types: bool = False,
         ) -> dict[str, list]:
-            """Return unique target IDs (numeric order) or typed edges.
+            """Return sorted unique target IDs or typed edges.
 
             Five additional attempts are allowed for each unresolved parent/page.
             Successful pages reset that budget, so legitimate page counts are unlimited.
@@ -738,133 +731,108 @@ def register_lakeflow_source(spark):
                 raise RuntimeError("Duplicate HubSpot association requested parent ID")
             targets = {parent: set() for parent in parents}
             url = (
-                f"{self.base_url}/crm/v4/associations/"
+                f"{self.base_url}/crm/associations/2026-09/"
                 f"{from_type}/{to_type}/batch/read"
             )
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
-                self._read_chunk(
-                    (url, from_type, to_type, with_types),
-                    parents[start : start + ASSOCIATION_BATCH_READ_SIZE],
-                    targets,
-                )
-            return self._finished(targets, with_types)
-
-        def _read_chunk(self, request, chunk, targets) -> None:
-            """Drain one batch-read chunk, committing each parent's pages into ``targets``."""
-            url, from_type, to_type, with_types = request
-            pending = dict.fromkeys(chunk)
-            state = {
-                "retries": dict.fromkeys(pending, 0),
-                "pages": dict.fromkeys(pending, 0),
-                "seen": {parent: set() for parent in pending},
-            }
-            while pending:
-                inputs = [
-                    {"id": parent, **({"after": cursor} if cursor is not None else {})}
-                    for parent, cursor in pending.items()
-                ]
-                data = self._post(
-                    "associations", url, {"inputs": inputs}, ASSOCIATION_MIN_INTERVAL_S
-                )
-                results = self._validate_results(data, pending, with_types=with_types)
-                empty, has_errors = self._batch_errors(data)
-                unresolved = []
-                for parent in list(pending):
-                    if parent in empty and parent not in results and not has_errors:
-                        # HubSpot answers a parent with no links explicitly, so
-                        # this is a result rather than a failure: record the
-                        # empty set and move on instead of retrying and then
-                        # asking for each parent again individually.
-                        del pending[parent]
-                        continue
-                    # A returned parent page is valid on its own: HubSpot
-                    # answered it. Keep it even when the same batch carries
-                    # errors, and retry only the parents that are missing.
-                    if data.get("status") == "COMPLETE" and parent in results:
-                        self._advance_parent(parent, results[parent], pending, state, targets)
-                        continue
-                    if state["retries"][parent] < ASSOCIATION_MAX_RETRIES:
-                        state["retries"][parent] += 1
-                        unresolved.append(state["retries"][parent])
-                        continue
-                    if self._get is None or not self._can_reconcile_not_found(data):
-                        raise self._exhausted(data, from_type, to_type, len(pending), len(results))
-                    # GET and batch cursors are not interchangeable. Complete
-                    # fresh reads before replacing any old pages.
-                    targets.update({
-                        item: self._read_one(from_type, to_type, item, with_types=with_types)
-                        for item in pending
-                    })
-                    pending.clear()
-                    break
-                if unresolved:
-                    self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
-
-        def _batch_errors(self, data) -> tuple[set, bool]:
-            """Return ``(empty parents, has unexplained errors)`` for one batch."""
-            errors = data.get("errors", [])
-            error_count = data.get("numErrors", 0)
-            if (not isinstance(errors, list) or isinstance(error_count, bool)
-                    or not isinstance(error_count, int) or error_count < 0):
-                raise RuntimeError("Malformed HubSpot association error envelope")
-            # Validate every NO_ASSOCIATIONS_FOUND error whatever the batch
-            # status, so a malformed one always fails closed with a wrapped
-            # RuntimeError. Only a COMPLETE batch may resolve parents.
-            empty = self._empty_association_parents(data)
-            if data.get("status") != "COMPLETE":
-                empty = set()
-            # NO_ASSOCIATIONS_FOUND errors name their parent in
-            # context.fromObjectId, so this one error kind is reliably
-            # attributable to a parent HubSpot explicitly answered. A batch whose
-            # errors are all explained carries no real failure; anything else
-            # still sends the batch's parents through the retry branch.
-            explained = [
-                error for error in errors if self._explains_empty_parents(error, empty)
-            ]
-            return empty, len(errors) > len(explained) or error_count > len(explained)
-
-        @staticmethod
-        def _advance_parent(parent, result, pending, state, targets) -> None:
-            found, cursor = result
-            state["pages"][parent] += 1
-            if state["pages"][parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
-                raise RuntimeError("HubSpot association parent exceeded the page limit")
-            if cursor is not None and cursor in state["seen"][parent]:
-                raise RuntimeError("Repeated or cyclic HubSpot association cursor")
-            targets[parent].update(found)
-            if cursor is None:
-                del pending[parent]
-            else:
-                state["seen"][parent].add(cursor)
-                pending[parent] = cursor
-                state["retries"][parent] = 0
-
-        @staticmethod
-        def _exhausted(data, from_type, to_type, requested, returned) -> RuntimeError:
-            status = data.get("status")
-            if not isinstance(status, str) or status not in {
-                "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
-            }:
-                status = "MISSING" if status is None else "UNKNOWN"
-            errors = data.get("errors", [])
-            error_count = len(errors) if isinstance(errors, list) else "malformed"
-            categories, codes = _association_error_labels(errors)
-            return RuntimeError(
-                "Incomplete HubSpot associations: exhausted retries "
-                f"(from_type={from_type}, to_type={to_type}, "
-                f"status={status}, requested={requested}, "
-                f"returned={returned}, errors={error_count}, "
-                f"numErrors={data.get('numErrors', 0)}, "
-                f"error_categories={categories}, error_codes={codes})"
-            )
-
-        @staticmethod
-        def _finished(targets, with_types) -> dict[str, list]:
+                pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
+                retries = dict.fromkeys(pending, 0)
+                pages = dict.fromkeys(pending, 0)
+                seen = {parent: set() for parent in pending}
+                while pending:
+                    inputs = [
+                        {"id": parent, **({"after": cursor} if cursor is not None else {})}
+                        for parent, cursor in pending.items()
+                    ]
+                    data = self._post(
+                        "associations", url, {"inputs": inputs}, ASSOCIATION_MIN_INTERVAL_S
+                    )
+                    results = self._validate_results(data, pending, with_types=with_types)
+                    errors = data.get("errors", [])
+                    error_count = data.get("numErrors", 0)
+                    if (not isinstance(errors, list) or isinstance(error_count, bool)
+                            or not isinstance(error_count, int) or error_count < 0):
+                        raise RuntimeError("Malformed HubSpot association error envelope")
+                    # Validate every NO_ASSOCIATIONS_FOUND error whatever the batch
+                    # status, so a malformed one always fails closed with a wrapped
+                    # RuntimeError. Only a COMPLETE batch may resolve parents.
+                    empty = self._empty_association_parents(data)
+                    if data.get("status") != "COMPLETE":
+                        empty = set()
+                    # NO_ASSOCIATIONS_FOUND errors name their parent in
+                    # context.fromObjectId, so this one error kind is reliably
+                    # attributable to a parent HubSpot explicitly answered. A
+                    # batch whose errors are all explained carries no real
+                    # failure; anything else still sends the batch's parents
+                    # through the retry branch.
+                    explained = [
+                        error for error in errors if self._explains_empty_parents(error, empty)
+                    ]
+                    has_errors = (
+                        len(errors) > len(explained) or error_count > len(explained)
+                    )
+                    unresolved = []
+                    for parent in list(pending):
+                        if parent in empty and parent not in results and not has_errors:
+                            # HubSpot answers a parent with no links explicitly, so
+                            # this is a result rather than a failure: record the
+                            # empty set and move on instead of retrying and then
+                            # asking for each parent again individually.
+                            del pending[parent]
+                            continue
+                        # A returned parent page is valid on its own: HubSpot
+                        # answered it. Keep it even when the same batch carries
+                        # errors, and retry only the parents that are missing.
+                        if data.get("status") != "COMPLETE" or parent not in results:
+                            if retries[parent] >= ASSOCIATION_MAX_RETRIES:
+                                if self._get is not None and self._can_reconcile_not_found(data):
+                                    # GET and batch cursors are not interchangeable.
+                                    # Complete fresh reads before replacing any old pages.
+                                    reconciled = {
+                                        item: self._read_one(
+                                            from_type, to_type, item, with_types=with_types
+                                        )
+                                        for item in pending
+                                    }
+                                    targets.update(reconciled)
+                                    pending.clear()
+                                    break
+                                status = data.get("status")
+                                if not isinstance(status, str) or status not in {
+                                    "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
+                                }:
+                                    status = "MISSING" if status is None else "UNKNOWN"
+                                errors = data.get("errors", [])
+                                error_count = len(errors) if isinstance(errors, list) else "malformed"
+                                categories, codes = _association_error_labels(errors)
+                                raise RuntimeError(
+                                    "Incomplete HubSpot associations: exhausted retries "
+                                    f"(from_type={from_type}, to_type={to_type}, "
+                                    f"status={status}, requested={len(pending)}, "
+                                    f"returned={len(results)}, errors={error_count}, "
+                                    f"numErrors={data.get('numErrors', 0)}, "
+                                    f"error_categories={categories}, error_codes={codes})"
+                                )
+                            retries[parent] += 1
+                            unresolved.append(retries[parent])
+                            continue
+                        found, cursor = results[parent]
+                        pages[parent] += 1
+                        if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                            raise RuntimeError("HubSpot association parent exceeded the page limit")
+                        if cursor is not None and cursor in seen[parent]:
+                            raise RuntimeError("Repeated or cyclic HubSpot association cursor")
+                        targets[parent].update(found)
+                        if cursor is None:
+                            del pending[parent]
+                        else:
+                            seen[parent].add(cursor)
+                            pending[parent] = cursor
+                            retries[parent] = 0
+                    if unresolved:
+                        self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
             if not with_types:
-                return {
-                    parent: sorted(ids, key=_association_id_order)
-                    for parent, ids in targets.items()
-                }
+                return {parent: sorted(ids) for parent, ids in targets.items()}
 
             def edge(item):
                 object_id, type_id, category, label = item
@@ -879,7 +847,7 @@ def register_lakeflow_source(spark):
                 parent: sorted(
                     (edge(item) for item in found),
                     key=lambda item: (
-                        _association_id_order(item["id"]),
+                        item["id"],
                         -1 if item["typeId"] is None else item["typeId"],
                         item["category"] or "",
                         item["label"] or "",
@@ -971,11 +939,8 @@ def register_lakeflow_source(spark):
         ) -> set:
             encoded_from = quote(from_type, safe="")
             encoded_parent = quote(parent, safe="")
-            base = f"{self.base_url}/crm/v3/objects/{encoded_from}/{encoded_parent}"
-            url = (
-                f"{self.base_url}/crm/v4/objects/{encoded_from}/{encoded_parent}"
-                f"/associations/{quote(to_type, safe='')}"
-            )
+            base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
+            url = f"{base}/associations/{quote(to_type, safe='')}"
             targets, seen = set(), set()
             cursor = None
             pages = 0
@@ -1129,6 +1094,7 @@ def register_lakeflow_source(spark):
     def _search_body(
         cursor_property_field: str,
         start_offset: dict,
+        init_ts: str,
         boundary: tuple | None,
         limit: int,
         property_names: list | None,
@@ -1138,8 +1104,7 @@ def register_lakeflow_source(spark):
         Without a boundary the search walks the cursor property upward from the
         checkpoint. With a ``(timestamp, id)`` boundary it pages one timestamp by
         object ID, which is how a timestamp tie larger than a page is drained.
-        Like v0.1.0 there is no upper bound: records modified after the
-        connector started are returned too (the offset is capped at init time).
+        Both are capped at the connector's init time.
         """
         last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
 
@@ -1149,6 +1114,11 @@ def register_lakeflow_source(spark):
         except:
             last_updated_ms = 0
 
+        upper_filter = {
+            "propertyName": cursor_property_field,
+            "operator": "LTE",
+            "value": str(_epoch_ms(init_ts)),
+        }
         if boundary is None:
             filter_groups = [{"filters": [
                 {
@@ -1156,6 +1126,7 @@ def register_lakeflow_source(spark):
                     "operator": "GT" if start_offset.get("updatedAt") else "GTE",
                     "value": str(last_updated_ms),
                 },
+                upper_filter,
             ]}]
             sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
         else:
@@ -1166,6 +1137,7 @@ def register_lakeflow_source(spark):
                     "operator": "EQ",
                     "value": str(_epoch_ms(boundary_updated)),
                 },
+                upper_filter,
             ]
             if boundary_id is not None:
                 filters.insert(1, {
@@ -1196,13 +1168,12 @@ def register_lakeflow_source(spark):
         return parsed.astimezone(timezone.utc)
 
 
-    def _archived_record_identity(record, seen, checkpoint):
-        """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
+    def _archived_record_identity(record, seen, upper, checkpoint):
+        """Return ``(identity, archivedAt)`` for a new in-window archive record.
 
-        Returns ``None`` for a record archived at or before the checkpoint, or an
-        exact repeat of one already seen; a repeat with different content fails
-        the read. Like v0.1.0 there is no upper bound: records archived after the
-        connector started are included (the offset is capped at init time).
+        Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
+        window or an exact repeat of one already yielded; a repeat with different
+        content fails the read.
         """
         if not isinstance(record, dict) or record.get("archived") is not True:
             raise RuntimeError("Malformed HubSpot archive record")
@@ -1215,7 +1186,9 @@ def register_lakeflow_source(spark):
             raise RuntimeError("Malformed HubSpot archive identity")
         identity = str(raw_id)
         archived = _archive_time(record.get("archivedAt"))
-        if checkpoint is not None and archived <= checkpoint:
+        if archived > upper or (
+            checkpoint is not None and archived <= checkpoint
+        ):
             return None
         record_hash = hashlib.sha256(
             json.dumps(
@@ -1235,70 +1208,6 @@ def register_lakeflow_source(spark):
             "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
         )
         return identity, archived
-
-
-    class HubspotArchiveSpool:
-        """On-disk archive window: dedupe state, seen cursors and payloads.
-
-        HubSpot lists archives in ID order, not ``archivedAt`` order, so a batch
-        can only be cut after every retained archive after the checkpoint has
-        been scanned; only the published offset is capped at init_ts. The
-        window lives in a temporary SQLite file, never in memory;
-        rows are streamed back one at a time in ``(archivedAt, id)`` order.
-        """
-
-        _ORDER = "ORDER BY archived, numeric IS NULL, numeric, identity"
-
-        def __init__(self) -> None:
-            # The spool outlives read_table_deletes (rows stream afterwards), so
-            # close() removes the directory instead of a with-block.
-            self._directory = tempfile.mkdtemp(prefix="hubspot-archive-")
-            # Also clean up if the row stream is dropped without being consumed.
-            self._cleanup = weakref.finalize(self, shutil.rmtree, self._directory, True)
-            self.seen = sqlite3.connect(f"{self._directory}/seen.sqlite3")
-            self.seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
-            self.seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
-            self.seen.execute(
-                "CREATE TABLE window (archived TEXT, numeric INTEGER, identity TEXT, payload TEXT)"
-            )
-
-        def add(self, archived: str, record: dict) -> None:
-            identity = record["id"]
-            numeric = int(identity) if identity.isdigit() and len(identity) < 19 else None
-            self.seen.execute(
-                "INSERT INTO window VALUES (?, ?, ?, ?)",
-                (archived, numeric, identity, json.dumps(record, separators=(",", ":"))),
-            )
-
-        def cutoff(self, max_records) -> str | None:
-            """The last ``archivedAt`` to emit: the whole window, or the first
-            ``max_records`` rows extended to the end of their ``archivedAt`` group
-            (so a strict ``archivedAt > checkpoint`` resume skips nothing)."""
-            if max_records is None:
-                return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
-            row = self.seen.execute(
-                f"SELECT archived FROM window {self._ORDER} LIMIT 1 OFFSET ?",
-                (max_records - 1,),
-            ).fetchone()
-            if row is not None:
-                return row[0]
-            return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
-
-        def rows(self, cutoff: str):
-            """Yield ``(archivedAt, record)`` up to ``cutoff``, then clean up."""
-            try:
-                cursor = self.seen.execute(
-                    f"SELECT archived, payload FROM window WHERE archived <= ? {self._ORDER}",
-                    (cutoff,),
-                )
-                for archived, payload in cursor:
-                    yield archived, json.loads(payload)
-            finally:
-                self.close()
-
-        def close(self) -> None:
-            self.seen.close()
-            self._cleanup()
 
 
     def _remember_archive_cursor(seen, next_after) -> None:
@@ -1397,14 +1306,10 @@ def register_lakeflow_source(spark):
                     if (record.get("updatedAt") or "") > self.checkpoint
                 ]
             if cap_timestamp is not None:
-                if not self.checkpoint or cap_timestamp > self.checkpoint:
-                    # The tie re-read below returns these rows again. Rows at the
-                    # checkpoint itself came from the completed checkpoint drain
-                    # and are kept.
-                    self.raw_records = [
-                        record for record in self.raw_records
-                        if (record.get("updatedAt") or "") != cap_timestamp
-                    ]
+                self.raw_records = [
+                    record for record in self.raw_records
+                    if (record.get("updatedAt") or "") != cap_timestamp
+                ]
                 records = [
                     record for record in records
                     if (record.get("updatedAt") or "") != cap_timestamp
@@ -1440,25 +1345,28 @@ def register_lakeflow_source(spark):
 
         def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
             """Move cursors after a page is buffered; ``False`` ends the read."""
+            tie_finished = False
             if tie_query:
-                if self.full():
-                    # Stop inside the tie with an ID keyset, even when this page
-                    # drained it: the next read resumes after the last ID instead
-                    # of re-draining the whole tie (which, with GTE checkpoints,
-                    # could never make progress past a tie larger than the cap).
+                if self.after is None and not tie_search_cap:
+                    self.finish_tie()
+                    tie_finished = True
+                elif self.full():
                     if tie_page_last_id is None:
                         raise RuntimeError(
                             "HubSpot timestamp tie page has no ID boundary"
                         )
                     self.boundary = (self.boundary[0], tie_page_last_id)
                     self.after = None
-                    return False
-                if self.after is None and not tie_search_cap:
-                    self.finish_tie()
-                return True
-            if cap_timestamp is None and self.after is None:
+            elif cap_timestamp is None and self.after is None:
                 return False
-            return not (self.full() and self.after is None and cap_timestamp is None)
+
+            if self.full():
+                if tie_query:
+                    if self.boundary is not None or tie_finished:
+                        return False
+                elif self.after is None and cap_timestamp is None:
+                    return False
+            return True
 
 
     ########################################################
@@ -1580,8 +1488,10 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
     ########################################################
 
-    HUBSPOT_SCHEMA_ROUTE = "/crm/v3/schemas"
-    ASSOCIATION_HYDRATION_MODES = ("legacy", "complete")
+    HUBSPOT_SCHEMA_ROUTES = (
+        "/crm-object-schemas/2026-09/schemas",
+        "/crm/v3/schemas",
+    )
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1702,13 +1612,6 @@ def register_lakeflow_source(spark):
                 "associations": [],
                 "supports_deletes": False,  # Custom objects don't support archived queries by default
             }
-            # Master's built-in association columns. In the default ``legacy``
-            # hydration mode these keep master's exact values: HubSpot's embedded
-            # list associations on full reads and [] on search and delete reads.
-            self._legacy_associations = {
-                name: tuple(config["associations"])
-                for name, config in self._object_config.items()
-            }
             self._http = HubspotHttpClient(self.auth_header)
             self._associations = HubspotAssociations(
                 self.base_url,
@@ -1798,23 +1701,34 @@ def register_lakeflow_source(spark):
             return standard_tables
 
         def _get_custom_schemas(self):
-            response = self._http.get(
-                self.base_url + HUBSPOT_SCHEMA_ROUTE, operation="schema discovery GET"
-            )
-            if response.status_code in {200, 403}:
-                return response
-            raise RuntimeError(
-                f"HubSpot schema discovery failed: HTTP {response.status_code}"
-            )
+            last_status = None
+            for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+                response = self._http.get(
+                    self.base_url + route, operation="schema discovery GET"
+                )
+                last_status = response.status_code
+                if last_status in {200, 403}:
+                    return response
+                if last_status in {404, 410} and route_index == 0:
+                    continue
+                raise RuntimeError(
+                    f"HubSpot schema discovery failed: HTTP {last_status}"
+                )
+            raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
 
-        def _load_custom_schemas(self) -> List | None:
-            """Return the validated schema list, or ``None`` when access is denied."""
+        def _discover_custom_objects(self) -> List[str]:  # pylint: disable=too-many-statements
+            """
+            Discover custom objects from HubSpot CRM schemas API
+            """
+            if self._custom_objects is not None:
+                return list(self._custom_objects)
             try:
                 resp = self._get_custom_schemas()
             except requests.RequestException as exc:
                 raise RuntimeError("HubSpot schema discovery request failed") from exc
             if resp.status_code == 403:
-                return None
+                self._custom_objects = []
+                return []
             if resp.status_code != 200:
                 raise RuntimeError(
                     f"HubSpot schema discovery failed: HTTP {resp.status_code}"
@@ -1828,18 +1742,6 @@ def register_lakeflow_source(spark):
             schemas = payload.get("results")
             if not isinstance(schemas, list):
                 raise RuntimeError("Malformed HubSpot schema discovery results")
-            return schemas
-
-        def _discover_custom_objects(self) -> List[str]:
-            """
-            Discover custom objects from HubSpot CRM schemas API
-            """
-            if self._custom_objects is not None:
-                return list(self._custom_objects)
-            schemas = self._load_custom_schemas()
-            if schemas is None:
-                self._custom_objects = []
-                return []
 
             names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
             custom_types = {}
@@ -2038,45 +1940,6 @@ def register_lakeflow_source(spark):
                 or cls._association_sync_mode(options) == "full_refresh"
             )
 
-        @staticmethod
-        def _association_hydration(table_options: Dict[str, str] | None) -> str:
-            """``legacy`` (default) keeps master's association values; ``complete``
-            reads every parent's full association set on every active-record read
-            (delete rows keep [] in both modes, as on master)."""
-            mode = (table_options or {}).get("association_hydration", "legacy")
-            if mode not in ASSOCIATION_HYDRATION_MODES:
-                raise ValueError("association_hydration must be legacy or complete")
-            return mode
-
-        def _association_plan(
-            self,
-            table_name: str,
-            associations: List[str],
-            association_value_mode: str,
-            hydration: str,
-            incremental: bool,
-        ) -> Tuple[List[str], List[str]]:
-            """Split association columns into ``(embedded, hydrated)`` targets.
-
-            ``embedded`` targets ride on the object-list request exactly as on
-            master (``&associations=...``); ``hydrated`` targets are read per
-            parent through the v4 association batch API. In ``legacy`` mode every
-            column follows master's contract: populated by full reads, [] on
-            search reads. Columns master could not populate (custom-object
-            targets, typed values) are hydrated on full reads only, so all
-            columns of a table follow the same rule. ``complete`` hydrates every
-            column on every active-record read (full, snapshot, search).
-            """
-            if hydration == "complete":
-                return [], list(associations)
-            if incremental:
-                return [], []
-            if association_value_mode == "typed":
-                return [], list(associations)
-            builtin = self._legacy_associations.get(table_name, ())
-            embedded = [name for name in associations if name in builtin]
-            return embedded, [name for name in associations if name not in builtin]
-
         def _association_cache_key(
             self, table_name: str, table_options: Dict[str, str] | None
         ) -> tuple:
@@ -2088,7 +1951,6 @@ def register_lakeflow_source(spark):
                 self._association_sync_mode(options),
                 self._association_value_mode(options),
                 self._numeric_value_mode(options),
-                self._association_hydration(options),
                 options.get("custom_object_deletes", "false"),
                 options.get("calls_deletes", "false"),
                 options.get("meetings_sync_mode", "incremental"),
@@ -2197,7 +2059,6 @@ def register_lakeflow_source(spark):
             associations = self._get_associations_for_object(table_name, table_options)
             association_value_mode = self._association_value_mode(table_options)
             numeric_value_mode = self._numeric_value_mode(table_options)
-            association_hydration = self._association_hydration(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
             supports_deletes = self._supports_deletes(table_name, table_options)
@@ -2213,7 +2074,6 @@ def register_lakeflow_source(spark):
                 "associations": associations,
                 "association_value_mode": association_value_mode,
                 "numeric_value_mode": numeric_value_mode,
-                "association_hydration": association_hydration,
                 "ingestion_type": ingestion_type,
             }
 
@@ -2299,14 +2159,8 @@ def register_lakeflow_source(spark):
             """
             Fetch object properties from HubSpot Properties API
             """
-            # Master's v2 catalog. The v3/date-versioned catalogs list extra
-            # properties, which would add columns to existing tables. Standard
-            # tables keep master's name-addressed route; custom objects must use
-            # their objectTypeId, because HubSpot answers a custom object's name
-            # with 400 "Unable to infer object type" on every route (so master's
-            # name-addressed custom tables could never be read).
             api_type = self._get_api_object_type(object_type)
-            url = f"{self.base_url}/properties/v2/{api_type}/properties"
+            url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
 
             try:
                 resp = self._http.get(url, operation="properties GET")
@@ -2317,13 +2171,12 @@ def register_lakeflow_source(spark):
                     )
 
                 try:
-                    properties = resp.json()
-                except ValueError:
+                    properties = resp.json()["results"]
+                except (KeyError, TypeError, ValueError):
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     ) from None
                 if not isinstance(properties, list):
-                    # Master's v2 route returns a bare array of property dicts.
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     )
@@ -2399,18 +2252,7 @@ def register_lakeflow_source(spark):
             )
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Read records archived after the checkpoint, as on v0.1.0.
-
-            The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
-            (or the incoming checkpoint when nothing new was archived), capped at
-            the init-time bound. ``max_records_per_batch`` caps the rows returned
-            per call. HubSpot lists archives in ID order, not ``archivedAt``
-            order, so every call scans the full window (deduplicated and
-            validated, spooled to a temporary SQLite file rather than memory)
-            and cuts the batch at the earliest archive times, never inside a
-            group sharing one ``archivedAt``. The next call's strict
-            ``archivedAt > checkpoint`` filter therefore skips nothing, and no
-            checkpoint is returned for a partially scanned window.
+            """Drain the frozen archive window before advancing its checkpoint.
 
             Args:
                 table_name: Name of the table to read deleted records from
@@ -2437,68 +2279,59 @@ def register_lakeflow_source(spark):
             if checkpoint is not None and checkpoint >= upper:
                 return iter([]), start
 
+            # Get discovered properties (no associations needed for deletes)
             metadata = self.read_table_metadata(table_name, table_options)
-            spool = HubspotArchiveSpool()
-            try:
-                self._spool_archives(
-                    spool, table_name, metadata.get("property_names", []), checkpoint
-                )
-                cutoff = spool.cutoff(self._parse_max_records(table_options))
-            except BaseException:
-                spool.close()
-                raise
-            if cutoff is None:
-                spool.close()
-                return iter([]), ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
-            # The checkpoint is published only once the whole window is scanned.
-            return (
-                self._archive_rows(spool, cutoff, table_name, metadata),
-                {"updatedAt": min(cutoff, self._init_ts)},
+            rows = self._archive_rows(
+                table_name,
+                metadata.get("property_names", []),
+                metadata.get("numeric_value_mode", "bigint"),
+                upper,
+                checkpoint,
             )
+            return rows, {"updatedAt": self._init_ts}
 
-        def _archive_rows(self, spool, cutoff, table_name, metadata):
-            """Stream spooled archive rows up to ``cutoff`` as delete rows."""
-            for archived, record in spool.rows(cutoff):
-                # Association columns stay [] on delete rows, as on v0.1.0.
-                row = self._transform_single_record(
-                    record,
-                    table_name,
-                    metadata.get("associations", []),
-                    metadata.get("association_value_mode", "ids"),
-                    metadata.get("property_names", []),
-                    metadata.get("numeric_value_mode", "bigint"),
-                )
-                row["updatedAt"] = archived
-                yield row
-
-        def _spool_archives(self, spool, table_name, properties, checkpoint):
-            """Scan every archive page into ``spool``: each ID once, archived after
-            ``checkpoint``, validated, with cursor cycles rejected."""
-            after = None
-            page_count = 0
-            while True:
-                if page_count >= self._ARCHIVE_MAX_PAGES:
-                    raise RuntimeError("HubSpot archive exceeded the page limit")
-                records, next_after = self._fetch_full_refresh_batch(
-                    table_name, properties, associations=[], after=after, archived=True
-                )
-                page_count += 1
-                if not records and next_after is not None:
-                    raise RuntimeError("Empty HubSpot archive page has pagination")
-                for record in records:
-                    key = _archived_record_identity(record, spool.seen, checkpoint)
-                    if key is None:
-                        continue
-                    identity, archived = key
-                    spool.add(
-                        archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                        {**record, "id": identity},
-                    )
-                if next_after is None:
-                    return
-                _remember_archive_cursor(spool.seen, next_after)
-                after = next_after
-                time.sleep(0.1)
+        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
+            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+            with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+                seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+                try:
+                    seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                    seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                    after = None
+                    page_count = 0
+                    while True:
+                        if page_count >= self._ARCHIVE_MAX_PAGES:
+                            raise RuntimeError("HubSpot archive exceeded the page limit")
+                        records, next_after = self._fetch_full_refresh_batch(
+                            table_name, properties, associations=[], after=after, archived=True
+                        )
+                        page_count += 1
+                        if not records and next_after is not None:
+                            raise RuntimeError("Empty HubSpot archive page has pagination")
+                        for record in records:
+                            key = _archived_record_identity(record, seen, upper, checkpoint)
+                            if key is None:
+                                continue
+                            identity, archived = key
+                            row = self._transform_single_record(
+                                {**record, "id": identity},
+                                table_name,
+                                [],
+                                "ids",
+                                properties,
+                                numeric_mode,
+                            )
+                            row["updatedAt"] = archived.isoformat(
+                                timespec="milliseconds"
+                            ).replace("+00:00", "Z")
+                            yield row
+                        if next_after is None:
+                            break
+                        _remember_archive_cursor(seen, next_after)
+                        after = next_after
+                        time.sleep(0.1)
+                finally:
+                    seen.close()
 
         def _read_data(
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -2521,13 +2354,6 @@ def register_lakeflow_source(spark):
             property_names = metadata.get("property_names", [])
             associations = metadata.get("associations", [])
             association_value_mode = metadata.get("association_value_mode", "ids")
-            embedded, hydrated = self._association_plan(
-                table_name,
-                associations,
-                association_value_mode,
-                metadata.get("association_hydration", "legacy"),
-                incremental,
-            )
 
             # Only cap on the incremental path — full-refresh snapshots need
             # to drain everything in a single call to keep the snapshot atomic.
@@ -2537,19 +2363,9 @@ def register_lakeflow_source(spark):
             boundary_id = start_offset.get("updatedAtId") if start_offset else None
             if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
                 raise RuntimeError("Malformed HubSpot timestamp tie cursor")
-            # Every incremental read first drains the checkpoint timestamp itself
-            # (EQ, by object ID), then walks strictly past it. A checkpoint without
-            # updatedAtId (v0.1.0's offsets, and this connector's own between-tie
-            # offsets) promises nothing about rows at that timestamp, so the read is
-            # GTE, as on v0.1.0: rows tied at the checkpoint are re-read and the PK
-            # merge stays idempotent. With updatedAtId the drain resumes after that
-            # ID (keyset), which is the only path that skips checkpoint-tied rows.
-            boundary = None
-            if incremental and checkpoint:
-                boundary = (checkpoint, str(boundary_id) if boundary_id is not None else None)
             scan = HubspotIncrementalScan(
                 checkpoint,
-                boundary,
+                (checkpoint, str(boundary_id)) if boundary_id is not None else None,
                 start_offset or {},
                 max_records,
             )
@@ -2558,14 +2374,14 @@ def register_lakeflow_source(spark):
                     table_name, property_names, metadata.get("cursor_property_field"), scan
                 )
             else:
-                self._scan_full_refresh(table_name, property_names, embedded, scan)
+                self._scan_full_refresh(table_name, property_names, associations, scan)
 
             # Hydrate once per read, not once per page: the association batch-read
             # API accepts 1000 inputs per POST, so collecting parents across
             # 100-record pages cuts association POST volume by up to 10x. The
             # association reader still chunks and reconciles per parent.
             self._hydrate_associations(
-                table_name, scan.raw_records, hydrated, association_value_mode
+                table_name, scan.raw_records, associations, association_value_mode
             )
             # Transform records
             all_records = self._transform_records(
@@ -2577,17 +2393,15 @@ def register_lakeflow_source(spark):
                 metadata.get("numeric_value_mode", "bigint"),
             )
 
-            # As on v0.1.0: cap an incremental cursor at the init-time bound so
-            # the next call eventually short-circuits; a full read returns the
-            # real latest updatedAt.
+            # Cap the returned cursor at the init-time bound so the next call
+            # eventually short-circuits.
             latest_updated = scan.latest_updated
-            if incremental and latest_updated and latest_updated > self._init_ts:
+            if latest_updated and latest_updated > self._init_ts:
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
             if scan.boundary is not None and scan.boundary[1] is not None:
-                # A partial tie group resumes at its own timestamp, after its ID.
-                offset = {"updatedAt": scan.boundary[0], "updatedAtId": scan.boundary[1]}
+                offset["updatedAtId"] = scan.boundary[1]
             return all_records, offset
 
         def _scan_full_refresh(self, table_name, property_names, associations, scan):
@@ -2628,15 +2442,6 @@ def register_lakeflow_source(spark):
                 else:
                     records, cap_timestamp = scan.accept_search_page(records)
                     tie_page_last_id, tie_search_cap = None, False
-                    if cap_timestamp is not None and cap_timestamp > self._init_ts:
-                        # Never restart a 10k-capped walk past the init time:
-                        # with no upper bound (as on v0.1.0) records modified
-                        # during the read could otherwise keep it running. The
-                        # dropped cap-timestamp rows are newer than init_ts, and
-                        # the capped offset re-reads them on the next run.
-                        scan.raw_records.extend(records)
-                        scan.observe(records)
-                        break
 
                 if not records:
                     continue_read, pause = scan.empty_page(tie_query, tie_search_cap, cap_timestamp)
@@ -2701,16 +2506,13 @@ def register_lakeflow_source(spark):
             """Fetch a batch of records using full refresh API"""
             archived_param = "true" if archived else "false"
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/v3/objects/{api_type}?limit=100&archived={archived_param}"
+            url = f"{self.base_url}/crm/objects/2026-09/{api_type}?limit=100&archived={archived_param}"
 
             if after is not None:
                 url += f"&after={after}"
             if property_names:
                 url += f"&properties={','.join(property_names)}"
-            if associations:
-                # Master's embedded associations (legacy mode only); complete
-                # hydration reads them per parent instead.
-                url += f"&associations={','.join(associations)}"
+            # Associations are read separately so each parent can be fully paged.
 
             resp = self._http.get(url, operation="object-list GET")
             if resp.status_code != 200:
@@ -2760,14 +2562,14 @@ def register_lakeflow_source(spark):
             """Fetch a batch of records using incremental search API"""
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
             search_body = _search_body(
-                cursor_property_field, start_offset, boundary, limit, property_names
+                cursor_property_field, start_offset, self._init_ts, boundary, limit, property_names
             )
 
             if after is not None:
                 search_body["after"] = after
 
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/v3/objects/{api_type}/search"
+            url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
             resp = self._http.post(
                 url, search_body, operation="object-search POST"
             )
@@ -2978,7 +2780,7 @@ def register_lakeflow_source(spark):
         def test_connection(self) -> dict:
             """Test the connection to HubSpot API"""
             try:
-                url = f"{self.base_url}/crm/v3/objects/contacts?limit=1"
+                url = f"{self.base_url}/crm/objects/2026-09/contacts?limit=1"
                 resp = self._http.get(url, operation="connection-test GET")
 
                 if resp.status_code == 200:

@@ -8,9 +8,7 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
     _parse_body,
 )
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects import (
-    _unknown_type,
     corpus_table,
-    embedded_key,
 )
 
 
@@ -102,8 +100,8 @@ def _no_associations_error(corpus, from_type, to_type, parent_id):
     }
 
 
-def serve_associations(prep, _spec, corpus):
-    """POST /crm/v4/associations/{from}/{to}/batch/read, shaped like HubSpot.
+def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
+    """POST /crm/associations/2026-09/{from}/{to}/batch/read, shaped like HubSpot.
 
     Linked parents appear in ``results``. Each parent with no links gets its own
     NO_ASSOCIATIONS_FOUND error instead of an empty ``to`` list; any such
@@ -111,13 +109,10 @@ def serve_associations(prep, _spec, corpus):
     where no parent is linked returns ``results: []``. A fully linked batch is
     HTTP 200 without ``errors``.
     """
-    match = re.search(r"/crm/v4/associations/([^/]+)/([^/]+)/batch/read", prep.url or "")
+    match = re.search(r"/crm/associations/2026-09/([^/]+)/([^/]+)/batch/read", prep.url or "")
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, to_type = match.groups()
-    for segment in (from_type, to_type):
-        if corpus_table(corpus, segment) is None:
-            return _unknown_type(prep, segment)
     table = corpus_table(corpus, from_type)
     parents = {str(record["id"]): record for record in corpus.get(table) or []}
     results, errors = [], []
@@ -151,16 +146,13 @@ def _parent(corpus, from_type, parent_id):
     )
 
 
-def serve_association_pages(prep, _spec, corpus):
+def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argument
     match = re.search(
-        r"/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
+        r"/crm/objects/2026-09/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
     )
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, parent_id, to_type = match.groups()
-    for segment in (from_type, to_type):
-        if corpus_table(corpus, segment) is None:
-            return _unknown_type(prep, segment)
     parent = _parent(corpus, from_type, parent_id)
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
@@ -169,35 +161,14 @@ def serve_association_pages(prep, _spec, corpus):
     return _build_response(prep, status=200, payload={"results": results, "paging": {}})
 
 
-def serve_object(prep, _spec, corpus):
+def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
     match = re.search(
-        r"/crm/v3/objects/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
+        r"/crm/objects/2026-09/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
     )
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, parent_id = match.groups()
-    if corpus_table(corpus, from_type) is None:
-        return _unknown_type(prep, from_type)
     parent = _parent(corpus, from_type, parent_id)
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
     return _build_response(prep, status=200, payload=parent)
-
-
-def embedded_associations(corpus, from_type, targets, parent):
-    """HubSpot v3 list ``associations=...`` payload for one parent record.
-
-    Custom targets must be objectTypeIds and are keyed, as HubSpot does, by
-    the fullyQualifiedName (``p<portal>_<name>``)."""
-    from_name = _identity(corpus, from_type)[1]
-    embedded = {}
-    for target in targets:
-        links = _links(parent, target, corpus)
-        if not links:
-            continue
-        type_name = f"{from_name}_to_{_identity(corpus, target)[1]}"
-        embedded[embedded_key(corpus, target)] = {"results": [
-            {"id": str(link["id"] if isinstance(link, dict) else link), "type": type_name}
-            for link in links
-        ]}
-    return embedded
