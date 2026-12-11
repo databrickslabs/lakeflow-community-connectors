@@ -39,6 +39,10 @@ endpoints:
   - path: /crm/lists/2026-09/idmapping
     method: POST
     handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.list_ids:serve_list_id_mapping
+  # Processing-status poll for lists whose inventory row is PROCESSING.
+  - path: /crm/lists/2026-09/{list_id}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.list_ids:serve_list
   - path: /crm/lists/2026-09/{list_id}/memberships
     method: GET
     corpus: contact_list_memberships

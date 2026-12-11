@@ -99,3 +99,28 @@ def _parse_id_list(raw: Any) -> list[str]:
     if not isinstance(data, list):
         return []
     return [str(value) for value in data]
+
+
+def serve_list(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
+    """GET /crm/lists/2026-09/{listId}: the processing-status poll.
+
+    The connector polls a list whose inventory row says ``PROCESSING`` until
+    HubSpot reports ``COMPLETE``. The simulator models a list that finishes
+    processing before the first poll: a ``PROCESSING`` fixture is returned
+    as ``COMPLETE``; any other status is returned unchanged.
+    """
+    list_id = urlparse(prep.url or "").path.rstrip("/").rsplit("/", 1)[-1]
+    record = next(
+        (row for row in corpus.get("contact_lists") or []
+         if isinstance(row, dict) and str(row.get("listId")) == list_id),
+        None,
+    )
+    if record is None:
+        return _build_response(prep, status=404, payload={
+            "status": "error", "category": "OBJECT_NOT_FOUND",
+            "message": f"List {list_id} does not exist",
+        })
+    record = dict(record)
+    if record.get("processingStatus") == "PROCESSING":
+        record["processingStatus"] = "COMPLETE"
+    return _build_response(prep, status=200, payload={"list": record})
