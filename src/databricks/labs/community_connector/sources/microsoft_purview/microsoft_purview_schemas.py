@@ -213,7 +213,8 @@ TERMS_SCHEMA = StructType(
 # ``include_data_quality`` option). Keys include the domain and the data
 # product, because one asset can sit in several products. ``typeProperties``
 # is kept whole as JSON; ``column``, ``columns``, ``condition`` and
-# ``pattern`` are its common keys.
+# ``pattern`` are its common keys. ``filters`` and ``threshold`` (JSON) sit
+# beside it on the rule, and ``rule_json`` is the whole rule as received.
 _DQ_SCOPE_FIELDS = [
     StructField("businessDomainId", StringType(), False),
     StructField("dataProductId", StringType(), False),
@@ -241,6 +242,9 @@ DQ_RULES_SCHEMA = StructType(
         StructField("columns", ArrayType(StringType()), True),
         StructField("condition", StringType(), True),
         StructField("pattern", StringType(), True),
+        StructField("filters", StringType(), True),
+        StructField("threshold", StringType(), True),
+        StructField("rule_json", StringType(), True),
         StructField("purview_tenant_id", StringType(), False),
     ]
 )
@@ -257,6 +261,7 @@ DQ_RULE_RESULTS_SCHEMA = StructType(
         StructField("miscastRows", LongType(), True),
         StructField("score", DoubleType(), True),
         StructField("assetScore", DoubleType(), True),
+        StructField("jobId", StringType(), True),
         StructField("purview_tenant_id", StringType(), False),
     ]
 )

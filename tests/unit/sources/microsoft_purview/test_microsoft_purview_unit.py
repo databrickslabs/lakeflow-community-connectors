@@ -765,9 +765,10 @@ _RULE = {
     "type": "NotNull",
     "status": "Active",
     "typeProperties": {"column": _col("customer_label")},
-    # Portal-made rules carry these too; they are not columns of dq_rules.
+    # Portal-made rules carry these settings beside typeProperties.
     "filters": ["incremental"],
     "isClonedRule": False,
+    "threshold": {"lower": 80, "upper": 95, "status": "Active", "alert": True},
 }
 _SNAPSHOT = {
     "assetScore": 0.95,
@@ -927,6 +928,19 @@ class TestDataQualityTables:
         )
         assert (rec["condition"], rec["pattern"]) == (props.get("condition"), props.get("pattern"))
 
+    def test_rule_settings_and_the_raw_rule_are_kept(self):
+        (rec,) = _read(_dq(), "dq_rules")
+        assert json.loads(rec["filters"]) == ["incremental"]
+        assert json.loads(rec["threshold"]) == _RULE["threshold"]
+        assert json.loads(rec["rule_json"]) == _RULE
+
+    def test_rule_without_settings_has_null_settings(self):
+        rule = {k: v for k, v in _RULE.items() if k not in ("filters", "threshold")}
+        rules = {"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([rule])}
+        (rec,) = _read(_dq(_routes(**rules)), "dq_rules")
+        assert (rec["filters"], rec["threshold"]) == (None, None)
+        assert json.loads(rec["rule_json"]) == rule
+
     def test_assets_from_both_paths(self):
         standalone = {"assetId": "dq-9", "fqn": "abfss://lake/raw/orders", "dataProductId": _ZERO}
         conn = _dq(
@@ -954,11 +968,18 @@ class TestDataQualityTables:
         assert (rec["assetId"], rec["id"], rec["name"]) == (_CAT, "rule-1", "NotNull_rule_1")
         assert (rec["totalRows"], rec["passedRows"], rec["emptyRows"]) == (200, 190, 10)
         assert (rec["score"], rec["assetScore"]) == (0.95, 0.95)
+        assert rec["jobId"] == "job-1"
         ((url, params),) = conn._session.to("data-products/.*/snapshots$")
         assert url.endswith(
             f"/quality/business-domains/{_SUB}/data-products/{_PROD}/data-assets/{_CAT}/snapshots"
         )
         assert params == {"api-version": "2026-01-12-preview"}
+
+    def test_snapshot_without_a_job_has_a_null_job_id(self):
+        snapshot = {k: v for k, v in _SNAPSHOT.items() if k != "job"}
+        snaps = {"data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(snapshot)}
+        (rec,) = _read(_dq(_routes(**snaps)), "dq_rule_results")
+        assert rec["jobId"] is None
 
     def test_standalone_asset_without_fqn_has_a_null_fqn(self):
         # Its assetId is a DQ asset ID, not a catalog one: no catalog lookup.

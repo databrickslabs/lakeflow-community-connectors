@@ -767,7 +767,8 @@ def register_lakeflow_source(spark):
     # ``include_data_quality`` option). Keys include the domain and the data
     # product, because one asset can sit in several products. ``typeProperties``
     # is kept whole as JSON; ``column``, ``columns``, ``condition`` and
-    # ``pattern`` are its common keys.
+    # ``pattern`` are its common keys. ``filters`` and ``threshold`` (JSON) sit
+    # beside it on the rule, and ``rule_json`` is the whole rule as received.
     _DQ_SCOPE_FIELDS = [
         StructField("businessDomainId", StringType(), False),
         StructField("dataProductId", StringType(), False),
@@ -795,6 +796,9 @@ def register_lakeflow_source(spark):
             StructField("columns", ArrayType(StringType()), True),
             StructField("condition", StringType(), True),
             StructField("pattern", StringType(), True),
+            StructField("filters", StringType(), True),
+            StructField("threshold", StringType(), True),
+            StructField("rule_json", StringType(), True),
             StructField("purview_tenant_id", StringType(), False),
         ]
     )
@@ -811,6 +815,7 @@ def register_lakeflow_source(spark):
             StructField("miscastRows", LongType(), True),
             StructField("score", DoubleType(), True),
             StructField("assetScore", DoubleType(), True),
+            StructField("jobId", StringType(), True),
             StructField("purview_tenant_id", StringType(), False),
         ]
     )
@@ -1117,9 +1122,7 @@ def register_lakeflow_source(spark):
     def type_properties_columns(props: Any) -> dict[str, Any]:
         """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
 
-        ``column``/``columns`` are ``{type, value}`` objects, kept as names. Settings
-        the portal puts beside ``typeProperties`` (``filters``, ``threshold``) are
-        not ingested.
+        ``column``/``columns`` are ``{type, value}`` objects, kept as names.
         """
         props = props if isinstance(props, dict) else {}
         column = props.get("column")
@@ -1217,6 +1220,10 @@ def register_lakeflow_source(spark):
 
     def _enabled(value: Any) -> bool:
         return str(value or "").strip().lower() in ("true", "1", "yes")
+
+
+    def _json(value: Any) -> str | None:
+        return None if value is None else json.dumps(value, sort_keys=True)
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1449,14 +1456,19 @@ def register_lakeflow_source(spark):
                         **ids,
                         **{k: raw.get(k) for k in _RULE_FIELDS},
                         **type_properties_columns(raw.get("typeProperties")),
+                        "filters": _json(raw.get("filters")),
+                        "threshold": _json(raw.get("threshold")),
+                        "rule_json": _json(raw),
                         "purview_tenant_id": self.tenant_id,
                     }
                 return
+            job = body.get("job")
             for raw in page_records(body, "rules", "dq_snapshots"):
                 yield {
                     **ids,
                     **{k: raw.get(k) for k in _RESULT_FIELDS},
                     "assetScore": body.get("assetScore"),
+                    "jobId": job.get("jobId") if isinstance(job, dict) else None,
                     "purview_tenant_id": self.tenant_id,
                 }
 

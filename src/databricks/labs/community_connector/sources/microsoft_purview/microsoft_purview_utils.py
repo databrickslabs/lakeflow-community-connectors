@@ -242,9 +242,7 @@ def token_paginate(
 def type_properties_columns(props: Any) -> dict[str, Any]:
     """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
 
-    ``column``/``columns`` are ``{type, value}`` objects, kept as names. Settings
-    the portal puts beside ``typeProperties`` (``filters``, ``threshold``) are
-    not ingested.
+    ``column``/``columns`` are ``{type, value}`` objects, kept as names.
     """
     props = props if isinstance(props, dict) else {}
     column = props.get("column")

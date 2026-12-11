@@ -61,6 +61,7 @@ API ``2026-01-12-preview``):
     call means the asset has no rules or no run yet.
 """
 
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Iterator
@@ -114,6 +115,10 @@ _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows 
 
 def _enabled(value: Any) -> bool:
     return str(value or "").strip().lower() in ("true", "1", "yes")
+
+
+def _json(value: Any) -> str | None:
+    return None if value is None else json.dumps(value, sort_keys=True)
 
 
 class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -346,14 +351,19 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     **ids,
                     **{k: raw.get(k) for k in _RULE_FIELDS},
                     **type_properties_columns(raw.get("typeProperties")),
+                    "filters": _json(raw.get("filters")),
+                    "threshold": _json(raw.get("threshold")),
+                    "rule_json": _json(raw),
                     "purview_tenant_id": self.tenant_id,
                 }
             return
+        job = body.get("job")
         for raw in page_records(body, "rules", "dq_snapshots"):
             yield {
                 **ids,
                 **{k: raw.get(k) for k in _RESULT_FIELDS},
                 "assetScore": body.get("assetScore"),
+                "jobId": job.get("jobId") if isinstance(job, dict) else None,
                 "purview_tenant_id": self.tenant_id,
             }
 
