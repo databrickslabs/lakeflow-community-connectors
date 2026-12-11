@@ -60,9 +60,10 @@ The HubSpot connector supports the following CRM objects with dynamic schema dis
 
 ### Custom objects and associations
 
-Custom tables keep their lowercase schema names. Property discovery uses that
-name (as v0.1.0 did); object, search, and association requests use HubSpot's
-canonical `objectTypeId`. Directional schema definitions add association columns
+Custom tables keep their lowercase schema names, while every API request for
+them (properties, object list, search, archived, and associations) uses
+HubSpot's canonical `objectTypeId`: HubSpot answers a custom object's name with
+HTTP 400 "Unable to infer object type". Directional schema definitions add association columns
 for standard, custom, and self relationships. Association batch reads page each
 parent independently and fail before checkpointing if a response is incomplete.
 When custom objects exist, their directional definitions can therefore add new
@@ -90,7 +91,10 @@ change that behavior:
 `association_hydration=legacy` (the default) reproduces v0.1.0 exactly, so
 existing pipelines upgrade without a full refresh: full (snapshot) reads fill
 association columns from HubSpot's list-embedded associations
-(`GET /crm/v3/objects/{type}?associations=...`, values in HubSpot's order), and
+(`GET /crm/v3/objects/{type}?associations=...`, values exactly as HubSpot
+embeds them, in HubSpot's order and including repeated IDs: HubSpot embeds one
+entry per association type, so a contact linked to a company by two types lists
+that company ID twice, as v0.1.0 did), and
 incremental search reads and delete reads write `[]`. Every association column
 of a table follows that one rule; columns v0.1.0 could not fill this way
 (custom-object targets, `association_value_mode=typed`) are read per parent on
@@ -181,7 +185,8 @@ its association columns; archived-record delete reads do not run in that mode.
   (archived records are removed on later runs).
 - **Columns**: `id`, `createdAt`, `updatedAt`, `archived`, one association column
   per associated table declared in the schema's association definitions, and the
-  nested `properties` struct built from `GET /properties/v2/{table}/properties`.
+  nested `properties` struct built from
+  `GET /properties/v2/{objectTypeId}/properties`.
   Association definitions also add a column for the custom object to the
   associated standard tables (for example `contacts.<custom_object>`). Edges to
   HubSpot-internal types the connector does not model (such as postal mail) are

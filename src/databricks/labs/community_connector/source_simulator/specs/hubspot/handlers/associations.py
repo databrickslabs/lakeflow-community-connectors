@@ -8,7 +8,9 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
     _parse_body,
 )
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects import (
+    _unknown_type,
     corpus_table,
+    embedded_key,
 )
 
 
@@ -113,6 +115,9 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, to_type = match.groups()
+    for segment in (from_type, to_type):
+        if corpus_table(corpus, segment) is None:
+            return _unknown_type(prep, segment)
     table = corpus_table(corpus, from_type)
     parents = {str(record["id"]): record for record in corpus.get(table) or []}
     results, errors = [], []
@@ -153,6 +158,9 @@ def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argum
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, parent_id, to_type = match.groups()
+    for segment in (from_type, to_type):
+        if corpus_table(corpus, segment) is None:
+            return _unknown_type(prep, segment)
     parent = _parent(corpus, from_type, parent_id)
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
@@ -168,6 +176,8 @@ def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
     if not match:
         return _build_response(prep, status=404, payload={"message": "unknown path"})
     from_type, parent_id = match.groups()
+    if corpus_table(corpus, from_type) is None:
+        return _unknown_type(prep, from_type)
     parent = _parent(corpus, from_type, parent_id)
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
@@ -175,7 +185,10 @@ def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
 
 
 def embedded_associations(corpus, from_type, targets, parent):
-    """HubSpot v3 list ``associations=...`` payload for one parent record."""
+    """HubSpot v3 list ``associations=...`` payload for one parent record.
+
+    Custom targets must be objectTypeIds and are keyed, as HubSpot does, by
+    the fullyQualifiedName (``p<portal>_<name>``)."""
     from_name = _identity(corpus, from_type)[1]
     embedded = {}
     for target in targets:
@@ -183,7 +196,7 @@ def embedded_associations(corpus, from_type, targets, parent):
         if not links:
             continue
         type_name = f"{from_name}_to_{_identity(corpus, target)[1]}"
-        embedded[target] = {"results": [
+        embedded[embedded_key(corpus, target)] = {"results": [
             {"id": str(link["id"] if isinstance(link, dict) else link), "type": type_name}
             for link in links
         ]}

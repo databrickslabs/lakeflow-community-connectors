@@ -692,10 +692,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         Fetch object properties from HubSpot Properties API
         """
-        # Master's v2 catalog, addressed by table name for standard and custom
-        # objects alike. The v3/date-versioned catalogs list extra properties,
-        # which would add columns to existing tables.
-        url = f"{self.base_url}/properties/v2/{object_type}/properties"
+        # Master's v2 catalog. The v3/date-versioned catalogs list extra
+        # properties, which would add columns to existing tables. Standard
+        # tables keep master's name-addressed route; custom objects must use
+        # their objectTypeId, because HubSpot answers a custom object's name
+        # with 400 "Unable to infer object type" on every route (so master's
+        # name-addressed custom tables could never be read).
+        api_type = self._get_api_object_type(object_type)
+        url = f"{self.base_url}/properties/v2/{api_type}/properties"
 
         try:
             resp = requests.get(url, headers=self.auth_header, timeout=60)

@@ -34,6 +34,10 @@ def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
     results, paging = _page(records, int(query.get("after", ["0"])[0]),
                             int(query.get("limit", ["100"])[0]))
     targets = [name for name in ",".join(query.get("associations", [])).split(",") if name]
+    for target in targets:
+        if corpus_table(corpus, target) is None:
+            # HubSpot rejects the whole list request for a custom name target.
+            return _unknown_type(prep, target)
     if targets:
         results = [dict(record) for record in results]
         for record in results:

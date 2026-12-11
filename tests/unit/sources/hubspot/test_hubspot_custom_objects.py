@@ -156,8 +156,8 @@ def _connector_class(generated):
 
 @pytest.mark.parametrize("generated", [False, True])
 def test_custom_object_routes_for_properties_snapshot_and_incremental(generated):
-    """Properties keep master's name-addressed v2 route; object reads address
-    the custom type by objectTypeId on the stable v3 routes."""
+    """Every custom-object route uses the objectTypeId: HubSpot answers a
+    custom object's name with 400 on properties, objects and search."""
     paths = []
     stamp = "2024-03-01T00:00:00.000Z"
     parent = {"id": "1", "updatedAt": stamp, "properties": {"vin": "example-vin"}}
@@ -167,7 +167,7 @@ def test_custom_object_routes_for_properties_snapshot_and_incremental(generated)
         paths.append(path)
         if path == "/crm/v3/schemas":
             return _Response({"results": [{"name": "Cars", "objectTypeId": "2-12345"}]})
-        if path == "/properties/v2/cars/properties":
+        if path == "/properties/v2/2-12345/properties":
             return _Response([{"name": "vin", "type": "string"}])
         assert path == "/crm/v3/objects/2-12345"
         return _Response({"results": [parent]})
@@ -189,7 +189,7 @@ def test_custom_object_routes_for_properties_snapshot_and_incremental(generated)
         rows, _ = conn.read_table("cars", {"updatedAt": "2023-01-01T00:00:00.000Z"}, {})
         assert list(rows)[0]["id"] == "1"
     assert paths.count("/crm/v3/schemas") == 1
-    assert "/properties/v2/cars/properties" in paths
+    assert "/properties/v2/2-12345/properties" in paths
     assert "/crm/v3/objects/2-12345" in paths
     assert "/crm/v3/objects/2-12345/search" in paths
 
