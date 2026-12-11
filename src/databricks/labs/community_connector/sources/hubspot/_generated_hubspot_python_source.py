@@ -602,13 +602,106 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_http.py
+    ########################################################
+
+    HUBSPOT_MAX_RETRIES = 5
+    HUBSPOT_MAX_BACKOFF_S = 30.0
+    HUBSPOT_REQUEST_TIMEOUT_S = 60
+    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
+
+
+    class HubspotHttpClient:
+        """Replay only safe GETs and read-only POSTs after transient failures."""
+
+        def __init__(
+            self,
+            auth_header: dict,
+            sleep: Optional[Callable[[float], None]] = None,
+            throttle: Optional[Callable[[str, float], None]] = None,
+        ) -> None:
+            self._auth_header = auth_header
+            self._sleep = sleep or time.sleep
+            self._external_throttle = throttle
+            self._last_call = {}
+
+        @staticmethod
+        def retry_delay(response, attempt: int) -> float:
+            headers = getattr(response, "headers", None) or {}
+            retry_after = headers.get("Retry-After")
+            if retry_after is not None:
+                try:
+                    seconds = float(retry_after)
+                    if math.isfinite(seconds) and seconds >= 0:
+                        return min(seconds, HUBSPOT_MAX_BACKOFF_S)
+                except (TypeError, ValueError):
+                    pass
+            return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
+
+        def _throttle(self, kind: Optional[str], min_interval: float) -> None:
+            if not kind or min_interval <= 0:
+                return
+            if self._external_throttle is not None:
+                self._external_throttle(kind, min_interval)
+                return
+            now = time.monotonic()
+            last = self._last_call.get(kind)
+            if last is not None and now - last < min_interval:
+                self._sleep(min_interval - (now - last))
+            self._last_call[kind] = time.monotonic()
+
+        def _request(
+            self, method: str, url: str, *, operation: str, params: Optional[dict] = None,
+            json_body: Optional[dict] = None, kind: Optional[str] = None,
+            min_interval: float = 0, timeout: int = HUBSPOT_REQUEST_TIMEOUT_S,
+        ):
+            send = getattr(requests, method)
+            request_args = {"headers": self._auth_header, "timeout": timeout}
+            if params is not None:
+                request_args["params"] = params
+            if json_body is not None:
+                request_args["json"] = json_body
+            for attempt in range(HUBSPOT_MAX_RETRIES + 1):
+                self._throttle(kind, min_interval)
+                try:
+                    response = send(url, **request_args)
+                except requests.RequestException:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries (request error)"
+                    ) from None
+                if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
+                    if attempt < HUBSPOT_MAX_RETRIES:
+                        self._sleep(self.retry_delay(response, attempt))
+                        continue
+                    raise RuntimeError(
+                        f"HubSpot {operation} failed after retries "
+                        f"(status={response.status_code})"
+                    ) from None
+                return response
+            raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
+
+        def get(self, url: str, *, operation: str, params=None, kind=None, min_interval=0):
+            return self._request(
+                "get", url, operation=operation, params=params,
+                kind=kind, min_interval=min_interval,
+            )
+
+        def post(self, url: str, body: dict, *, operation: str, kind=None, min_interval=0):
+            return self._request(
+                "post", url, operation=operation, json_body=body,
+                kind=kind, min_interval=min_interval,
+            )
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/hubspot/hubspot_associations.py
     ########################################################
 
     ASSOCIATION_BATCH_READ_SIZE = 1000
     ASSOCIATION_MIN_INTERVAL_S = 0.11
-    ASSOCIATION_MAX_RETRIES = 5
-    ASSOCIATION_MAX_BACKOFF_S = 30.0
     ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
     ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
         "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
@@ -699,7 +792,7 @@ def register_lakeflow_source(spark):
             post: Callable[[str, str, dict, float], dict],
             sleep: Callable[[float], None] = time.sleep,
             *,
-            get: Callable[[str, str, dict, float], dict] | None = None,
+            get: Callable[[str, str, dict, float], dict | None] | None = None,
         ) -> None:
             self.base_url = base_url.rstrip("/")
             self._post = post
@@ -719,8 +812,14 @@ def register_lakeflow_source(spark):
             Five additional attempts are allowed for each unresolved parent/page.
             Successful pages reset that budget, so legitimate page counts are unlimited.
             Non-COMPLETE batches are validated but their results are not committed.
-            A COMPLETE batch with errors still commits the parents it returned;
-            only parents missing from the response retry.
+            A COMPLETE batch with errors still commits the parents it returned, and
+            each parent its own NO_ASSOCIATIONS_FOUND error names resolves to no
+            links. When every error is OBJECT_NOT_FOUND, the missing parents are
+            read with the per-parent GET at once; otherwise only they retry.
+
+            The injected ``get`` returns ``None`` when HubSpot answers 404, which
+            means the parent (or its association route) was not found; the
+            reader then confirms against the base object before trusting it.
             """
             parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
             if len(set(parents)) != len(parents):
@@ -755,58 +854,44 @@ def register_lakeflow_source(spark):
                     empty = self._empty_association_parents(data)
                     if data.get("status") != "COMPLETE":
                         empty = set()
-                    # NO_ASSOCIATIONS_FOUND errors name their parent in
-                    # context.fromObjectId, so this one error kind is reliably
-                    # attributable to a parent HubSpot explicitly answered. A
-                    # batch whose errors are all explained carries no real
-                    # failure; anything else still sends the batch's parents
-                    # through the retry branch.
-                    explained = [
-                        error for error in errors if self._explains_empty_parents(error, empty)
-                    ]
-                    has_errors = (
-                        len(errors) > len(explained) or error_count > len(explained)
-                    )
+                    # A COMPLETE batch made only of OBJECT_NOT_FOUND errors names
+                    # parents HubSpot could not read; the per-parent GET settles
+                    # those at once instead of after the whole retry budget.
+                    reconcile = self._get is not None and self._can_reconcile_not_found(data)
                     unresolved = []
                     for parent in list(pending):
-                        if parent in empty and parent not in results and not has_errors:
-                            # HubSpot answers a parent with no links explicitly, so
-                            # this is a result rather than a failure: record the
-                            # empty set and move on instead of retrying and then
-                            # asking for each parent again individually.
+                        if parent in empty and parent not in results:
+                            # NO_ASSOCIATIONS_FOUND names its parent in
+                            # context.fromObjectId, so each such parent is answered
+                            # on its own, whatever else the batch carries: record
+                            # the empty set instead of retrying it.
                             del pending[parent]
                             continue
                         # A returned parent page is valid on its own: HubSpot
                         # answered it. Keep it even when the same batch carries
                         # errors, and retry only the parents that are missing.
                         if data.get("status") != "COMPLETE" or parent not in results:
-                            if retries[parent] >= ASSOCIATION_MAX_RETRIES:
-                                if self._get is not None and self._can_reconcile_not_found(data):
-                                    # GET and batch cursors are not interchangeable.
-                                    # Complete fresh reads before replacing any old pages.
-                                    reconciled = {
-                                        item: self._read_one(
-                                            from_type, to_type, item, with_types=with_types
-                                        )
-                                        for item in pending
-                                    }
-                                    targets.update(reconciled)
-                                    pending.clear()
-                                    break
+                            if reconcile and parent not in results:
+                                # GET and batch cursors are not interchangeable, so
+                                # a fresh read replaces any pages already taken.
+                                targets[parent] = self._read_one(
+                                    from_type, to_type, parent, with_types=with_types
+                                )
+                                del pending[parent]
+                                continue
+                            if retries[parent] >= HUBSPOT_MAX_RETRIES:
                                 status = data.get("status")
                                 if not isinstance(status, str) or status not in {
                                     "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
                                 }:
                                     status = "MISSING" if status is None else "UNKNOWN"
-                                errors = data.get("errors", [])
-                                error_count = len(errors) if isinstance(errors, list) else "malformed"
                                 categories, codes = _association_error_labels(errors)
                                 raise RuntimeError(
                                     "Incomplete HubSpot associations: exhausted retries "
                                     f"(from_type={from_type}, to_type={to_type}, "
                                     f"status={status}, requested={len(pending)}, "
-                                    f"returned={len(results)}, errors={error_count}, "
-                                    f"numErrors={data.get('numErrors', 0)}, "
+                                    f"returned={len(results)}, errors={len(errors)}, "
+                                    f"numErrors={error_count}, "
                                     f"error_categories={categories}, error_codes={codes})"
                                 )
                             retries[parent] += 1
@@ -826,7 +911,7 @@ def register_lakeflow_source(spark):
                             pending[parent] = cursor
                             retries[parent] = 0
                     if unresolved:
-                        self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
+                        self._sleep(min(2.0 ** (max(unresolved) - 1), HUBSPOT_MAX_BACKOFF_S))
             if not with_types:
                 return {parent: sorted(ids) for parent, ids in targets.items()}
 
@@ -898,23 +983,6 @@ def register_lakeflow_source(spark):
                     if error.get("category") == "OBJECT_NOT_FOUND":
                         empty.add(parent)
             return empty
-
-        @staticmethod
-        def _explains_empty_parents(error, empty: set) -> bool:
-            """Whether an error only names parents already proven empty.
-
-            Never hashes payload values: ``empty`` holds validated strings, so a
-            non-string entry is simply unexplained and keeps the batch retrying.
-            """
-            if not isinstance(error, dict) or error.get("category") != "OBJECT_NOT_FOUND":
-                return False
-            if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
-                return False
-            context = error.get("context")
-            parents = context.get("fromObjectId") if isinstance(context, dict) else None
-            return isinstance(parents, list) and all(
-                isinstance(parent, str) and parent in empty for parent in parents
-            )
 
         @staticmethod
         def _can_reconcile_not_found(data: dict) -> bool:
@@ -1037,101 +1105,6 @@ def register_lakeflow_source(spark):
                         found.add(object_id)
                 parsed[parent] = (found, _association_next_cursor(result))
             return parsed
-
-
-    ########################################################
-    # src/databricks/labs/community_connector/sources/hubspot/hubspot_http.py
-    ########################################################
-
-    HUBSPOT_MAX_RETRIES = 5
-    HUBSPOT_MAX_BACKOFF_S = 30.0
-    HUBSPOT_REQUEST_TIMEOUT_S = 60
-    HUBSPOT_RETRIABLE_STATUSES = frozenset({429, 500, 502, 503})
-
-
-    class HubspotHttpClient:
-        """Replay only safe GETs and read-only POSTs after transient failures."""
-
-        def __init__(
-            self,
-            auth_header: dict,
-            sleep: Optional[Callable[[float], None]] = None,
-            throttle: Optional[Callable[[str, float], None]] = None,
-        ) -> None:
-            self._auth_header = auth_header
-            self._sleep = sleep or time.sleep
-            self._external_throttle = throttle
-            self._last_call = {}
-
-        @staticmethod
-        def retry_delay(response, attempt: int) -> float:
-            headers = getattr(response, "headers", None) or {}
-            retry_after = headers.get("Retry-After")
-            if retry_after is not None:
-                try:
-                    seconds = float(retry_after)
-                    if math.isfinite(seconds) and seconds >= 0:
-                        return min(seconds, HUBSPOT_MAX_BACKOFF_S)
-                except (TypeError, ValueError):
-                    pass
-            return min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S)
-
-        def _throttle(self, kind: Optional[str], min_interval: float) -> None:
-            if not kind or min_interval <= 0:
-                return
-            if self._external_throttle is not None:
-                self._external_throttle(kind, min_interval)
-                return
-            now = time.monotonic()
-            last = self._last_call.get(kind)
-            if last is not None and now - last < min_interval:
-                self._sleep(min_interval - (now - last))
-            self._last_call[kind] = time.monotonic()
-
-        def _request(
-            self, method: str, url: str, *, operation: str, params: Optional[dict] = None,
-            json_body: Optional[dict] = None, kind: Optional[str] = None,
-            min_interval: float = 0, timeout: int = HUBSPOT_REQUEST_TIMEOUT_S,
-        ):
-            send = getattr(requests, method)
-            request_args = {"headers": self._auth_header, "timeout": timeout}
-            if params is not None:
-                request_args["params"] = params
-            if json_body is not None:
-                request_args["json"] = json_body
-            for attempt in range(HUBSPOT_MAX_RETRIES + 1):
-                self._throttle(kind, min_interval)
-                try:
-                    response = send(url, **request_args)
-                except requests.RequestException:
-                    if attempt < HUBSPOT_MAX_RETRIES:
-                        self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
-                        continue
-                    raise RuntimeError(
-                        f"HubSpot {operation} failed after retries (request error)"
-                    ) from None
-                if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
-                    if attempt < HUBSPOT_MAX_RETRIES:
-                        self._sleep(self.retry_delay(response, attempt))
-                        continue
-                    raise RuntimeError(
-                        f"HubSpot {operation} failed after retries "
-                        f"(status={response.status_code})"
-                    ) from None
-                return response
-            raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
-
-        def get(self, url: str, *, operation: str, params=None, kind=None, min_interval=0):
-            return self._request(
-                "get", url, operation=operation, params=params,
-                kind=kind, min_interval=min_interval,
-            )
-
-        def post(self, url: str, body: dict, *, operation: str, kind=None, min_interval=0):
-            return self._request(
-                "post", url, operation=operation, json_body=body,
-                kind=kind, min_interval=min_interval,
-            )
 
 
     ########################################################
@@ -1288,8 +1261,13 @@ def register_lakeflow_source(spark):
 
         def _get_association_page(
             self, kind: str, url: str, params: dict, min_interval: float
-        ) -> dict:
-            """GET one association page without exposing response bodies in errors."""
+        ) -> dict | None:
+            """GET one association page without exposing response bodies in errors.
+
+            Returns ``None`` on HTTP 404, the sentinel for "not found": the parent
+            or its association route does not exist. The association reader then
+            checks the base object and raises unless the parent is gone too.
+            """
             response = self._http.get(
                 url, operation="association GET", params=params,
                 kind=kind, min_interval=min_interval,
@@ -1342,20 +1320,18 @@ def register_lakeflow_source(spark):
             return standard_tables
 
         def _get_custom_schemas(self):
-            last_status = None
-            for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+            """Return the first schema route's 200 or 403 response, or raise."""
+            primary, fallback = HUBSPOT_SCHEMA_ROUTES
+            response = self._http.get(self.base_url + primary, operation="schema discovery GET")
+            if response.status_code in {404, 410}:
                 response = self._http.get(
-                    self.base_url + route, operation="schema discovery GET"
+                    self.base_url + fallback, operation="schema discovery GET"
                 )
-                last_status = response.status_code
-                if last_status in {200, 403}:
-                    return response
-                if last_status in {404, 410} and route_index == 0:
-                    continue
+            if response.status_code not in {200, 403}:
                 raise RuntimeError(
-                    f"HubSpot schema discovery failed: HTTP {last_status}"
+                    f"HubSpot schema discovery failed: HTTP {response.status_code}"
                 )
-            raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+            return response
 
         def _discover_custom_objects(self) -> List[str]:
             """
@@ -1363,17 +1339,17 @@ def register_lakeflow_source(spark):
             """
             if self._custom_objects is not None:
                 return list(self._custom_objects)
-            try:
-                resp = self._get_custom_schemas()
-            except requests.RequestException as exc:
-                raise RuntimeError("HubSpot schema discovery request failed") from exc
+            resp = self._get_custom_schemas()
             if resp.status_code == 403:
+                warnings.warn(
+                    "HubSpot custom-object discovery returned HTTP 403 (missing "
+                    "crm.schemas.custom.read scope?); listing standard tables only, "
+                    "without custom objects or their association columns",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
                 self._custom_objects = []
                 return []
-            if resp.status_code != 200:
-                raise RuntimeError(
-                    f"HubSpot schema discovery failed: HTTP {resp.status_code}"
-                )
             try:
                 payload = resp.json()
             except (TypeError, ValueError):
@@ -1768,7 +1744,7 @@ def register_lakeflow_source(spark):
             url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
 
             try:
-                resp = requests.get(url, headers=self.auth_header, timeout=60)
+                resp = self._http.get(url, operation="properties GET")
                 if resp.status_code != 200:
                     raise RuntimeError(
                         f"HubSpot Properties API error for {object_type}: "
@@ -1881,7 +1857,7 @@ def register_lakeflow_source(spark):
             while True:
                 # Fetch archived records using the Objects API with archived=true
                 records, after = self._fetch_full_refresh_batch(
-                    table_name, property_names, associations=[], after=after, archived=True
+                    table_name, property_names, after=after, archived=True
                 )
 
                 if not records:
@@ -1972,7 +1948,7 @@ def register_lakeflow_source(spark):
                 else:
                     # Use objects API for full refresh
                     records, after = self._fetch_full_refresh_batch(
-                        table_name, property_names, associations, after, archived=False
+                        table_name, property_names, after, archived=False
                     )
 
                 if not records:
@@ -2053,7 +2029,6 @@ def register_lakeflow_source(spark):
             self,
             table_name: str,
             property_names: List[str],
-            associations: List[str],
             after: str = None,
             archived: bool = False,
         ):
@@ -2068,7 +2043,7 @@ def register_lakeflow_source(spark):
                 url += f"&properties={','.join(property_names)}"
             # Associations are read separately so each parent can be fully paged.
 
-            resp = requests.get(url, headers=self.auth_header, timeout=60)
+            resp = self._http.get(url, operation="object-list GET")
             if resp.status_code != 200:
                 raise Exception(
                     f"HubSpot API error for {table_name}: {resp.status_code} {resp.text}"
@@ -2124,7 +2099,7 @@ def register_lakeflow_source(spark):
 
             api_type = self._get_api_object_type(table_name)
             url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
-            resp = requests.post(url, headers=self.auth_header, json=search_body, timeout=60)
+            resp = self._http.post(url, search_body, operation="object-search POST")
 
             if resp.status_code != 200:
                 raise Exception(

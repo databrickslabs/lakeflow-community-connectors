@@ -11,8 +11,10 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
     serve_object,
 )
 from databricks.labs.community_connector.sources.hubspot.hubspot_associations import (
-    ASSOCIATION_MAX_RETRIES,
     HubspotAssociations,
+)
+from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
+    HUBSPOT_MAX_RETRIES as ASSOCIATION_MAX_RETRIES,
 )
 
 
@@ -299,19 +301,68 @@ def test_complete_batch_with_errors_keeps_returned_parents(extra, generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_unexplained_errors_retry_only_parents_missing_from_the_batch(generated):
-    """One deleted parent must not re-read the parents HubSpot answered."""
+def test_deleted_parent_reconciles_on_the_first_pass(generated):
+    """An OBJECT_NOT_FOUND-only batch reconciles before any retry or sleep.
+
+    rahulkhanna-dbl, 2026-12-10: move the reconcile check ahead of the retry
+    count. The returned parent is kept; only the missing one is read by GET.
+    """
     post = Mock(side_effect=[
         batch(result("a", ["2"]), errors=[{"category": "OBJECT_NOT_FOUND"}], numErrors=1),
-        *([missing_objects()] * ASSOCIATION_MAX_RETRIES),
     ])
     get = Mock(return_value=None)
-    helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+    sleep = Mock()
+    helper = association_class(generated)("https://example.invalid", post, sleep, get=get)
     assert helper.read("deals", "contacts", ["a", "b"]) == {"a": ["2"], "b": []}
-    assert post.call_count == ASSOCIATION_MAX_RETRIES + 1
-    assert inputs(post)[1:] == [[{"id": "b"}]] * ASSOCIATION_MAX_RETRIES
+    assert post.call_count == 1
+    sleep.assert_not_called()
     assert get.call_count == 2
     assert all("/b" in call.args[1] for call in get.call_args_list)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_unexplained_errors_retry_only_parents_missing_from_the_batch(generated):
+    """Errors that cannot be reconciled retry only the parents left out."""
+    failure = {"category": "INTERNAL_ERROR"}
+    post = Mock(side_effect=[
+        batch(result("a", ["2"]), errors=[failure], numErrors=1),
+        batch(result("b", ["3"])),
+    ])
+    get = Mock()
+    sleep = Mock()
+    helper = association_class(generated)("https://example.invalid", post, sleep, get=get)
+    assert helper.read("deals", "contacts", ["a", "b"]) == {"a": ["2"], "b": ["3"]}
+    assert inputs(post) == [[{"id": "a"}, {"id": "b"}], [{"id": "b"}]]
+    sleep.assert_called_once_with(1.0)
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("with_get", [False, True])
+def test_empty_parent_is_accepted_beside_an_unrelated_missing_parent(generated, with_get):
+    """Each parent its own NO_ASSOCIATIONS_FOUND error names resolves at once.
+
+    rahulkhanna-dbl, 2026-12-10: one OBJECT_NOT_FOUND for another parent must
+    not send the explicitly empty parent through the retry budget.
+    """
+    gone = {"category": "OBJECT_NOT_FOUND", "context": {"fromObjectId": ["gone"]}}
+    first = batch(result("a", ["2"]), errors=[no_links("e"), gone], numErrors=2)
+    if with_get:
+        post, get = Mock(side_effect=[first]), Mock(return_value=None)
+        helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
+        assert helper.read("deals", "contacts", ["a", "e", "gone"]) == {
+            "a": ["2"], "e": [], "gone": [],
+        }
+        assert post.call_count == 1
+        assert all("/gone" in call.args[1] for call in get.call_args_list)
+        return
+    helper, post, _ = reader(
+        first, *([batch(errors=[gone], numErrors=1)] * ASSOCIATION_MAX_RETRIES),
+        generated=generated,
+    )
+    with pytest.raises(RuntimeError, match="exhausted retries"):
+        helper.read("deals", "contacts", ["a", "e", "gone"])
+    assert inputs(post)[1:] == [[{"id": "gone"}]] * ASSOCIATION_MAX_RETRIES
 
 
 @pytest.mark.parametrize("extra", [{"errors": "bad"}, {"numErrors": -1},
@@ -356,13 +407,13 @@ def get_page(*ids, after=None):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_not_found_reconciles_all_pending_parents_with_independent_gets(generated):
+def test_not_found_reconciles_missing_parents_with_independent_gets(generated):
     post = Mock(return_value=missing_objects())
     get = Mock(side_effect=[get_page("2", after="a+cursor"), get_page("2", "3"),
                            get_page(after="b_cursor"), get_page(), {"id": "b", "archived": False}])
     helper = association_class(generated)("https://example.invalid", post, Mock(), get=get)
     assert helper.read("deals", "contacts", ["a", "b"]) == {"a": ["2", "3"], "b": []}
-    assert post.call_count == 6
+    assert post.call_count == 1
     assert get.call_args_list[0].args[2] == {"limit": 500}
     assert get.call_args_list[1].args[2] == {"limit": 500, "after": "a+cursor"}
     assert get.call_args_list[2].args[2] == {"limit": 500}

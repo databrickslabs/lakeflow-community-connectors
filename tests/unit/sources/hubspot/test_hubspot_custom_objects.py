@@ -41,13 +41,26 @@ def test_schema_discovery_retries_transient_statuses(generated, status):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_schema_discovery_does_not_retry_unlisted_5xx(generated):
-    """The shared transport retries only its fixed status set (429/500/502/503)."""
+@pytest.mark.parametrize("status", [504, 599])
+def test_schema_discovery_retries_every_5xx(generated, status):
+    """Discovery retries every 5xx (wesley84, 2026-11-20), not a fixed subset."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    responses = [_Response(status_code=status), _Response({"results": []})]
+    with mock.patch("requests.get", side_effect=responses) as get:
+        assert conn.list_tables()[-1] == "notes"
+    assert get.call_count == 2
+    conn._http._sleep.assert_called_once_with(1.0)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_schema_discovery_exhausts_5xx_retries(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
     with mock.patch("requests.get", return_value=_Response(status_code=599)) as get:
-        with pytest.raises(RuntimeError, match="HTTP 599"):
+        with pytest.raises(RuntimeError, match="status=599"):
             conn._discover_custom_objects()
-    get.assert_called_once()
+    assert get.call_count == 6
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -112,9 +125,11 @@ def test_schema_discovery_fails_401_and_caches_403(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     with mock.patch(
         "requests.get", return_value=_Response(status_code=403)
-    ) as get:
+    ) as get, pytest.warns(RuntimeWarning, match="HTTP 403") as caught:
         assert conn.list_tables() == conn.list_tables()
     get.assert_called_once()
+    # rahulkhanna-dbl, 2026-12-10: a cached 403 must warn, once per instance.
+    assert len([w for w in caught if "HTTP 403" in str(w.message)]) == 1
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -403,18 +418,25 @@ def test_unsupported_custom_table_error_names_the_discovery_failure(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("failure", [
-    requests.exceptions.ChunkedEncodingError("truncated"),
-    ValueError("bad json"),
-])
-def test_discovery_containment_and_failure_cache(generated, failure):
+def test_discovery_transport_error_is_contained_and_cached(generated):
+    """A transport error reaches discovery as the client's RuntimeError."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    if isinstance(failure, ValueError):
-        response = mock.Mock(status_code=200)
-        response.json.side_effect = failure
-        conn._get_custom_schemas = mock.Mock(return_value=response)
-    else:
-        conn._get_custom_schemas = mock.Mock(side_effect=failure)
+    conn._http._sleep = mock.Mock()
+    with mock.patch(
+        "requests.get", side_effect=requests.exceptions.ChunkedEncodingError("truncated")
+    ) as get, pytest.warns(RuntimeWarning, match="standard tables only") as caught:
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
+    assert len(caught) == 1
+    assert get.call_count == 6
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_discovery_containment_and_failure_cache(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    response = mock.Mock(status_code=200)
+    response.json.side_effect = ValueError("bad json")
+    conn._get_custom_schemas = mock.Mock(return_value=response)
     with pytest.warns(RuntimeWarning, match="standard tables only") as caught:
         assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
         assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES)
@@ -461,6 +483,40 @@ def test_association_transport_retries_transient_statuses(generated, status):
     assert result["status"] == "COMPLETE"
     assert post.call_count == 2
     conn._http._sleep.assert_called_once_with(0.0)
+
+
+class _NonJsonResponse(_Response):
+    def json(self):
+        raise ValueError("not JSON")
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("response, error", [
+    (_Response({"status": "COMPLETE", "results": []}, status_code=207), None),
+    (_Response({"message": "bad request"}, status_code=400), "association POST failed"),
+    (_Response({"message": "forbidden"}, status_code=403), "association POST failed"),
+    (_NonJsonResponse(status_code=200), "Malformed HubSpot association POST JSON"),
+    (_NonJsonResponse(status_code=207), "Malformed HubSpot association POST JSON"),
+])
+def test_association_transport_accepts_207_and_rejects_permanent_failures(
+    generated, response, error
+):
+    """207 is accepted; permanent 400/403 and non-JSON bodies raise, unretried."""
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    with mock.patch("requests.post", return_value=response) as post:
+        if error is None:
+            result = conn._post_association_read(
+                "associations", "https://example.invalid", {"inputs": []}, 0
+            )
+            assert result["status"] == "COMPLETE"
+        else:
+            with pytest.raises(RuntimeError, match=error):
+                conn._post_association_read(
+                    "associations", "https://example.invalid", {"inputs": []}, 0
+                )
+    post.assert_called_once()
+    conn._http._sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -661,3 +717,8 @@ def test_association_options_select_columns_and_typed_values(generated):
             conn.get_table_schema("deals", {"associations": "unknown"})
         with pytest.raises(ValueError, match="association_value_mode"):
             conn.get_table_schema("deals", {"association_value_mode": "unknown"})
+        # rahulkhanna-dbl, 2026-12-10: cover the association_sync_mode check too.
+        with pytest.raises(ValueError, match="association_sync_mode"):
+            conn.get_table_schema("deals", {"association_sync_mode": "unknown"})
+        with pytest.raises(ValueError, match="association_sync_mode"):
+            conn.read_table_metadata("deals", {"association_sync_mode": "snapshot"})

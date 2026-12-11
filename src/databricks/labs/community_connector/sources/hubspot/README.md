@@ -91,6 +91,11 @@ If historical empty associations need repair, a downstream migration can
 optionally run this mode once, then return to incremental mode. It is not
 required to upgrade or to populate associations on newly changed parent rows.
 
+Switching `association_sync_mode` on an existing table changes its ingestion
+type (`cdc` or `cdc_with_deletes` to `snapshot`, and back). The pipeline builds a
+different flow for each type, so run a full refresh of that destination table
+every time you switch the mode in either direction.
+
 ### Object Details
 
 ### Standard CRM Objects
@@ -248,4 +253,4 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Schema Changes**: Update connector code if HubSpot adds new fields
 
 **Error Handling:**
-Custom-object schema discovery and association reads retry HTTP 429, 500, 502, and 503 (honouring `Retry-After`). CRM object list, search, and property requests are not retried. An unexpected or unhandled status fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET means the parent no longer exists; custom-object discovery tolerates 403 (standard tables only); and a 404 or 410 from the date-versioned schema route falls back to `GET /crm/v3/schemas`. Check the pipeline logs for the failing endpoint and status.
+Custom-object schema discovery, association reads, and CRM object list, search, and property requests retry HTTP 429 and every 5xx status, plus connection errors and timeouts (honouring `Retry-After`). An unexpected or unhandled status fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET is confirmed with a GET of the parent object, and counts as "parent no longer exists" only when that also returns 404 (if the parent still exists, the read fails); custom-object discovery tolerates 403 (standard tables only) and emits a `RuntimeWarning`; and a 404 or 410 from the date-versioned schema route falls back to `GET /crm/v3/schemas`. Check the pipeline logs for the failing endpoint and status.

@@ -26,15 +26,15 @@ https://api.hubapi.com
 
 - 100 requests per 10 seconds per token (default).
 - 250,000 requests per day per token (free / starter; varies by plan).
-- 429 responses include a `Retry-After` header. Custom-object schema discovery
-  and association reads honour it (falling back to exponential backoff) and
-  retry HTTP 429, 500, 502, and 503. CRM object list/search and property
-  requests are not retried. An unexpected or unhandled status fails the read
-  before the offset is checkpointed. Handled exceptions: association batch
-  reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
-  association GET 404 means the parent is gone, discovery tolerates 403, and
-  a 404/410 from the date-versioned schema route falls back to
-  `/crm/v3/schemas`.
+- 429 responses include a `Retry-After` header. Custom-object schema discovery,
+  association reads, and CRM object list/search and property requests honour
+  it (falling back to exponential backoff) and retry HTTP 429 and every 5xx.
+  An unexpected or unhandled status fails the read before the offset is
+  checkpointed. Handled exceptions: association batch reads accept 207
+  (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent association GET 404
+  counts as "parent gone" only after a GET of the parent object also returns
+  404, discovery tolerates 403 with a `RuntimeWarning`, and a 404/410 from the
+  date-versioned schema route falls back to `/crm/v3/schemas`.
 
 ## Pagination
 
@@ -64,9 +64,9 @@ included; they are ID arrays by default and arrays of typed association values
 when `association_value_mode=typed` is selected.
 
 Custom objects are discovered through
-`GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429, 500, 502, and 503
-responses. Discovery 403 is tolerated and leaves standard CRM reads available
-without custom association columns. Other discovery failures are cached and
+`GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429 and 5xx
+responses. Discovery 403 is tolerated with a `RuntimeWarning` and leaves standard
+CRM reads available without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
 columns. Explicit custom-object reads also fail closed when discovery is
 unavailable. If the date-versioned route reports 404 or 410, the connector

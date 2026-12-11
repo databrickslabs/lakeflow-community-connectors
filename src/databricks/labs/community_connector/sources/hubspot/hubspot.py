@@ -173,8 +173,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
     def _get_association_page(
         self, kind: str, url: str, params: dict, min_interval: float
-    ) -> dict:
-        """GET one association page without exposing response bodies in errors."""
+    ) -> dict | None:
+        """GET one association page without exposing response bodies in errors.
+
+        Returns ``None`` on HTTP 404, the sentinel for "not found": the parent
+        or its association route does not exist. The association reader then
+        checks the base object and raises unless the parent is gone too.
+        """
         response = self._http.get(
             url, operation="association GET", params=params,
             kind=kind, min_interval=min_interval,
@@ -227,20 +232,18 @@ class HubspotLakeflowConnect(LakeflowConnect):
         return standard_tables
 
     def _get_custom_schemas(self):
-        last_status = None
-        for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+        """Return the first schema route's 200 or 403 response, or raise."""
+        primary, fallback = HUBSPOT_SCHEMA_ROUTES
+        response = self._http.get(self.base_url + primary, operation="schema discovery GET")
+        if response.status_code in {404, 410}:
             response = self._http.get(
-                self.base_url + route, operation="schema discovery GET"
+                self.base_url + fallback, operation="schema discovery GET"
             )
-            last_status = response.status_code
-            if last_status in {200, 403}:
-                return response
-            if last_status in {404, 410} and route_index == 0:
-                continue
+        if response.status_code not in {200, 403}:
             raise RuntimeError(
-                f"HubSpot schema discovery failed: HTTP {last_status}"
+                f"HubSpot schema discovery failed: HTTP {response.status_code}"
             )
-        raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+        return response
 
     def _discover_custom_objects(self) -> List[str]:
         """
@@ -248,17 +251,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         if self._custom_objects is not None:
             return list(self._custom_objects)
-        try:
-            resp = self._get_custom_schemas()
-        except requests.RequestException as exc:
-            raise RuntimeError("HubSpot schema discovery request failed") from exc
+        resp = self._get_custom_schemas()
         if resp.status_code == 403:
+            warnings.warn(
+                "HubSpot custom-object discovery returned HTTP 403 (missing "
+                "crm.schemas.custom.read scope?); listing standard tables only, "
+                "without custom objects or their association columns",
+                RuntimeWarning,
+                stacklevel=3,
+            )
             self._custom_objects = []
             return []
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"HubSpot schema discovery failed: HTTP {resp.status_code}"
-            )
         try:
             payload = resp.json()
         except (TypeError, ValueError):
@@ -653,7 +656,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
 
         try:
-            resp = requests.get(url, headers=self.auth_header, timeout=60)
+            resp = self._http.get(url, operation="properties GET")
             if resp.status_code != 200:
                 raise RuntimeError(
                     f"HubSpot Properties API error for {object_type}: "
@@ -766,7 +769,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         while True:
             # Fetch archived records using the Objects API with archived=true
             records, after = self._fetch_full_refresh_batch(
-                table_name, property_names, associations=[], after=after, archived=True
+                table_name, property_names, after=after, archived=True
             )
 
             if not records:
@@ -857,7 +860,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             else:
                 # Use objects API for full refresh
                 records, after = self._fetch_full_refresh_batch(
-                    table_name, property_names, associations, after, archived=False
+                    table_name, property_names, after, archived=False
                 )
 
             if not records:
@@ -938,7 +941,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
         self,
         table_name: str,
         property_names: List[str],
-        associations: List[str],
         after: str = None,
         archived: bool = False,
     ):
@@ -953,7 +955,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             url += f"&properties={','.join(property_names)}"
         # Associations are read separately so each parent can be fully paged.
 
-        resp = requests.get(url, headers=self.auth_header, timeout=60)
+        resp = self._http.get(url, operation="object-list GET")
         if resp.status_code != 200:
             raise Exception(
                 f"HubSpot API error for {table_name}: {resp.status_code} {resp.text}"
@@ -1009,7 +1011,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
         api_type = self._get_api_object_type(table_name)
         url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
-        resp = requests.post(url, headers=self.auth_header, json=search_body, timeout=60)
+        resp = self._http.post(url, search_body, operation="object-search POST")
 
         if resp.status_code != 200:
             raise Exception(
