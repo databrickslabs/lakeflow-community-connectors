@@ -8,7 +8,10 @@ connector owns every HTTP request and every pause between pages.
 
 import hashlib
 import json
+import shutil
 import sqlite3
+import tempfile
+import weakref
 from datetime import datetime, timezone
 
 HUBSPOT_SEARCH_PAGE_LIMIT = 100
@@ -58,7 +61,6 @@ def _epoch_ms(timestamp: str) -> int:
 def _search_body(
     cursor_property_field: str,
     start_offset: dict,
-    init_ts: str,
     boundary: tuple | None,
     limit: int,
     property_names: list | None,
@@ -68,7 +70,8 @@ def _search_body(
     Without a boundary the search walks the cursor property upward from the
     checkpoint. With a ``(timestamp, id)`` boundary it pages one timestamp by
     object ID, which is how a timestamp tie larger than a page is drained.
-    Both are capped at the connector's init time.
+    Like v0.1.0 there is no upper bound: records modified after the
+    connector started are returned too (the offset is capped at init time).
     """
     last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
 
@@ -78,11 +81,6 @@ def _search_body(
     except:
         last_updated_ms = 0
 
-    upper_filter = {
-        "propertyName": cursor_property_field,
-        "operator": "LTE",
-        "value": str(_epoch_ms(init_ts)),
-    }
     if boundary is None:
         filter_groups = [{"filters": [
             {
@@ -90,7 +88,6 @@ def _search_body(
                 "operator": "GT" if start_offset.get("updatedAt") else "GTE",
                 "value": str(last_updated_ms),
             },
-            upper_filter,
         ]}]
         sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
     else:
@@ -101,7 +98,6 @@ def _search_body(
                 "operator": "EQ",
                 "value": str(_epoch_ms(boundary_updated)),
             },
-            upper_filter,
         ]
         if boundary_id is not None:
             filters.insert(1, {
@@ -174,22 +170,67 @@ def _archived_record_identity(record, seen, upper, checkpoint):
     return identity, archived
 
 
-def _numeric_id_key(identity: str) -> tuple:
-    """Order HubSpot's numeric object IDs numerically, others after them."""
-    return (0, int(identity), "") if identity.isdigit() else (1, 0, identity)
+class HubspotArchiveSpool:
+    """On-disk archive window: dedupe state, seen cursors and payloads.
 
+    HubSpot lists archives in ID order, not ``archivedAt`` order, so a batch
+    can only be cut after the whole ``(checkpoint, init_ts]`` window has been
+    scanned. The window lives in a temporary SQLite file, never in memory;
+    rows are streamed back one at a time in ``(archivedAt, id)`` order.
+    """
 
-def _cap_archive_window(window, max_records):
-    """Keep the first ``max_records`` archives of an ``archivedAt``-ordered
-    window, extended to the end of the last kept ``archivedAt`` group so a
-    strict ``archivedAt > checkpoint`` resume cannot skip a tied archive."""
-    if max_records is None or len(window) <= max_records:
-        return window
-    last = window[max_records - 1][0]
-    end = max_records
-    while end < len(window) and window[end][0] == last:
-        end += 1
-    return window[:end]
+    _ORDER = "ORDER BY archived, numeric IS NULL, numeric, identity"
+
+    def __init__(self) -> None:
+        # The spool outlives read_table_deletes (rows stream afterwards), so
+        # close() removes the directory instead of a with-block.
+        self._directory = tempfile.mkdtemp(prefix="hubspot-archive-")
+        # Also clean up if the row stream is dropped without being consumed.
+        self._cleanup = weakref.finalize(self, shutil.rmtree, self._directory, True)
+        self.seen = sqlite3.connect(f"{self._directory}/seen.sqlite3")
+        self.seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+        self.seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+        self.seen.execute(
+            "CREATE TABLE window (archived TEXT, numeric INTEGER, identity TEXT, payload TEXT)"
+        )
+
+    def add(self, archived: str, record: dict) -> None:
+        identity = record["id"]
+        numeric = int(identity) if identity.isdigit() and len(identity) < 19 else None
+        self.seen.execute(
+            "INSERT INTO window VALUES (?, ?, ?, ?)",
+            (archived, numeric, identity, json.dumps(record, separators=(",", ":"))),
+        )
+
+    def cutoff(self, max_records) -> str | None:
+        """The last ``archivedAt`` to emit: the whole window, or the first
+        ``max_records`` rows extended to the end of their ``archivedAt`` group
+        (so a strict ``archivedAt > checkpoint`` resume skips nothing)."""
+        if max_records is None:
+            return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
+        row = self.seen.execute(
+            f"SELECT archived FROM window {self._ORDER} LIMIT 1 OFFSET ?",
+            (max_records - 1,),
+        ).fetchone()
+        if row is not None:
+            return row[0]
+        return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
+
+    def rows(self, cutoff: str):
+        """Yield ``(archivedAt, record)`` up to ``cutoff``, then clean up."""
+        try:
+            cursor = self.seen.execute(
+                f"SELECT archived, payload FROM window WHERE archived <= ? {self._ORDER}",
+                (cutoff,),
+            )
+            for archived, payload in cursor:
+                yield archived, json.loads(payload)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.seen.close()
+        self._cleanup()
 
 
 def _remember_archive_cursor(seen, next_after) -> None:

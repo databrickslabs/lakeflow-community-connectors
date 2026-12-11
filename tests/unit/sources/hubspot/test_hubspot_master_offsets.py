@@ -6,7 +6,12 @@ emitted. A v0.1.0 page/batch boundary can fall inside a group of records
 sharing one timestamp, so those rows must still be read after the upgrade.
 """
 
+import gc
+import os
+import tempfile
+import tracemalloc
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from requests import Request
@@ -98,6 +103,7 @@ def test_delete_offset_is_latest_archived_at_and_honors_the_batch_cap(generated)
         # is not split, so a strict "> offset" resume skips nothing. 8 was
         # archived after init and waits for a later run.
         rows, offset = conn.read_table_deletes("contacts", {}, {"max_records_per_batch": "1"})
+        rows = list(rows)
         assert [row["id"] for row in rows] == ["6"]
         assert offset == {"updatedAt": "2026-01-02T00:00:01.000Z"}
         assert rows[0]["companies"] == []  # association columns stay [] as on v0.1.0
@@ -114,3 +120,116 @@ def test_delete_offset_is_latest_archived_at_and_honors_the_batch_cap(generated)
     with patch("requests.get", return_value=_Response({"results": []})), patch("time.sleep"):
         rows, none = conn.read_table_deletes("contacts", {}, {})
         assert list(rows) == [] and none == {}
+
+
+JAN1, JAN15, FEB1 = (
+    "2026-01-01T00:00:00.000Z", "2026-01-15T00:00:00.000Z", "2026-02-01T00:00:00.000Z",
+)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_incremental_returns_records_updated_after_init_like_master(generated):
+    """v0.1.0: no upper bound on the search, offset capped at init time."""
+    corpus = {"contacts": [_contact(1, JAN1), _contact(2, FEB1)]}
+    conn, post = _connector(generated, corpus)
+    conn._init_ts = JAN15
+    with patch("requests.post", side_effect=post), patch("time.sleep"):
+        rows, offset = conn.read_table("contacts", {"updatedAt": JAN1}, {})
+        assert [row["id"] for row in rows] == ["1", "2"]
+        assert offset == {"updatedAt": JAN15}
+        # Same trigger: the capped offset short-circuits, as on v0.1.0.
+        rows, again = conn.read_table("contacts", offset, {})
+        assert list(rows) == [] and again == offset
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_full_read_offset_is_the_real_latest_update_like_master(generated):
+    conn = _discovered(generated)
+    conn._init_ts = JAN15
+    conn.read_table_metadata = Mock(return_value=dict(METADATA))
+    page = {"results": [_contact(1, JAN1), _contact(2, FEB1)]}
+    with patch("requests.get", return_value=_Response(page)), patch("time.sleep"):
+        rows, offset = conn.read_table("contacts", {}, {})
+    assert [row["id"] for row in rows] == ["1", "2"]
+    assert offset == {"updatedAt": FEB1}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_search_cap_past_init_stops_instead_of_chasing_updates(generated):
+    """Without an upper bound, a 10k-capped walk whose last timestamp is past
+    init time stops (offset capped) rather than restarting indefinitely."""
+    conn = _discovered(generated)
+    conn._init_ts = JAN15
+    conn.read_table_metadata = Mock(return_value=dict(METADATA))
+    page = [_contact(1, "2026-01-10T00:00:00.000Z"), _contact(2, FEB1)]
+    fetch = Mock(side_effect=[([], None, None), (page, 10_000, None)])
+    conn._fetch_incremental_batch = fetch
+    with patch("time.sleep"):
+        rows, offset = conn.read_table("contacts", {"updatedAt": JAN1}, {})
+    # 2 sits at the cap timestamp (past init) and was dropped from the batch;
+    # the offset is the latest row emitted, so the next read resumes there.
+    # (v0.1.0 had no 10k-window handling: HubSpot answered after=10000 with 400.)
+    assert [row["id"] for row in rows] == ["1"]
+    assert offset == {"updatedAt": "2026-01-10T00:00:00.000Z"}
+    assert fetch.call_count == 2
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_delete_window_is_spooled_to_disk_not_held_in_memory(generated):
+    """10k archives of ~2 KB with a batch cap of 1: the whole window is
+    scanned (ID-ordered archives), but payloads are spooled, so the Python
+    heap peak stays far below the ~20 MB window."""
+    total, page_size, blob = 10_000, 100, "x" * 2_000
+
+    def get(url, **_kwargs):
+        start = int((parse_qs(urlparse(url).query).get("after") or ["0"])[0])
+        page = [dict(_archived(i, f"2026-01-02T00:00:{i % 50:02d}.000Z"),
+                     properties={"note": f"{i:05d}{blob}"})  # distinct strings
+                for i in range(start + 1, min(start + page_size, total) + 1)]
+        body = {"results": page}
+        if start + page_size < total:
+            body["paging"] = {"next": {"after": str(start + page_size)}}
+        return _Response(body)
+
+    conn = _discovered(generated)
+    conn.read_table_metadata = Mock(return_value=dict(METADATA))
+    with patch("requests.get", side_effect=get), patch("time.sleep"):
+        tracemalloc.start()
+        try:
+            rows, offset = conn.read_table_deletes(
+                "contacts", {}, {"max_records_per_batch": "1"}
+            )
+            rows = list(rows)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    window_bytes = total * len(blob)
+    assert peak < window_bytes / 5, (peak, window_bytes)
+    # Earliest archivedAt group (second 00): IDs 50, 100, ..., 10000.
+    assert offset == {"updatedAt": "2026-01-02T00:00:00.000Z"}
+    assert [row["id"] for row in rows][:3] == ["50", "100", "150"] and len(rows) == 200
+
+
+@pytest.mark.parametrize("consume", [True, False])
+def test_delete_spool_directory_is_removed(consume):
+    """The on-disk window is removed after streaming, or when dropped unread."""
+    conn = _discovered(False)
+    conn.read_table_metadata = Mock(return_value=dict(METADATA))
+    archives = {"results": [_archived(5, "2026-01-02T00:00:01.000Z")]}
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def mkdtemp(*args, **kwargs):
+        created.append(real_mkdtemp(*args, **kwargs))
+        return created[-1]
+
+    with patch("requests.get", return_value=_Response(archives)), patch("time.sleep"), \
+            patch("tempfile.mkdtemp", side_effect=mkdtemp):
+        rows, _ = conn.read_table_deletes("contacts", {}, {})
+    assert created and os.path.isdir(created[0])
+    if consume:
+        assert [row["id"] for row in rows] == ["5"]
+    else:
+        del rows
+        gc.collect()
+    assert not os.path.exists(created[0])

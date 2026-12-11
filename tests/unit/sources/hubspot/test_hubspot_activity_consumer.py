@@ -368,9 +368,10 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
     assert bodies[1]["sorts"][0]["propertyName"] == "hs_lastmodifieddate"
     assert bodies[101]["sorts"][0]["propertyName"] == "hs_object_id"
     assert bodies[201]["filterGroups"][0]["filters"][1]["operator"] == "GT"
-    assert all(
-        any(item["operator"] == "LTE" for item in group["filters"])
-        for body in bodies for group in body["filterGroups"]
+    # Like v0.1.0, searches have no init-time upper bound.
+    assert not any(
+        item["operator"] == "LTE"
+        for body in bodies for group in body["filterGroups"] for item in group["filters"]
     )
     assert offset == {"updatedAt": STAMP}
 
@@ -389,7 +390,8 @@ def test_property_fetch_initializes_decimal_sanitization(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_full_scan_cursor_is_capped_at_start_watermark(generated):
+def test_full_scan_cursor_is_masters_real_latest_updated_at(generated):
+    """v0.1.0 never capped a full read's offset at init time."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._init_ts = "2026-01-01T00:00:00.000Z"
     future = {"id": "7", "updatedAt": "2027-01-01T00:00:00.000Z", "properties": {}}
@@ -400,7 +402,7 @@ def test_full_scan_cursor_is_capped_at_start_watermark(generated):
     conn._fetch_full_refresh_batch = Mock(return_value=([future], None))
     rows, offset = conn._read_data("deals", {}, incremental=False, table_options={})
     assert len(list(rows)) == 1
-    assert offset == {"updatedAt": conn._init_ts}
+    assert offset == {"updatedAt": "2027-01-01T00:00:00.000Z"}
 
 
 def test_activity_opt_ins_are_available_through_managed_ingestion():

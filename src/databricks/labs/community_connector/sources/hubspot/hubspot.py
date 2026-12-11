@@ -45,8 +45,7 @@ from databricks.labs.community_connector.sources.hubspot.hubspot_schemas import 
 from databricks.labs.community_connector.sources.hubspot.hubspot_cursors import (
     HubspotIncrementalScan,
     _archive_time,
-    _cap_archive_window,
-    _numeric_id_key,
+    HubspotArchiveSpool,
     _archived_record_identity,
     _remember_archive_cursor,
     _search_body,
@@ -528,7 +527,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
     @staticmethod
     def _association_hydration(table_options: Dict[str, str] | None) -> str:
         """``legacy`` (default) keeps master's association values; ``complete``
-        reads every parent's full association set on every read path."""
+        reads every parent's full association set on every active-record read
+        (delete rows keep [] in both modes, as on master)."""
         mode = (table_options or {}).get("association_hydration", "legacy")
         if mode not in ASSOCIATION_HYDRATION_MODES:
             raise ValueError("association_hydration must be legacy or complete")
@@ -551,7 +551,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         search reads. Columns master could not populate (custom-object
         targets, typed values) are hydrated on full reads only, so all
         columns of a table follow the same rule. ``complete`` hydrates every
-        column on every read.
+        column on every active-record read (full, snapshot, search).
         """
         if hydration == "complete":
             return [], list(associations)
@@ -993,10 +993,12 @@ class HubspotLakeflowConnect(LakeflowConnect):
         (or the incoming checkpoint when nothing new was archived), capped at
         the init-time bound. ``max_records_per_batch`` caps the rows returned
         per call. HubSpot lists archives in ID order, not ``archivedAt``
-        order, so the full window is scanned (deduplicated and validated)
-        and the batch is cut at the earliest archive times, never inside a
+        order, so every call scans the full window (deduplicated and
+        validated, spooled to a temporary SQLite file rather than memory)
+        and cuts the batch at the earliest archive times, never inside a
         group sharing one ``archivedAt``. The next call's strict
-        ``archivedAt > checkpoint`` filter therefore skips nothing.
+        ``archivedAt > checkpoint`` filter therefore skips nothing, and no
+        checkpoint is returned for a partially scanned window.
 
         Args:
             table_name: Name of the table to read deleted records from
@@ -1028,64 +1030,67 @@ class HubspotLakeflowConnect(LakeflowConnect):
             return iter([]), start
 
         metadata = self.read_table_metadata(table_name, table_options)
-        properties = metadata.get("property_names", [])
-        window = self._archive_window(table_name, properties, upper, checkpoint)
-        window = _cap_archive_window(window, self._parse_max_records(table_options))
-        rows = []
-        for archived, record in window:
+        spool = HubspotArchiveSpool()
+        try:
+            self._spool_archives(
+                spool, table_name, metadata.get("property_names", []), upper, checkpoint
+            )
+            cutoff = spool.cutoff(self._parse_max_records(table_options))
+        except BaseException:
+            spool.close()
+            raise
+        if cutoff is None:
+            spool.close()
+            return iter([]), ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
+        # The checkpoint is published only once the whole window is scanned.
+        return (
+            self._archive_rows(spool, cutoff, table_name, metadata),
+            {"updatedAt": min(cutoff, self._init_ts)},
+        )
+
+    def _archive_rows(self, spool, cutoff, table_name, metadata):
+        """Stream spooled archive rows up to ``cutoff`` as delete rows."""
+        for archived, record in spool.rows(cutoff):
             # Association columns stay [] on delete rows, as on v0.1.0.
             row = self._transform_single_record(
                 record,
                 table_name,
                 metadata.get("associations", []),
                 metadata.get("association_value_mode", "ids"),
-                properties,
+                metadata.get("property_names", []),
                 metadata.get("numeric_value_mode", "bigint"),
             )
             row["updatedAt"] = archived
-            rows.append(row)
-        if not rows:
-            return rows, ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
-        return rows, {"updatedAt": min(rows[-1]["updatedAt"], self._init_ts)}
+            yield row
 
-    def _archive_window(self, table_name, properties, upper, checkpoint):
-        """Return ``[(archivedAt, record)]`` in ``(checkpoint, upper]``, each ID once,
-        ordered by ``(archivedAt, id)``."""
-        with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
-            seen = sqlite3.connect(f"{directory}/seen.sqlite3")
-            try:
-                seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
-                seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
-                window = []
-                after = None
-                page_count = 0
-                while True:
-                    if page_count >= self._SNAPSHOT_MAX_PAGES:
-                        raise RuntimeError("HubSpot archive exceeded the page limit")
-                    records, next_after = self._fetch_full_refresh_batch(
-                        table_name, properties, associations=[], after=after, archived=True
-                    )
-                    page_count += 1
-                    if not records and next_after is not None:
-                        raise RuntimeError("Empty HubSpot archive page has pagination")
-                    for record in records:
-                        key = _archived_record_identity(record, seen, upper, checkpoint)
-                        if key is None:
-                            continue
-                        identity, archived = key
-                        window.append((
-                            archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                            {**record, "id": identity},
-                        ))
-                    if next_after is None:
-                        break
-                    _remember_archive_cursor(seen, next_after)
-                    after = next_after
-                    time.sleep(0.1)
-            finally:
-                seen.close()
-        window.sort(key=lambda item: (item[0], _numeric_id_key(item[1]["id"])))
-        return window
+    def _spool_archives(self, spool, table_name, properties, upper, checkpoint):
+        """Scan every archive page into ``spool``: each ID once, in
+        ``(checkpoint, upper]``, validated, with cursor cycles rejected."""
+        after = None
+        page_count = 0
+        while True:
+            if page_count >= self._SNAPSHOT_MAX_PAGES:
+                raise RuntimeError("HubSpot archive exceeded the page limit")
+            records, next_after = self._fetch_full_refresh_batch(
+                table_name, properties, associations=[], after=after, archived=True
+            )
+            page_count += 1
+            if not records and next_after is not None:
+                raise RuntimeError("Empty HubSpot archive page has pagination")
+            for record in records:
+                key = _archived_record_identity(record, spool.seen, upper, checkpoint)
+                if key is None:
+                    continue
+                identity, archived = key
+                spool.add(
+                    archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    {**record, "id": identity},
+                )
+            if next_after is None:
+                return
+            _remember_archive_cursor(spool.seen, next_after)
+            after = next_after
+            time.sleep(0.1)
 
     def _read_data(
         self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -1164,15 +1169,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
             metadata.get("numeric_value_mode", "bigint"),
         )
 
-        # Cap the returned cursor at the init-time bound so the next call
-        # eventually short-circuits.
+        # As on v0.1.0: cap an incremental cursor at the init-time bound so
+        # the next call eventually short-circuits; a full read returns the
+        # real latest updatedAt.
         latest_updated = scan.latest_updated
-        if latest_updated and latest_updated > self._init_ts:
+        if incremental and latest_updated and latest_updated > self._init_ts:
             latest_updated = self._init_ts
 
         offset = {"updatedAt": latest_updated} if latest_updated else {}
         if scan.boundary is not None and scan.boundary[1] is not None:
-            offset["updatedAtId"] = scan.boundary[1]
+            # A partial tie group resumes at its own timestamp, after its ID.
+            offset = {"updatedAt": scan.boundary[0], "updatedAtId": scan.boundary[1]}
         return all_records, offset
 
     def _scan_full_refresh(self, table_name, property_names, associations, scan):
@@ -1213,6 +1220,15 @@ class HubspotLakeflowConnect(LakeflowConnect):
             else:
                 records, cap_timestamp = scan.accept_search_page(records)
                 tie_page_last_id, tie_search_cap = None, False
+                if cap_timestamp is not None and cap_timestamp > self._init_ts:
+                    # Never restart a 10k-capped walk past the init time:
+                    # with no upper bound (as on v0.1.0) records modified
+                    # during the read could otherwise keep it running. The
+                    # dropped cap-timestamp rows are newer than init_ts, and
+                    # the capped offset re-reads them on the next run.
+                    scan.raw_records.extend(records)
+                    scan.observe(records)
+                    break
 
             if not records:
                 continue_read, pause = scan.empty_page(tie_query, tie_search_cap, cap_timestamp)
@@ -1336,7 +1352,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """Fetch a batch of records using incremental search API"""
         last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
         search_body = _search_body(
-            cursor_property_field, start_offset, self._init_ts, boundary, limit, property_names
+            cursor_property_field, start_offset, boundary, limit, property_names
         )
 
         if after is not None:

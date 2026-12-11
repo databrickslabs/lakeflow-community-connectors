@@ -354,7 +354,6 @@ class HubspotNonCrm:
             # Keep only the current inventory page while memberships drain.
             "count": 500,
         }
-        # pylint: disable=too-many-nested-blocks
         with tempfile.TemporaryDirectory(prefix="hubspot-membership-") as directory:
             seen = sqlite3.connect(f"{directory}/seen.sqlite3")
             try:
@@ -373,72 +372,68 @@ class HubspotNonCrm:
                     records_key="lists",
                     offset_paging=True,
                 ):
-                    parents = []
-                    for parent_source in inventory_page:
-                        if parent_source.get("objectTypeId") != "0-1":
-                            raise RuntimeError(
-                                "Non-contact list in HubSpot contact-list inventory"
-                            )
-                        parent = self._row("contact_lists", parent_source)
-                        identity = parent["listId"]
-                        row_hash = hashlib.sha256(
-                            _non_crm_json(parent).encode("utf-8")
-                        ).hexdigest()
-                        previous = seen.execute(
-                            "SELECT row_hash FROM parents WHERE list_id = ?", (identity,)
-                        ).fetchone()
-                        if previous is not None:
-                            if previous[0] != row_hash:
-                                raise RuntimeError(
-                                    "Conflicting duplicate HubSpot list identity across snapshot"
-                                )
-                            continue
-                        seen.execute(
-                            "INSERT INTO parents VALUES (?, ?)", (identity, row_hash)
+                    parents = [
+                        identity
+                        for identity in (
+                            self._new_membership_parent(seen, source, table_options)
+                            for source in inventory_page
                         )
-                        self._complete_list(parent, table_options)
-                        parents.append(identity)
+                        if identity is not None
+                    ]
                     for identity in parents:
-                        route = (
-                            f"/crm/v3/lists/{quote(identity, safe='')}/memberships"
-                        )
-                        for membership_page in self._page_batches(
-                            route, {"limit": 100}, state=state
-                        ):
-                            for source in membership_page:
-                                source = _non_crm_with_identity(
-                                    source, "listId", identity
-                                )
-                                row = self._row("contact_list_memberships", source)
-                                key = tuple(
-                                    row[name]
-                                    for name in NON_CRM_KEYS[
-                                        "contact_list_memberships"
-                                    ]
-                                )
-                                row_hash = hashlib.sha256(
-                                    _non_crm_json(row).encode("utf-8")
-                                ).hexdigest()
-                                previous = seen.execute(
-                                    "SELECT row_hash FROM memberships "
-                                    "WHERE list_id = ? AND record_id = ?",
-                                    key,
-                                ).fetchone()
-                                if previous is not None:
-                                    if previous[0] != row_hash:
-                                        raise RuntimeError(
-                                            "Conflicting duplicate HubSpot non-CRM "
-                                            "identity across snapshot"
-                                        )
-                                    continue
-                                seen.execute(
-                                    "INSERT INTO memberships VALUES (?, ?, ?)",
-                                    (*key, row_hash),
-                                )
-                                yield row
+                        yield from self._list_membership_rows(seen, state, identity)
             finally:
                 seen.close()
-        # pylint: enable=too-many-nested-blocks
+
+    def _new_membership_parent(self, seen, parent_source, table_options):
+        """Record one inventory list; return its ID, or None for a repeat."""
+        if parent_source.get("objectTypeId") != "0-1":
+            raise RuntimeError(
+                "Non-contact list in HubSpot contact-list inventory"
+            )
+        parent = self._row("contact_lists", parent_source)
+        identity = parent["listId"]
+        row_hash = hashlib.sha256(
+            _non_crm_json(parent).encode("utf-8")
+        ).hexdigest()
+        previous = seen.execute(
+            "SELECT row_hash FROM parents WHERE list_id = ?", (identity,)
+        ).fetchone()
+        if previous is not None:
+            if previous[0] != row_hash:
+                raise RuntimeError(
+                    "Conflicting duplicate HubSpot list identity across snapshot"
+                )
+            return None
+        seen.execute(
+            "INSERT INTO parents VALUES (?, ?)", (identity, row_hash)
+        )
+        self._complete_list(parent, table_options)
+        return identity
+
+    def _list_membership_rows(self, seen, state, identity):
+        """Yield one list's memberships, each (list, record) pair once."""
+        route = f"/crm/v3/lists/{quote(identity, safe='')}/memberships"
+        for membership_page in self._page_batches(route, {"limit": 100}, state=state):
+            for source in membership_page:
+                source = _non_crm_with_identity(source, "listId", identity)
+                row = self._row("contact_list_memberships", source)
+                key = tuple(row[name] for name in NON_CRM_KEYS["contact_list_memberships"])
+                row_hash = hashlib.sha256(_non_crm_json(row).encode("utf-8")).hexdigest()
+                previous = seen.execute(
+                    "SELECT row_hash FROM memberships "
+                    "WHERE list_id = ? AND record_id = ?",
+                    key,
+                ).fetchone()
+                if previous is not None:
+                    if previous[0] != row_hash:
+                        raise RuntimeError(
+                            "Conflicting duplicate HubSpot non-CRM "
+                            "identity across snapshot"
+                        )
+                    continue
+                seen.execute("INSERT INTO memberships VALUES (?, ?, ?)", (*key, row_hash))
+                yield row
 
     def _inventory(self, table):
         if table in {"owners", "forms"}:

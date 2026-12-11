@@ -41,7 +41,7 @@ def _search_value(record, field):
     return int(raw)
 
 
-def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_search(prep, _spec, corpus):
     match = re.search(r"/crm/v3/objects/([^/]+)/search", prep.url or "")
     table = corpus_table(corpus, match.group(1))
     if table is None:
@@ -78,7 +78,7 @@ def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
                            payload={"results": results, "paging": paging, "total": len(records)})
 
 
-def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_objects(prep, _spec, corpus):
     """List active or archived objects with independent offset pagination.
 
     Like HubSpot, ``associations=a,b`` embeds each listed object's links as
