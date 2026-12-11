@@ -76,7 +76,7 @@ check, record one line in the report:
 ```
 
 Cite a path on every finding except where genuinely none exists
-(e.g. "no record-mode run on file"). Citations are what make the
+(e.g. "no live run on file"). Citations are what make the
 report actionable.
 
 ### Connector overview (before the checks)
@@ -165,14 +165,14 @@ Spec dir: `src/databricks/labs/community_connector/source_simulator/specs/{{sour
 | B8 | MAJOR | Every URL the connector hits has a matching spec entry. Walk every `requests.get/post(...)` literal in connector source; URL pattern must match a `path:` in `endpoints.yaml` | static URL extraction + spec match |
 | B9 | BLOCKER | `test_read_terminates` passes in default (simulate) mode | `pytest tests/unit/sources/{{source_name}}/ -k test_read_terminates -q` |
 | B10 | BLOCKER | All other tests pass in default mode | `pytest tests/unit/sources/{{source_name}}/ -q` |
-| B11 | MAJOR | **Live/record mode has been run at least once and validated cleanly.** See "Detecting record-mode evidence" below | parse `cassettes/*.json.validation.json` |
+| B11 | MAJOR | **A live run (`CONNECTOR_TEST_MODE=live`) has been done at least once and validated cleanly.** See "Detecting live-run evidence" below | parse `cassettes/*.json.validation.json` |
 | B12 | MINOR | Coverage is full — no spec endpoints went unhit | parse `cassettes/*.json.coverage.json` |
 | B13 | MAJOR | If the connector caps cursor at `_init_time` (A5 passed), the spec for cursor-bearing endpoints declares `synthesize_future_records: {cursor_field, count}` so `test_read_terminates` actually exercises the cap | grep `endpoints.yaml` for the directive |
 | B14 | MINOR | `test_utils_class` is set when connector supports write-back (`list_insertable_tables` returns non-empty) | grep + cross-check |
 
-#### Detecting record-mode evidence (B11)
+#### Detecting live-run evidence (B11)
 
-Live/record runs of the simulator emit (next to the test file):
+Live runs (`CONNECTOR_TEST_MODE=live`) of the simulator emit (next to the test file):
 
 ```
 tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json
@@ -181,7 +181,9 @@ tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json.valida
 ```
 
 Gitignored — they exist only on the developer's machine after they
-ran record mode. **They are the evidence.**
+ran in live mode. **They are the evidence.** A `record` run (deprecated
+alias of `live`) refreshes the cassette and coverage but **not** the
+validation report, so it leaves a stale one.
 
 For B11:
 
@@ -467,7 +469,7 @@ to retry or escalate. The local report is still useful.
   block on completion. If pytest hangs, do not increase timeout —
   flag the hang as a finding under section A or B as appropriate
   and continue with the rest of the audit.
-- **Do not re-run record mode.** B11 reads the existing artifact;
+- **Do not re-run live mode.** B11 reads the existing artifact;
   if the artifact doesn't exist, that's the finding. The skill is
   not authorized to spend the user's API quota.
 
@@ -477,6 +479,6 @@ This skill audits the connector. It does **not**:
 
 - Run any agent (no spawning).
 - Modify code (read-mostly).
-- Make network calls (no live API hits, no record mode).
+- Make network calls (no live API hits, no live-mode runs).
 - Replace a real security review for high-risk integrations.
 - Gate CI — it's developer-invoked self-check.

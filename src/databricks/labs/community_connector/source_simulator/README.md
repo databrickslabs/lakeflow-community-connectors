@@ -23,20 +23,24 @@ every PR.
 
 Set `CONNECTOR_TEST_MODE` to one of:
 
-| Mode     | Behavior                                                        |
-| -------- | --------------------------------------------------------------- |
-| `live`   | (default) tests hit the real source, write a cassette, and write the drift report (`*.validation.json`) when the connector has a simulator spec |
-| `record` | deprecated alias of `live`; still writes a cassette but **skips the drift report** — use `live` |
-| `replay` | tests serve responses from the cassette; no network traffic     |
+| Mode       | Behavior |
+| ---------- | -------- |
+| `simulate` | offline, from the spec and corpus; the default when a connector has a spec |
+| `live`     | tests hit the real source and write a cassette. With a simulator spec, it also writes the drift report, `*.validation.json`. The default only when there is no spec |
+| `record`   | deprecated alias of `live`; still writes a cassette but **skips the drift report** — use `live` |
+| `replay`   | tests serve responses from the cassette; no network traffic. With a simulator spec it is treated as `simulate` |
+
+The harness picks the mode in `tests/unit/sources/test_suite.py`
+(`_resolve_env_mode_for_simulator`).
 
 ```bash
-# record a cassette once against a live instance
+# live run: writes the cassette, plus the drift report when the connector has a spec
 CONNECTOR_TEST_MODE=live pytest tests/unit/sources/qualtrics/
 
 # run offline from cassettes — no credentials needed
 CONNECTOR_TEST_MODE=replay pytest tests/unit/sources/qualtrics/
 
-# today's behavior (unchanged)
+# default: simulate when the connector has a spec (offline), otherwise live
 pytest tests/unit/sources/qualtrics/
 ```
 
@@ -74,7 +78,7 @@ should override ``_replay_config()`` and synthesize the value
 in-process — see ``test_google_analytics_aggregated_lakeflow_connect.py``
 for the canonical pattern.
 
-### Live / record modes
+### Live mode
 
 Credentials are not stored in the repo. Supply them per run via:
 
