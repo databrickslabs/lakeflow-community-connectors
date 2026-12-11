@@ -118,24 +118,21 @@ def test_schema_discovery_fails_401_and_caches_403(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_schema_discovery_reads_only_masters_v3_route(generated):
-    """Discovery uses master's /crm/v3/schemas; a 404 there fails closed
-    instead of falling back to another API version."""
+def test_schema_discovery_falls_back_when_versioned_route_is_unavailable(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    with mock.patch("requests.get", return_value=_Response({"results": []})) as get:
+    with mock.patch("requests.get", side_effect=[
+        _Response(status_code=404),
+        _Response({"results": []}),
+    ]) as get:
         conn.list_tables()
     assert [call.args[0] for call in get.call_args_list] == [
+        "https://api.hubapi.com/crm-object-schemas/2026-09/schemas",
         "https://api.hubapi.com/crm/v3/schemas",
     ]
-    conn = _connector_class(generated)({"access_token": "test-only-token"})
-    with mock.patch("requests.get", return_value=_Response(status_code=404)) as get:
-        with pytest.raises(RuntimeError, match="HTTP 404"):
-            conn._discover_custom_objects()
-    get.assert_called_once()
 
 
 def _empty_associations(url, json, **_kwargs):
-    assert "/crm/v4/associations/" in url
+    assert "/crm/associations/2026-09/" in url
     return _Response({"status": "COMPLETE", "results": [
         {"from": {"id": item["id"]}, "to": []} for item in json["inputs"]
     ]})
@@ -155,9 +152,7 @@ def _connector_class(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_custom_object_routes_for_properties_snapshot_and_incremental(generated):
-    """Every custom-object route uses the objectTypeId: HubSpot answers a
-    custom object's name with 400 on properties, objects and search."""
+def test_custom_object_id_used_for_properties_snapshot_and_incremental(generated):
     paths = []
     stamp = "2024-03-01T00:00:00.000Z"
     parent = {"id": "1", "updatedAt": stamp, "properties": {"vin": "example-vin"}}
@@ -165,17 +160,17 @@ def test_custom_object_routes_for_properties_snapshot_and_incremental(generated)
     def get(url, **_kwargs):
         path = url.split("api.hubapi.com", 1)[1].split("?", 1)[0]
         paths.append(path)
-        if path == "/crm/v3/schemas":
+        if path == "/crm-object-schemas/2026-09/schemas":
             return _Response({"results": [{"name": "Cars", "objectTypeId": "2-12345"}]})
-        if path == "/properties/v2/2-12345/properties":
-            return _Response([{"name": "vin", "type": "string"}])
-        assert path == "/crm/v3/objects/2-12345"
+        if path == "/crm/properties/2026-09/2-12345":
+            return _Response({"results": [{"name": "vin", "type": "string"}]})
+        assert path == "/crm/objects/2026-09/2-12345"
         return _Response({"results": [parent]})
 
     def post(url, **_kwargs):
         path = url.split("api.hubapi.com", 1)[1].split("?", 1)[0]
         paths.append(path)
-        if path == "/crm/v3/objects/2-12345/search":
+        if path == "/crm/objects/2026-09/2-12345/search":
             return _Response({"results": [parent]})
         raise AssertionError(path)
 
@@ -188,23 +183,19 @@ def test_custom_object_routes_for_properties_snapshot_and_incremental(generated)
         assert list(rows)[0]["properties"]["vin"] == "example-vin"
         rows, _ = conn.read_table("cars", {"updatedAt": "2023-01-01T00:00:00.000Z"}, {})
         assert list(rows)[0]["id"] == "1"
-    assert paths.count("/crm/v3/schemas") == 1
-    assert "/properties/v2/2-12345/properties" in paths
-    assert "/crm/v3/objects/2-12345" in paths
-    assert "/crm/v3/objects/2-12345/search" in paths
+    assert paths.count("/crm-object-schemas/2026-09/schemas") == 1
+    assert "/crm/properties/2026-09/2-12345" in paths
+    assert "/crm/objects/2026-09/2-12345" in paths
+    assert "/crm/objects/2026-09/2-12345/search" in paths
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_properties_discovery_uses_masters_v2_catalog(generated):
-    """Master's bare-array v2 catalog keeps existing tables' columns."""
+def test_properties_discovery_uses_versioned_wrapper_for_standard_objects(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     properties = [{"name": "dealstage", "type": "enumeration"}]
-    with mock.patch("requests.get", return_value=_Response(properties)) as get:
+    with mock.patch("requests.get", return_value=_Response({"results": properties})) as get:
         assert conn._get_object_properties("deals") == properties
-    assert get.call_args.args[0] == "https://api.hubapi.com/properties/v2/deals/properties"
-    with mock.patch("requests.get", return_value=_Response({"results": properties})):
-        with pytest.raises(RuntimeError, match="Malformed HubSpot properties"):
-            conn._get_object_properties("deals")
+    assert get.call_args.args[0] == "https://api.hubapi.com/crm/properties/2026-09/deals"
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -223,7 +214,7 @@ def test_custom_association_definitions_are_order_independent(generated):
     ]
 
     def get(url, **_kwargs):
-        return _Response({"results": schemas} if url.endswith("/schemas") else [])
+        return _Response({"results": schemas if url.endswith("/schemas") else []})
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     with mock.patch("requests.get", side_effect=get):
@@ -240,7 +231,7 @@ def test_custom_object_deletes_are_opt_in():
     schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": []}]
     with mock.patch("requests.get", return_value=_Response({"results": schemas})):
         conn.list_tables()
-    with mock.patch("requests.get", return_value=_Response([])):
+    with mock.patch("requests.get", return_value=_Response({"results": []})):
         assert conn.read_table_metadata("cars", {})["ingestion_type"] == "cdc"
         assert conn.read_table_metadata(
             "cars", {"custom_object_deletes": "true"}
@@ -256,7 +247,6 @@ def test_table_options_are_available_through_managed_ingestion():
         "associations",
         "association_sync_mode",
         "association_value_mode",
-        "association_hydration",
         "custom_object_deletes",
     ):
         assert option in allowlist
@@ -299,15 +289,13 @@ def test_associations_hydrate_once_across_pages(generated):
         if url.endswith("/schemas"):
             return _Response({"results": []})
         if "/properties/" in url:
-            return _Response([])
+            return _Response({"results": []})
         return _Response(page_two if "after=cursor-1" in url else page_one)
 
     with mock.patch("requests.get", side_effect=get), mock.patch.object(
         conn._associations, "read", return_value={str(i): [] for i in range(5)}
     ) as read:
-        rows, _ = conn.read_table(
-            "deals", {}, {"associations": "contacts", "association_hydration": "complete"}
-        )
+        rows, _ = conn.read_table("deals", {}, {"associations": "contacts"})
         assert [row["id"] for row in rows] == [str(i) for i in range(5)]
     read.assert_called_once_with("deals", "contacts", [str(i) for i in range(5)])
 
@@ -324,7 +312,7 @@ def test_typed_association_values_flow_through_read_table(generated):
         if url.endswith("/schemas"):
             return _Response({"results": []})
         if "/properties/" in url:
-            return _Response([])
+            return _Response({"results": []})
         return _Response(
             {"results": [{"id": "1", "updatedAt": stamp, "properties": {}}]}
         )
@@ -380,7 +368,7 @@ def test_discovery_failure_fails_standard_reads_closed(generated):
     def get(url, **_kwargs):
         if url.endswith("/schemas"):
             return _Response(status_code=500)
-        return _Response([])
+        return _Response({"results": []})
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
@@ -393,7 +381,7 @@ def test_discovery_failure_fails_standard_reads_closed(generated):
     def ok_get(url, **_kwargs):
         if url.endswith("/schemas"):
             return _Response({"results": schemas})
-        return _Response([])
+        return _Response({"results": []})
 
     healthy = _connector_class(generated)({"access_token": "test-only-token"})
     with mock.patch("requests.get", side_effect=ok_get):
@@ -529,11 +517,11 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
 
     def get(url, **_kwargs):
         path = urlparse(url).path
-        if path == "/crm/v3/schemas":
+        if path == "/crm-object-schemas/2026-09/schemas":
             return _Response({"results": schemas})
-        if path.startswith("/properties/v2/"):
-            return _Response([])
-        assert path == f"/crm/v3/objects/{types[table]}"
+        if path.startswith("/crm/properties/2026-09/"):
+            return _Response({"results": []})
+        assert path == f"/crm/objects/2026-09/{types[table]}"
         assert "associations" not in parse_qs(urlparse(url).query)
         return _Response({"results": parents[types[table]]})
 
@@ -565,9 +553,7 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
         schema = conn.get_table_schema(table, {})
         target = "garages" if table == "cars" else "cars"
         assert target in schema.fieldNames()
-        rows, offset = conn.read_table(
-            table, start, {"association_hydration": "complete"}
-        )
+        rows, offset = conn.read_table(table, start, {})
         assert {r["id"]: r[target] for r in rows} == (
             {"1": ["10", "11"], "2": []} if table == "cars" else {"10": ["1"], "11": ["1"]}
         )
@@ -589,13 +575,10 @@ def test_incomplete_associations_never_return_a_new_checkpoint(generated):
             return _Response({"results": [{"id": "1", "updatedAt": stamp}]})
         return _Response({"status": "COMPLETE", "results": []})
 
-    def get(url, **_kwargs):
-        return _Response({"results": []} if url.endswith("/schemas") else [])
-
-    with mock.patch("requests.get", side_effect=get), \
+    with mock.patch("requests.get", return_value=_Response({"results": []})), \
             mock.patch("requests.post", side_effect=post):
         with pytest.raises(RuntimeError, match="Incomplete HubSpot associations"):
-            conn.read_table("deals", start, {"association_hydration": "complete"})
+            conn.read_table("deals", start, {})
     assert start == {"updatedAt": "2023-01-01T00:00:00.000Z"}
 
 
@@ -614,8 +597,8 @@ def test_full_refresh_mode_reconciles_association_removal_without_parent_update(
         if url.endswith("/schemas"):
             return _Response({"results": schemas})
         if "/properties/" in url:
-            return _Response([])
-        assert urlparse(url).path == "/crm/v3/objects/2-100"
+            return _Response({"results": []})
+        assert urlparse(url).path == "/crm/objects/2026-09/2-100"
         return _Response({"results": [{"id": "1", "updatedAt": stamp, "properties": {}}]})
 
     opts = {"association_sync_mode": "full_refresh"}
