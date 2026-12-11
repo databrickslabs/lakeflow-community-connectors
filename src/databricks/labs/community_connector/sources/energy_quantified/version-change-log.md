@@ -2,7 +2,7 @@
 
 Newest releases first. Versions match `version` in `sources/energy_quantified/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 0.1.0 — 2026-12-09 - INITIAL
+## 0.1.0 — 2026-12-10 - INITIAL
 
 ### Changes
 - First version published as a prebuilt wheel under `wheelhouse/`.

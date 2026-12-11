@@ -2,15 +2,16 @@
 
 Encapsulates:
 
-- HTTP request retry with exponential backoff + jitter for 429 / 5xx.
+- HTTP request retry with exponential backoff + jitter for 429 / 5xx,
+  dropped connections and read timeouts.
 - Proactive client-side rate limiting (~15 req/s) matching the
   official SDK's ``RateLimiter`` to stay inside EQ's fair-use quota.
 - URL-encoding for curve names — EQ accepts ``+`` in curve names
   (e.g. ``M+1``) and these MUST be encoded as ``%2B`` because ``+``
   decodes to a space in URL paths.  ``urllib.parse.quote`` with
   ``safe=''`` is the only encoding that does this correctly.
-- Small parsers for the ``max_records_per_batch`` / ``lookback_days``
-  / date helpers shared across the readers.
+- Strict parsers for the integer / date table options shared across
+  the readers.
 """
 
 import logging
@@ -103,11 +104,14 @@ class RateLimiter:
 # --------------------------------------------------------------------------- #
 
 
-def _sleep_with_retry_after(resp: requests.Response | None, attempt: int, backoff: float) -> float:
+def _sleep_with_retry_after(
+    resp: requests.Response | None, attempt: int, backoff: float, reason: str
+) -> float:
     """Sleep before retrying, honouring ``Retry-After`` when present.
 
     Falls back to exponential backoff with jitter.  Returns the
-    doubled backoff value so the caller can keep doubling.
+    doubled backoff value so the caller can keep doubling.  Logged at
+    WARNING so a throttled run that later fails shows its retries.
     """
     retry_after = resp.headers.get("Retry-After") if resp is not None else None
     try:
@@ -118,9 +122,11 @@ def _sleep_with_retry_after(resp: requests.Response | None, attempt: int, backof
     wait += random.uniform(0, 1)
     # Hard cap so a misbehaving Retry-After header can't stall the run.
     wait = min(wait, 64.0)
-    _LOG.debug(
-        "Energy Quantified retry attempt %d: sleeping %.2fs before retry",
+    _LOG.warning(
+        "Energy Quantified request failed (%s); retry %d of %d in %.2fs",
+        reason,
         attempt + 1,
+        MAX_RETRIES - 1,
         wait,
     )
     time.sleep(wait)
@@ -135,7 +141,11 @@ def request_with_retry(
     rate_limiter: RateLimiter,
     params: dict[str, Any] | None = None,
 ) -> requests.Response:
-    """Issue an HTTP request with retries on 429 / 5xx.
+    """Issue an HTTP request with retries on 429 / 5xx and transport errors.
+
+    A dropped connection or read timeout is retried with the same
+    backoff as a retriable status; the last one is re-raised once the
+    attempts run out.
 
     Args:
         session: A ``requests.Session`` configured with the
@@ -151,12 +161,19 @@ def request_with_retry(
     backoff = INITIAL_BACKOFF
     resp: requests.Response | None = None
     for attempt in range(MAX_RETRIES):
+        is_last_attempt = attempt == MAX_RETRIES - 1
         rate_limiter.wait()
-        resp = session.get(url, params=params, timeout=_TIMEOUT)
+        try:
+            resp = session.get(url, params=params, timeout=_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if is_last_attempt:
+                raise
+            backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__)
+            continue
         if resp.status_code not in RETRIABLE_STATUS_CODES:
             return resp
-        if attempt < MAX_RETRIES - 1:
-            backoff = _sleep_with_retry_after(resp, attempt, backoff)
+        if not is_last_attempt:
+            backoff = _sleep_with_retry_after(resp, attempt, backoff, f"HTTP {resp.status_code}")
 
     # Exhausted retries — return the last response so the caller can
     # surface the failure detail in its RuntimeError.
@@ -182,7 +199,8 @@ def api_get(
     When ``return_headers`` is True the call returns a ``(body, headers)``
     tuple instead of just the body — used by the curves catalog reader
     which depends on ``X-Last-Page`` (pagination metadata lives in
-    response headers, not the envelope).
+    response headers, not the envelope).  The headers keep ``requests``'
+    case-insensitive lookup.
     """
     resp = request_with_retry(session, "GET", url, rate_limiter=rate_limiter, params=params)
     if resp.status_code in AUTH_ERROR_STATUS_CODES:
@@ -202,7 +220,7 @@ def api_get(
             f"Energy Quantified API returned non-JSON for {label}: {resp.text[:200]!r}"
         ) from exc
     if return_headers:
-        return body, dict(resp.headers)
+        return body, resp.headers
     return body
 
 
@@ -211,30 +229,39 @@ def api_get(
 # --------------------------------------------------------------------------- #
 
 
-def parse_max_records(table_options: dict[str, str]) -> int | None:
-    """Parse the optional ``max_records_per_batch`` cap.
+def parse_int_option(table_options: dict[str, str], key: str, default: int) -> int:
+    """Parse an integer table option, returning ``default`` when it is absent.
 
-    Returns ``None`` when unset or non-numeric (uncapped).
+    A value that is present but not an integer (for example ``7d``)
+    raises ``ValueError`` naming the option, rather than being ignored.
+    """
+    raw = table_options.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        raise ValueError(
+            f"Table option '{key}' must be a whole number, got {raw!r}"
+        ) from None
+
+
+def parse_max_records(table_options: dict[str, str], default: int | None = None) -> int | None:
+    """Parse the ``max_records_per_batch`` cap.
+
+    Returns ``default`` when the option is absent and ``None`` (no cap)
+    for ``0``.  A negative or non-integer value raises ``ValueError``.
     """
     raw = table_options.get("max_records_per_batch")
-    if raw is None:
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
-
-
-def parse_int_option(table_options: dict[str, str], key: str, default: int) -> int:
-    """Parse an integer table option with a fallback default."""
-    raw = table_options.get(key)
-    if raw is None:
+    if raw is None or str(raw).strip() == "":
         return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
+    value = parse_int_option(table_options, "max_records_per_batch", 0)
+    if value < 0:
+        raise ValueError(
+            "Table option 'max_records_per_batch' must be 0 (no cap) or a positive "
+            f"whole number, got {raw!r}"
+        )
+    return value or None
 
 
 def require_option(table_options: dict[str, str], key: str, table_name: str) -> str:
@@ -253,6 +280,8 @@ def require_option(table_options: dict[str, str], key: str, table_name: str) -> 
 def parse_iso_date_or_datetime(value: str | None) -> datetime | None:
     """Best-effort ISO 8601 parser tolerating ``Z`` suffix and date-only.
 
+    Always returns an aware datetime: date-only and naive values are
+    taken as UTC, so results can be compared with each other safely.
     Returns ``None`` for missing / unparseable input rather than
     raising — callers decide whether the fallback is acceptable.
     """
@@ -270,9 +299,19 @@ def parse_iso_date_or_datetime(value: str | None) -> datetime | None:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def is_date_only(value: str) -> bool:
+    """Return whether ``value`` is a plain ``YYYY-MM-DD`` date."""
+    try:
+        date.fromisoformat(value.strip())
+    except ValueError:
+        return False
+    return len(value.strip()) == 10
 
 
 def to_iso_date(value: datetime) -> str:
@@ -295,10 +334,10 @@ def to_eq_datetime(value: datetime) -> str:
     EQ's query-parameter parser rejects the canonical ISO 8601 form
     (``YYYY-MM-DDTHH:MM:SS+TZ``) and instead requires a space separator
     between the date and time, e.g. ``2026-05-11 12:00:00+00:00``.
-    EQ also emits ``issued`` in this same form in response bodies, so
-    we use it both on the wire (``issued-at-latest`` /
-    ``issued-at-earliest``) and as the connector's high-water-mark
-    cursor so string comparisons line up.
+    The connector uses it on the wire (``issued-at-latest`` /
+    ``issued-at-earliest``) and in the ``instances`` offset.  Offsets
+    and response values are compared as parsed datetimes, never as
+    text, because responses may carry a local offset.
     """
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)

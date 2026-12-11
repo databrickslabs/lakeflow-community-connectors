@@ -46,8 +46,8 @@ The Energy Quantified connector exposes **6 tables** that map onto Energy Quanti
 |-------|-------------|-------------|--------|----------------|----------------------------|
 | `curves` | Catalog of all available curves across power, gas, coal, weather, carbon, and other commodities. Use this to discover what data your subscription covers. | `name` | — | `snapshot` | none |
 | `timeseries` | Continuous point-in-time values for `TIMESERIES` and `SCENARIO_TIMESERIES` curves — production, consumption, prices, weather, etc. One row per (curve, timestamp). | `(curve_name, datetime)` | `datetime` | `append` | `curve_name` |
-| `instances` | Forecast instances for `INSTANCE` curves. Each row is one (issue, delivery) tuple — useful for forecast accuracy analysis where multiple issues coexist for the same delivery. | `(curve_name, issued, tag, datetime)` | `issued` | `append` | `curve_name` |
-| `periods` | Open-interval data for `PERIOD` curves — installed capacity, plant outages (REMIT), reservoir levels, maintenance windows. One row per interval. | `(curve_name, begin)` | `begin` | `cdc` | `curve_name` |
+| `instances` | Forecast instances for `INSTANCE` curves. Each row is one (issue, delivery) tuple — useful for forecast accuracy analysis where multiple issues coexist for the same delivery. | `(curve_name, issued, tag, datetime)` | `issued` (newest issue read) | `append` | `curve_name` |
+| `periods` | Open-interval data for `PERIOD` curves — installed capacity, plant outages (REMIT), reservoir levels, maintenance windows. One row per interval. Revisions of a period are ordered by `fetched_at`, the UTC time the connector read the row. | `(curve_name, begin)` | `begin` for the read range; `fetched_at` as the CDC sequence | `cdc` | `curve_name` |
 | `ohlc` | Open/High/Low/Close market data for tradable energy contracts (power, gas, coal futures) on `OHLC` curves. One row per trading day per contract. | `(curve_name, traded_at, period, front, delivery)` | `traded_at` | `append` | `curve_name` |
 | `srmc` | Short-Run Marginal Cost derived from coal / gas OHLC curves. Daily series in EUR/MWh, parameterised by efficiency, carbon factors, and a specific contract. | `(curve_name, date, period, contract_key)` | `date` | `append` | `curve_name`, `period`, and either `front` or `delivery` |
 
@@ -81,11 +81,11 @@ All curve-scoped tables (`timeseries`, `instances`, `periods`, `ohlc`, `srmc`) r
 | Option | Applies to | Default | Description |
 |--------|------------|---------|-------------|
 | `start_date` | `timeseries`, `instances`, `periods`, `ohlc`, `srmc` | `now() - 30d` | Inclusive start date (ISO 8601 `YYYY-MM-DD` or datetime). For `instances` it bounds the issue dates read on the first sync. |
-| `end_date` | `timeseries`, `periods`, `ohlc`, `srmc` | `now()` | Exclusive end date. |
+| `end_date` | `timeseries`, `periods`, `ohlc`, `srmc` | today | Exclusive end date, as `YYYY-MM-DD`. A time of day is rejected with an error, because range reads use whole days; to include part of a day, set `end_date` to the following day. |
 | `timezone` | `timeseries`, `instances`, `periods` | `UTC` | Timezone for returned datetimes (`UTC`, `CET`, `Europe/Gas_Day`, …). |
-| `partition_days` | `timeseries`, `periods`, `ohlc`, `srmc` | `30` | Per-partition window size for parallel reads. Tune to balance executor parallelism against request count. |
+| `partition_days` | `timeseries`, `periods`, `ohlc`, `srmc` | `30` | Per-partition window size for parallel reads, as a whole number of days. Tune to balance executor parallelism against request count. |
 | `lookback_days` | `periods` | `7` | CDC re-scan window. The connector widens the read backward by this many days each microbatch to catch revisions to recently opened intervals (notably outage revisions). |
-| `max_records_per_batch` | `instances`; range tables on the single-driver path only | unlimited | Admission-control cap on records per microbatch. Batches are cut only at whole-instance or whole-window boundaries, so a batch can exceed the cap by up to one instance issue time or one `partition_days` window; the next batch resumes exactly where the last one stopped. Partitioned reads (the default for `timeseries`, `periods`, `ohlc`, `srmc`) ignore this option — size their batches with `partition_days` instead. |
+| `max_records_per_batch` | `instances`; range tables on the single-driver path only | `50000` for `instances`; unlimited for range tables | Admission-control cap on records per microbatch. Batches are cut only at whole-instance or whole-window boundaries, so a batch can exceed the cap by up to one instance issue time or one `partition_days` window; the next batch resumes exactly where the last one stopped. Partitioned reads (the default for `timeseries`, `periods`, `ohlc`, `srmc`) ignore this option — size their batches with `partition_days` instead. Set `0` to remove the cap. |
 
 ### Catalog filters (`curves` only)
 
@@ -197,11 +197,11 @@ pipeline_spec = {
 ingest(spark, pipeline_spec)
 ```
 
-To ingest multiple curves into the same destination table, register one `objects` entry per curve and either route them to distinct destination tables or let the framework merge them on the composite primary key (`curve_name` is always part of the PK).
+To ingest more than one curve, create one pipeline per curve, with a separate destination table for each. Each pipeline lists each table once, with that curve's `curve_name`. Listing the same `source_table` twice in one pipeline does not work: the framework uses the first entry's options for both.
 
 ### Step 3: Run the pipeline
 
-The first run does a full backfill within the configured `start_date` / `end_date` window. Subsequent runs advance each table's cursor and pick up only newly-published data — except `periods`, which re-scans the trailing `lookback_days` window to catch revisions.
+The first run does a full backfill within the configured `start_date` / `end_date` window. Subsequent runs advance each table's cursor and pick up only newly-published data — except `periods`, which re-scans the trailing `lookback_days` window to catch revisions. The `instances` cursor is the newest issue time actually read, so a forecast that Energy Quantified publishes some hours after its issue time is still picked up by the next run.
 
 ## Curve Naming Convention
 
@@ -213,17 +213,19 @@ Energy Quantified embeds the curve name directly in the request path (not as a q
 
 Energy Quantified enforces a per-account "fair use" quota whose precise threshold is not publicly documented. The official Python SDK paces requests at a minimum interval of `0.0667 s` between calls (roughly 15 req/s); this connector replicates the same client-side pacing via a `RateLimiter`, so a single Spark driver cannot out-shoot the per-account quota.
 
-Per-executor pacing is independent — each partition constructs its own client, so highly parallel partitioned reads can collectively exceed 15 req/s. If you observe `429 Too Many Requests` errors, reduce `partition_days` (which reduces the number of windows) or limit Spark parallelism.
+Per-executor pacing is independent, because each partition constructs its own client. Highly parallel partitioned reads can exceed 15 req/s together. If you observe `429 Too Many Requests` errors, increase `partition_days`, which reduces the number of windows, or limit Spark parallelism.
 
-The connector retries on connection errors, timeouts, and HTTP 429 / 5xx responses with exponential backoff (up to 5 attempts).
+The connector retries on connection errors, timeouts, and HTTP 429 / 5xx responses with exponential backoff (up to 5 attempts), honouring `Retry-After`. Each retry is logged at `WARNING`.
 
 ## Limitations
 
-- **`curve_name` required on every non-catalog table** — Energy Quantified's API is curve-scoped (one curve per request), so every read of `timeseries`, `instances`, `periods`, `ohlc`, or `srmc` requires `curve_name` in `table_configuration`. To ingest many curves, register multiple `objects` entries.
+- **`curve_name` required on every non-catalog table** — Energy Quantified's API is curve-scoped (one curve per request), so every read of `timeseries`, `instances`, `periods`, `ohlc`, or `srmc` requires `curve_name` in `table_configuration`. To ingest many curves, use one pipeline per curve (see Step 2).
 - **`instances` walks backward, max 25 per request** — Energy Quantified's instances list is reverse-chronological and capped at 25 items per call (10 with ensembles). The connector walks backward via `issued-at-latest` and stays on the single-driver path; very deep historical backfills of forecast instances can be slow.
 - **Subscription gating** — many curves require a paid Energy Quantified subscription. Use the `only_subscribed=true` catalog filter to see exactly what your account can access, and expect `403` errors on attempted reads of unsubscribed curves.
-- **Trial accounts capped at 30 days** — historical depth on trial accounts is limited; configure `start_date` accordingly. A `start_date` before the available history fails the first sync instead of silently ingesting nothing: `srmc` surfaces Energy Quantified's HTTP 400 ("…outside your subscription"), and `ohlc` — whose API returns an empty result rather than an error — raises when the first 7 days after `start_date` contain no trades (checked only on the first sync, and only for ranges of 7 days or more).
+- **Trial accounts capped at 30 days** — historical depth on trial accounts is limited; configure `start_date` accordingly. A `start_date` before the available history fails the first sync instead of silently ingesting nothing: `srmc` surfaces Energy Quantified's HTTP 400 ("…outside your subscription"), and `ohlc` — whose API returns an empty result rather than an error — logs a warning when the first 7 days after `start_date` contain no trades (checked only on the first sync, and only for ranges of 7 days or more). The sync carries on, so an illiquid curve still loads; if you see the warning on a curve that normally trades, set a later `start_date`.
 - **`Europe/Gas_Day` is synthetic** — Energy Quantified's gas-day timezone is not in the standard tz database. The connector preserves it as a string; do not feed it into `pytz` / `zoneinfo`. Request `timezone=UTC` for downstream-friendly timestamps.
+- **Late `timeseries` values are not re-read** — the `timeseries` cursor moves to the day the sync ran. A value that Energy Quantified publishes or revises after a sync has passed its timestamp is not picked up by later incremental runs. For curves with publication lag, run a backfill with an explicit `start_date` / `end_date`.
+- **Invalid options fail fast** — a non-integer `partition_days`, `lookback_days`, `limit` or `max_records_per_batch` (for example `7d` or `50k`) raises an error naming the option instead of falling back to a default.
 - **No write-back** — connector is read-only.
 - **No support for `INSTANCE_PERIOD` curves** — `period_instances` (REMIT outage messages) and ensemble forecasts are deferred to a future release.
 - **No Realto endpoint support** — only the standard `app.energyquantified.com` endpoint is wired.

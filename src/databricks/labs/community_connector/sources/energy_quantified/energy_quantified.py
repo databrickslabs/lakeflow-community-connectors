@@ -31,7 +31,7 @@ timezone, and other per-table notes.
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 import requests
 from pyspark.sql.types import StructType
@@ -47,21 +47,34 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     DEFAULT_CURVES_PAGE_SIZE,
     DEFAULT_INITIAL_LOOKBACK_DAYS,
     DEFAULT_INSTANCES_LIMIT,
+    DEFAULT_INSTANCES_MAX_RECORDS,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PARTITION_DAYS,
     MAX_CURVES_PAGE_SIZE,
+    MAX_INSTANCES_LIMIT,
     MIN_CURVES_PAGE_SIZE,
     OHLC_HISTORY_PROBE_DAYS,
     PARTITIONED_TABLES,
+    RANGE_TABLE_TIME_FIELDS,
     SUPPORTED_TABLES,
     TABLE_METADATA,
     TABLE_SCHEMAS,
+)
+# pylint: disable-next=line-too-long
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (
+    explode_instance_response,
+    explode_ohlc_response,
+    explode_periods_response,
+    explode_srmc_response,
+    explode_timeseries_response,
+    normalise_curve,
 )
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_utils import (
     RateLimiter,
     api_get,
     days_ago_iso_date,
     encode_curve_name,
+    is_date_only,
     parse_int_option,
     parse_iso_date_or_datetime,
     parse_max_records,
@@ -92,6 +105,30 @@ def _parse_issued(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+class _InstancesWalk(NamedTuple):
+    """Result of one backward walk through an ``instances`` window."""
+
+    records: list[dict]
+    cut_at: datetime | None
+    newest: datetime | None
+
+
+def _latest(*values: datetime | None) -> datetime | None:
+    """Return the latest non-null datetime, or ``None``."""
+    present = [value for value in values if value is not None]
+    return max(present) if present else None
+
+
+def _at_or_after(value: str | None, cap: datetime | None) -> bool:
+    """Return whether a record time is at or after ``cap``.
+
+    Unparseable or missing values are kept (``False``) rather than
+    silently dropped.
+    """
+    parsed = parse_iso_date_or_datetime(value)
+    return parsed is not None and cap is not None and parsed >= cap
 
 
 class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -131,10 +168,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             request count.
         max_records_per_batch (optional)
             Admission-control cap on records returned per call, for
-            ``instances`` and for range tables on the single-driver
-            path (``read_table``).  Batches are cut only between whole
-            instances / windows.  Partitioned reads ignore it; their
-            batch size is set by ``partition_days``.
+            ``instances`` (default 50,000; ``0`` removes it) and for
+            range tables on the single-driver path (``read_table``, no
+            default).  Batches are cut only between whole instances /
+            windows.  Partitioned reads ignore it; their batch size is
+            set by ``partition_days``.
     """
 
     def __init__(self, options: dict[str, str]) -> None:
@@ -143,7 +181,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         api_key = options.get("api_key")
         if not api_key:
             raise ValueError("Energy Quantified connector requires 'api_key'")
-        self._api_key = api_key
 
         self._session = requests.Session()
         self._session.headers.update(
@@ -208,16 +245,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         # whenever ``is_partitioned`` returns False, and the framework
         # may also call ``read_table`` directly for batch reads if
         # ``get_partitions`` raises.
-        if table_name == "timeseries":
-            return self._read_timeseries(start_offset, table_options)
-        if table_name == "ohlc":
-            return self._read_ohlc(start_offset, table_options)
-        if table_name == "srmc":
-            return self._read_srmc(start_offset, table_options)
-        if table_name == "periods":
-            return self._read_periods(start_offset, table_options)
-
-        raise ValueError(f"Unhandled table: {table_name!r}")
+        return self._read_range_table(table_name, start_offset, table_options)
 
     # ================================================================== #
     # SupportsPartitionedStream
@@ -250,10 +278,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             # partitioned tables.
             return {"cursor": self._init_date}
 
-        end_date = table_options.get("end_date")
-        if end_date:
-            return {"cursor": min(end_date, self._init_date)}
-        return {"cursor": self._init_date}
+        return {"cursor": min(self._resolve_end_date(table_options), self._init_date)}
 
     def get_partitions(
         self,
@@ -333,20 +358,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         """
         if table_name not in PARTITIONED_TABLES:
             raise ValueError(f"Table '{table_name}' does not support partitioned reads")
-        begin = partition["begin"]
-        end = partition["end"]
-
-        if table_name == "timeseries":
-            records = self._fetch_timeseries(table_options, begin, end)
-        elif table_name == "ohlc":
-            records = self._fetch_ohlc(table_options, begin, end)
-        elif table_name == "srmc":
-            records = self._fetch_srmc(table_options, begin, end)
-        elif table_name == "periods":
-            records = self._fetch_periods(table_options, begin, end)
-        else:
-            raise ValueError(f"Unsupported table for partitioned read: {table_name}")
-        return iter(records)
+        fetch = self._range_fetcher(table_name)
+        return iter(fetch(table_options, partition["begin"], partition["end"]))
 
     # ================================================================== #
     # curves — paginated catalog (snapshot)
@@ -407,14 +420,16 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 params=params,
                 return_headers=True,
             )
-            # Tolerate either shape: live API returns a flat list; some
-            # simulators / test doubles may wrap the page in a `data`
-            # envelope.
-            page_records = body if isinstance(body, list) else (body.get("data") or [])
-            for raw in page_records:
-                records.append(_normalise_curve(raw))
+            # The catalog returns a flat JSON array (live API and spec).
+            if not isinstance(body, list):
+                raise RuntimeError(
+                    "Energy Quantified curves catalog returned an unexpected response "
+                    f"shape ({type(body).__name__}); expected a JSON array"
+                )
+            page_records = body
+            records.extend(normalise_curve(raw) for raw in page_records)
 
-            last_page = _header_int(headers, "X-Last-Page")
+            last_page = _header_int(headers.get("X-Last-Page"))
             if not page_records:
                 break
             if last_page is not None and page >= last_page:
@@ -444,11 +459,17 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         high-water mark of earlier syncs (or the ``start_date`` floor on
         a first sync) and ``window_top`` is the init-time cap.
 
-        When ``max_records_per_batch`` cuts the walk short, the offset
-        keeps the same window and records ``next_upper`` — the point
-        to resume the backward walk from — so older instances are read
-        by the following calls.  The offset only advances to
-        ``window_top`` once the whole window has been returned.
+        The high-water mark is the newest ``issued`` actually read, not
+        ``window_top``.  EQ publishes an instance some hours after its
+        issue time (``created`` trails ``issued`` by about 5 hours on
+        the live API), so an instance issued before this sync but not
+        yet published stays above the mark and is read by a later sync.
+
+        When ``max_records_per_batch`` (default 50,000) cuts the walk
+        short, the offset keeps the same window, records ``next_upper``
+        — the point to resume the backward walk from — and carries the
+        newest ``issued`` seen so far as ``high``.  The offset only
+        advances once the whole window has been returned.
         """
         curve_name = require_option(table_options, "curve_name", "instances")
         since = start_offset.get("issued") or self._instances_floor(table_options)
@@ -461,18 +482,29 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if resume_upper is None and since_dt >= top_dt:
             return iter([]), start_offset
 
-        limit = max(1, min(parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT), 25))
-        records, cut_at = self._walk_instances(
+        limit = parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT)
+        limit = max(1, min(limit, MAX_INSTANCES_LIMIT))
+        walk = self._walk_instances(
             curve_name,
             self._instances_params(table_options, since_dt, limit),
             window=(since_dt, top_dt),
             upper=resume_upper or window_top,
-            max_records=parse_max_records(table_options),
+            max_records=parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS),
         )
-        if cut_at is not None:
-            resume = to_eq_datetime(cut_at - _ISSUED_STEP)
-            return iter(records), {"issued": since, "window_top": window_top, "next_upper": resume}
-        return iter(records), {"issued": window_top}
+        newest = _latest(_parse_issued(start_offset.get("high")), walk.newest)
+        if walk.cut_at is not None:
+            offset = {
+                "issued": since,
+                "window_top": window_top,
+                "next_upper": to_eq_datetime(walk.cut_at - _ISSUED_STEP),
+            }
+            if newest is not None:
+                offset["high"] = to_eq_datetime(newest)
+            return iter(walk.records), offset
+        next_offset = {"issued": to_eq_datetime(newest) if newest is not None else since}
+        if next_offset == start_offset:
+            return iter([]), start_offset
+        return iter(walk.records), next_offset
 
     def _instances_floor(self, table_options: dict[str, str]) -> str:
         """Return the exclusive lower bound for a first ``instances`` sync.
@@ -515,20 +547,26 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         window: tuple[datetime, datetime],
         upper: str,
         max_records: int | None,
-    ) -> tuple[list[dict], datetime | None]:
+    ) -> _InstancesWalk:
         """Page backward through ``window`` (exclusive low, inclusive high).
 
-        Returns the rows plus ``cut_at`` — the oldest issue time that
-        was fully read when the cap stopped the walk, or ``None`` when
-        the window was drained.  Batches are cut only between distinct
-        issue times so every instance sharing an issue time (one per
-        tag) lands in the same batch.
+        Returns the rows, ``cut_at`` — the oldest issue time that was
+        fully read when the cap stopped the walk, or ``None`` when the
+        window was drained — and the newest issue time kept.  Batches
+        are cut only between distinct issue times so every instance
+        sharing an issue time (one per tag) lands in the same batch.
+
+        A capped walk stops at the first older instance on the current
+        page; the next batch re-requests from just below ``cut_at``, so
+        the rest of that page is fetched again (one extra request per
+        capped batch, no duplicate rows).
         """
         url = f"{API_BASE_URL}/instances/{encode_curve_name(curve_name)}/"
         since_dt, top_dt = window
         records: list[dict] = []
         seen: set[tuple[datetime, str]] = set()
         cut_at: datetime | None = None
+        newest: datetime | None = None
         while True:
             body = api_get(
                 self._session,
@@ -547,18 +585,19 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                     _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
                     continue
                 if cut_at is not None and issued_dt < cut_at:
-                    return records, cut_at
+                    return _InstancesWalk(records, cut_at, newest)
                 oldest = issued_dt if oldest is None else min(oldest, issued_dt)
                 key = (issued_dt, instance.get("tag") or "")
                 if key in seen or not since_dt < issued_dt <= top_dt:
                     continue
                 seen.add(key)
                 new_in_page += 1
-                records.extend(_explode_instance_response(curve_name, ts_obj))
+                newest = _latest(newest, issued_dt)
+                records.extend(explode_instance_response(curve_name, ts_obj))
                 if cut_at is None and max_records is not None and len(records) >= max_records:
                     cut_at = issued_dt
             if len(page) < params["limit"] or oldest is None or oldest <= since_dt:
-                return records, None
+                return _InstancesWalk(records, None, newest)
             next_upper = self._next_instances_upper(oldest, new_in_page)
             if not new_in_page and next_upper >= _parse_issued(upper):
                 # The bound did not move: the server is ignoring
@@ -567,7 +606,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                     "Energy Quantified ignored issued-at-latest=%s; stopping the instances walk",
                     upper,
                 )
-                return records, None
+                return _InstancesWalk(records, None, newest)
             upper = to_eq_datetime(next_upper)
 
     @staticmethod
@@ -598,68 +637,26 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     # and is what the partitioned path calls from read_partition.
     # ================================================================== #
 
-    def _read_timeseries(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
-    ) -> tuple[Iterator[dict], dict]:
-        return self._read_range_table(
-            "timeseries",
-            start_offset,
-            table_options,
-            cursor_field="datetime",
-            fetcher=self._fetch_timeseries,
-        )
+    def _range_fetcher(self, table_name: str):
+        """Return the per-window fetcher for a range table.
 
-    def _read_ohlc(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
-    ) -> tuple[Iterator[dict], dict]:
-        return self._read_range_table(
-            "ohlc",
-            start_offset,
-            table_options,
-            cursor_field="traded_at",
-            fetcher=self._fetch_ohlc,
-        )
-
-    def _read_srmc(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
-    ) -> tuple[Iterator[dict], dict]:
-        return self._read_range_table(
-            "srmc",
-            start_offset,
-            table_options,
-            cursor_field="date",
-            fetcher=self._fetch_srmc,
-        )
-
-    def _read_periods(
-        self,
-        start_offset: dict,
-        table_options: dict[str, str],
-    ) -> tuple[Iterator[dict], dict]:
-        return self._read_range_table(
-            "periods",
-            start_offset,
-            table_options,
-            cursor_field="begin",
-            fetcher=self._fetch_periods,
-            apply_lookback=True,
-        )
+        The table list itself lives in ``RANGE_TABLE_TIME_FIELDS``.
+        """
+        fetchers = {
+            "timeseries": self._fetch_timeseries,
+            "periods": self._fetch_periods,
+            "ohlc": self._fetch_ohlc,
+            "srmc": self._fetch_srmc,
+        }
+        if table_name not in RANGE_TABLE_TIME_FIELDS:
+            raise ValueError(f"Table '{table_name}' is not a range-query table")
+        return fetchers[table_name]
 
     def _read_range_table(
         self,
         table_name: str,
         start_offset: dict,
         table_options: dict[str, str],
-        *,
-        cursor_field: str,
-        fetcher,
-        apply_lookback: bool = False,
     ) -> tuple[Iterator[dict], dict]:
         """Single-driver fallback for range-query tables.
 
@@ -676,7 +673,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             return iter([]), start_offset
 
         start = since or self._resolve_start_date(table_options)
-        if apply_lookback and since:
+        if table_name == "periods" and since:
             lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
             start = _subtract_days_iso_date(start, lookback)
 
@@ -693,6 +690,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
         )
         max_records = parse_max_records(table_options)
+        fetch = self._range_fetcher(table_name)
+        time_field = RANGE_TABLE_TIME_FIELDS[table_name]
+        init_dt = parse_iso_date_or_datetime(self._init_date)
 
         records: list[dict] = []
         last_window_end = start
@@ -703,13 +703,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         resume_dt = parse_iso_date_or_datetime(since)
 
         for window in _split_date_range_into_partitions(start, end, partition_days):
-            batch = fetcher(table_options, window["begin"], window["end"])
-            records.extend(
-                rec
-                for rec in batch
-                # Defensive — drop anything past the init-time cap.
-                if not (rec.get(cursor_field) and rec.get(cursor_field) > self._init_date)
-            )
+            batch = fetch(table_options, window["begin"], window["end"])
+            # Defensive — drop anything at or past the init-time cap.
+            # Compared as datetimes: a value with a local offset (e.g.
+            # ``2026-12-10T00:30:00+01:00``) can sort after the cap date
+            # as text while still being before it in UTC.
+            records.extend(rec for rec in batch if not _at_or_after(rec.get(time_field), init_dt))
             last_window_end = window["end"]
             # Check the cap only after the whole window is kept: the
             # cursor moves window by window, so stopping mid-window
@@ -760,7 +759,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             rate_limiter=self._rate_limiter,
             params=params,
         )
-        return _explode_timeseries_response(curve_name, body)
+        return explode_timeseries_response(curve_name, body)
 
     def _fetch_ohlc(
         self,
@@ -786,7 +785,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             rate_limiter=self._rate_limiter,
             params=params,
         )
-        return _explode_ohlc_response(curve_name, body)
+        return explode_ohlc_response(curve_name, body)
 
     def _fetch_srmc(
         self,
@@ -826,7 +825,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             rate_limiter=self._rate_limiter,
             params=params,
         )
-        return _explode_srmc_response(curve_name, body, table_options)
+        return explode_srmc_response(curve_name, body, table_options)
 
     def _fetch_periods(
         self,
@@ -850,7 +849,10 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             rate_limiter=self._rate_limiter,
             params=params,
         )
-        return _explode_periods_response(curve_name, body)
+        fetched_at = to_iso_datetime(datetime.now(timezone.utc))
+        return [
+            {**row, "fetched_at": fetched_at} for row in explode_periods_response(curve_name, body)
+        ]
 
     # ------------------------------------------------------------------ #
     # Param / date resolution helpers
@@ -874,15 +876,16 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         return params
 
     def _check_ohlc_history(self, table_options: dict[str, str], start: str, end: str) -> None:
-        """Fail a first ``ohlc`` sync whose ``start_date`` predates the history.
+        """Warn when a first ``ohlc`` sync may start before the history.
 
         Unlike ``/srmc/`` (which returns HTTP 400 for a range outside
         the subscription), ``/ohlc/`` returns an empty 200 — identical to
         a window with no trades.  So on a first sync, probe the first
         ``OHLC_HISTORY_PROBE_DAYS`` after ``start``: a whole week with no
-        trades means ``start_date`` is almost certainly outside the
-        available history.  Ranges shorter than the probe are skipped,
-        since a weekend or holiday can legitimately be empty.
+        trades suggests ``start_date`` is outside the available history.
+        An illiquid curve can also have a quiet week, so this logs a
+        warning and the sync carries on.  Ranges shorter than the probe
+        are skipped, since a weekend or holiday can legitimately be empty.
         """
         start_dt = parse_iso_date_or_datetime(start)
         end_dt = parse_iso_date_or_datetime(end)
@@ -894,12 +897,15 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         probe_end = to_iso_date(probe_end_dt)
         if self._fetch_ohlc(table_options, start, probe_end):
             return
-        raise ValueError(
-            f"Table 'ohlc' returned no data for curve {table_options.get('curve_name')!r} "
-            f"in the {OHLC_HISTORY_PROBE_DAYS} days from start_date {start} to {probe_end}. "
-            "start_date is probably before the history your Energy Quantified "
-            "subscription covers (trial/freemium accounts get about 30 days). "
-            "Set a later start_date."
+        _LOG.warning(
+            "Table 'ohlc' returned no trades for curve %r in the %d days from start_date %s "
+            "to %s. If the curve normally trades, start_date is probably before the history "
+            "your Energy Quantified subscription covers (trial/freemium accounts get about "
+            "30 days); set a later start_date.",
+            table_options.get("curve_name"),
+            OHLC_HISTORY_PROBE_DAYS,
+            start,
+            probe_end,
         )
 
     def _resolve_start_date(self, table_options: dict[str, str]) -> str:
@@ -909,10 +915,21 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         return days_ago_iso_date(DEFAULT_INITIAL_LOOKBACK_DAYS)
 
     def _resolve_end_date(self, table_options: dict[str, str]) -> str:
-        explicit = table_options.get("end_date")
-        if explicit:
-            return explicit
-        return self._init_date
+        """Return ``end_date`` (exclusive, ``YYYY-MM-DD``), default today.
+
+        Range windows are whole days, so a time of day would be cut to
+        midnight and the hours before it never requested.  Reject it.
+        """
+        explicit = (table_options.get("end_date") or "").strip()
+        if not explicit:
+            return self._init_date
+        if not is_date_only(explicit):
+            raise ValueError(
+                f"Table option 'end_date' must be a date (YYYY-MM-DD), got {explicit!r}. "
+                "Range reads use whole days; to include part of a day, set end_date "
+                "to the following day."
+            )
+        return explicit
 
 
 # =========================================================================== #
@@ -920,347 +937,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
 # =========================================================================== #
 
 
-def _header_int(headers: dict[str, Any] | None, key: str) -> int | None:
-    """Look up a response header case-insensitively and parse it as int.
-
-    EQ pagination metadata lives in headers (``X-Last-Page`` etc.), and
-    ``requests`` returns headers as a case-insensitive ``CaseInsensitiveDict``
-    — but we receive a plain ``dict`` here.  Iterate to match by lowercase.
-    """
-    if not headers:
+def _header_int(value: Any) -> int | None:
+    """Parse a pagination header value (e.g. ``X-Last-Page``) as int."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
         return None
-    target = key.lower()
-    for hkey, hval in headers.items():
-        if str(hkey).lower() == target:
-            try:
-                return int(hval)
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
-def _normalise_curve(raw: dict[str, Any]) -> dict[str, Any]:
-    """Return a curve record with only the schema's declared fields.
-
-    Drops any keys the API may add in future versions so the schema
-    stays stable.  ``place`` is preserved as-is; the embedded struct
-    schema tolerates missing keys.
-
-    EQ nests ``frequency`` and ``timezone`` inside a ``resolution`` block
-    on the wire (``{"resolution": {"frequency": "PT1H", "timezone":
-    "CET"}}``).  We flatten them to top-level columns so the schema
-    can express them as plain fields and downstream consumers don't
-    have to walk a struct for them.  Fallbacks to the flat form let
-    simulator corpora that pre-flatten the response keep working.
-    """
-    if not isinstance(raw, dict):
-        return {}
-    resolution = raw.get("resolution") if isinstance(raw.get("resolution"), dict) else {}
-    out: dict[str, Any] = {
-        "name": raw.get("name"),
-        "curve_type": raw.get("curve_type"),
-        "data_type": raw.get("data_type"),
-        "area": raw.get("area"),
-        "area_sink": raw.get("area_sink"),
-        "area_source": raw.get("area_source"),
-        "place": _slim_place(raw.get("place")),
-        "frequency": (resolution or {}).get("frequency") or raw.get("frequency"),
-        "timezone": (resolution or {}).get("timezone") or raw.get("timezone"),
-        "categories": raw.get("categories"),
-        "unit": raw.get("unit"),
-        "denominator": raw.get("denominator"),
-        "source": raw.get("source"),
-        "commodity": raw.get("commodity"),
-        "subscription": _slim_subscription(raw.get("subscription")),
-        "description": _slim_description(raw.get("description")),
-    }
-    return out
-
-
-def _slim_place(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {
-        "type": value.get("type"),
-        "key": value.get("key"),
-        "name": value.get("name"),
-        "unit": value.get("unit"),
-        "fuels": value.get("fuels"),
-        "areas": value.get("areas"),
-    }
-
-
-def _slim_subscription(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {"access": value.get("access"), "type": value.get("type")}
-
-
-def _slim_description(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {"source": value.get("source"), "notes": value.get("notes")}
-
-
-def _embedded_curve(raw: dict[str, Any]) -> dict[str, Any]:
-    """Slim down the embedded curve metadata to the declared struct fields.
-
-    Same ``resolution`` flattening as :func:`_normalise_curve` — the
-    embedded curve sub-object on /timeseries / /instances / /periods /
-    /ohlc / /srmc responses has the same shape as a catalog curve.
-    """
-    if not isinstance(raw, dict):
-        return {}
-    resolution = raw.get("resolution") if isinstance(raw.get("resolution"), dict) else {}
-    return {
-        "name": raw.get("name"),
-        "curve_type": raw.get("curve_type"),
-        "data_type": raw.get("data_type"),
-        "area": raw.get("area"),
-        "frequency": (resolution or {}).get("frequency") or raw.get("frequency"),
-        "timezone": (resolution or {}).get("timezone") or raw.get("timezone"),
-        "unit": raw.get("unit"),
-        "denominator": raw.get("denominator"),
-        "source": raw.get("source"),
-        "commodity": raw.get("commodity"),
-    }
-
-
-def _explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten ``/timeseries/{curve}/`` response into one row per data point."""
-    if not isinstance(body, dict):
-        return []
-    resolution = body.get("resolution") or {}
-    unit = body.get("unit")
-    denominator = body.get("denominator")
-    curve = body.get("curve") or {}
-    embedded = _embedded_curve(curve)
-    rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
-        if not isinstance(item, dict):
-            continue
-        rows.append(
-            {
-                "curve_name": curve.get("name") or curve_name,
-                "datetime": item.get("d"),
-                "value": item.get("v"),
-                "scenarios": item.get("s"),
-                "unit": unit,
-                "denominator": denominator,
-                "frequency": resolution.get("frequency"),
-                "timezone": resolution.get("timezone"),
-                "curve": embedded,
-            }
-        )
-    return rows
-
-
-def _explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten one instance object (full-load form) into per-delivery rows."""
-    if not isinstance(body, dict):
-        return []
-    resolution = body.get("resolution") or {}
-    unit = body.get("unit")
-    denominator = body.get("denominator")
-    curve = body.get("curve") or {}
-    embedded = _embedded_curve(curve)
-    instance = body.get("instance") or {}
-    issued = instance.get("issued")
-    tag = instance.get("tag") or ""
-    rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
-        if not isinstance(item, dict):
-            continue
-        rows.append(
-            {
-                "curve_name": curve.get("name") or curve_name,
-                "issued": issued,
-                "tag": tag,
-                "datetime": item.get("d"),
-                "value": item.get("v"),
-                "unit": unit,
-                "denominator": denominator,
-                "frequency": resolution.get("frequency"),
-                "timezone": resolution.get("timezone"),
-                "curve": embedded,
-            }
-        )
-    return rows
-
-
-def _explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten ``/periods/{curve}/`` response into one row per period."""
-    if not isinstance(body, dict):
-        return []
-    resolution = body.get("resolution") or {}
-    unit = body.get("unit")
-    denominator = body.get("denominator")
-    curve = body.get("curve") or {}
-    embedded = _embedded_curve(curve)
-    rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
-        if not isinstance(item, dict):
-            continue
-        rows.append(
-            {
-                "curve_name": curve.get("name") or curve_name,
-                "begin": item.get("begin"),
-                "end": item.get("end"),
-                "value": item.get("v"),
-                "capacity": item.get("capacity"),
-                "unit": unit,
-                "denominator": denominator,
-                "timezone": resolution.get("timezone"),
-                "curve": embedded,
-            }
-        )
-    return rows
-
-
-def _explode_ohlc_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten ``/ohlc/{curve}/`` response.
-
-    Hoists every ``product.*`` field to top-level so the framework
-    can use them in the composite primary key.
-    """
-    if not isinstance(body, dict):
-        return []
-    unit = body.get("unit")
-    denominator = body.get("denominator")
-    curve = body.get("curve") or {}
-    embedded = _embedded_curve(curve)
-    rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
-        if not isinstance(item, dict):
-            continue
-        product = item.get("product") or {}
-        rows.append(
-            {
-                "curve_name": curve.get("name") or curve_name,
-                "traded_at": product.get("traded_at"),
-                "period": product.get("period") or "",
-                "front": product.get("front"),
-                "delivery": product.get("delivery"),
-                "open": item.get("open"),
-                "high": item.get("high"),
-                "low": item.get("low"),
-                "close": item.get("close"),
-                "settlement": item.get("settlement"),
-                "volume": item.get("volume"),
-                "open_interest": item.get("open_interest"),
-                "unit": unit,
-                "denominator": denominator,
-                "curve": embedded,
-            }
-        )
-    return rows
-
-
-def _explode_srmc_response(
-    curve_name: str,
-    body: dict[str, Any],
-    table_options: dict[str, str],
-) -> list[dict[str, Any]]:
-    """Flatten the SRMC timeseries response.
-
-    EQ wraps the actual data points inside a nested ``timeseries``
-    sub-envelope: ``{curve, unit, denominator, contract, srmc_options,
-    timeseries: {curve, contract, resolution, unit, denominator,
-    data: [{d, v}]}}``.  The sub-envelope is the source of truth for
-    ``resolution`` / ``data``; the outer envelope carries the SRMC-
-    specific ``srmc_options`` (which the API spells differently from
-    the in-block ``options`` field used by other endpoints).
-
-    Stamps the contract period / front / delivery from the response
-    ``contract`` block (falling back to ``table_options`` if absent)
-    so each row carries its full composite PK.
-    """
-    if not isinstance(body, dict):
-        return []
-    inner = body.get("timeseries") if isinstance(body.get("timeseries"), dict) else {}
-    # Some simulator corpora pre-flatten the response — fall back to
-    # the outer envelope for ``data`` / ``resolution`` when the nested
-    # ``timeseries`` block is absent.
-    data_items = (inner.get("data") if inner else None) or body.get("data") or []
-    resolution = (inner.get("resolution") if inner else None) or body.get("resolution") or {}
-    unit = (inner.get("unit") if inner else None) or body.get("unit")
-    denominator = (inner.get("denominator") if inner else None) or body.get("denominator")
-    curve = (inner.get("curve") if inner else None) or body.get("curve") or {}
-    embedded = _embedded_curve(curve)
-    contract = body.get("contract") or (inner.get("contract") if inner else None) or {}
-    # EQ names this ``srmc_options`` on the wire; tolerate the
-    # alternative ``options`` spelling for simulator corpora and the
-    # nested inner-envelope placement (simulator can only put extras
-    # at one nesting level, so corpora that key off the inner
-    # ``timeseries`` block carry ``srmc_options`` there).
-    options = (
-        body.get("srmc_options")
-        or body.get("options")
-        or (inner.get("srmc_options") if inner else None)
-        or (inner.get("options") if inner else None)
-        or {}
-    )
-
-    period = contract.get("period") or table_options.get("period") or ""
-    front = contract.get("front")
-    if front is None and "front" in table_options:
-        try:
-            front = int(table_options["front"])
-        except (TypeError, ValueError):
-            front = None
-    delivery = contract.get("delivery") or table_options.get("delivery")
-    contract_key = _srmc_contract_key(front, delivery)
-
-    rows: list[dict[str, Any]] = []
-    for item in data_items:
-        if not isinstance(item, dict):
-            continue
-        rows.append(
-            {
-                "curve_name": curve.get("name") or curve_name,
-                "date": item.get("d"),
-                "value": item.get("v"),
-                "period": period,
-                "contract_key": contract_key,
-                "front": front,
-                "delivery": delivery,
-                "efficiency": options.get("efficiency"),
-                "carbon_emissions": options.get("carbon_emissions"),
-                "unit": unit,
-                "denominator": denominator,
-                "frequency": resolution.get("frequency"),
-                "timezone": resolution.get("timezone"),
-                "options": _slim_srmc_options(options),
-                "curve": embedded,
-            }
-        )
-    return rows
-
-
-def _srmc_contract_key(front: int | None, delivery: str | None) -> str:
-    """Return the always-populated contract identifier used in the srmc PK.
-
-    A request names its contract by ``front`` or by ``delivery``, so
-    exactly one of the two is set on every row (``_fetch_srmc``
-    rejects requests with neither).
-    """
-    if front is not None:
-        return f"front:{front}"
-    if delivery:
-        return f"delivery:{delivery}"
-    raise ValueError("SRMC response has neither a front nor a delivery contract")
-
-
-def _slim_srmc_options(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {
-        "efficiency": value.get("efficiency"),
-        "carbon_emissions": value.get("carbon_emissions"),
-        "api2_tonne_to_mwh": value.get("api2_tonne_to_mwh"),
-        "gas_therm_to_mwh": value.get("gas_therm_to_mwh"),
-        "carbon_tax_area": value.get("carbon_tax_area"),
-    }
 
 
 # =========================================================================== #

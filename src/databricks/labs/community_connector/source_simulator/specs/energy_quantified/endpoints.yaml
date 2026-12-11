@@ -5,9 +5,10 @@
 #
 # Connector flow:
 # * /metadata/curves/             → snapshot catalog, page-based pagination
-#                                   (page + page-size; envelope:
-#                                   {total_items, total_pages, page,
-#                                    page_size, data: [...]}).
+#                                   (page + page-size query params; the
+#                                   body is a flat JSON array and the
+#                                   page metadata is in X-Last-Page /
+#                                   X-Total-Items response headers).
 # * /timeseries/{curve_name}/     → single-response time-series; range
 #                                   filter via begin/end.
 # * /instances/{curve_name}/      → list of instance timeseries; the

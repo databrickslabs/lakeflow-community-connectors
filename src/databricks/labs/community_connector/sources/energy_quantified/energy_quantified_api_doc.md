@@ -303,7 +303,7 @@ X-API-Key: <key>
 ### Purpose
 Forecast instances — each row represents one time-stamped value from one forecast *issue* of a curve. For example, a day-ahead wind forecast re-issued at 10:00 every day produces one instance per day; each instance covers the next 24–48 hours. Multiple instances coexist for the same delivery period (one per issue time), enabling forecast accuracy analysis.
 
-**Design note:** The API returns up to 25 instances per request (10 with ensembles), not a flat time-ordered sequence. For connector purposes, `instances/list/` is used first to enumerate available instances (metadata only), then individual instances are fetched or the bulk `load` endpoint is used. For incremental sync, filter by `issued_at_latest` advancing a cursor over issue date.
+**Design note:** The API returns up to 25 instances per request (10 with ensembles), not a flat time-ordered sequence. For connector purposes, `instances/list/` is used first to enumerate available instances (metadata only), then individual instances are fetched or the bulk `load` endpoint is used. For incremental sync, filter by `issued-at-latest` advancing a cursor over issue date.
 
 ### Endpoints
 
@@ -321,11 +321,11 @@ Forecast instances — each row represents one time-stamped value from one forec
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `issued_at_latest` | string (ISO 8601) | No | now | Upper bound on issue date (for pagination/cursor) |
-| `issued_at_earliest` | string (ISO 8601) | No | — | Lower bound on issue date |
+| `issued-at-latest` | string (ISO 8601) | No | now | Upper bound on issue date (for pagination/cursor) |
+| `issued-at-earliest` | string (ISO 8601) | No | — | Lower bound on issue date |
 | `issued_time_of_day` | string (HH:MM) | No | — | Filter by time-of-day of issue |
 | `tags` | string (repeatable) | No | — | Filter by instance tags |
-| `exclude_tags` | string (repeatable) | No | — | Exclude specific tags |
+| `exclude-tags` | string (repeatable) | No | — | Exclude specific tags |
 | `limit` | integer | No | `5` (list: `20`) | Number of instances to return (max 25; 10 with ensembles) |
 
 For `/list/` the response contains metadata only (no timeseries data). For `load`, the response contains full timeseries data per instance.
@@ -748,7 +748,7 @@ The following objects were identified but are not documented in detail in this b
 
 4. **Trial accounts:** Limited to 30 days of historical data. Full historical depth requires a paying subscription. Out-of-range requests behave differently per endpoint (verified 2026-12-09): `/srmc/.../timeseries/` returns `400 VALIDATION ERROR` ("…a date range outside your subscription"), while `/ohlc/` returns `200` with an empty `data` array — indistinguishable from a window with no trades. The connector therefore probes the first 7 days of an `ohlc` first sync and raises if they are empty.
 
-5. **Instance list direction:** `/instances/{curve}/list/` returns instances in reverse chronological order (newest first). Pagination by cursor (`issued_at_latest`) walks backward in time.
+5. **Instance list direction:** `/instances/{curve}/list/` returns instances in reverse chronological order (newest first). Pagination by cursor (`issued-at-latest`) walks backward in time.
 
 6. **SRMC requires input factors:** When calling SRMC endpoints without overriding factors, the API applies curve-specific defaults. The `options` block in the response documents the exact factors used, which is important for auditability.
 
@@ -767,7 +767,7 @@ The following objects were identified but are not documented in detail in this b
 | Official SDK README (GitHub) | https://github.com/energyquantified/eq-python-client | 2026-05-11 | High | Overview of data types, authentication pattern, Python client design |
 | Official SDK docs (ReadTheDocs) | https://energyquantified-python.readthedocs.io/en/latest/ | 2026-05-11 | High | All API methods, parameters, return types |
 | Auth docs | https://energyquantified-python.readthedocs.io/en/latest/userguide/auth.html | 2026-05-11 | High | API key location, key format, file-based auth alternative |
-| Metadata userguide | https://energyquantified-python.readthedocs.io/en/latest/userguide/metadata.html | 2026-05-11 | High | `/metadata/curves/` params, pagination shape (total_items, total_pages, page, page_size), Curve object fields |
+| Metadata userguide | https://energyquantified-python.readthedocs.io/en/latest/userguide/metadata.html | 2026-05-11 | High | `/metadata/curves/` params, pagination (`page` / `page-size` query params; `X-Last-Page`, `X-Current-Page`, `X-Page-Size`, `X-Total-Items` response headers), Curve object fields |
 | Timeseries userguide | https://energyquantified-python.readthedocs.io/en/latest/userguide/timeseries.html | 2026-05-11 | High | Timeseries endpoint params, response structure, field names, timezone list |
 | Instances userguide | https://energyquantified-python.readthedocs.io/en/latest/userguide/instances.html | 2026-05-11 | High | All instance endpoints, instance object fields, list/load semantics |
 | OHLC userguide | https://energyquantified-python.readthedocs.io/en/latest/userguide/ohlc.html | 2026-05-11 | High | OHLC endpoints, Product/OHLC object fields, fill parameter |

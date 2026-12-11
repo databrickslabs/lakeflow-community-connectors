@@ -160,7 +160,8 @@ TABLE_SCHEMAS: dict[str, StructType] = {
     # Because EQ allows nullable ``end`` we fall back to (curve_name,
     # begin) as the effective PK and surface ``end`` as a regular
     # nullable column.  ``capacity`` is populated for outage curves
-    # only.
+    # only.  ``fetched_at`` is the UTC time the connector read the row;
+    # it orders revisions of the same period (see TABLE_METADATA).
     "periods": StructType(
         [
             StructField("curve_name", StringType(), False),
@@ -172,12 +173,16 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("denominator", StringType(), True),
             StructField("timezone", StringType(), True),
             StructField("curve", EMBEDDED_CURVE_STRUCT, True),
+            StructField("fetched_at", StringType(), False),
         ]
     ),
     # ---- /ohlc/{curve_name}/ ----
     # Trading-day OHLC rows.  ``product`` is exploded so the PK
-    # columns (``traded_at``, ``period``, ``delivery``) live at top
-    # level — the framework cannot use dotted-path PKs.
+    # columns (``traded_at``, ``period``, ``front``, ``delivery``) live
+    # at top level — the framework cannot use dotted-path PKs.  The live
+    # API returns both ``front`` and ``delivery`` in ``product`` even
+    # when the request names only one (checked against a live run,
+    # 2026-12-09), so neither key column is null in practice.
     "ohlc": StructType(
         [
             StructField("curve_name", StringType(), False),
@@ -251,7 +256,12 @@ TABLE_METADATA: dict[str, dict] = {
     },
     "periods": {
         "primary_keys": ["curve_name", "begin"],
-        "cursor_field": "begin",
+        # The framework uses ``cursor_field`` as the CDC ``sequence_by``.
+        # A revised period keeps its ``begin``, so sequencing on
+        # ``begin`` would tie old and new versions; ``fetched_at``
+        # (UTC read time) makes the newest read win.  The read range
+        # itself is still driven by ``begin`` (RANGE_TABLE_TIME_FIELDS).
+        "cursor_field": "fetched_at",
         "ingestion_type": "cdc",
     },
     "ohlc": {
@@ -260,13 +270,13 @@ TABLE_METADATA: dict[str, dict] = {
         "ingestion_type": "append",
     },
     "srmc": {
-        # Neither `front` nor `delivery` can be a PK column. The SRMC
-        # API's `contract` block only includes whichever of the two the
-        # caller queried with; the other is null, and the framework
-        # drops every row with a null PK column. `contract_key` is
-        # always populated (`front:<n>` when queried by front,
-        # `delivery:<date>` when queried by delivery), so both query
-        # styles produce valid, distinct keys.
+        # Neither `front` nor `delivery` is a PK column. The SRMC API's
+        # `contract` block only includes whichever of the two the caller
+        # queried with, so the other is null, and a null key value never
+        # compares equal, which breaks de-duplication on the key.
+        # `contract_key` is always populated (`front:<n>` when queried by
+        # front, `delivery:<date>` when queried by delivery), so both
+        # query styles produce valid, distinct keys.
         "primary_keys": ["curve_name", "date", "period", "contract_key"],
         "cursor_field": "date",
         "ingestion_type": "append",
@@ -281,17 +291,19 @@ SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 # Endpoint classification
 # =============================================================================
 
-# Tables that use range-query (begin/end) reads — these can be split
-# across partitions.  ``instances`` uses a backward-walking cursor and
+# Range-query (begin/end) tables and the record field that places each
+# row in time.  This is the single list of range tables: the connector
+# dispatches reads from it, and these are the tables split across
+# partitions.  ``instances`` uses a backward-walking cursor and
 # ``curves`` is a single paginated catalog; both stay on the single-
 # driver path.
-PARTITIONED_TABLES: frozenset[str] = frozenset({"timeseries", "periods", "ohlc", "srmc"})
-
-# Tables that require a ``curve_name`` table option.  Everything
-# except ``curves`` is curve-scoped.
-CURVE_SCOPED_TABLES: frozenset[str] = frozenset(
-    {"timeseries", "instances", "periods", "ohlc", "srmc"}
-)
+RANGE_TABLE_TIME_FIELDS: dict[str, str] = {
+    "timeseries": "datetime",
+    "periods": "begin",
+    "ohlc": "traded_at",
+    "srmc": "date",
+}
+PARTITIONED_TABLES: frozenset[str] = frozenset(RANGE_TABLE_TIME_FIELDS)
 
 
 # =============================================================================
@@ -299,9 +311,9 @@ CURVE_SCOPED_TABLES: frozenset[str] = frozenset(
 # =============================================================================
 
 # Energy Quantified's public SDK retries on connection / 5xx errors,
-# not on 429.  The CLAUDE.md instructions require explicit 429 handling
-# with Retry-After respect, so the connector treats 429 as retriable
-# alongside 5xx with exponential backoff + jitter.
+# not on 429.  The connector also retries 429 (fair-use throttling),
+# honouring ``Retry-After``, alongside 5xx, dropped connections and
+# read timeouts, with exponential backoff + jitter.
 RETRIABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 MAX_RETRIES = 5
 INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
@@ -339,20 +351,28 @@ DEFAULT_PARTITION_DAYS = 30
 # 30 days is a safe default that works for both.
 DEFAULT_INITIAL_LOOKBACK_DAYS = 30
 
+# First-sync probe window for ``ohlc``: a range this long with no
+# trades suggests ``start_date`` is outside the subscription's history
+# (``/ohlc/`` returns an empty 200 there, not an error), so the
+# connector logs a warning.
+OHLC_HISTORY_PROBE_DAYS = 7
+
 # Catalog page size.  EQ's own default is 50; the live API accepts
 # only 10-250 and returns 400 "Must be a number between 10 and 250"
 # otherwise (verified 2026-12-09).  Use the maximum to minimise
 # round trips; user values are clamped into range.
-# First-sync probe window for ``ohlc``: a range this long with no
-# trades means ``start_date`` is outside the subscription's history
-# (``/ohlc/`` returns an empty 200 there, not an error).
-OHLC_HISTORY_PROBE_DAYS = 7
-
 MIN_CURVES_PAGE_SIZE = 10
 MAX_CURVES_PAGE_SIZE = 250
 DEFAULT_CURVES_PAGE_SIZE = MAX_CURVES_PAGE_SIZE
 
 # Per-call instance list cap.  EQ docs cap this at 25 (or 10 with
 # ensembles); the connector uses 25 and walks backward via
-# ``issued_at_latest`` for incremental reads.
+# ``issued-at-latest`` for incremental reads.
 DEFAULT_INSTANCES_LIMIT = 25
+MAX_INSTANCES_LIMIT = 25
+
+# Default ``max_records_per_batch`` for ``instances``.  Each batch is
+# held in memory on the driver before it is returned, so a first sync
+# over a long ``start_date`` must not read the whole window at once.
+# ``max_records_per_batch=0`` removes the cap.
+DEFAULT_INSTANCES_MAX_RECORDS = 50_000

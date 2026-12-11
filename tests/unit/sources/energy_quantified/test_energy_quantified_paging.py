@@ -11,12 +11,16 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from databricks.labs.community_connector.sources.energy_quantified import (
     energy_quantified as eq_module,
 )
 from databricks.labs.community_connector.sources.energy_quantified import (
     energy_quantified_utils as eq_utils,
+)
+from databricks.labs.community_connector.sources.energy_quantified import (
+    energy_quantified_responses as eq_responses,
 )
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified import (
     EnergyQuantifiedLakeflowConnect,
@@ -157,11 +161,13 @@ def test_instances_capped_offset_keeps_window_and_resume_point(monkeypatch):
     # Act
     _, offset = _make_connector().read_table("instances", {}, options)
 
-    # Assert: kept the 17th and 16th; resume strictly below the 16th.
+    # Assert: kept the 17th and 16th; resume strictly below the 16th,
+    # and remember the newest instance read (the 17th).
     assert offset == {
         "issued": "2026-04-30 23:59:59+00:00",
         "window_top": INIT_TS,
         "next_upper": "2026-05-16 05:59:59+00:00",
+        "high": "2026-05-17 06:00:00+00:00",
     }
 
 
@@ -311,8 +317,9 @@ def test_instances_first_sync_sends_default_lower_bound(monkeypatch):
     # Assert
     earliest = fake.calls[0].get("issued-at-earliest")
     assert earliest, "first sync must bound the walk"
-    floor = datetime.now(timezone.utc) - timedelta(days=31)
-    assert _parse_eq(earliest) >= floor
+    age = datetime.now(timezone.utc) - _parse_eq(earliest)
+    # The default floor is today's date minus 30 days, at midnight UTC.
+    assert timedelta(days=30) <= age < timedelta(days=31)
 
 
 def test_instances_first_sync_honours_start_date(monkeypatch):
@@ -406,7 +413,10 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
     }
     offset = {"cursor": "2026-05-01"}
 
-    # Act / Assert
+    # Act / Assert: the partitioned path widens the first window back
+    # by exactly lookback_days.
+    partitions = connector.get_partitions("periods", options, offset, {"cursor": INIT_DATE})
+    assert partitions[0]["begin"] == "2026-04-24"
     for _ in range(MAX_BATCHES):
         _, next_offset = connector.read_table("periods", offset, options)
         if next_offset == offset:
@@ -443,8 +453,9 @@ def _ohlc_fetch_with_history_from(first_day: str, calls: list[tuple[str, str]]):
     return fake_fetch
 
 
-def test_ohlc_first_sync_raises_when_start_date_predates_history(monkeypatch):
-    # Arrange: data only from 2026-05-01; start_date is a month earlier.
+def test_ohlc_first_sync_warns_and_continues_when_first_week_is_empty(monkeypatch, caplog):
+    # Arrange: data only from 2026-05-01; start_date is a month earlier
+    # (an illiquid curve, or a start_date before the subscription history).
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
         EnergyQuantifiedLakeflowConnect,
@@ -452,13 +463,18 @@ def test_ohlc_first_sync_raises_when_start_date_predates_history(monkeypatch):
         _ohlc_fetch_with_history_from("2026-05-01", calls),
     )
 
-    # Act / Assert
-    with pytest.raises(ValueError, match="subscription"):
-        _make_connector().read_table("ohlc", {}, OHLC_OPTIONS)
+    # Act
+    with caplog.at_level("WARNING", logger=eq_module.__name__):
+        rows, offset = _make_connector().read_table("ohlc", {}, OHLC_OPTIONS)
+
+    # Assert: probed the first week, warned, and still read the data.
     assert calls[0] == ("2026-04-01", "2026-04-08")
+    assert "start_date" in caplog.text
+    assert list(rows)
+    assert offset == {"cursor": INIT_DATE}
 
 
-def test_ohlc_partitioned_first_sync_raises_when_start_date_predates_history(monkeypatch):
+def test_ohlc_partitioned_first_sync_warns_and_returns_partitions(monkeypatch, caplog):
     # Arrange
     monkeypatch.setattr(
         EnergyQuantifiedLakeflowConnect,
@@ -466,11 +482,15 @@ def test_ohlc_partitioned_first_sync_raises_when_start_date_predates_history(mon
         _ohlc_fetch_with_history_from("2026-05-01", []),
     )
 
-    # Act / Assert: both the batch and the first streaming call probe.
-    with pytest.raises(ValueError, match="start_date"):
-        _make_connector().get_partitions("ohlc", OHLC_OPTIONS)
-    with pytest.raises(ValueError, match="start_date"):
-        _make_connector().get_partitions("ohlc", OHLC_OPTIONS, {}, {"cursor": INIT_DATE})
+    # Act: both the batch and the first streaming call probe.
+    with caplog.at_level("WARNING", logger=eq_module.__name__):
+        batch = _make_connector().get_partitions("ohlc", OHLC_OPTIONS)
+        stream = _make_connector().get_partitions("ohlc", OHLC_OPTIONS, {}, {"cursor": INIT_DATE})
+
+    # Assert
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and "ohlc" in r.getMessage()]
+    assert len(warnings) == 2
+    assert batch and stream
 
 
 def test_ohlc_first_sync_proceeds_when_history_covers_start_date(monkeypatch):
@@ -539,7 +559,7 @@ def test_srmc_delivery_only_rows_have_non_null_primary_key():
     options = {"period": "month", "delivery": "2026-07-01"}
 
     # Act
-    rows = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+    rows = eq_responses.explode_srmc_response(
         CURVE, body, options
     )
 
@@ -557,10 +577,10 @@ def test_srmc_front_and_delivery_contracts_get_distinct_keys():
     }
 
     # Act
-    front_row = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+    front_row = eq_responses.explode_srmc_response(
         CURVE, front_body, {"period": "month", "front": "1"}
     )[0]
-    delivery_row = eq_module._explode_srmc_response(  # pylint: disable=protected-access
+    delivery_row = eq_responses.explode_srmc_response(
         CURVE, delivery_body, {"period": "month", "delivery": "2026-07-01"}
     )[0]
 
@@ -585,7 +605,8 @@ def test_curves_follows_last_page_header(monkeypatch):
         page = params["page"]
         seen_pages.append(page)
         body = [{"name": name} for name in pages.get(page, [])]
-        return body, {"x-last-page": "3"}
+        # requests returns case-insensitive headers; the reader relies on it.
+        return body, CaseInsensitiveDict({"x-last-page": "3"})
 
     monkeypatch.setattr(eq_module, "api_get", fake_api_get)
     connector = _make_connector()
@@ -606,7 +627,7 @@ def test_curves_keep_description_struct():
     }
 
     # Act
-    record = eq_module._normalise_curve(raw)  # pylint: disable=protected-access
+    record = eq_responses.normalise_curve(raw)
 
     # Assert
     assert record["description"] == {
@@ -617,7 +638,7 @@ def test_curves_keep_description_struct():
 
 def test_curves_without_description_get_null():
     # Act
-    record = eq_module._normalise_curve({"name": "X"})  # pylint: disable=protected-access
+    record = eq_responses.normalise_curve({"name": "X"})
 
     # Assert
     assert record["description"] is None
