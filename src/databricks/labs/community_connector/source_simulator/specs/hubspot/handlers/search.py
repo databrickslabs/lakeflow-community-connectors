@@ -13,13 +13,26 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
     _unknown_type,
 )
 
+# HubSpot keeps hs_lastmodifieddate equal to the object's updatedAt. Reading
+# updatedAt keeps synthesize_future_records clones (which rewrite updatedAt
+# only) consistent with the search predicate.
+_MODIFIED_FIELDS = {"lastmodifieddate", "hs_lastmodifieddate", "updatedAt"}
+_OPERATORS = {
+    "EQ": lambda actual, expected: actual == expected,
+    "GT": lambda actual, expected: actual > expected,
+    "GTE": lambda actual, expected: actual >= expected,
+    "LT": lambda actual, expected: actual < expected,
+    "LTE": lambda actual, expected: actual <= expected,
+}
+
 
 def _search_value(record, field):
     if field == "hs_object_id":
         return int(record["id"])
-    raw = (record.get("properties") or {}).get(field)
-    if raw is None and field in {"lastmodifieddate", "hs_lastmodifieddate"}:
+    if field in _MODIFIED_FIELDS and record.get("updatedAt"):
         raw = record["updatedAt"]
+    else:
+        raw = (record.get("properties") or {}).get(field)
     if isinstance(raw, str) and "T" in raw:
         return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000)
     return int(raw)
@@ -36,19 +49,12 @@ def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
 
     def matches(record, group):
         for item in group.get("filters", []):
-            actual = _search_value(record, item["propertyName"])
-            expected = int(item["value"])
             operator = item.get("operator")
-            if operator == "GTE" and actual < expected:
-                return False
-            if operator == "GT" and actual <= expected:
-                return False
-            if operator == "LTE" and actual > expected:
-                return False
-            if operator == "EQ" and actual != expected:
-                return False
-            if operator not in {"GTE", "GT", "LTE", "EQ"}:
+            if operator not in _OPERATORS:
                 raise RuntimeError(f"Unsupported HubSpot search operator: {operator}")
+            actual = _search_value(record, item["propertyName"])
+            if not _OPERATORS[operator](actual, int(item["value"])):
+                return False
         return True
 
     records = [record for record in records

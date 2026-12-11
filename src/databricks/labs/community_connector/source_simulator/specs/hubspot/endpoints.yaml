@@ -178,11 +178,11 @@ endpoints:
     corpus: notes
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
     synthesize_future_records: {cursor_field: updatedAt, count: 3}
-  - path: /crm/objects/2026-09/2-90000001/search
-    method: POST
-    corpus: lfcc_asset
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  # Custom-object search honors filterGroups, sorts, limit, after and total.
+  # ``corpus`` here only targets synthesize_future_records at lfcc_asset; the
+  # handler serves the request. Undeclared objectTypeIds get HubSpot's 400.
   - path: /crm/objects/2026-09/{object_type}/search
     method: POST
+    corpus: lfcc_asset
     handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}

@@ -30,8 +30,12 @@ https://api.hubapi.com
   (discovery, properties, object list/search, associations) retries HTTP 429,
   5xx, and request errors up to five times, honouring numeric or HTTP-date
   `Retry-After` and otherwise backing off exponentially (capped at 30 s).
-  Exhausted retries or other non-200 statuses fail the read before the offset
-  is checkpointed.
+  Exhausted retries or other unexpected or unhandled statuses fail the read
+  before the offset is checkpointed. Handled exceptions: association batch
+  reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
+  association GET 404 means the parent is gone, discovery tolerates 403, and
+  a 404/410 from the date-versioned schema route falls back to
+  `/crm/v3/schemas`.
 
 ## Pagination
 
