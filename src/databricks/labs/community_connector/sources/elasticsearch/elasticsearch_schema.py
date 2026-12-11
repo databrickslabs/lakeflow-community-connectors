@@ -7,7 +7,10 @@ schema from the index mapping and reshape each ``_source`` document so the
 framework's type coercion can handle it.
 """
 
+import base64
+import binascii
 import json
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -38,28 +41,23 @@ NUMERIC_TYPES = frozenset(
 # Field types a cursor can sort on (doc values, totally ordered).
 SORTABLE_CURSOR_TYPES = DATE_TYPES | NUMERIC_TYPES | frozenset({"keyword"})
 
-_SCALAR_TYPES: dict[str, DataType] = {
-    "boolean": BooleanType(),
-    "binary": BinaryType(),
-    "long": LongType(),
-    "integer": LongType(),
-    "short": LongType(),
-    "byte": LongType(),
-    "token_count": LongType(),
-    # unsigned_long goes up to 2^64 - 1, which does not fit in a signed long.
-    "unsigned_long": DecimalType(20, 0),
-    "double": DoubleType(),
-    "float": DoubleType(),
-    "half_float": DoubleType(),
-    "scaled_float": DoubleType(),
-    "rank_feature": DoubleType(),
-    "date": TimestampType(),
-    "date_nanos": TimestampType(),
-}
-
 _GEO_POINT = StructType(
     [StructField("lat", DoubleType(), True), StructField("lon", DoubleType(), True)]
 )
+
+_KIND_TYPES: dict[str, DataType] = {
+    "nested_json": ArrayType(StringType(), True),
+    "geo_point": _GEO_POINT,
+    "dense_vector": ArrayType(DoubleType(), True),
+    "date": TimestampType(),
+    "int": LongType(),
+    # unsigned_long goes up to 2^64 - 1, which does not fit in a signed long.
+    "unsigned_long": DecimalType(20, 0),
+    "float": DoubleType(),
+    "boolean": BooleanType(),
+    "binary": BinaryType(),
+    "string": StringType(),
+}
 
 # Field types that never appear in ``_source``.
 _SKIPPED_TYPES = frozenset({"alias"})
@@ -113,27 +111,48 @@ def _is_object(field: dict) -> bool:
     )
 
 
+def _has_columns(properties: Any) -> bool:
+    return isinstance(properties, dict) and any(
+        isinstance(f, dict) and f.get("type") not in _SKIPPED_TYPES for f in properties.values()
+    )
+
+
 def _is_array_field(field: dict, path: str, arrays: frozenset) -> bool:
     return path in arrays and field.get("type") not in _ARRAY_NATIVE_TYPES
 
 
-def _single_value_type(field: dict, path: str, arrays: frozenset) -> DataType:
+_INT_TYPES = frozenset({"long", "integer", "short", "byte", "token_count", "unsigned_long"})
+_FLOAT_TYPES = frozenset({"double", "float", "half_float", "scaled_float", "rank_feature"})
+
+
+def _kind(field: dict) -> str:
+    """How a field is typed and normalized; the single source for both."""
     field_type = field.get("type")
     if field_type == "nested":
-        struct = properties_to_struct(field.get("properties") or {}, arrays, path)
-        return ArrayType(struct if struct.fields else StringType(), True)
+        return "nested" if _has_columns(field.get("properties")) else "nested_json"
     if _is_object(field) and field.get("enabled", True) is not False:
-        struct = properties_to_struct(field["properties"], arrays, path)
-        return struct if struct.fields else StringType()
-    if field_type == "geo_point":
-        return _GEO_POINT
-    if field_type == "dense_vector":
-        return ArrayType(DoubleType(), True)
-    if field_type in DATE_TYPES and not has_builtin_date_format(field):
-        return StringType()  # custom format: keep the raw value
-    # Everything else (keyword, text, ip, version, geo_shape, flattened, ranges,
-    # disabled objects, ...) is a string; complex values are JSON-encoded.
-    return _SCALAR_TYPES.get(field_type, StringType())
+        return "object" if _has_columns(field["properties"]) else "string"
+    if field_type in DATE_TYPES:
+        # custom formats keep the raw value
+        return "date" if has_builtin_date_format(field) else "string"
+    if field_type in ("geo_point", "dense_vector", "boolean", "binary"):
+        return field_type
+    if field_type in _INT_TYPES:
+        return "unsigned_long" if field_type == "unsigned_long" else "int"
+    if field_type in _FLOAT_TYPES:
+        return "float"
+    # keyword, text, ip, version, geo_shape, flattened, ranges, disabled
+    # objects, unknown types, ... are strings; complex values are JSON-encoded.
+    return "string"
+
+
+def _single_value_type(field: dict, path: str, arrays: frozenset) -> DataType:
+    kind = _kind(field)
+    if kind == "nested":
+        return ArrayType(properties_to_struct(field["properties"], arrays, path), True)
+    if kind == "object":
+        return properties_to_struct(field["properties"], arrays, path)
+    return _KIND_TYPES[kind]
 
 
 def field_to_spark_type(
@@ -345,30 +364,37 @@ def _is_coordinate_pair(value: Any) -> bool:
     )
 
 
+def _lat_lon(lat: Any, lon: Any) -> dict | None:
+    lat_f, lon_f = _to_float(lat), _to_float(lon)
+    if lat_f is None or lon_f is None:
+        return None
+    return {"lat": lat_f, "lon": lon_f}
+
+
 def _geo_point(value: Any) -> dict | None:
-    """One geo_point from any input format: object, [lon, lat], "lat,lon", WKT, geohash."""
+    """One geo_point from any input format: object, [lon, lat], "lat,lon", WKT, geohash.
+
+    Malformed input (kept in ``_source`` with ``ignore_malformed``) becomes ``None``.
+    """
     if _is_coordinate_pair(value):
-        return {"lon": float(value[0]), "lat": float(value[1])}
+        return _lat_lon(value[1], value[0])
     if isinstance(value, list):
         return _geo_point(value[0]) if value else None
     if isinstance(value, dict):
         if "lat" in value and "lon" in value:
-            return {"lat": float(value["lat"]), "lon": float(value["lon"])}
+            return _lat_lon(value["lat"], value["lon"])
         coords = value.get("coordinates")
         return _geo_point(coords) if isinstance(coords, list) else None
     if isinstance(value, str):
         text = value.strip()
         point = re.fullmatch(
-            r"POINT\s*\(\s*(-?[\d.]+)\s+(-?[\d.]+)(?:\s+-?[\d.]+)?\s*\)", text, re.IGNORECASE
+            r"POINT\s*\(\s*(\S+)\s+(\S+)(?:\s+\S+)?\s*\)", text, re.IGNORECASE
         )
         if point:
-            return {"lon": float(point.group(1)), "lat": float(point.group(2))}
+            return _lat_lon(point.group(2), point.group(1))
         parts = text.split(",")
         if len(parts) == 2:
-            try:
-                return {"lat": float(parts[0]), "lon": float(parts[1])}
-            except ValueError:
-                return None
+            return _lat_lon(parts[0], parts[1])
         return _decode_geohash(text)
     return None
 
@@ -379,26 +405,85 @@ def _geo_points(value: Any) -> list:
     return [_geo_point(v) for v in value]
 
 
+# Scalars are converted to the column type the way Elasticsearch coerces them;
+# values it would reject (kept in ``_source`` by ``ignore_malformed``) become
+# ``None`` instead of failing the batch.
+
+
+def _to_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        result = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _to_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
+    number = _to_float(value)
+    return int(number) if number is not None else None
+
+
+def _to_unsigned(value: Any) -> int | None:
+    number = _to_int(value)
+    return number if number is not None and 0 <= number < 2**64 else None
+
+
+def _to_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", ""):
+        return value.strip().lower() == "true"
+    return None
+
+
+def _to_base64(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return value
+
+
+_SCALAR_CONVERTERS = {
+    "int": _to_int,
+    "unsigned_long": _to_unsigned,
+    "float": _to_float,
+    "boolean": _to_bool,
+    "binary": _to_base64,
+}
+
+
 def _normalize_single(value: Any, field: dict, path: str, arrays: frozenset) -> Any:
     """Normalize to the single-value type; lists collapse to their first value."""
-    field_type = field.get("type")
-    spark_type = _single_value_type(field, path, arrays)
-    if isinstance(spark_type, ArrayType):  # nested, dense_vector
+    kind = _kind(field)
+    if kind == "nested":
         items = value if isinstance(value, list) else [value]
-        if isinstance(spark_type.elementType, StructType):
-            return [normalize_object(v, field.get("properties") or {}, path, arrays) for v in items]
-        if isinstance(spark_type.elementType, StringType):
-            return [_to_string(v) for v in items]
-        return items
-    if field_type == "geo_point":
+        return [normalize_object(v, field["properties"], path, arrays) for v in items]
+    if kind == "nested_json":
+        items = value if isinstance(value, list) else [value]
+        return [_to_string(v) for v in items]
+    if kind == "dense_vector":
+        return [_to_float(v) for v in _flatten(value)]
+    if kind == "object":
+        return normalize_object(_first(value), field["properties"], path, arrays)
+    if kind == "geo_point":
         return _geo_point(value)
-    if isinstance(spark_type, StructType):
-        return normalize_object(_first(value), field.get("properties") or {}, path, arrays)
-    if isinstance(spark_type, StringType):
-        return _to_string(value)
-    if field_type in DATE_TYPES:
+    if kind == "date":
         return normalize_date(value, field)
-    return _first(value)
+    if kind == "string":
+        return _to_string(value)
+    return _SCALAR_CONVERTERS[kind](_first(value))
 
 
 def normalize_value(
@@ -412,30 +497,33 @@ def normalize_value(
     if field.get("type") == "geo_point":
         return _geo_points(value)
     items = value if isinstance(value, list) else [value]
-    if not _is_object(field):
+    if _kind(field) != "object":
         items = _flatten(items)
     return [_normalize_single(v, field, path, arrays) for v in items]
 
 
-def _expand_dotted(value: dict) -> dict:
-    """Turn ``{"user.name": "x"}`` into ``{"user": {"name": "x"}}``, as Elasticsearch does."""
-    if not any("." in k for k in value):
+def _expand_dotted(value: dict, literal: dict) -> dict:
+    """Turn ``{"user.name": "x"}`` into ``{"user": {"name": "x"}}``, as Elasticsearch does.
+
+    Keys mapped literally (``subobjects: false`` keeps names such as
+    ``metrics.cpu``) are taken as they are.
+    """
+    if not any("." in k and k not in literal for k in value):
         return value
     out: dict[str, Any] = {}
     for key, raw in value.items():
         head, _, rest = key.partition(".")
-        if not rest:
-            existing = out.get(head)
+        if not rest or key in literal:
+            existing = out.get(key)
             if isinstance(existing, dict) and isinstance(raw, dict):
-                out[head] = {**raw, **existing}
+                out[key] = {**raw, **existing}
             else:
-                out[head] = raw
+                out[key] = raw
             continue
         child = out.get(head)
         if not isinstance(child, dict):
             child = {}
-        child = {**child, rest: raw}
-        out[head] = child
+        out[head] = {**child, rest: raw}
     return out
 
 
@@ -446,7 +534,7 @@ def normalize_object(
     if not isinstance(value, dict) or not value:
         return None
     out: dict[str, Any] = {}
-    for name, raw in _expand_dotted(value).items():
+    for name, raw in _expand_dotted(value, properties).items():
         field = properties.get(name)
         if field is None or field.get("type") in _SKIPPED_TYPES:
             continue  # unmapped (dynamic: false / runtime) keys are not in the schema

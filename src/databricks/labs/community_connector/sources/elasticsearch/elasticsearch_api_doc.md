@@ -45,7 +45,7 @@ Example objects in the simulator corpus (`source_simulator/specs/elasticsearch/c
 
 ## **Get Object Primary Keys**
 
-Every document is identified by `_id`, unique within an index. It is returned on every hit (outside `_source`). There is no other primary key concept. Across an alias or data stream, `_id` is unique per backing index; documents in a data stream are not updated in place, so collisions don't arise in practice.
+Every document is identified by `_id`, unique within one index only. It is returned on every hit next to `_index` (both outside `_source`). There is no other primary key concept. Across an alias, two backing indices can hold different documents with the same `_id`; `(_index, _id)` is unique. Data streams generate ids, so collisions don't arise in practice. The connector keys tables by `_id` (so an alias moved to a reindexed copy keeps its rows) and adds `_index` as a column, so the key can be overridden with `primary_keys: ["_index", "_id"]`.
 
 ## **Object's ingestion type**
 
@@ -74,6 +74,7 @@ Every document is identified by `_id`, unique within an index. It is returned on
 - **Sort values:** `date` sorts as epoch milliseconds, `date_nanos` as epoch nanoseconds, numbers and keywords as their value — independent of how `_source` stores the date. `_shard_doc` (PIT only) is a non-negative long that orders documents uniquely within the PIT, so `[<cursor>, 2^63 - 1]` as `search_after` starts strictly after every document with that cursor value.
 - **Late visibility:** a newly indexed document becomes searchable after the next refresh (`index.refresh_interval`, default 1s), and clients may write event timestamps out of order. Cursor reads therefore re-read a lookback window on the first batch of each run for `cdc`.
 - **Highest cursor value** (for non-date cursors): `POST /{target}/_search` with `{"size": 1, "_source": false, "sort": [{"<cursor>": {"order": "desc"}}], "query": {"exists": {"field": "<cursor>"}}}`.
+- **Partial results:** by default a search returns HTTP 200 with hits from the healthy shards when some shards fail (`_shards.failed > 0`). The URL parameter `allow_partial_search_results=false` makes it fail instead; it is not accepted in the request body (`parsing_exception`, verified on 8.19).
 - **Limits:** `size` at most 10,000 per request (`index.max_result_window` does not apply to `search_after`). Sorting on `text` fails (no doc values); sorting on `_id` is disabled by default in 8.x.
 - **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429/5xx with exponential backoff, honoring `Retry-After`.
 

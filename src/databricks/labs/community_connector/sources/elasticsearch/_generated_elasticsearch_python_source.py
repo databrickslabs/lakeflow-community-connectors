@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any, Iterator, Sequence
 import json
 import re
+import time
 
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
@@ -43,6 +44,9 @@ from pyspark.sql.types import (
 from requests.adapters import HTTPAdapter, Retry
 from urllib.parse import urlsplit
 import base64
+import binascii
+import logging
+import math
 import requests
 
 
@@ -744,7 +748,7 @@ def register_lakeflow_source(spark):
             if resp.status_code >= 400:
                 raise requests.HTTPError(
                     f"Elasticsearch {method} {path} failed with HTTP {resp.status_code}: "
-                    f"{_error_reason(resp)}",
+                    f"{_error_reason(resp)}{auth_hint(resp.status_code, self._auth)}",
                     response=resp,
                 )
             return resp.json()
@@ -757,6 +761,22 @@ def register_lakeflow_source(spark):
 
         def delete(self, path: str, body: dict | None = None) -> Any:
             return self.request("DELETE", path, body=body)
+
+
+    def auth_hint(status_code: int, auth: ElasticsearchAuth) -> str:
+        """Point 401/403 errors at the connection options to check."""
+        options = " and ".join(f"'{k}'" for k in auth.keys)
+        if status_code == 401:
+            return (
+                f" (authentication failed: check {options} of the {auth.kind} credentials;"
+                " the key or token may be expired or revoked)"
+            )
+        if status_code == 403:
+            return (
+                f" (the {auth.kind} credentials from {options} lack privileges: grant 'read'"
+                " and 'view_index_metadata' on the index, alias or data stream)"
+            )
+        return ""
 
 
     def _error_reason(resp: requests.Response) -> str:
@@ -786,28 +806,23 @@ def register_lakeflow_source(spark):
     # Field types a cursor can sort on (doc values, totally ordered).
     SORTABLE_CURSOR_TYPES = DATE_TYPES | NUMERIC_TYPES | frozenset({"keyword"})
 
-    _SCALAR_TYPES: dict[str, DataType] = {
-        "boolean": BooleanType(),
-        "binary": BinaryType(),
-        "long": LongType(),
-        "integer": LongType(),
-        "short": LongType(),
-        "byte": LongType(),
-        "token_count": LongType(),
-        # unsigned_long goes up to 2^64 - 1, which does not fit in a signed long.
-        "unsigned_long": DecimalType(20, 0),
-        "double": DoubleType(),
-        "float": DoubleType(),
-        "half_float": DoubleType(),
-        "scaled_float": DoubleType(),
-        "rank_feature": DoubleType(),
-        "date": TimestampType(),
-        "date_nanos": TimestampType(),
-    }
-
     _GEO_POINT = StructType(
         [StructField("lat", DoubleType(), True), StructField("lon", DoubleType(), True)]
     )
+
+    _KIND_TYPES: dict[str, DataType] = {
+        "nested_json": ArrayType(StringType(), True),
+        "geo_point": _GEO_POINT,
+        "dense_vector": ArrayType(DoubleType(), True),
+        "date": TimestampType(),
+        "int": LongType(),
+        # unsigned_long goes up to 2^64 - 1, which does not fit in a signed long.
+        "unsigned_long": DecimalType(20, 0),
+        "float": DoubleType(),
+        "boolean": BooleanType(),
+        "binary": BinaryType(),
+        "string": StringType(),
+    }
 
     # Field types that never appear in ``_source``.
     _SKIPPED_TYPES = frozenset({"alias"})
@@ -861,27 +876,48 @@ def register_lakeflow_source(spark):
         )
 
 
+    def _has_columns(properties: Any) -> bool:
+        return isinstance(properties, dict) and any(
+            isinstance(f, dict) and f.get("type") not in _SKIPPED_TYPES for f in properties.values()
+        )
+
+
     def _is_array_field(field: dict, path: str, arrays: frozenset) -> bool:
         return path in arrays and field.get("type") not in _ARRAY_NATIVE_TYPES
 
 
-    def _single_value_type(field: dict, path: str, arrays: frozenset) -> DataType:
+    _INT_TYPES = frozenset({"long", "integer", "short", "byte", "token_count", "unsigned_long"})
+    _FLOAT_TYPES = frozenset({"double", "float", "half_float", "scaled_float", "rank_feature"})
+
+
+    def _kind(field: dict) -> str:
+        """How a field is typed and normalized; the single source for both."""
         field_type = field.get("type")
         if field_type == "nested":
-            struct = properties_to_struct(field.get("properties") or {}, arrays, path)
-            return ArrayType(struct if struct.fields else StringType(), True)
+            return "nested" if _has_columns(field.get("properties")) else "nested_json"
         if _is_object(field) and field.get("enabled", True) is not False:
-            struct = properties_to_struct(field["properties"], arrays, path)
-            return struct if struct.fields else StringType()
-        if field_type == "geo_point":
-            return _GEO_POINT
-        if field_type == "dense_vector":
-            return ArrayType(DoubleType(), True)
-        if field_type in DATE_TYPES and not has_builtin_date_format(field):
-            return StringType()  # custom format: keep the raw value
-        # Everything else (keyword, text, ip, version, geo_shape, flattened, ranges,
-        # disabled objects, ...) is a string; complex values are JSON-encoded.
-        return _SCALAR_TYPES.get(field_type, StringType())
+            return "object" if _has_columns(field["properties"]) else "string"
+        if field_type in DATE_TYPES:
+            # custom formats keep the raw value
+            return "date" if has_builtin_date_format(field) else "string"
+        if field_type in ("geo_point", "dense_vector", "boolean", "binary"):
+            return field_type
+        if field_type in _INT_TYPES:
+            return "unsigned_long" if field_type == "unsigned_long" else "int"
+        if field_type in _FLOAT_TYPES:
+            return "float"
+        # keyword, text, ip, version, geo_shape, flattened, ranges, disabled
+        # objects, unknown types, ... are strings; complex values are JSON-encoded.
+        return "string"
+
+
+    def _single_value_type(field: dict, path: str, arrays: frozenset) -> DataType:
+        kind = _kind(field)
+        if kind == "nested":
+            return ArrayType(properties_to_struct(field["properties"], arrays, path), True)
+        if kind == "object":
+            return properties_to_struct(field["properties"], arrays, path)
+        return _KIND_TYPES[kind]
 
 
     def field_to_spark_type(
@@ -1093,30 +1129,37 @@ def register_lakeflow_source(spark):
         )
 
 
+    def _lat_lon(lat: Any, lon: Any) -> dict | None:
+        lat_f, lon_f = _to_float(lat), _to_float(lon)
+        if lat_f is None or lon_f is None:
+            return None
+        return {"lat": lat_f, "lon": lon_f}
+
+
     def _geo_point(value: Any) -> dict | None:
-        """One geo_point from any input format: object, [lon, lat], "lat,lon", WKT, geohash."""
+        """One geo_point from any input format: object, [lon, lat], "lat,lon", WKT, geohash.
+
+        Malformed input (kept in ``_source`` with ``ignore_malformed``) becomes ``None``.
+        """
         if _is_coordinate_pair(value):
-            return {"lon": float(value[0]), "lat": float(value[1])}
+            return _lat_lon(value[1], value[0])
         if isinstance(value, list):
             return _geo_point(value[0]) if value else None
         if isinstance(value, dict):
             if "lat" in value and "lon" in value:
-                return {"lat": float(value["lat"]), "lon": float(value["lon"])}
+                return _lat_lon(value["lat"], value["lon"])
             coords = value.get("coordinates")
             return _geo_point(coords) if isinstance(coords, list) else None
         if isinstance(value, str):
             text = value.strip()
             point = re.fullmatch(
-                r"POINT\s*\(\s*(-?[\d.]+)\s+(-?[\d.]+)(?:\s+-?[\d.]+)?\s*\)", text, re.IGNORECASE
+                r"POINT\s*\(\s*(\S+)\s+(\S+)(?:\s+\S+)?\s*\)", text, re.IGNORECASE
             )
             if point:
-                return {"lon": float(point.group(1)), "lat": float(point.group(2))}
+                return _lat_lon(point.group(2), point.group(1))
             parts = text.split(",")
             if len(parts) == 2:
-                try:
-                    return {"lat": float(parts[0]), "lon": float(parts[1])}
-                except ValueError:
-                    return None
+                return _lat_lon(parts[0], parts[1])
             return _decode_geohash(text)
         return None
 
@@ -1127,26 +1170,85 @@ def register_lakeflow_source(spark):
         return [_geo_point(v) for v in value]
 
 
+    # Scalars are converted to the column type the way Elasticsearch coerces them;
+    # values it would reject (kept in ``_source`` by ``ignore_malformed``) become
+    # ``None`` instead of failing the batch.
+
+
+    def _to_float(value: Any) -> float | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            result = float(value.strip() if isinstance(value, str) else value)
+        except (TypeError, ValueError):
+            return None
+        return result if math.isfinite(result) else None
+
+
+    def _to_int(value: Any) -> int | None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value.strip())
+            except ValueError:
+                pass
+        number = _to_float(value)
+        return int(number) if number is not None else None
+
+
+    def _to_unsigned(value: Any) -> int | None:
+        number = _to_int(value)
+        return number if number is not None and 0 <= number < 2**64 else None
+
+
+    def _to_bool(value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "false", ""):
+            return value.strip().lower() == "true"
+        return None
+
+
+    def _to_base64(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError):
+            return None
+        return value
+
+
+    _SCALAR_CONVERTERS = {
+        "int": _to_int,
+        "unsigned_long": _to_unsigned,
+        "float": _to_float,
+        "boolean": _to_bool,
+        "binary": _to_base64,
+    }
+
+
     def _normalize_single(value: Any, field: dict, path: str, arrays: frozenset) -> Any:
         """Normalize to the single-value type; lists collapse to their first value."""
-        field_type = field.get("type")
-        spark_type = _single_value_type(field, path, arrays)
-        if isinstance(spark_type, ArrayType):  # nested, dense_vector
+        kind = _kind(field)
+        if kind == "nested":
             items = value if isinstance(value, list) else [value]
-            if isinstance(spark_type.elementType, StructType):
-                return [normalize_object(v, field.get("properties") or {}, path, arrays) for v in items]
-            if isinstance(spark_type.elementType, StringType):
-                return [_to_string(v) for v in items]
-            return items
-        if field_type == "geo_point":
+            return [normalize_object(v, field["properties"], path, arrays) for v in items]
+        if kind == "nested_json":
+            items = value if isinstance(value, list) else [value]
+            return [_to_string(v) for v in items]
+        if kind == "dense_vector":
+            return [_to_float(v) for v in _flatten(value)]
+        if kind == "object":
+            return normalize_object(_first(value), field["properties"], path, arrays)
+        if kind == "geo_point":
             return _geo_point(value)
-        if isinstance(spark_type, StructType):
-            return normalize_object(_first(value), field.get("properties") or {}, path, arrays)
-        if isinstance(spark_type, StringType):
-            return _to_string(value)
-        if field_type in DATE_TYPES:
+        if kind == "date":
             return normalize_date(value, field)
-        return _first(value)
+        if kind == "string":
+            return _to_string(value)
+        return _SCALAR_CONVERTERS[kind](_first(value))
 
 
     def normalize_value(
@@ -1160,30 +1262,33 @@ def register_lakeflow_source(spark):
         if field.get("type") == "geo_point":
             return _geo_points(value)
         items = value if isinstance(value, list) else [value]
-        if not _is_object(field):
+        if _kind(field) != "object":
             items = _flatten(items)
         return [_normalize_single(v, field, path, arrays) for v in items]
 
 
-    def _expand_dotted(value: dict) -> dict:
-        """Turn ``{"user.name": "x"}`` into ``{"user": {"name": "x"}}``, as Elasticsearch does."""
-        if not any("." in k for k in value):
+    def _expand_dotted(value: dict, literal: dict) -> dict:
+        """Turn ``{"user.name": "x"}`` into ``{"user": {"name": "x"}}``, as Elasticsearch does.
+
+        Keys mapped literally (``subobjects: false`` keeps names such as
+        ``metrics.cpu``) are taken as they are.
+        """
+        if not any("." in k and k not in literal for k in value):
             return value
         out: dict[str, Any] = {}
         for key, raw in value.items():
             head, _, rest = key.partition(".")
-            if not rest:
-                existing = out.get(head)
+            if not rest or key in literal:
+                existing = out.get(key)
                 if isinstance(existing, dict) and isinstance(raw, dict):
-                    out[head] = {**raw, **existing}
+                    out[key] = {**raw, **existing}
                 else:
-                    out[head] = raw
+                    out[key] = raw
                 continue
             child = out.get(head)
             if not isinstance(child, dict):
                 child = {}
-            child = {**child, rest: raw}
-            out[head] = child
+            out[head] = {**child, rest: raw}
         return out
 
 
@@ -1194,7 +1299,7 @@ def register_lakeflow_source(spark):
         if not isinstance(value, dict) or not value:
             return None
         out: dict[str, Any] = {}
-        for name, raw in _expand_dotted(value).items():
+        for name, raw in _expand_dotted(value, properties).items():
             field = properties.get(name)
             if field is None or field.get("type") in _SKIPPED_TYPES:
                 continue  # unmapped (dynamic: false / runtime) keys are not in the schema
@@ -1221,6 +1326,9 @@ def register_lakeflow_source(spark):
     DEFAULT_MAX_RECORDS_PER_BATCH = 10000
     DEFAULT_PIT_KEEP_ALIVE = "1m"
     DEFAULT_CDC_LOOKBACK_SECONDS = 60
+    # A run of documents sharing one cursor value can't be split across batches;
+    # fail instead of holding more than this many batches' worth in memory.
+    MAX_TIE_RUN_FACTOR = 10
 
     # ``_shard_doc`` sort values are non-negative longs; pairing a cursor value with
     # the largest long resumes strictly after every document holding that value.
@@ -1229,7 +1337,10 @@ def register_lakeflow_source(spark):
     # Cursor sort-value units per second.
     _UNITS_PER_SECOND = {"date": 1000, "date_nanos": 1_000_000_000}
 
+    _INDEX_FIELD = StructField("_index", StringType(), False)
     _ID_FIELD = StructField("_id", StringType(), False)
+
+    logger = logging.getLogger(__name__)
 
 
     class ElasticsearchLakeflowConnect(LakeflowConnect):
@@ -1319,11 +1430,11 @@ def register_lakeflow_source(spark):
             return paths
 
         def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
-            """Schema from the index mapping plus a non-null ``_id`` column."""
+            """Schema from the index mapping plus non-null ``_index`` and ``_id`` columns."""
             self._validate_table(table_name)
             arrays = self._array_fields(table_name, table_options or {})
             schema = properties_to_struct(self._index_properties(table_name), arrays)
-            return StructType(schema.fields + [_ID_FIELD])
+            return StructType(schema.fields + [_INDEX_FIELD, _ID_FIELD])
 
         # ------------------------------------------------------------------ #
         # Metadata
@@ -1372,8 +1483,55 @@ def register_lakeflow_source(spark):
                 )
             return configured
 
+        def _default_cursor_report(self, table_name: str, table_options: dict[str, str]) -> str:
+            """Why each default cursor field was skipped, for error messages."""
+            properties = self._index_properties(table_name)
+            arrays = self._array_fields(table_name, table_options)
+            reasons = []
+            for name in DEFAULT_CURSOR_FIELDS:
+                field = find_field(properties, name, multi_fields=False)
+                if field is None:
+                    reasons.append(f"'{name}' is not mapped")
+                elif name in arrays:
+                    reasons.append(f"'{name}' is listed in array_fields")
+                elif _under_nested(properties, name):
+                    reasons.append(f"'{name}' is inside a nested field")
+                elif field.get("type") not in DATE_TYPES:
+                    reasons.append(f"'{name}' has type '{field.get('type', 'object')}', not a date")
+                else:
+                    reasons.append(f"'{name}' uses the custom date format '{field.get('format')}'")
+            return "; ".join(reasons)
+
+        def _validate_lookback(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            ingestion_type: str,
+            cursor_field: str | None,
+        ) -> None:
+            """``lookback_seconds`` only applies to cdc tables with a date cursor."""
+            if not _non_negative_int(table_options, "lookback_seconds", 0):
+                return
+            if ingestion_type == "append":
+                raise ValueError(
+                    "lookback_seconds re-reads documents and would duplicate rows in an "
+                    "append table; use it with ingestion_type 'cdc' only."
+                )
+            field_type = (find_field(self._index_properties(table_name), cursor_field or "") or {}).get(
+                "type"
+            )
+            if ingestion_type != "cdc" or field_type not in _UNITS_PER_SECOND:
+                raise ValueError(
+                    "lookback_seconds only applies to cdc tables with a date or date_nanos "
+                    f"cursor; '{table_name}' is {ingestion_type} with cursor "
+                    f"'{cursor_field}' of type '{field_type}'."
+                )
+
         def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
             """``_id`` primary key; ``cdc`` with a cursor field, ``snapshot`` without one.
+
+            ``_id`` is unique per index. For an alias over indices whose ids can
+            collide, override the key with ``primary_keys: ["_index", "_id"]``.
 
             Table options ``cursor_field`` and ``ingestion_type`` (``cdc``,
             ``append`` or ``snapshot``) override the defaults.
@@ -1389,15 +1547,12 @@ def register_lakeflow_source(spark):
                 )
             if requested in ("cdc", "append") and cursor_field is None:
                 raise ValueError(
-                    f"ingestion_type '{requested}' needs a cursor_field; '{table_name}' has "
-                    f"none of the default date fields {', '.join(DEFAULT_CURSOR_FIELDS)}."
+                    f"ingestion_type '{requested}' needs a cursor field, and '{table_name}' "
+                    f"has no usable default ({self._default_cursor_report(table_name, table_options)})."
+                    " Set the cursor_field table option."
                 )
             ingestion_type = requested or ("cdc" if cursor_field else "snapshot")
-            if ingestion_type == "append" and _non_negative_int(table_options, "lookback_seconds", 0):
-                raise ValueError(
-                    "lookback_seconds re-reads documents and would duplicate rows in an "
-                    "append table; use it with ingestion_type 'cdc' only."
-                )
+            self._validate_lookback(table_name, table_options, ingestion_type, cursor_field)
 
             metadata: dict[str, Any] = {"primary_keys": ["_id"], "ingestion_type": ingestion_type}
             if ingestion_type != "snapshot":
@@ -1425,20 +1580,32 @@ def register_lakeflow_source(spark):
             arrays = self._array_fields(table_name, table_options)
             page_size = _page_size(table_options)
             keep_alive = _keep_alive(table_options)
+            started, count = time.monotonic(), 0
             pit_id = self._open_pit(table_name, keep_alive)
             try:
                 search_after = None
                 while True:
                     hits = self._search_page(
-                        pit_id, keep_alive, page_size, [{"_shard_doc": "asc"}], None, search_after
+                        table_name,
+                        pit_id,
+                        keep_alive,
+                        page_size,
+                        [{"_shard_doc": "asc"}],
+                        None,
+                        search_after,
                     )
                     for hit in hits:
+                        count += 1
                         yield _to_record(hit, properties, arrays)
                     if len(hits) < page_size:
+                        logger.info(
+                            "Read %d documents from '%s' (snapshot) in %.1fs",
+                            count, table_name, time.monotonic() - started,
+                        )
                         return
                     search_after = hits[-1]["sort"]
             finally:
-                self._close_pit(pit_id)
+                self._close_pit(table_name, pit_id)
 
         def _lookback(self, table_name: str, cursor_field: str, metadata: dict, options: dict) -> Any:
             """Lookback in cursor sort units: cdc tables with a date cursor only."""
@@ -1472,6 +1639,13 @@ def register_lakeflow_source(spark):
             A lookback runs at most once per stored cursor and once per run.
             """
             cursor_field = metadata["cursor_field"]
+            stored_field = start_offset.get("cursor_field")
+            if stored_field and stored_field != cursor_field:
+                raise ValueError(
+                    f"'{table_name}' was read with cursor_field '{stored_field}' and now resolves "
+                    f"to '{cursor_field}'. Run a full refresh, or set the cursor_field table "
+                    f"option to '{stored_field}'."
+                )
             cursor = start_offset.get("cursor")
             high_watermark = self._high_watermark(table_name, cursor_field)
             if high_watermark is None or (cursor is not None and cursor >= high_watermark):
@@ -1480,58 +1654,82 @@ def register_lakeflow_source(spark):
                 table_name, start_offset, table_options, metadata
             )
 
-            properties = self._index_properties(table_name)
-            arrays = self._array_fields(table_name, table_options)
-            max_records = _positive_int(
-                table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+            started = time.monotonic()
+            records, last_cursor, stopped_at_limit = self._collect_batch(
+                table_name, cursor_field, lower, high_watermark, table_options
             )
-            page_size = min(_page_size(table_options), max_records + 1)
-            keep_alive = _keep_alive(table_options)
-
-            records: list[dict] = []
-            last_cursor = lower
-            stopped_at_limit = False
-            search_after = [lower, _MAX_SHARD_DOC] if lower is not None else None
-            pit_id = self._open_pit(table_name, keep_alive)
-            try:
-                done = False
-                while not done:
-                    hits = self._search_page(
-                        pit_id,
-                        keep_alive,
-                        page_size,
-                        [{cursor_field: {"order": "asc"}}, {"_shard_doc": "asc"}],
-                        {"exists": {"field": cursor_field}},
-                        search_after,
-                    )
-                    for hit in hits:
-                        value = hit["sort"][0]
-                        if value > high_watermark:
-                            done = True
-                            break
-                        if len(records) >= max_records and value != last_cursor:
-                            done = stopped_at_limit = True
-                            break
-                        records.append(_to_record(hit, properties, arrays))
-                        last_cursor = value
-                    if len(hits) < page_size:
-                        done = True
-                    elif not done:
-                        search_after = hits[-1]["sort"]
-            finally:
-                self._close_pit(pit_id)
-
             if not records:
                 return iter([]), start_offset
             end_offset: dict[str, Any] = {
                 "cursor": last_cursor if cursor is None else max(last_cursor, cursor),
+                "cursor_field": cursor_field,
                 "run": self._init_time_ms,
             }
             if lookback_for is not None:
                 end_offset["lookback_for"] = lookback_for
                 if stopped_at_limit and last_cursor < lookback_for:
                     end_offset["window_pos"] = last_cursor
+            logger.info(
+                "Read %d documents from '%s' (%s after %s up to %s) in %.1fs",
+                len(records), table_name, cursor_field, lower, last_cursor,
+                time.monotonic() - started,
+            )
             return iter(records), end_offset
+
+        def _collect_batch(
+            self,
+            table_name: str,
+            cursor_field: str,
+            lower: Any,
+            high_watermark: Any,
+            table_options: dict[str, str],
+        ) -> tuple[list[dict], Any, bool]:
+            """Records after ``lower``, the last cursor value, and whether the limit stopped it."""
+            properties = self._index_properties(table_name)
+            arrays = self._array_fields(table_name, table_options)
+            max_records = _positive_int(
+                table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+            )
+            page_size = _page_size(table_options)
+            keep_alive = _keep_alive(table_options)
+            sort = [{cursor_field: {"order": "asc"}}, {"_shard_doc": "asc"}]
+            query = {"exists": {"field": cursor_field}}
+
+            records: list[dict] = []
+            last_cursor, run_length = lower, 0
+            search_after = [lower, _MAX_SHARD_DOC] if lower is not None else None
+            pit_id = self._open_pit(table_name, keep_alive)
+            try:
+                while True:
+                    # Near the limit, fetch only the rows still needed plus one, which
+                    # shows whether a run of equal cursor values continues.
+                    needed = max_records - len(records)
+                    size = min(needed + 1, MAX_PAGE_SIZE) if 0 < needed <= page_size else page_size
+                    hits = self._search_page(
+                        table_name, pit_id, keep_alive, size, sort, query, search_after
+                    )
+                    for hit in hits:
+                        value = hit["sort"][0]
+                        if value > high_watermark:
+                            return records, last_cursor, False
+                        if len(records) >= max_records and value != last_cursor:
+                            return records, last_cursor, True
+                        run_length = run_length + 1 if value == last_cursor else 1
+                        if run_length > MAX_TIE_RUN_FACTOR * max_records:
+                            raise RuntimeError(
+                                f"More than {run_length - 1} documents in '{table_name}' share "
+                                f"{cursor_field} = {value!r} ({MAX_TIE_RUN_FACTOR}x "
+                                f"max_records_per_batch = {max_records}). A batch can't end inside "
+                                "such a run; use a more selective cursor_field or raise "
+                                "max_records_per_batch."
+                            )
+                        records.append(_to_record(hit, properties, arrays))
+                        last_cursor = value
+                    if len(hits) < size:
+                        return records, last_cursor, False
+                    search_after = hits[-1]["sort"]
+            finally:
+                self._close_pit(table_name, pit_id)
 
         def _resume_point(
             self, table_name: str, start_offset: dict, table_options: dict, metadata: dict
@@ -1568,6 +1766,7 @@ def register_lakeflow_source(spark):
             else:
                 resp = self._client.post(
                     f"/{table_name}/_search",
+                    params={"allow_partial_search_results": "false"},
                     body={
                         "size": 1,
                         "_source": False,
@@ -1576,6 +1775,7 @@ def register_lakeflow_source(spark):
                         "query": {"exists": {"field": cursor_field}},
                     },
                 )
+                _raise_on_shard_failures(resp, table_name)
                 hits = (resp.get("hits") or {}).get("hits") or []
                 value = hits[0]["sort"][0] if hits else None
             self._high_watermarks[key] = value
@@ -1583,6 +1783,7 @@ def register_lakeflow_source(spark):
 
         def _search_page(
             self,
+            table_name: str,
             pit_id: str,
             keep_alive: str,
             size: int,
@@ -1600,7 +1801,12 @@ def register_lakeflow_source(spark):
                 body["query"] = query
             if search_after is not None:
                 body["search_after"] = search_after
-            resp = self._client.post("/_search", body=body)
+            # Shard failures must fail the read: with partial results the cursor would
+            # move past documents on the failed shards.
+            resp = self._client.post(
+                "/_search", body=body, params={"allow_partial_search_results": "false"}
+            )
+            _raise_on_shard_failures(resp, table_name)
             return (resp.get("hits") or {}).get("hits") or []
 
         def _open_pit(self, table_name: str, keep_alive: str) -> str:
@@ -1610,18 +1816,40 @@ def register_lakeflow_source(spark):
                 raise RuntimeError(f"Elasticsearch returned no point-in-time id for '{table_name}'")
             return pit_id
 
-        def _close_pit(self, pit_id: str) -> None:
+        def _close_pit(self, table_name: str, pit_id: str) -> None:
             """Best effort: an unclosed PIT expires after its keep-alive."""
             try:
                 self._client.delete("/_pit", body={"id": pit_id})
-            except Exception:  # pylint: disable=broad-except
-                pass
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Could not close the point in time for '%s' (it expires on its own): %s",
+                    table_name, exc,
+                )
 
 
     def _to_record(hit: dict, properties: dict, arrays: frozenset) -> dict:
         record = normalize_document(hit.get("_source") or {}, properties, arrays)
+        record["_index"] = hit["_index"]
         record["_id"] = hit["_id"]
         return record
+
+
+    def _raise_on_shard_failures(resp: dict, table_name: str) -> None:
+        """Fail when any shard failed, so no partial result moves the cursor."""
+        shards = resp.get("_shards") or {}
+        failed = shards.get("failed") or 0
+        if not failed:
+            return
+        reasons = sorted(
+            {
+                str((f.get("reason") or {}).get("reason") or (f.get("reason") or {}).get("type"))
+                for f in shards.get("failures") or []
+            }
+        )
+        raise RuntimeError(
+            f"Search on '{table_name}' failed on {failed} of {shards.get('total', '?')} shards"
+            f"{': ' + '; '.join(reasons) if reasons else ''}. Not using partial results."
+        )
 
 
     def _is_usable_date_cursor(field: dict | None) -> bool:

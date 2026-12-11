@@ -7,11 +7,21 @@ Schemas come from the index mapping; reads use a point-in-time (PIT) with
 Incremental tables (``cdc`` / ``append``) sort by the cursor field with
 ``_shard_doc`` as tie-breaker. Each ``read_table`` call opens a PIT, reads up
 to ``max_records_per_batch`` records past the stored cursor and closes the
-PIT. The offset is ``{"cursor": <sort value of the last record>, "run": <run
-start in epoch millis>}``. Cursor values are epoch millis for ``date``, epoch
-nanos for ``date_nanos`` and the raw value for numeric and keyword cursors.
+PIT.
+
+Offset keys:
+  - ``cursor``: sort value of the last record read (epoch millis for
+    ``date``, epoch nanos for ``date_nanos``, the raw value for numeric and
+    keyword cursors).
+  - ``cursor_field``: the field ``cursor`` belongs to; a read fails if the
+    table's cursor field changed since.
+  - ``run``: start of the run (epoch millis) that wrote the offset.
+  - ``lookback_for``: the cursor whose lookback window was (or is being) read.
+  - ``window_pos``: position inside that window while it is read in batches.
 """
 
+import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import urlsplit
@@ -42,6 +52,9 @@ MAX_PAGE_SIZE = 10000
 DEFAULT_MAX_RECORDS_PER_BATCH = 10000
 DEFAULT_PIT_KEEP_ALIVE = "1m"
 DEFAULT_CDC_LOOKBACK_SECONDS = 60
+# A run of documents sharing one cursor value can't be split across batches;
+# fail instead of holding more than this many batches' worth in memory.
+MAX_TIE_RUN_FACTOR = 10
 
 # ``_shard_doc`` sort values are non-negative longs; pairing a cursor value with
 # the largest long resumes strictly after every document holding that value.
@@ -50,7 +63,10 @@ _MAX_SHARD_DOC = 2**63 - 1
 # Cursor sort-value units per second.
 _UNITS_PER_SECOND = {"date": 1000, "date_nanos": 1_000_000_000}
 
+_INDEX_FIELD = StructField("_index", StringType(), False)
 _ID_FIELD = StructField("_id", StringType(), False)
+
+logger = logging.getLogger(__name__)
 
 
 class ElasticsearchLakeflowConnect(LakeflowConnect):
@@ -140,11 +156,11 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         return paths
 
     def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
-        """Schema from the index mapping plus a non-null ``_id`` column."""
+        """Schema from the index mapping plus non-null ``_index`` and ``_id`` columns."""
         self._validate_table(table_name)
         arrays = self._array_fields(table_name, table_options or {})
         schema = properties_to_struct(self._index_properties(table_name), arrays)
-        return StructType(schema.fields + [_ID_FIELD])
+        return StructType(schema.fields + [_INDEX_FIELD, _ID_FIELD])
 
     # ------------------------------------------------------------------ #
     # Metadata
@@ -193,8 +209,55 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             )
         return configured
 
+    def _default_cursor_report(self, table_name: str, table_options: dict[str, str]) -> str:
+        """Why each default cursor field was skipped, for error messages."""
+        properties = self._index_properties(table_name)
+        arrays = self._array_fields(table_name, table_options)
+        reasons = []
+        for name in DEFAULT_CURSOR_FIELDS:
+            field = find_field(properties, name, multi_fields=False)
+            if field is None:
+                reasons.append(f"'{name}' is not mapped")
+            elif name in arrays:
+                reasons.append(f"'{name}' is listed in array_fields")
+            elif _under_nested(properties, name):
+                reasons.append(f"'{name}' is inside a nested field")
+            elif field.get("type") not in DATE_TYPES:
+                reasons.append(f"'{name}' has type '{field.get('type', 'object')}', not a date")
+            else:
+                reasons.append(f"'{name}' uses the custom date format '{field.get('format')}'")
+        return "; ".join(reasons)
+
+    def _validate_lookback(
+        self,
+        table_name: str,
+        table_options: dict[str, str],
+        ingestion_type: str,
+        cursor_field: str | None,
+    ) -> None:
+        """``lookback_seconds`` only applies to cdc tables with a date cursor."""
+        if not _non_negative_int(table_options, "lookback_seconds", 0):
+            return
+        if ingestion_type == "append":
+            raise ValueError(
+                "lookback_seconds re-reads documents and would duplicate rows in an "
+                "append table; use it with ingestion_type 'cdc' only."
+            )
+        field_type = (find_field(self._index_properties(table_name), cursor_field or "") or {}).get(
+            "type"
+        )
+        if ingestion_type != "cdc" or field_type not in _UNITS_PER_SECOND:
+            raise ValueError(
+                "lookback_seconds only applies to cdc tables with a date or date_nanos "
+                f"cursor; '{table_name}' is {ingestion_type} with cursor "
+                f"'{cursor_field}' of type '{field_type}'."
+            )
+
     def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
         """``_id`` primary key; ``cdc`` with a cursor field, ``snapshot`` without one.
+
+        ``_id`` is unique per index. For an alias over indices whose ids can
+        collide, override the key with ``primary_keys: ["_index", "_id"]``.
 
         Table options ``cursor_field`` and ``ingestion_type`` (``cdc``,
         ``append`` or ``snapshot``) override the defaults.
@@ -210,15 +273,12 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             )
         if requested in ("cdc", "append") and cursor_field is None:
             raise ValueError(
-                f"ingestion_type '{requested}' needs a cursor_field; '{table_name}' has "
-                f"none of the default date fields {', '.join(DEFAULT_CURSOR_FIELDS)}."
+                f"ingestion_type '{requested}' needs a cursor field, and '{table_name}' "
+                f"has no usable default ({self._default_cursor_report(table_name, table_options)})."
+                " Set the cursor_field table option."
             )
         ingestion_type = requested or ("cdc" if cursor_field else "snapshot")
-        if ingestion_type == "append" and _non_negative_int(table_options, "lookback_seconds", 0):
-            raise ValueError(
-                "lookback_seconds re-reads documents and would duplicate rows in an "
-                "append table; use it with ingestion_type 'cdc' only."
-            )
+        self._validate_lookback(table_name, table_options, ingestion_type, cursor_field)
 
         metadata: dict[str, Any] = {"primary_keys": ["_id"], "ingestion_type": ingestion_type}
         if ingestion_type != "snapshot":
@@ -246,20 +306,32 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         arrays = self._array_fields(table_name, table_options)
         page_size = _page_size(table_options)
         keep_alive = _keep_alive(table_options)
+        started, count = time.monotonic(), 0
         pit_id = self._open_pit(table_name, keep_alive)
         try:
             search_after = None
             while True:
                 hits = self._search_page(
-                    pit_id, keep_alive, page_size, [{"_shard_doc": "asc"}], None, search_after
+                    table_name,
+                    pit_id,
+                    keep_alive,
+                    page_size,
+                    [{"_shard_doc": "asc"}],
+                    None,
+                    search_after,
                 )
                 for hit in hits:
+                    count += 1
                     yield _to_record(hit, properties, arrays)
                 if len(hits) < page_size:
+                    logger.info(
+                        "Read %d documents from '%s' (snapshot) in %.1fs",
+                        count, table_name, time.monotonic() - started,
+                    )
                     return
                 search_after = hits[-1]["sort"]
         finally:
-            self._close_pit(pit_id)
+            self._close_pit(table_name, pit_id)
 
     def _lookback(self, table_name: str, cursor_field: str, metadata: dict, options: dict) -> Any:
         """Lookback in cursor sort units: cdc tables with a date cursor only."""
@@ -293,6 +365,13 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         A lookback runs at most once per stored cursor and once per run.
         """
         cursor_field = metadata["cursor_field"]
+        stored_field = start_offset.get("cursor_field")
+        if stored_field and stored_field != cursor_field:
+            raise ValueError(
+                f"'{table_name}' was read with cursor_field '{stored_field}' and now resolves "
+                f"to '{cursor_field}'. Run a full refresh, or set the cursor_field table "
+                f"option to '{stored_field}'."
+            )
         cursor = start_offset.get("cursor")
         high_watermark = self._high_watermark(table_name, cursor_field)
         if high_watermark is None or (cursor is not None and cursor >= high_watermark):
@@ -301,58 +380,82 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             table_name, start_offset, table_options, metadata
         )
 
-        properties = self._index_properties(table_name)
-        arrays = self._array_fields(table_name, table_options)
-        max_records = _positive_int(
-            table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+        started = time.monotonic()
+        records, last_cursor, stopped_at_limit = self._collect_batch(
+            table_name, cursor_field, lower, high_watermark, table_options
         )
-        page_size = min(_page_size(table_options), max_records + 1)
-        keep_alive = _keep_alive(table_options)
-
-        records: list[dict] = []
-        last_cursor = lower
-        stopped_at_limit = False
-        search_after = [lower, _MAX_SHARD_DOC] if lower is not None else None
-        pit_id = self._open_pit(table_name, keep_alive)
-        try:
-            done = False
-            while not done:
-                hits = self._search_page(
-                    pit_id,
-                    keep_alive,
-                    page_size,
-                    [{cursor_field: {"order": "asc"}}, {"_shard_doc": "asc"}],
-                    {"exists": {"field": cursor_field}},
-                    search_after,
-                )
-                for hit in hits:
-                    value = hit["sort"][0]
-                    if value > high_watermark:
-                        done = True
-                        break
-                    if len(records) >= max_records and value != last_cursor:
-                        done = stopped_at_limit = True
-                        break
-                    records.append(_to_record(hit, properties, arrays))
-                    last_cursor = value
-                if len(hits) < page_size:
-                    done = True
-                elif not done:
-                    search_after = hits[-1]["sort"]
-        finally:
-            self._close_pit(pit_id)
-
         if not records:
             return iter([]), start_offset
         end_offset: dict[str, Any] = {
             "cursor": last_cursor if cursor is None else max(last_cursor, cursor),
+            "cursor_field": cursor_field,
             "run": self._init_time_ms,
         }
         if lookback_for is not None:
             end_offset["lookback_for"] = lookback_for
             if stopped_at_limit and last_cursor < lookback_for:
                 end_offset["window_pos"] = last_cursor
+        logger.info(
+            "Read %d documents from '%s' (%s after %s up to %s) in %.1fs",
+            len(records), table_name, cursor_field, lower, last_cursor,
+            time.monotonic() - started,
+        )
         return iter(records), end_offset
+
+    def _collect_batch(
+        self,
+        table_name: str,
+        cursor_field: str,
+        lower: Any,
+        high_watermark: Any,
+        table_options: dict[str, str],
+    ) -> tuple[list[dict], Any, bool]:
+        """Records after ``lower``, the last cursor value, and whether the limit stopped it."""
+        properties = self._index_properties(table_name)
+        arrays = self._array_fields(table_name, table_options)
+        max_records = _positive_int(
+            table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+        )
+        page_size = _page_size(table_options)
+        keep_alive = _keep_alive(table_options)
+        sort = [{cursor_field: {"order": "asc"}}, {"_shard_doc": "asc"}]
+        query = {"exists": {"field": cursor_field}}
+
+        records: list[dict] = []
+        last_cursor, run_length = lower, 0
+        search_after = [lower, _MAX_SHARD_DOC] if lower is not None else None
+        pit_id = self._open_pit(table_name, keep_alive)
+        try:
+            while True:
+                # Near the limit, fetch only the rows still needed plus one, which
+                # shows whether a run of equal cursor values continues.
+                needed = max_records - len(records)
+                size = min(needed + 1, MAX_PAGE_SIZE) if 0 < needed <= page_size else page_size
+                hits = self._search_page(
+                    table_name, pit_id, keep_alive, size, sort, query, search_after
+                )
+                for hit in hits:
+                    value = hit["sort"][0]
+                    if value > high_watermark:
+                        return records, last_cursor, False
+                    if len(records) >= max_records and value != last_cursor:
+                        return records, last_cursor, True
+                    run_length = run_length + 1 if value == last_cursor else 1
+                    if run_length > MAX_TIE_RUN_FACTOR * max_records:
+                        raise RuntimeError(
+                            f"More than {run_length - 1} documents in '{table_name}' share "
+                            f"{cursor_field} = {value!r} ({MAX_TIE_RUN_FACTOR}x "
+                            f"max_records_per_batch = {max_records}). A batch can't end inside "
+                            "such a run; use a more selective cursor_field or raise "
+                            "max_records_per_batch."
+                        )
+                    records.append(_to_record(hit, properties, arrays))
+                    last_cursor = value
+                if len(hits) < size:
+                    return records, last_cursor, False
+                search_after = hits[-1]["sort"]
+        finally:
+            self._close_pit(table_name, pit_id)
 
     def _resume_point(
         self, table_name: str, start_offset: dict, table_options: dict, metadata: dict
@@ -389,6 +492,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         else:
             resp = self._client.post(
                 f"/{table_name}/_search",
+                params={"allow_partial_search_results": "false"},
                 body={
                     "size": 1,
                     "_source": False,
@@ -397,6 +501,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                     "query": {"exists": {"field": cursor_field}},
                 },
             )
+            _raise_on_shard_failures(resp, table_name)
             hits = (resp.get("hits") or {}).get("hits") or []
             value = hits[0]["sort"][0] if hits else None
         self._high_watermarks[key] = value
@@ -404,6 +509,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
 
     def _search_page(
         self,
+        table_name: str,
         pit_id: str,
         keep_alive: str,
         size: int,
@@ -421,7 +527,12 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             body["query"] = query
         if search_after is not None:
             body["search_after"] = search_after
-        resp = self._client.post("/_search", body=body)
+        # Shard failures must fail the read: with partial results the cursor would
+        # move past documents on the failed shards.
+        resp = self._client.post(
+            "/_search", body=body, params={"allow_partial_search_results": "false"}
+        )
+        _raise_on_shard_failures(resp, table_name)
         return (resp.get("hits") or {}).get("hits") or []
 
     def _open_pit(self, table_name: str, keep_alive: str) -> str:
@@ -431,18 +542,40 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             raise RuntimeError(f"Elasticsearch returned no point-in-time id for '{table_name}'")
         return pit_id
 
-    def _close_pit(self, pit_id: str) -> None:
+    def _close_pit(self, table_name: str, pit_id: str) -> None:
         """Best effort: an unclosed PIT expires after its keep-alive."""
         try:
             self._client.delete("/_pit", body={"id": pit_id})
-        except Exception:  # pylint: disable=broad-except
-            pass
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(
+                "Could not close the point in time for '%s' (it expires on its own): %s",
+                table_name, exc,
+            )
 
 
 def _to_record(hit: dict, properties: dict, arrays: frozenset) -> dict:
     record = normalize_document(hit.get("_source") or {}, properties, arrays)
+    record["_index"] = hit["_index"]
     record["_id"] = hit["_id"]
     return record
+
+
+def _raise_on_shard_failures(resp: dict, table_name: str) -> None:
+    """Fail when any shard failed, so no partial result moves the cursor."""
+    shards = resp.get("_shards") or {}
+    failed = shards.get("failed") or 0
+    if not failed:
+        return
+    reasons = sorted(
+        {
+            str((f.get("reason") or {}).get("reason") or (f.get("reason") or {}).get("type"))
+            for f in shards.get("failures") or []
+        }
+    )
+    raise RuntimeError(
+        f"Search on '{table_name}' failed on {failed} of {shards.get('total', '?')} shards"
+        f"{': ' + '; '.join(reasons) if reasons else ''}. Not using partial results."
+    )
 
 
 def _is_usable_date_cursor(field: dict | None) -> bool:

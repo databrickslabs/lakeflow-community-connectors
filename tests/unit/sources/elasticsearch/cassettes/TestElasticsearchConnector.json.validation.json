@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-09T12:49:43.531302Z",
+  "generated_at": "2026-12-11T07:48:34.244501Z",
   "endpoints": [
     {
       "method": "DELETE",
@@ -27,7 +27,7 @@
     {
       "method": "POST",
       "spec_path": "/_search",
-      "sample_url": "https://127.0.0.1:9200/_search",
+      "sample_url": "https://127.0.0.1:9200/_search?allow_partial_search_results=false",
       "status": "validated",
       "calls": 160,
       "matched": 160,
@@ -60,7 +60,7 @@
     {
       "method": "POST",
       "spec_path": "/{target}/_search",
-      "sample_url": "https://127.0.0.1:9200/lcc_metrics/_search",
+      "sample_url": "https://127.0.0.1:9200/lcc_metrics/_search?allow_partial_search_results=false",
       "status": "validated",
       "calls": 1,
       "matched": 1,

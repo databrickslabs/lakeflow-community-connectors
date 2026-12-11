@@ -32,8 +32,10 @@ from databricks.labs.community_connector.libs.utils import parse_value
 from databricks.labs.community_connector.source_simulator import MODE_SIMULATE, Simulator
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch import (
     ElasticsearchLakeflowConnect,
+    _raise_on_shard_failures,
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_client import (
+    auth_hint,
     build_auth,
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_schema import (
@@ -170,13 +172,11 @@ def test_append_walk_on_data_stream_with_date_nanos_cursor(connector):
     assert len(ids) == len(set(ids)) == len(_corpus(_backing_index("lcc-events")))
 
 
-def test_numeric_cursor_stops_at_first_seen_maximum(connector):
+def test_numeric_cursor_walk_reads_each_document_once(connector):
     options = {"cursor_field": "seq", "max_records_per_batch": "6"}
     batches = _walk(connector, "lcc_metrics", options)
     ids = [r["_id"] for b in batches for r in b]
     assert len(ids) == len(set(ids)) == len(_corpus("lcc_metrics"))
-    records, offset = connector.read_table("lcc_metrics", {"cursor": 10**9}, options)
-    assert list(records) == [] and offset == {"cursor": 10**9}
 
 
 def test_cdc_lookback_rereads_window_once_per_run(connector):
@@ -474,3 +474,133 @@ def test_alias_mappings_are_merged_and_conflicts_raise():
     assert set(merged) == {"x", "y", "o"} and set(merged["o"]["properties"]) == {"p", "q"}
     with pytest.raises(ValueError):
         merge_properties({"x": {"type": "long"}}, {"x": {"type": "keyword"}})
+
+
+# --------------------------------------------------------------------------- #
+# Review follow-ups
+# --------------------------------------------------------------------------- #
+
+
+def test_records_carry_index_for_alias_primary_key_override(connector):
+    schema = connector.get_table_schema("lcc_catalog_alias", {})
+    assert schema.fieldNames()[-2:] == ["_index", "_id"]
+    assert not schema["_index"].nullable
+    records, _ = connector.read_table("lcc_catalog_alias", {}, {})
+    assert {r["_index"] for r in records} == {"lcc_catalog"}
+
+
+def test_keyword_cursor_walk_reads_each_document_once(connector):
+    options = {"cursor_field": "customer.name", "max_records_per_batch": "4", "page_size": "3"}
+    batches = _walk(connector, "lcc_orders", options)
+    ids = [r["_id"] for b in batches for r in b]
+    assert len(ids) == len(set(ids)) == len(_corpus("lcc_orders"))
+    for prev, nxt in zip(batches, batches[1:]):
+        assert prev[-1]["customer"]["name"] < nxt[0]["customer"]["name"]
+
+
+def test_numeric_cursor_ignores_documents_added_after_first_read():
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        options = {"cursor_field": "seq", "max_records_per_batch": "6"}
+        records, offset = connector.read_table("lcc_metrics", {}, options)
+        first_ids = [r["_id"] for r in records]
+        late = {"_id": "late-doc", "_source": {"seq": 10**6, "name": "late", "value": 1.0}}
+        sim.corpus.tables["lcc_metrics"] = list(sim.corpus.get("lcc_metrics")) + [late]
+        ids = list(first_ids)
+        for _ in range(50):
+            records, new_offset = connector.read_table("lcc_metrics", offset, options)
+            records = list(records)
+            if new_offset == offset:
+                break
+            ids += [r["_id"] for r in records]
+            offset = new_offset
+        assert "late-doc" not in ids
+        assert len(ids) == len(set(ids)) == len(_corpus("lcc_metrics"))
+        # a new run (new instance) picks it up
+        records, _ = ElasticsearchLakeflowConnect(_CONFIG).read_table("lcc_metrics", offset, options)
+        assert [r["_id"] for r in records] == ["late-doc"]
+
+
+def test_cursor_field_change_since_last_offset_fails(connector):
+    _, offset = connector.read_table("lcc_orders", {}, {"max_records_per_batch": "5"})
+    assert offset["cursor_field"] == "updated_at"
+    with pytest.raises(ValueError, match="full refresh"):
+        connector.read_table("lcc_orders", offset, {"cursor_field": "created_at"})
+
+
+def test_run_of_equal_cursor_values_beyond_cap_fails_clearly(connector):
+    # 12 documents share status 'cancelled'; the cap is 10 x max_records_per_batch
+    options = {"cursor_field": "status", "max_records_per_batch": "1"}
+    with pytest.raises(RuntimeError, match="share status = 'cancelled'"):
+        connector.read_table("lcc_orders", {}, options)
+    batches = _walk(connector, "lcc_orders", {"cursor_field": "status", "max_records_per_batch": "2"})
+    assert sum(len(b) for b in batches) == len(_corpus("lcc_orders"))
+
+
+@pytest.mark.parametrize(
+    "table, options",
+    [
+        ("lcc_metrics", {"cursor_field": "seq", "lookback_seconds": "30"}),  # numeric cursor
+        ("lcc_catalog", {"lookback_seconds": "30"}),  # snapshot
+    ],
+)
+def test_lookback_without_date_cursor_is_rejected(connector, table, options):
+    with pytest.raises(ValueError, match="only applies to cdc tables"):
+        connector.read_table_metadata(table, options)
+
+
+def test_missing_default_cursor_message_names_the_reason(connector):
+    with pytest.raises(ValueError) as err:
+        connector.read_table_metadata("lcc_catalog", {"ingestion_type": "cdc"})
+    assert "'@timestamp' is not mapped" in str(err.value)
+    assert "cursor_field" in str(err.value)
+    with pytest.raises(ValueError, match="listed in array_fields"):
+        connector.read_table_metadata(
+            "lcc_orders", {"ingestion_type": "cdc", "array_fields": "updated_at"}
+        )
+
+
+def test_partial_shard_results_fail_the_read():
+    _raise_on_shard_failures({"_shards": {"total": 2, "failed": 0}}, "t")
+    with pytest.raises(RuntimeError, match="failed on 1 of 2 shards: node left"):
+        _raise_on_shard_failures(
+            {"_shards": {"total": 2, "failed": 1, "failures": [{"reason": {"reason": "node left"}}]}},
+            "t",
+        )
+
+
+def test_auth_errors_name_the_credential_options():
+    assert "'api_key'" in auth_hint(401, build_auth({"api_key": "k"}))
+    hint = auth_hint(403, build_auth({"username": "u", "password": "p"}))
+    assert "'username' and 'password'" in hint and "view_index_metadata" in hint
+    assert auth_hint(404, build_auth({"token": "t"})) == ""
+
+
+def test_malformed_values_become_null_instead_of_failing():
+    properties = {
+        "n": {"type": "long"},
+        "f": {"type": "double"},
+        "u": {"type": "unsigned_long"},
+        "b": {"type": "boolean"},
+        "bin": {"type": "binary"},
+        "g": {"type": "geo_point"},
+        "g2": {"type": "geo_point"},
+    }
+    doc = normalize_document(
+        {"n": "n/a", "f": "x", "u": -1, "b": "maybe", "bin": "%%%", "g": {"lat": "x", "lon": 1},
+         "g2": "POINT (a b)"},
+        properties,
+    )
+    assert doc == {k: None for k in properties}
+    coerced = normalize_document({"n": " 42 ", "f": "1.5", "u": "18446744073709551615", "b": "false"},
+                                 properties)
+    assert coerced == {"n": 42, "f": 1.5, "u": 2**64 - 1, "b": False}
+
+
+def test_literal_dotted_keys_with_subobjects_false():
+    properties = {"metrics.cpu": {"type": "double"}, "host": {"properties": {"name": {"type": "keyword"}}}}
+    doc = normalize_document({"metrics.cpu": 1.5, "host.name": "a"}, properties)
+    assert doc == {"metrics.cpu": 1.5, "host": {"name": "a"}}

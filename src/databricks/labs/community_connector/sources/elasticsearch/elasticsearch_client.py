@@ -156,7 +156,7 @@ class ElasticsearchClient:
         if resp.status_code >= 400:
             raise requests.HTTPError(
                 f"Elasticsearch {method} {path} failed with HTTP {resp.status_code}: "
-                f"{_error_reason(resp)}",
+                f"{_error_reason(resp)}{auth_hint(resp.status_code, self._auth)}",
                 response=resp,
             )
         return resp.json()
@@ -169,6 +169,22 @@ class ElasticsearchClient:
 
     def delete(self, path: str, body: dict | None = None) -> Any:
         return self.request("DELETE", path, body=body)
+
+
+def auth_hint(status_code: int, auth: ElasticsearchAuth) -> str:
+    """Point 401/403 errors at the connection options to check."""
+    options = " and ".join(f"'{k}'" for k in auth.keys)
+    if status_code == 401:
+        return (
+            f" (authentication failed: check {options} of the {auth.kind} credentials;"
+            " the key or token may be expired or revoked)"
+        )
+    if status_code == 403:
+        return (
+            f" (the {auth.kind} credentials from {options} lack privileges: grant 'read'"
+            " and 'view_index_metadata' on the index, alias or data stream)"
+        )
+    return ""
 
 
 def _error_reason(resp: requests.Response) -> str:

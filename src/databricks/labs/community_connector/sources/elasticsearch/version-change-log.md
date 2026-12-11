@@ -9,6 +9,7 @@ Newest releases first. Versions match `version` in `sources/elasticsearch/pyproj
 - **Source:** Elasticsearch 8.x / 9.x, self-managed or Elastic Cloud.
 - **Connection:** endpoint plus an API key, a bearer token, or user name and password.
 - **Tables:** dynamic — every open index, alias and data stream the credentials can see.
+- **Columns:** the mapped fields plus `_index` and `_id`; primary key `_id`.
 - **Ingestion types:** `cdc` when a date cursor field (`@timestamp`, `timestamp` or `updated_at`) exists, `snapshot` otherwise; `append` and custom cursor fields via table options.
 
 ### Compatibility
