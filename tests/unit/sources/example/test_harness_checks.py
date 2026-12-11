@@ -236,6 +236,25 @@ def test_empty_drain_is_not_checked_but_warns(harness):
         harness(Empty()).test_read_drains_full_corpus()
 
 
+def test_empty_drain_fails_for_a_table_listed_as_nonempty(harness):
+    h = harness(Empty(), nonempty_drain_tables=frozenset({"items"}))
+    _fails(h.test_read_drains_full_corpus, r"\[items\] the default read returned no records")
+
+
+def test_nonempty_listing_passes_a_full_drain(harness):
+    harness(Good(), nonempty_drain_tables=frozenset({"items"})).test_read_drains_full_corpus()
+
+
+def test_nonempty_listing_still_catches_truncation(harness):
+    h = harness(Truncating(), nonempty_drain_tables=frozenset({"items"}))
+    _fails(h.test_read_drains_full_corpus, r"returned 2 of the 3 distinct keys")
+
+
+def test_nonempty_listing_for_an_unknown_table_is_reported(harness):
+    h = harness(Good(), nonempty_drain_tables=frozenset({"ghost"}))
+    _fails(h.test_read_drains_full_corpus, r"nonempty_drain_tables names tables .* \['ghost'\]")
+
+
 # ------------------------------------------------------------- termination
 
 

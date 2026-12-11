@@ -174,6 +174,12 @@ class LakeflowConnectTests:
     # catches truncation, unlike an exemption. Format: {"table": ["field", ...]}.
     completeness_key_fields: Dict[str, List[str]] = {}
 
+    # Tables whose default read must draw from ``corpus/<table>.json``: for
+    # these, an empty drain fails ``test_read_drains_full_corpus`` instead of
+    # only warning. List every table whose default read is expected to return
+    # its corpus, so a connector that silently reads nothing is caught.
+    nonempty_drain_tables: frozenset = frozenset()
+
     # ------------------------------------------------------------------
     # Setup
     # ------------------------------------------------------------------
@@ -944,7 +950,8 @@ class LakeflowConnectTests:
         Simulate mode only, and only for tables whose corpus file is named
         after the table. An empty drain isn't checked (the default read
         doesn't draw from that corpus: child tables, date windows, ...) but is
-        reported as a warning so it stays visible.
+        reported as a warning so it stays visible, unless the table is listed
+        in ``nonempty_drain_tables``, where an empty drain fails.
         """
         if _resolve_env_mode_for_simulator(self.simulator_source) != MODE_SIMULATE:
             pytest.skip("Completeness check only enforced in simulate mode")
@@ -962,12 +969,13 @@ class LakeflowConnectTests:
             "completeness_exempt_tables", "the completeness check",
             lambda t: self._validate_full_drain(t, corpus_dir / f"{t}.json"),
         )
-        unknown = sorted(set(self.completeness_key_fields) - set(tables))
-        if unknown:
-            errors.append(
-                f"completeness_key_fields names tables the completeness check doesn't "
-                f"run on: {unknown}.\n  Fix: correct or remove those entries."
-            )
+        for attr in ("completeness_key_fields", "nonempty_drain_tables"):
+            unknown = sorted(set(getattr(self, attr)) - set(tables))
+            if unknown:
+                errors.append(
+                    f"{attr} names tables the completeness check doesn't "
+                    f"run on: {unknown}.\n  Fix: correct or remove those entries."
+                )
         if errors:
             pytest.fail("\n\n".join(errors))
 
@@ -1042,6 +1050,14 @@ class LakeflowConnectTests:
                 table, consume_all=True
             ):
                 seen.update(_key(_as_dict(r)) for r in records)
+        if not seen and table in self.nonempty_drain_tables:
+            return (
+                f"[{table}] the default read returned no records, but corpus/{table}.json "
+                f"has {len(corpus)} and the table is listed in nonempty_drain_tables.\n"
+                "  Fix: the connector reads nothing from a seeded corpus (wrong endpoint, "
+                "filter or start date). If the default read legitimately skips this "
+                "corpus, remove the table from nonempty_drain_tables."
+            )
         if not seen:
             warnings.warn(
                 f"[{table}] the default read returned no records although "
