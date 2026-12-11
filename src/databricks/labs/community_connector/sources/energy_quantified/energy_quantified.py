@@ -1,0 +1,989 @@
+"""Energy Quantified Lakeflow connector.
+
+Wraps the public Energy Quantified REST API (https://app.energyquantified.com/api)
+behind a single ``LakeflowConnect`` implementation.
+
+The connector exposes six tables drawn from EQ's curve-centric data
+model.  Five of them are curve-scoped (one curve per table option)
+and four use range queries that map naturally to partitioned reads:
+
+    +-------------+------------+----------+-----------------------------+
+    | Table       | Ingestion  | Cursor   | Partitioned?                |
+    +-------------+------------+----------+-----------------------------+
+    | curves      | snapshot   | -        | No (single page sequence)   |
+    | timeseries  | append     | datetime | Yes (begin/end range)       |
+    | instances   | append     | issued   | No (cursor walk-backward)   |
+    | periods     | cdc        | begin    | Yes (begin/end range)       |
+    | ohlc        | append     | traded_at| Yes (begin/end range)       |
+    | srmc        | append     | date     | Yes (begin/end range)       |
+    +-------------+------------+----------+-----------------------------+
+
+For partitioned tables the connector implements
+``SupportsPartitionedStream`` so Spark can split a date range across
+executors.  ``is_partitioned`` returns ``False`` for ``curves`` and
+``instances`` so the framework falls back to ``simpleStreamReader``
+for those two.
+
+See ``energy_quantified_api_doc.md`` for full endpoint details, the
+``+`` encoding quirk for curve names, EQ's ``Europe/Gas_Day`` synthetic
+timezone, and other per-table notes.
+"""
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterator, NamedTuple
+
+import requests
+from pyspark.sql.types import StructType
+
+from databricks.labs.community_connector.interface import (
+    LakeflowConnect,
+    SupportsPartitionedStream,
+)
+
+# pylint: disable-next=line-too-long
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
+    API_BASE_URL,
+    DEFAULT_CURVES_PAGE_SIZE,
+    DEFAULT_INITIAL_LOOKBACK_DAYS,
+    DEFAULT_INSTANCES_LIMIT,
+    DEFAULT_INSTANCES_MAX_RECORDS,
+    DEFAULT_LOOKBACK_DAYS,
+    DEFAULT_PARTITION_DAYS,
+    MAX_CURVES_PAGE_SIZE,
+    MAX_INSTANCES_LIMIT,
+    MIN_CURVES_PAGE_SIZE,
+    OHLC_HISTORY_PROBE_DAYS,
+    PARTITIONED_TABLES,
+    RANGE_TABLE_TIME_FIELDS,
+    SUPPORTED_TABLES,
+    TABLE_METADATA,
+    TABLE_SCHEMAS,
+)
+# pylint: disable-next=line-too-long
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (
+    explode_instance_response,
+    explode_ohlc_response,
+    explode_periods_response,
+    explode_srmc_response,
+    explode_timeseries_response,
+    normalise_curve,
+)
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_utils import (
+    RateLimiter,
+    api_get,
+    days_ago_iso_date,
+    encode_curve_name,
+    is_date_only,
+    parse_int_option,
+    parse_iso_date_or_datetime,
+    parse_max_records,
+    require_option,
+    to_eq_datetime,
+    to_iso_date,
+    to_iso_datetime,
+)
+
+
+_LOG = logging.getLogger(__name__)
+
+# EQ issue times have one-second resolution; used to turn inclusive
+# ``issued-at-*`` bounds into exclusive ones.
+_ISSUED_STEP = timedelta(seconds=1)
+
+
+def _parse_issued(value: str | None) -> datetime | None:
+    """Parse an EQ ``issued`` value to an aware UTC datetime.
+
+    EQ may return ``issued`` with a local offset (``+02:00``), so
+    values must be compared as datetimes, never as text.  Naive values
+    are taken as UTC.
+    """
+    parsed = parse_iso_date_or_datetime(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class _InstancesWalk(NamedTuple):
+    """Result of one backward walk through an ``instances`` window."""
+
+    records: list[dict]
+    cut_at: datetime | None
+    newest: datetime | None
+
+
+def _latest(*values: datetime | None) -> datetime | None:
+    """Return the latest non-null datetime, or ``None``."""
+    present = [value for value in values if value is not None]
+    return max(present) if present else None
+
+
+def _at_or_after(value: str | None, cap: datetime | None) -> bool:
+    """Return whether a record time is at or after ``cap``.
+
+    Unparseable or missing values are kept (``False``) rather than
+    silently dropped.
+    """
+    parsed = parse_iso_date_or_datetime(value)
+    return parsed is not None and cap is not None and parsed >= cap
+
+
+class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
+    """LakeflowConnect implementation for Energy Quantified.
+
+    Connection options:
+        api_key (required, secret) — Energy Quantified API key, sent
+            as the ``X-API-Key`` header on every request.
+
+    Per-table options (read from ``table_options`` per call):
+        curve_name (required for non-``curves`` tables)
+            Exact curve identifier; URL-encoded into the path.
+        period (required for ``srmc``; optional for ``ohlc``)
+            Contract period — ``month`` / ``quarter`` / ``year`` /
+            ``week`` / ``day``.
+        front (required for ``srmc`` unless ``delivery`` is provided;
+            optional for ``ohlc``)
+            Front contract number (1 = front month, 2 = next, ...).
+        delivery (optional for ``ohlc`` / ``srmc``)
+            Specific delivery date.  Mutually exclusive with
+            ``front`` on ``srmc``.
+        frequency (optional for ``timeseries``)
+            Aggregation frequency override (``H``, ``P1D``, ...).
+        timezone (optional)
+            Timezone for returned datetimes.  Defaults to ``UTC``.
+        start_date / end_date (optional)
+            Date range for range-query tables.  Falls back to
+            ``now() - 30d`` and ``now()`` respectively.  ``start_date``
+            also bounds the first ``instances`` sync by issue date.
+        lookback_days (optional)
+            Cursor lookback for the ``periods`` CDC table (default 7).
+            Re-scans recently-opened intervals each microbatch to
+            catch revisions.
+        partition_days (optional)
+            Per-partition window size for partitioned reads.  Default
+            30 days; tune to balance executor parallelism against
+            request count.
+        max_records_per_batch (optional)
+            Admission-control cap on records returned per call, for
+            ``instances`` (default 50,000; ``0`` removes it) and for
+            range tables on the single-driver path (``read_table``, no
+            default).  Batches are cut only between whole instances /
+            windows.  Partitioned reads ignore it; their batch size is
+            set by ``partition_days``.
+    """
+
+    def __init__(self, options: dict[str, str]) -> None:
+        super().__init__(options)
+
+        api_key = options.get("api_key")
+        if not api_key:
+            raise ValueError("Energy Quantified connector requires 'api_key'")
+
+        self._session = requests.Session()
+        self._session.headers.update(
+            {
+                "X-API-Key": api_key,
+                "Accept": "application/json",
+            }
+        )
+        self._rate_limiter = RateLimiter()
+
+        # Init-time cap.  Append / CDC tables clamp their returned
+        # cursor to this value so Trigger.AvailableNow converges even
+        # when the source is continuously publishing new data.  A
+        # subsequent trigger creates a fresh instance with a newer
+        # ``_init_ts`` and picks up the gap.
+        #
+        # ``_init_ts`` uses Energy Quantified's space-separated datetime
+        # form (e.g. ``2026-05-11 12:00:00+00:00``) because EQ's query
+        # parser rejects the canonical ``T``-separated ISO 8601 form on
+        # ``issued-at-latest`` / ``issued-at-earliest``.  Records may
+        # carry ``issued`` with a local offset, so the connector
+        # compares them as datetimes (``_parse_issued``), never as text.
+        now = datetime.now(timezone.utc)
+        self._init_ts = to_eq_datetime(now)
+        self._init_date = to_iso_date(now)
+
+    # ================================================================== #
+    # LakeflowConnect interface
+    # ================================================================== #
+
+    def list_tables(self) -> list[str]:
+        return list(SUPPORTED_TABLES)
+
+    def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
+        if table_name not in TABLE_SCHEMAS:
+            raise ValueError(f"Unsupported table: {table_name!r}")
+        return TABLE_SCHEMAS[table_name]
+
+    def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
+        if table_name not in TABLE_METADATA:
+            raise ValueError(f"Unsupported table: {table_name!r}")
+        return TABLE_METADATA[table_name]
+
+    def read_table(
+        self,
+        table_name: str,
+        start_offset: dict,
+        table_options: dict[str, str],
+    ) -> tuple[Iterator[dict], dict]:
+        if table_name not in SUPPORTED_TABLES:
+            raise ValueError(f"Unsupported table: {table_name!r}")
+        start_offset = start_offset or {}
+
+        if table_name == "curves":
+            return self._read_curves(table_options)
+        if table_name == "instances":
+            return self._read_instances(start_offset, table_options)
+
+        # Range-query tables.  They prefer the partitioned path (via
+        # ``read_partition``) but must remain usable from the single-
+        # driver fallback too: SimpleDataSourceStreamReader is used
+        # whenever ``is_partitioned`` returns False, and the framework
+        # may also call ``read_table`` directly for batch reads if
+        # ``get_partitions`` raises.
+        return self._read_range_table(table_name, start_offset, table_options)
+
+    # ================================================================== #
+    # SupportsPartitionedStream
+    # ================================================================== #
+
+    def is_partitioned(self, table_name: str) -> bool:
+        """Return whether this table runs through the partitioned path.
+
+        ``curves`` (paginated catalog) and ``instances`` (cursor walk-
+        backward) stay on the single-driver path.  The four range-
+        query tables benefit from parallel reads.
+        """
+        return table_name in PARTITIONED_TABLES
+
+    def latest_offset(
+        self,
+        table_name: str,
+        table_options: dict[str, str],
+        start_offset: dict | None = None,
+    ) -> dict:
+        """Return the high-water-mark offset, capped at ``_init_ts``.
+
+        Only invoked for partitioned-streaming tables — see
+        ``is_partitioned``.  The offset value is the ISO 8601 end
+        date that the next microbatch should read up to (exclusive),
+        clamped at the init-time cap.
+        """
+        if table_name not in PARTITIONED_TABLES:
+            # Defensive — the framework only calls this for
+            # partitioned tables.
+            return {"cursor": self._init_date}
+
+        return {"cursor": min(self._resolve_end_date(table_options), self._init_date)}
+
+    def get_partitions(
+        self,
+        table_name: str,
+        table_options: dict[str, str],
+        start_offset: dict | None = None,
+        end_offset: dict | None = None,
+    ) -> list[dict]:
+        """Split the date range into per-partition windows.
+
+        The framework calls this for every table when the connector
+        inherits from ``SupportsPartition`` — ``is_partitioned`` is
+        only honoured on the streaming path.  For non-partitioned
+        tables we raise ``NotImplementedError`` so the framework's
+        per-task proxy falls back to ``read_table`` (it treats any
+        exception from ``get_partitions`` as "this table isn't
+        partitionable").
+
+        ``max_records_per_batch`` deliberately does not apply here:
+        each partition is one whole window, and truncating it would
+        drop rows the offset has already moved past.  Batch size on
+        this path is set by ``partition_days`` (documented in README).
+        """
+        if table_name not in PARTITIONED_TABLES:
+            raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
+
+        partition_days = max(
+            1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+        )
+
+        if start_offset is None and end_offset is None:
+            # Batch mode — cover the full user-supplied range, clamped
+            # at the init-time cap.
+            start = self._resolve_start_date(table_options)
+            end = min(self._resolve_end_date(table_options), self._init_date)
+        else:
+            start = (start_offset or {}).get("cursor")
+            if not start:
+                start = self._resolve_start_date(table_options)
+            end = (end_offset or {}).get("cursor", self._init_date)
+            # Spark's micro-batch loop terminates by feeding the prior
+            # end_offset back as start_offset. When the two match,
+            # there is no new data to scan — return an empty partition
+            # list directly so the CDC lookback widening (below) cannot
+            # synthesize a non-empty range from equal offsets.
+            if start == end:
+                return []
+            # CDC tables widen the window backward by ``lookback_days``
+            # to catch revisions to recently opened intervals.
+            if table_name == "periods":
+                lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+                start = _subtract_days_iso_date(start, lookback)
+
+        if not start or not end or start >= end:
+            return []
+
+        # Curve scope is required for every partitioned table; surface
+        # the missing-option error here rather than waiting for an
+        # executor-side failure.
+        require_option(table_options, "curve_name", table_name)
+        if table_name == "ohlc" and not (start_offset or {}).get("cursor"):
+            self._check_ohlc_history(table_options, start, end)
+
+        return _split_date_range_into_partitions(start, end, partition_days)
+
+    def read_partition(
+        self,
+        table_name: str,
+        partition: dict,
+        table_options: dict[str, str],
+    ) -> Iterator[dict]:
+        """Read records for one partitioned date window.
+
+        Runs on Spark executors.  ``partition`` carries the
+        ``begin``/``end`` window; the curve and any per-table
+        parameters come from ``table_options``.
+        """
+        if table_name not in PARTITIONED_TABLES:
+            raise ValueError(f"Table '{table_name}' does not support partitioned reads")
+        fetch = self._range_fetcher(table_name)
+        return iter(fetch(table_options, partition["begin"], partition["end"]))
+
+    # ================================================================== #
+    # curves — paginated catalog (snapshot)
+    # ================================================================== #
+
+    def _read_curves(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
+        """Read the full curve catalog by page-walking ``/metadata/curves/``.
+
+        EQ's catalog endpoint returns the page as a top-level JSON
+        ARRAY; pagination metadata is carried in response *headers*
+        (``X-Last-Page``, ``X-Current-Page``, ``X-Page-Size``,
+        ``X-Total-Items``).  The connector keeps requesting pages until
+        either the current page reaches ``X-Last-Page`` or the response
+        is empty.  We fall back to the empty-page sentinel when the
+        headers are missing (e.g. an in-process simulator that doesn't
+        replicate them) so behaviour stays robust off-prod.
+        """
+        # EQ rejects page-size outside [MIN, MAX] with a 400, so clamp.
+        page_size = min(
+            MAX_CURVES_PAGE_SIZE,
+            max(
+                MIN_CURVES_PAGE_SIZE,
+                parse_int_option(table_options, "page_size", DEFAULT_CURVES_PAGE_SIZE),
+            ),
+        )
+        params: dict[str, Any] = {"page-size": page_size}
+
+        # Optional catalog filters — pass through verbatim using the
+        # hyphenated query param names EQ expects.  Only declared
+        # options are forwarded so the connector's external_options
+        # allowlist stays tight.
+        for opt_key, http_key in (
+            ("q", "q"),
+            ("area", "area"),
+            ("curve_type", "curve-type"),
+            ("data_type", "data-type"),
+            ("category", "category"),
+            ("exact_category", "exact-category"),
+            ("commodity", "commodity"),
+            ("source", "source"),
+            ("frequency", "frequency"),
+            ("only_subscribed", "only-subscribed"),
+            ("has_place", "has-place"),
+        ):
+            if opt_key in table_options:
+                params[http_key] = table_options[opt_key]
+
+        url = f"{API_BASE_URL}/metadata/curves/"
+        records: list[dict] = []
+        page = 1
+        while True:
+            params["page"] = page
+            body, headers = api_get(
+                self._session,
+                url,
+                "curves",
+                rate_limiter=self._rate_limiter,
+                params=params,
+                return_headers=True,
+            )
+            # The catalog returns a flat JSON array (live API and spec).
+            if not isinstance(body, list):
+                raise RuntimeError(
+                    "Energy Quantified curves catalog returned an unexpected response "
+                    f"shape ({type(body).__name__}); expected a JSON array"
+                )
+            page_records = body
+            records.extend(normalise_curve(raw) for raw in page_records)
+
+            last_page = _header_int(headers.get("X-Last-Page"))
+            if not page_records:
+                break
+            if last_page is not None and page >= last_page:
+                break
+            if last_page is None and len(page_records) < page_size:
+                # No pagination headers (simulator path); short page = done.
+                break
+            page += 1
+
+        return iter(records), {}
+
+    # ================================================================== #
+    # instances — cursor walk-backward (append)
+    # ================================================================== #
+
+    def _read_instances(
+        self,
+        start_offset: dict,
+        table_options: dict[str, str],
+    ) -> tuple[Iterator[dict], dict]:
+        """Read forecast instances for one curve.
+
+        ``/instances/{curve}/`` returns full timeseries data per
+        instance, newest first, and pages backward via the inclusive
+        ``issued-at-latest`` bound.  Each sync reads the window
+        ``(issued, window_top]``: ``issued`` is the exclusive
+        high-water mark of earlier syncs (or the ``start_date`` floor on
+        a first sync) and ``window_top`` is the init-time cap.
+
+        The high-water mark is the newest ``issued`` actually read, not
+        ``window_top``.  EQ publishes an instance some hours after its
+        issue time (``created`` trails ``issued`` by about 5 hours on
+        the live API), so an instance issued before this sync but not
+        yet published stays above the mark and is read by a later sync.
+
+        When ``max_records_per_batch`` (default 50,000) cuts the walk
+        short, the offset keeps the same window, records ``next_upper``
+        — the point to resume the backward walk from — and carries the
+        newest ``issued`` seen so far as ``high``.  The offset only
+        advances once the whole window has been returned.
+        """
+        curve_name = require_option(table_options, "curve_name", "instances")
+        since = start_offset.get("issued") or self._instances_floor(table_options)
+        window_top = start_offset.get("window_top") or self._init_ts
+        resume_upper = start_offset.get("next_upper")
+        since_dt = _parse_issued(since)
+        top_dt = _parse_issued(window_top)
+        if since_dt is None or top_dt is None:
+            raise ValueError(f"Invalid instances offset: {start_offset!r}")
+        if resume_upper is None and since_dt >= top_dt:
+            return iter([]), start_offset
+
+        limit = parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT)
+        limit = max(1, min(limit, MAX_INSTANCES_LIMIT))
+        walk = self._walk_instances(
+            curve_name,
+            self._instances_params(table_options, since_dt, limit),
+            window=(since_dt, top_dt),
+            upper=resume_upper or window_top,
+            max_records=parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS),
+        )
+        newest = _latest(_parse_issued(start_offset.get("high")), walk.newest)
+        if walk.cut_at is not None:
+            offset = {
+                "issued": since,
+                "window_top": window_top,
+                "next_upper": to_eq_datetime(walk.cut_at - _ISSUED_STEP),
+            }
+            if newest is not None:
+                offset["high"] = to_eq_datetime(newest)
+            return iter(walk.records), offset
+        next_offset = {"issued": to_eq_datetime(newest) if newest is not None else since}
+        if next_offset == start_offset:
+            return iter([]), start_offset
+        return iter(walk.records), next_offset
+
+    def _instances_floor(self, table_options: dict[str, str]) -> str:
+        """Return the exclusive lower bound for a first ``instances`` sync.
+
+        Bounds the first walk the same way the range tables are bounded
+        (``start_date``, else ``DEFAULT_INITIAL_LOOKBACK_DAYS``) so a
+        curve with years of forecasts is not read into memory at once.
+        """
+        start = parse_iso_date_or_datetime(self._resolve_start_date(table_options))
+        if start is None:
+            raise ValueError(
+                f"Table 'instances' has an invalid start_date: {table_options.get('start_date')!r}"
+            )
+        return to_eq_datetime(start - _ISSUED_STEP)
+
+    @staticmethod
+    def _instances_params(
+        table_options: dict[str, str], since_dt: datetime, limit: int
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "limit": limit,
+            # ``issued-at-earliest`` is inclusive; the offset is exclusive.
+            "issued-at-earliest": to_eq_datetime(since_dt + _ISSUED_STEP),
+            "timezone": table_options.get("timezone", "UTC"),
+        }
+        for opt_key, http_key in (
+            ("tags", "tags"),
+            ("exclude_tags", "exclude-tags"),
+            ("frequency", "frequency"),
+        ):
+            if opt_key in table_options:
+                params[http_key] = table_options[opt_key]
+        return params
+
+    def _walk_instances(
+        self,
+        curve_name: str,
+        params: dict[str, Any],
+        *,
+        window: tuple[datetime, datetime],
+        upper: str,
+        max_records: int | None,
+    ) -> _InstancesWalk:
+        """Page backward through ``window`` (exclusive low, inclusive high).
+
+        Returns the rows, ``cut_at`` — the oldest issue time that was
+        fully read when the cap stopped the walk, or ``None`` when the
+        window was drained — and the newest issue time kept.  Batches
+        are cut only between distinct issue times so every instance
+        sharing an issue time (one per tag) lands in the same batch.
+
+        A capped walk stops at the first older instance on the current
+        page; the next batch re-requests from just below ``cut_at``, so
+        the rest of that page is fetched again (one extra request per
+        capped batch, no duplicate rows).
+        """
+        url = f"{API_BASE_URL}/instances/{encode_curve_name(curve_name)}/"
+        since_dt, top_dt = window
+        records: list[dict] = []
+        seen: set[tuple[datetime, str]] = set()
+        cut_at: datetime | None = None
+        newest: datetime | None = None
+        while True:
+            body = api_get(
+                self._session,
+                url,
+                "instances",
+                rate_limiter=self._rate_limiter,
+                params={**params, "issued-at-latest": upper},
+            )
+            page = body if isinstance(body, list) else []
+            oldest: datetime | None = None
+            new_in_page = 0
+            for ts_obj in page:
+                instance = ts_obj.get("instance") or {}
+                issued_dt = _parse_issued(instance.get("issued"))
+                if issued_dt is None:
+                    _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
+                    continue
+                if cut_at is not None and issued_dt < cut_at:
+                    return _InstancesWalk(records, cut_at, newest)
+                oldest = issued_dt if oldest is None else min(oldest, issued_dt)
+                key = (issued_dt, instance.get("tag") or "")
+                if key in seen or not since_dt < issued_dt <= top_dt:
+                    continue
+                seen.add(key)
+                new_in_page += 1
+                newest = _latest(newest, issued_dt)
+                records.extend(explode_instance_response(curve_name, ts_obj))
+                if cut_at is None and max_records is not None and len(records) >= max_records:
+                    cut_at = issued_dt
+            if len(page) < params["limit"] or oldest is None or oldest <= since_dt:
+                return _InstancesWalk(records, None, newest)
+            next_upper = self._next_instances_upper(oldest, new_in_page)
+            if not new_in_page and next_upper >= _parse_issued(upper):
+                # The bound did not move: the server is ignoring
+                # ``issued-at-latest``.  Stop rather than loop forever.
+                _LOG.warning(
+                    "Energy Quantified ignored issued-at-latest=%s; stopping the instances walk",
+                    upper,
+                )
+                return _InstancesWalk(records, None, newest)
+            upper = to_eq_datetime(next_upper)
+
+    @staticmethod
+    def _next_instances_upper(oldest: datetime, new_in_page: int) -> datetime:
+        """Return the next inclusive ``issued-at-latest`` bound.
+
+        Re-requesting ``oldest`` keeps other tags issued at that same
+        time that fell past the page edge; ``seen`` drops the repeats.
+        A page with nothing new holds only already-seen instances, so
+        step one second back to guarantee progress.
+        """
+        if new_in_page:
+            return oldest
+        _LOG.warning(
+            "At least 'limit' instances share issue time %s; any past the page edge are skipped. "
+            "Raise the 'limit' table option (max 25) to read them all.",
+            oldest,
+        )
+        return oldest - _ISSUED_STEP
+
+    # ================================================================== #
+    # Range-query readers (timeseries / ohlc / srmc / periods)
+    #
+    # Each ``_read_*`` helper handles the single-driver fallback path:
+    # it walks the date range in partition-sized windows internally
+    # and returns a (records, offset) tuple suitable for read_table.
+    # The corresponding ``_fetch_*`` helper handles a single window
+    # and is what the partitioned path calls from read_partition.
+    # ================================================================== #
+
+    def _range_fetcher(self, table_name: str):
+        """Return the per-window fetcher for a range table.
+
+        The table list itself lives in ``RANGE_TABLE_TIME_FIELDS``.
+        """
+        fetchers = {
+            "timeseries": self._fetch_timeseries,
+            "periods": self._fetch_periods,
+            "ohlc": self._fetch_ohlc,
+            "srmc": self._fetch_srmc,
+        }
+        if table_name not in RANGE_TABLE_TIME_FIELDS:
+            raise ValueError(f"Table '{table_name}' is not a range-query table")
+        return fetchers[table_name]
+
+    def _read_range_table(
+        self,
+        table_name: str,
+        start_offset: dict,
+        table_options: dict[str, str],
+    ) -> tuple[Iterator[dict], dict]:
+        """Single-driver fallback for range-query tables.
+
+        Walks a date range in partition-sized windows on the driver
+        and returns the union of records plus a forward-advancing
+        cursor capped at ``_init_date``.  Honours
+        ``max_records_per_batch`` for admission control: when the
+        cap is hit mid-walk we stop and return a partial cursor.
+        """
+        require_option(table_options, "curve_name", table_name)
+        cursor_key = "cursor"
+        since: str | None = start_offset.get(cursor_key)
+        if since and since >= self._init_date:
+            return iter([]), start_offset
+
+        start = since or self._resolve_start_date(table_options)
+        if table_name == "periods" and since:
+            lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+            start = _subtract_days_iso_date(start, lookback)
+
+        end = min(self._resolve_end_date(table_options), self._init_date)
+        if start >= end:
+            terminal = {cursor_key: self._init_date}
+            if start_offset and start_offset == terminal:
+                return iter([]), start_offset
+            return iter([]), terminal
+        if table_name == "ohlc" and not since:
+            self._check_ohlc_history(table_options, start, end)
+
+        partition_days = max(
+            1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+        )
+        max_records = parse_max_records(table_options)
+        fetch = self._range_fetcher(table_name)
+        time_field = RANGE_TABLE_TIME_FIELDS[table_name]
+        init_dt = parse_iso_date_or_datetime(self._init_date)
+
+        records: list[dict] = []
+        last_window_end = start
+        cap_hit = False
+        # With a lookback the walk starts behind ``since``; a cut there
+        # would return a cursor at or behind the one we resumed from, so
+        # the cap may only stop the walk at a window ending past it.
+        resume_dt = parse_iso_date_or_datetime(since)
+
+        for window in _split_date_range_into_partitions(start, end, partition_days):
+            batch = fetch(table_options, window["begin"], window["end"])
+            # Defensive — drop anything at or past the init-time cap.
+            # Compared as datetimes: a value with a local offset (e.g.
+            # ``2026-12-10T00:30:00+01:00``) can sort after the cap date
+            # as text while still being before it in UTC.
+            records.extend(rec for rec in batch if not _at_or_after(rec.get(time_field), init_dt))
+            last_window_end = window["end"]
+            # Check the cap only after the whole window is kept: the
+            # cursor moves window by window, so stopping mid-window
+            # would move it past rows that were never returned.
+            past_resume = (
+                resume_dt is None or parse_iso_date_or_datetime(last_window_end) > resume_dt
+            )
+            if max_records is not None and len(records) >= max_records and past_resume:
+                cap_hit = True
+                break
+
+        if cap_hit:
+            # Resume at the end of the last fully returned window.  A
+            # batch can exceed the cap by up to one window's rows;
+            # lower ``partition_days`` for a tighter bound.
+            return iter(records), {cursor_key: last_window_end}
+
+        terminal = {cursor_key: self._init_date}
+        if start_offset and start_offset == terminal:
+            return iter([]), start_offset
+        return iter(records), terminal
+
+    # ------------------------------------------------------------------ #
+    # Per-window fetchers (used by both single-driver and partitioned paths)
+    # ------------------------------------------------------------------ #
+
+    def _fetch_timeseries(
+        self,
+        table_options: dict[str, str],
+        begin: str,
+        end: str,
+    ) -> list[dict]:
+        curve_name = require_option(table_options, "curve_name", "timeseries")
+        params = self._timeseries_common_params(table_options, begin, end)
+        if "aggregation" in table_options:
+            params["aggregation"] = table_options["aggregation"]
+        if "hour_filter" in table_options:
+            params["hour-filter"] = table_options["hour_filter"]
+        if "threshold" in table_options:
+            params["threshold"] = table_options["threshold"]
+        if "threshold_pct" in table_options:
+            params["threshold-pct"] = table_options["threshold_pct"]
+        url = f"{API_BASE_URL}/timeseries/{encode_curve_name(curve_name)}/"
+        body = api_get(
+            self._session,
+            url,
+            "timeseries",
+            rate_limiter=self._rate_limiter,
+            params=params,
+        )
+        return explode_timeseries_response(curve_name, body)
+
+    def _fetch_ohlc(
+        self,
+        table_options: dict[str, str],
+        begin: str,
+        end: str,
+    ) -> list[dict]:
+        curve_name = require_option(table_options, "curve_name", "ohlc")
+        params: dict[str, Any] = {"begin": begin, "end": end}
+        if "period" in table_options:
+            params["period"] = table_options["period"]
+        if "delivery" in table_options:
+            params["delivery"] = table_options["delivery"]
+        if "front" in table_options:
+            params["front"] = table_options["front"]
+        if "unit" in table_options:
+            params["unit"] = table_options["unit"]
+        url = f"{API_BASE_URL}/ohlc/{encode_curve_name(curve_name)}/"
+        body = api_get(
+            self._session,
+            url,
+            "ohlc",
+            rate_limiter=self._rate_limiter,
+            params=params,
+        )
+        return explode_ohlc_response(curve_name, body)
+
+    def _fetch_srmc(
+        self,
+        table_options: dict[str, str],
+        begin: str,
+        end: str,
+    ) -> list[dict]:
+        curve_name = require_option(table_options, "curve_name", "srmc")
+        period = require_option(table_options, "period", "srmc")
+        if "front" not in table_options and "delivery" not in table_options:
+            raise ValueError(
+                "Table 'srmc' requires either table_options['front'] or table_options['delivery']"
+            )
+
+        params: dict[str, Any] = {"begin": begin, "end": end, "period": period}
+        if "front" in table_options:
+            params["front"] = table_options["front"]
+        if "delivery" in table_options:
+            params["delivery"] = table_options["delivery"]
+        for opt_key, http_key in (
+            ("fill", "fill"),
+            ("unit", "unit"),
+            ("efficiency", "efficiency"),
+            ("carbon_emissions", "carbon_emissions"),
+            ("api2_tonne_to_mwh", "api2_tonne_to_mwh"),
+            ("gas_therm_to_mwh", "gas_therm_to_mwh"),
+            ("carbon_tax_area", "carbon_tax_area"),
+        ):
+            if opt_key in table_options:
+                params[http_key] = table_options[opt_key]
+
+        url = f"{API_BASE_URL}/srmc/{encode_curve_name(curve_name)}/timeseries/"
+        body = api_get(
+            self._session,
+            url,
+            "srmc",
+            rate_limiter=self._rate_limiter,
+            params=params,
+        )
+        return explode_srmc_response(curve_name, body, table_options)
+
+    def _fetch_periods(
+        self,
+        table_options: dict[str, str],
+        begin: str,
+        end: str,
+    ) -> list[dict]:
+        curve_name = require_option(table_options, "curve_name", "periods")
+        params: dict[str, Any] = {
+            "begin": begin,
+            "end": end,
+            "timezone": table_options.get("timezone", "UTC"),
+        }
+        if "unit" in table_options:
+            params["unit"] = table_options["unit"]
+        url = f"{API_BASE_URL}/periods/{encode_curve_name(curve_name)}/"
+        body = api_get(
+            self._session,
+            url,
+            "periods",
+            rate_limiter=self._rate_limiter,
+            params=params,
+        )
+        fetched_at = to_iso_datetime(datetime.now(timezone.utc))
+        return [
+            {**row, "fetched_at": fetched_at} for row in explode_periods_response(curve_name, body)
+        ]
+
+    # ------------------------------------------------------------------ #
+    # Param / date resolution helpers
+    # ------------------------------------------------------------------ #
+
+    def _timeseries_common_params(
+        self,
+        table_options: dict[str, str],
+        begin: str,
+        end: str,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "begin": begin,
+            "end": end,
+            "timezone": table_options.get("timezone", "UTC"),
+        }
+        if "frequency" in table_options:
+            params["frequency"] = table_options["frequency"]
+        if "unit" in table_options:
+            params["unit"] = table_options["unit"]
+        return params
+
+    def _check_ohlc_history(self, table_options: dict[str, str], start: str, end: str) -> None:
+        """Warn when a first ``ohlc`` sync may start before the history.
+
+        Unlike ``/srmc/`` (which returns HTTP 400 for a range outside
+        the subscription), ``/ohlc/`` returns an empty 200 — identical to
+        a window with no trades.  So on a first sync, probe the first
+        ``OHLC_HISTORY_PROBE_DAYS`` after ``start``: a whole week with no
+        trades suggests ``start_date`` is outside the available history.
+        An illiquid curve can also have a quiet week, so this logs a
+        warning and the sync carries on.  Ranges shorter than the probe
+        are skipped, since a weekend or holiday can legitimately be empty.
+        """
+        start_dt = parse_iso_date_or_datetime(start)
+        end_dt = parse_iso_date_or_datetime(end)
+        if start_dt is None or end_dt is None:
+            return
+        probe_end_dt = start_dt + timedelta(days=OHLC_HISTORY_PROBE_DAYS)
+        if probe_end_dt > end_dt:
+            return
+        probe_end = to_iso_date(probe_end_dt)
+        if self._fetch_ohlc(table_options, start, probe_end):
+            return
+        _LOG.warning(
+            "Table 'ohlc' returned no trades for curve %r in the %d days from start_date %s "
+            "to %s. If the curve normally trades, start_date is probably before the history "
+            "your Energy Quantified subscription covers (trial/freemium accounts get about "
+            "30 days); set a later start_date.",
+            table_options.get("curve_name"),
+            OHLC_HISTORY_PROBE_DAYS,
+            start,
+            probe_end,
+        )
+
+    def _resolve_start_date(self, table_options: dict[str, str]) -> str:
+        explicit = table_options.get("start_date")
+        if explicit:
+            return explicit
+        return days_ago_iso_date(DEFAULT_INITIAL_LOOKBACK_DAYS)
+
+    def _resolve_end_date(self, table_options: dict[str, str]) -> str:
+        """Return ``end_date`` (exclusive, ``YYYY-MM-DD``), default today.
+
+        Range windows are whole days, so a time of day would be cut to
+        midnight and the hours before it never requested.  Reject it.
+        """
+        explicit = (table_options.get("end_date") or "").strip()
+        if not explicit:
+            return self._init_date
+        if not is_date_only(explicit):
+            raise ValueError(
+                f"Table option 'end_date' must be a date (YYYY-MM-DD), got {explicit!r}. "
+                "Range reads use whole days; to include part of a day, set end_date "
+                "to the following day."
+            )
+        return explicit
+
+
+# =========================================================================== #
+# Response normalisation helpers
+# =========================================================================== #
+
+
+def _header_int(value: Any) -> int | None:
+    """Parse a pagination header value (e.g. ``X-Last-Page``) as int."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# =========================================================================== #
+# Date helpers
+# =========================================================================== #
+
+
+def _split_date_range_into_partitions(start: str, end: str, days_per_window: int) -> list[dict]:
+    """Split ``[start, end)`` into fixed-size windows.
+
+    Each partition dict has ``begin``/``end`` ISO date strings.
+    Returns an empty list if the inputs cannot be parsed or already
+    cover an empty range.  EQ uses inclusive ``begin`` / exclusive
+    ``end`` for every range endpoint, so window boundaries are
+    exact (no overlap, no gap).
+    """
+    start_dt = parse_iso_date_or_datetime(start)
+    end_dt = parse_iso_date_or_datetime(end)
+    if not start_dt or not end_dt or start_dt >= end_dt:
+        return []
+
+    partitions: list[dict] = []
+    cursor = start_dt
+    step = timedelta(days=days_per_window)
+    while cursor < end_dt:
+        window_end = min(cursor + step, end_dt)
+        partitions.append({"begin": to_iso_date(cursor), "end": to_iso_date(window_end)})
+        cursor = window_end
+    return partitions
+
+
+def _subtract_days_iso_date(value: str, days: int) -> str:
+    """Subtract ``days`` from an ISO date / datetime string.
+
+    Returns the original value if it cannot be parsed.  Date-only
+    inputs return date-only outputs; datetimes return datetimes.
+    """
+    parsed = parse_iso_date_or_datetime(value)
+    if not parsed:
+        return value
+    adjusted = parsed - timedelta(days=days)
+    if len(value) == 10:
+        return to_iso_date(adjusted)
+    return to_iso_datetime(adjusted)
