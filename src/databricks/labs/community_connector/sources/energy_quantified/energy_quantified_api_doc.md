@@ -455,12 +455,13 @@ Some curves include a `capacity` field per period (for outage data):
 | `value` | double | `data[].v` |
 | `capacity` | double / null | Installed capacity (outage curves only) |
 | `unit` | string | From top-level `unit` |
+| `fetched_at` | timestamp (UTC) | Added by the connector, not the API: when the row was read. Used as the CDC sequence column. |
 
 ### Primary Key
 `(curve_name, begin)` — `end` is nullable for open-ended periods (e.g. ongoing outages) so it's deliberately not part of the PK; the connector's `TABLE_METADATA["periods"]["primary_keys"]` reflects this.
 
 ### Cursor Field
-`begin` — filter by `begin >= <last_seen_begin>` on next run. Because periods can be updated (e.g. outage revised), use a lookback window of at least 7 days to catch revisions to recently opened intervals.
+`begin` — filter by `begin >= <last_seen_begin>` on next run. Because periods can be updated (e.g. outage revised), use a lookback window of at least 7 days to catch revisions to recently opened intervals. A revised period keeps its `begin`, so `begin` cannot order versions; the connector's `cursor_field` (the CDC `sequence_by`) is `fetched_at`, so the newest read wins.
 
 ### Ingestion Type
 `cdc` — period boundaries can be revised (especially outage data). Re-fetch overlapping windows on each sync.
