@@ -46,7 +46,7 @@ class ArchiveAPI(ActivityAPI):
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("table", [table for table in FIELDS if table != "meetings"])
-def test_activity_archives_drain_pages_and_respect_frozen_window(table, generated):
+def test_activity_archives_drain_pages_including_post_init_archives(table, generated):
     api = ArchiveAPI(table)
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
         conn, schema, stream = consumer(table, generated)
@@ -61,10 +61,13 @@ def test_activity_archives_drain_pages_and_respect_frozen_window(table, generate
             stream.options["calls_deletes"] = "true"
         rows, end = stream.read(dict(START))
         rows = list(rows)
-        assert {row.id for row in rows} == {"1", "2"}
+        # "3" was archived after the connector started (UPPER); it is
+        # returned as on master, while the offset stays capped at UPPER.
+        assert {row.id for row in rows} == {"1", "2", "3"}
         assert all(row.archived is True for row in rows)
         assert {row.updatedAt for row in rows} == {
-            "2026-03-03T00:00:00.000Z", "2026-03-01T00:00:00.000Z"}
+            "2026-03-03T00:00:00.000Z", "2026-03-01T00:00:00.000Z",
+            "2026-03-05T00:00:00.000Z"}
         for row in rows:
             _make_type_verifier(schema)(row)
         assert end == {"updatedAt": UPPER}
@@ -146,7 +149,7 @@ def test_identical_duplicate_archive_rows_are_deduplicated(generated):
         rows, _ = conn.read_table_deletes(
             "calls", dict(START), {"calls_deletes": "true"}
         )
-        assert [row["id"] for row in rows] == ["1"]
+        assert [row["id"] for row in rows] == ["1", "3"]
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -164,8 +167,9 @@ def test_archive_rows_stream_before_later_pages(generated):
         assert api.archive_calls == 1
         assert next(rows)["id"] == "2"
         assert api.archive_calls == 2
-        assert list(rows) == []
+        assert next(rows)["id"] == "3"
         assert api.archive_calls == 3
+        assert list(rows) == []
         assert offset == {"updatedAt": UPPER}
 
 
@@ -194,3 +198,36 @@ def test_archive_fresh_cursors_have_a_total_page_bound(generated):
         assert next(rows)["id"] == "1"
         with pytest.raises(RuntimeError, match="archive.*page limit"):
             next(rows)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_post_init_archive_is_returned_with_capped_offset_and_idempotent_reread(generated):
+    """An archive made after the connector started is read now and again later.
+
+    The live write-back delete test archives a contact after the connector
+    starts and reads deletes on the same instance. The archive must be
+    returned; the offset stays at the start watermark; a caught-up read in
+    the same instance terminates; and a later instance re-reads only that
+    archive, unchanged, which the primary-key merge absorbs.
+    """
+    api = ArchiveAPI("calls")
+    options = {"calls_deletes": "true"}
+    with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
+        conn, _, _ = consumer("calls", generated)
+        conn._init_ts = UPPER
+        rows, offset = conn.read_table_deletes("calls", dict(START), options)
+        first = {row["id"]: row for row in rows}
+        assert set(first) == {"1", "2", "3"}
+        assert first["3"]["updatedAt"] == "2026-03-05T00:00:00.000Z" > UPPER
+        assert offset == {"updatedAt": UPPER}
+
+        calls = api.archive_calls
+        rows, repeat = conn.read_table_deletes("calls", offset, options)
+        assert list(rows) == [] and repeat == offset and api.archive_calls == calls
+
+        later, _, _ = consumer("calls", generated)
+        later._init_ts = "2026-03-06T00:00:00.000Z"
+        rows, next_offset = later.read_table_deletes("calls", offset, options)
+        again = {row["id"]: row for row in rows}
+    assert set(again) == {"3"} and again["3"] == first["3"]
+    assert next_offset == {"updatedAt": "2026-03-06T00:00:00.000Z"}

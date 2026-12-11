@@ -810,7 +810,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         )
 
     def read_table_deletes(self, table_name, start_offset, table_options):
-        """Drain the frozen archive window before advancing its checkpoint.
+        """Drain every archive past the checkpoint; checkpoint at the start watermark.
 
         Args:
             table_name: Name of the table to read deleted records from
@@ -828,13 +828,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         if not self._supports_deletes(table_name, table_options):
             return iter([]), start
 
-        upper = _archive_time(self._init_ts)
+        watermark = _archive_time(self._init_ts)
         checkpoint = (
             _archive_time(start["updatedAt"])
             if "updatedAt" in start
             else None
         )
-        if checkpoint is not None and checkpoint >= upper:
+        # The returned checkpoint is capped at the start watermark, so a
+        # caught-up read in this instance returns the same offset and the
+        # delete flow terminates. Records archived after the start are read
+        # in the first pass and again by a later instance, harmlessly.
+        if checkpoint is not None and checkpoint >= watermark:
             return iter([]), start
 
         # Get discovered properties (no associations needed for deletes)
@@ -843,13 +847,12 @@ class HubspotLakeflowConnect(LakeflowConnect):
             table_name,
             metadata.get("property_names", []),
             metadata.get("numeric_value_mode", "bigint"),
-            upper,
             checkpoint,
         )
         return rows, {"updatedAt": self._init_ts}
 
-    def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-        """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+    def _archive_rows(self, table_name, properties, numeric_mode, checkpoint):
+        """Lazily yield each record archived after ``checkpoint`` once."""
         with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
             seen = sqlite3.connect(f"{directory}/seen.sqlite3")
             try:
@@ -867,7 +870,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     if not records and next_after is not None:
                         raise RuntimeError("Empty HubSpot archive page has pagination")
                     for record in records:
-                        key = _archived_record_identity(record, seen, upper, checkpoint)
+                        key = _archived_record_identity(record, seen, checkpoint)
                         if key is None:
                             continue
                         identity, archived = key

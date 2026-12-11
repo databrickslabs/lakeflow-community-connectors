@@ -733,12 +733,15 @@ def register_lakeflow_source(spark):
         return parsed.astimezone(timezone.utc)
 
 
-    def _archived_record_identity(record, seen, upper, checkpoint):
-        """Return ``(identity, archivedAt)`` for a new in-window archive record.
+    def _archived_record_identity(record, seen, checkpoint):
+        """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
 
-        Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
-        window or an exact repeat of one already yielded; a repeat with different
-        content fails the read.
+        Returns ``None`` for a record archived at or before the checkpoint, or an
+        exact repeat of one already yielded; a repeat with different content
+        fails the read. Records archived after the connector started are
+        returned too, as on master: the delete checkpoint stays capped at the
+        start watermark, so a later read returns them again and the primary-key
+        merge absorbs the repeat.
         """
         if not isinstance(record, dict) or record.get("archived") is not True:
             raise RuntimeError("Malformed HubSpot archive record")
@@ -751,9 +754,7 @@ def register_lakeflow_source(spark):
             raise RuntimeError("Malformed HubSpot archive identity")
         identity = str(raw_id)
         archived = _archive_time(record.get("archivedAt"))
-        if archived > upper or (
-            checkpoint is not None and archived <= checkpoint
-        ):
+        if checkpoint is not None and archived <= checkpoint:
             return None
         record_hash = hashlib.sha256(
             json.dumps(
@@ -2238,7 +2239,7 @@ def register_lakeflow_source(spark):
             )
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Drain the frozen archive window before advancing its checkpoint.
+            """Drain every archive past the checkpoint; checkpoint at the start watermark.
 
             Args:
                 table_name: Name of the table to read deleted records from
@@ -2256,13 +2257,17 @@ def register_lakeflow_source(spark):
             if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 
-            upper = _archive_time(self._init_ts)
+            watermark = _archive_time(self._init_ts)
             checkpoint = (
                 _archive_time(start["updatedAt"])
                 if "updatedAt" in start
                 else None
             )
-            if checkpoint is not None and checkpoint >= upper:
+            # The returned checkpoint is capped at the start watermark, so a
+            # caught-up read in this instance returns the same offset and the
+            # delete flow terminates. Records archived after the start are read
+            # in the first pass and again by a later instance, harmlessly.
+            if checkpoint is not None and checkpoint >= watermark:
                 return iter([]), start
 
             # Get discovered properties (no associations needed for deletes)
@@ -2271,13 +2276,12 @@ def register_lakeflow_source(spark):
                 table_name,
                 metadata.get("property_names", []),
                 metadata.get("numeric_value_mode", "bigint"),
-                upper,
                 checkpoint,
             )
             return rows, {"updatedAt": self._init_ts}
 
-        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+        def _archive_rows(self, table_name, properties, numeric_mode, checkpoint):
+            """Lazily yield each record archived after ``checkpoint`` once."""
             with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
                 seen = sqlite3.connect(f"{directory}/seen.sqlite3")
                 try:
@@ -2295,7 +2299,7 @@ def register_lakeflow_source(spark):
                         if not records and next_after is not None:
                             raise RuntimeError("Empty HubSpot archive page has pagination")
                         for record in records:
-                            key = _archived_record_identity(record, seen, upper, checkpoint)
+                            key = _archived_record_identity(record, seen, checkpoint)
                             if key is None:
                                 continue
                             identity, archived = key
