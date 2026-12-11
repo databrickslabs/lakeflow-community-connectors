@@ -124,10 +124,15 @@ connector emits these via `read_table_deletes`:
 - `contacts`, `companies`, `deals`, `tickets`, `emails`, `tasks`, `notes`
 - `calls` only when `calls_deletes=true`
 
-The connector drains every archived page before committing the frozen archive-time
-window. Archive listing is not ordered by archive time, so this scan ignores
-`max_records_per_batch`. Invalid records, conflicting duplicate IDs, malformed
-paging, and later-page failures fail the read before publishing a checkpoint.
+The delete offset keeps v0.1.0's format and meaning: `{"updatedAt": <latest
+archivedAt emitted>}`, capped at the init-time bound (the incoming checkpoint,
+or `{}`, when nothing new was archived). Archive listing is ordered by ID, not
+archive time, so the connector scans every archived page in
+`(checkpoint, init_ts]` before returning. `max_records_per_batch` then caps the
+rows returned, earliest `archivedAt` first, extended to the end of the last
+`archivedAt` group so the strict `archivedAt > checkpoint` resume skips
+nothing. Invalid records, conflicting duplicate IDs, malformed paging, and
+later-page failures fail the read before publishing a checkpoint.
 Archive reads cover records retained and returned by HubSpot; they do not detect
 hard deletes or records outside the source retention window.
 
@@ -172,8 +177,16 @@ cursor field. Example request body for `contacts` (`_search_body` in
 }
 ```
 
-The lower filter is `GTE` from the epoch on a first read and `GT` once a
-checkpoint exists. The `LTE` upper bound is an init-time timestamp
+Every read from a checkpoint first drains the checkpoint timestamp itself with
+`EQ <checkpoint>`, sorted by `hs_object_id` (resuming at
+`hs_object_id GT <updatedAtId>` when the offset carries one), then walks
+upward with `GT <checkpoint>`. Together that is v0.1.0's `GTE <checkpoint>`:
+an offset without `updatedAtId` (every v0.1.0 offset, and this connector's
+own between-group offsets) re-reads rows tied at its timestamp, and the PK
+merge stays idempotent. Only an `updatedAtId` offset skips tied rows, and only
+those with an ID at or below it. A first read starts `GTE` the epoch. If the
+batch cap is reached inside a timestamp group, the offset records
+`updatedAtId` so the next read resumes after that ID. The `LTE` upper bound is an init-time timestamp
 (`<init_ts>`) captured once per connector instance, which guarantees
 `Trigger.AvailableNow` termination. When a timestamp walk reaches HubSpot's
 10,000-result search window, the connector re-reads the last timestamp on that

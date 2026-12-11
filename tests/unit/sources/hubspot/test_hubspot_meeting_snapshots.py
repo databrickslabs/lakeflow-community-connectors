@@ -154,6 +154,10 @@ def test_incremental_search_forwards_numeric_zero_cursor(generated):
         if not url.endswith("/search"):
             return api.post(url, **kwargs)
         body = kwargs["json"]
+        if any(item["operator"] == "EQ"
+               for group in body["filterGroups"] for item in group["filters"]):
+            # The checkpoint-timestamp drain: nothing was modified at 2025-01-01.
+            return Mock(status_code=200, json=lambda: {"results": [], "paging": {}})
         bodies.append(copy.deepcopy(body))
         assert len(bodies) <= 2, "incremental cursor zero was lost"
         payload = ({"results": [api.parent()], "paging": {"next": {"after": 0}}}

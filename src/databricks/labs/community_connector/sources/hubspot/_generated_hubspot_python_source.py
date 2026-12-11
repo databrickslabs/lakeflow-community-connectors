@@ -1221,6 +1221,24 @@ def register_lakeflow_source(spark):
         return identity, archived
 
 
+    def _numeric_id_key(identity: str) -> tuple:
+        """Order HubSpot's numeric object IDs numerically, others after them."""
+        return (0, int(identity), "") if identity.isdigit() else (1, 0, identity)
+
+
+    def _cap_archive_window(window, max_records):
+        """Keep the first ``max_records`` archives of an ``archivedAt``-ordered
+        window, extended to the end of the last kept ``archivedAt`` group so a
+        strict ``archivedAt > checkpoint`` resume cannot skip a tied archive."""
+        if max_records is None or len(window) <= max_records:
+            return window
+        last = window[max_records - 1][0]
+        end = max_records
+        while end < len(window) and window[end][0] == last:
+            end += 1
+        return window[:end]
+
+
     def _remember_archive_cursor(seen, next_after) -> None:
         cursor = str(next_after)
         try:
@@ -1317,10 +1335,14 @@ def register_lakeflow_source(spark):
                     if (record.get("updatedAt") or "") > self.checkpoint
                 ]
             if cap_timestamp is not None:
-                self.raw_records = [
-                    record for record in self.raw_records
-                    if (record.get("updatedAt") or "") != cap_timestamp
-                ]
+                if not self.checkpoint or cap_timestamp > self.checkpoint:
+                    # The tie re-read below returns these rows again. Rows at the
+                    # checkpoint itself came from the completed checkpoint drain
+                    # and are kept.
+                    self.raw_records = [
+                        record for record in self.raw_records
+                        if (record.get("updatedAt") or "") != cap_timestamp
+                    ]
                 records = [
                     record for record in records
                     if (record.get("updatedAt") or "") != cap_timestamp
@@ -1356,28 +1378,25 @@ def register_lakeflow_source(spark):
 
         def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
             """Move cursors after a page is buffered; ``False`` ends the read."""
-            tie_finished = False
             if tie_query:
-                if self.after is None and not tie_search_cap:
-                    self.finish_tie()
-                    tie_finished = True
-                elif self.full():
+                if self.full():
+                    # Stop inside the tie with an ID keyset, even when this page
+                    # drained it: the next read resumes after the last ID instead
+                    # of re-draining the whole tie (which, with GTE checkpoints,
+                    # could never make progress past a tie larger than the cap).
                     if tie_page_last_id is None:
                         raise RuntimeError(
                             "HubSpot timestamp tie page has no ID boundary"
                         )
                     self.boundary = (self.boundary[0], tie_page_last_id)
                     self.after = None
-            elif cap_timestamp is None and self.after is None:
-                return False
-
-            if self.full():
-                if tie_query:
-                    if self.boundary is not None or tie_finished:
-                        return False
-                elif self.after is None and cap_timestamp is None:
                     return False
-            return True
+                if self.after is None and not tie_search_cap:
+                    self.finish_tie()
+                return True
+            if cap_timestamp is None and self.after is None:
+                return False
+            return not (self.full() and self.after is None and cap_timestamp is None)
 
 
     ########################################################
@@ -2306,7 +2325,16 @@ def register_lakeflow_source(spark):
             )
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Drain the frozen archive window before advancing its checkpoint.
+            """Read archived records in ``(checkpoint, init_ts]``, as on v0.1.0.
+
+            The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
+            (or the incoming checkpoint when nothing new was archived), capped at
+            the init-time bound. ``max_records_per_batch`` caps the rows returned
+            per call. HubSpot lists archives in ID order, not ``archivedAt``
+            order, so the full window is scanned (deduplicated and validated)
+            and the batch is cut at the earliest archive times, never inside a
+            group sharing one ``archivedAt``. The next call's strict
+            ``archivedAt > checkpoint`` filter therefore skips nothing.
 
             Args:
                 table_name: Name of the table to read deleted records from
@@ -2333,24 +2361,36 @@ def register_lakeflow_source(spark):
             if checkpoint is not None and checkpoint >= upper:
                 return iter([]), start
 
-            # Get discovered properties (no associations needed for deletes)
             metadata = self.read_table_metadata(table_name, table_options)
-            rows = self._archive_rows(
-                table_name,
-                metadata.get("property_names", []),
-                metadata.get("numeric_value_mode", "bigint"),
-                upper,
-                checkpoint,
-            )
-            return rows, {"updatedAt": self._init_ts}
+            properties = metadata.get("property_names", [])
+            window = self._archive_window(table_name, properties, upper, checkpoint)
+            window = _cap_archive_window(window, self._parse_max_records(table_options))
+            rows = []
+            for archived, record in window:
+                # Association columns stay [] on delete rows, as on v0.1.0.
+                row = self._transform_single_record(
+                    record,
+                    table_name,
+                    metadata.get("associations", []),
+                    metadata.get("association_value_mode", "ids"),
+                    properties,
+                    metadata.get("numeric_value_mode", "bigint"),
+                )
+                row["updatedAt"] = archived
+                rows.append(row)
+            if not rows:
+                return rows, ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
+            return rows, {"updatedAt": min(rows[-1]["updatedAt"], self._init_ts)}
 
-        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+        def _archive_window(self, table_name, properties, upper, checkpoint):
+            """Return ``[(archivedAt, record)]`` in ``(checkpoint, upper]``, each ID once,
+            ordered by ``(archivedAt, id)``."""
             with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
                 seen = sqlite3.connect(f"{directory}/seen.sqlite3")
                 try:
                     seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
                     seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                    window = []
                     after = None
                     page_count = 0
                     while True:
@@ -2367,18 +2407,10 @@ def register_lakeflow_source(spark):
                             if key is None:
                                 continue
                             identity, archived = key
-                            row = self._transform_single_record(
+                            window.append((
+                                archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                                 {**record, "id": identity},
-                                table_name,
-                                [],
-                                "ids",
-                                properties,
-                                numeric_mode,
-                            )
-                            row["updatedAt"] = archived.isoformat(
-                                timespec="milliseconds"
-                            ).replace("+00:00", "Z")
-                            yield row
+                            ))
                         if next_after is None:
                             break
                         _remember_archive_cursor(seen, next_after)
@@ -2386,6 +2418,8 @@ def register_lakeflow_source(spark):
                         time.sleep(0.1)
                 finally:
                     seen.close()
+            window.sort(key=lambda item: (item[0], _numeric_id_key(item[1]["id"])))
+            return window
 
         def _read_data(
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -2424,9 +2458,19 @@ def register_lakeflow_source(spark):
             boundary_id = start_offset.get("updatedAtId") if start_offset else None
             if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
                 raise RuntimeError("Malformed HubSpot timestamp tie cursor")
+            # Every incremental read first drains the checkpoint timestamp itself
+            # (EQ, by object ID), then walks strictly past it. A checkpoint without
+            # updatedAtId (v0.1.0's offsets, and this connector's own between-tie
+            # offsets) promises nothing about rows at that timestamp, so the read is
+            # GTE, as on v0.1.0: rows tied at the checkpoint are re-read and the PK
+            # merge stays idempotent. With updatedAtId the drain resumes after that
+            # ID (keyset), which is the only path that skips checkpoint-tied rows.
+            boundary = None
+            if incremental and checkpoint:
+                boundary = (checkpoint, str(boundary_id) if boundary_id is not None else None)
             scan = HubspotIncrementalScan(
                 checkpoint,
-                (checkpoint, str(boundary_id)) if boundary_id is not None else None,
+                boundary,
                 start_offset or {},
                 max_records,
             )

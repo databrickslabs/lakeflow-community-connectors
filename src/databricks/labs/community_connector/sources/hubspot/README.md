@@ -235,8 +235,12 @@ The association options above are optional source-specific table configurations.
 
 ### Activity reliability and numeric values
 
-Activity incrementals finish every record sharing the current timestamp before
-advancing their checkpoint. Archive reads drain the complete frozen window, and
+Incremental reads from an existing checkpoint (including a v0.1.0 one) are
+inclusive of the checkpoint timestamp, as in v0.1.0, so records tied at it are
+re-read rather than skipped. Activity incrementals finish every record sharing
+the current timestamp before advancing their checkpoint. Archive reads scan the
+complete window before returning and keep v0.1.0's delete offset (the latest
+`archivedAt` emitted) and `max_records_per_batch` cap, and
 meetings can opt into complete active snapshots because HubSpot does not support
 their archive listing. Read-only GETs and POSTs retry `429` and `5xx` responses
 up to five times and honor numeric or HTTP-date `Retry-After` values.
@@ -250,8 +254,8 @@ ID and stores both `updatedAt` and `updatedAtId` in a partial checkpoint. A
 configured `max_records_per_batch` can be exceeded to finish a timestamp group;
 the API-cap replay can resume within a group by ID. Searches and returned
 checkpoints are capped at the watermark captured when the connector starts.
-Archive rows stream page by page, with duplicate identities and cursors tracked
-in temporary on-disk indexes.
+Archive duplicate identities and cursors are tracked in temporary on-disk
+indexes while the window is scanned.
 
 Numeric properties remain `BIGINT` by default for backward compatibility;
 fractional values retain the shared parser's existing truncation behavior. Set

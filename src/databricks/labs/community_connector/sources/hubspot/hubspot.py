@@ -29,6 +29,8 @@ from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
 from databricks.labs.community_connector.sources.hubspot.hubspot_cursors import (
     HubspotIncrementalScan,
     _archive_time,
+    _cap_archive_window,
+    _numeric_id_key,
     _archived_record_identity,
     _remember_archive_cursor,
     _search_body,
@@ -845,7 +847,16 @@ class HubspotLakeflowConnect(LakeflowConnect):
         )
 
     def read_table_deletes(self, table_name, start_offset, table_options):
-        """Drain the frozen archive window before advancing its checkpoint.
+        """Read archived records in ``(checkpoint, init_ts]``, as on v0.1.0.
+
+        The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
+        (or the incoming checkpoint when nothing new was archived), capped at
+        the init-time bound. ``max_records_per_batch`` caps the rows returned
+        per call. HubSpot lists archives in ID order, not ``archivedAt``
+        order, so the full window is scanned (deduplicated and validated)
+        and the batch is cut at the earliest archive times, never inside a
+        group sharing one ``archivedAt``. The next call's strict
+        ``archivedAt > checkpoint`` filter therefore skips nothing.
 
         Args:
             table_name: Name of the table to read deleted records from
@@ -872,24 +883,36 @@ class HubspotLakeflowConnect(LakeflowConnect):
         if checkpoint is not None and checkpoint >= upper:
             return iter([]), start
 
-        # Get discovered properties (no associations needed for deletes)
         metadata = self.read_table_metadata(table_name, table_options)
-        rows = self._archive_rows(
-            table_name,
-            metadata.get("property_names", []),
-            metadata.get("numeric_value_mode", "bigint"),
-            upper,
-            checkpoint,
-        )
-        return rows, {"updatedAt": self._init_ts}
+        properties = metadata.get("property_names", [])
+        window = self._archive_window(table_name, properties, upper, checkpoint)
+        window = _cap_archive_window(window, self._parse_max_records(table_options))
+        rows = []
+        for archived, record in window:
+            # Association columns stay [] on delete rows, as on v0.1.0.
+            row = self._transform_single_record(
+                record,
+                table_name,
+                metadata.get("associations", []),
+                metadata.get("association_value_mode", "ids"),
+                properties,
+                metadata.get("numeric_value_mode", "bigint"),
+            )
+            row["updatedAt"] = archived
+            rows.append(row)
+        if not rows:
+            return rows, ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
+        return rows, {"updatedAt": min(rows[-1]["updatedAt"], self._init_ts)}
 
-    def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-        """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+    def _archive_window(self, table_name, properties, upper, checkpoint):
+        """Return ``[(archivedAt, record)]`` in ``(checkpoint, upper]``, each ID once,
+        ordered by ``(archivedAt, id)``."""
         with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
             seen = sqlite3.connect(f"{directory}/seen.sqlite3")
             try:
                 seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
                 seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                window = []
                 after = None
                 page_count = 0
                 while True:
@@ -906,18 +929,10 @@ class HubspotLakeflowConnect(LakeflowConnect):
                         if key is None:
                             continue
                         identity, archived = key
-                        row = self._transform_single_record(
+                        window.append((
+                            archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                             {**record, "id": identity},
-                            table_name,
-                            [],
-                            "ids",
-                            properties,
-                            numeric_mode,
-                        )
-                        row["updatedAt"] = archived.isoformat(
-                            timespec="milliseconds"
-                        ).replace("+00:00", "Z")
-                        yield row
+                        ))
                     if next_after is None:
                         break
                     _remember_archive_cursor(seen, next_after)
@@ -925,6 +940,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     time.sleep(0.1)
             finally:
                 seen.close()
+        window.sort(key=lambda item: (item[0], _numeric_id_key(item[1]["id"])))
+        return window
 
     def _read_data(
         self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -963,9 +980,19 @@ class HubspotLakeflowConnect(LakeflowConnect):
         boundary_id = start_offset.get("updatedAtId") if start_offset else None
         if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
             raise RuntimeError("Malformed HubSpot timestamp tie cursor")
+        # Every incremental read first drains the checkpoint timestamp itself
+        # (EQ, by object ID), then walks strictly past it. A checkpoint without
+        # updatedAtId (v0.1.0's offsets, and this connector's own between-tie
+        # offsets) promises nothing about rows at that timestamp, so the read is
+        # GTE, as on v0.1.0: rows tied at the checkpoint are re-read and the PK
+        # merge stays idempotent. With updatedAtId the drain resumes after that
+        # ID (keyset), which is the only path that skips checkpoint-tied rows.
+        boundary = None
+        if incremental and checkpoint:
+            boundary = (checkpoint, str(boundary_id) if boundary_id is not None else None)
         scan = HubspotIncrementalScan(
             checkpoint,
-            (checkpoint, str(boundary_id)) if boundary_id is not None else None,
+            boundary,
             start_offset or {},
             max_records,
         )
