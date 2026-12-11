@@ -184,7 +184,7 @@ def test_custom_object_incremental_read_advances_without_skips(simulator, genera
 
     first, offset = _incremental(conn, {"updatedAt": "2024-01-01T00:00:00.000Z"})
     assert first == {"5001", "5002"}
-    assert offset == {"updatedAt": "2024-02-06T00:00:00.000Z"}
+    assert offset == {"updatedAt": "2024-02-06T00:00:00.000Z", "updatedAtExclusive": True}
 
     # Caught up: nothing new, the offset holds, so the stream can stop. Only
     # the boundary record may repeat (an inclusive cursor re-reads it).
@@ -196,7 +196,7 @@ def test_custom_object_incremental_read_advances_without_skips(simulator, genera
     assets[0]["properties"]["hs_lastmodifieddate"] = "2024-03-01T00:00:00.000Z"
     later, advanced = _incremental(conn, offset)
     assert "5001" in later and later <= {"5001", "5002"}
-    assert advanced == {"updatedAt": "2024-03-01T00:00:00.000Z"}
+    assert advanced == {"updatedAt": "2024-03-01T00:00:00.000Z", "updatedAtExclusive": True}
 
 
 def _batch_read(from_type, to_type, *parent_ids):

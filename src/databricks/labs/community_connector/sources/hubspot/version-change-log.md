@@ -7,6 +7,7 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 ### Changes
 - Incremental reads finish every record that shares the current `updatedAt` before they advance the checkpoint. When HubSpot's 10,000-result search window ends inside a timestamp group, the connector replays that group sorted by ID and stores `updatedAtId` next to `updatedAt` in a partial checkpoint.
 - Searches and returned checkpoints are capped at the watermark captured when the connector starts.
+- Checkpoints whose timestamp group is complete carry `updatedAtExclusive: true`, and the next read starts strictly after `updatedAt`. A checkpoint with neither `updatedAtExclusive` nor `updatedAtId` was written by 0.2.0, which could stop inside a timestamp group when `max_records_per_batch` was set; the first read re-reads that exact timestamp by object ID, then continues after it.
 - Archive (delete) reads stream page by page, with duplicate identities and cursors tracked in temporary on-disk indexes instead of memory.
 - Every read retries HTTP 429, 5xx and request errors up to five times, honouring numeric or HTTP-date `Retry-After`.
 - New table options, all opt-in with defaults that keep 0.2.0 behavior:
@@ -21,11 +22,11 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 
 ### Upgrade instructions
-- No action required.
+- No action required for tables that keep the default options. On the first incremental read after the upgrade, each table re-reads the records at its checkpoint's `updatedAt` once, so rows a 0.2.0 batch left unread in that timestamp group are ingested. Rows read again merge by primary key.
 - Setting `meetings_sync_mode`, `calls_deletes` or `numeric_value_mode` on an existing table changes its ingestion type or column types; run a full refresh of that table when you change them.
 
 ### Rollback
-- Downgrading to 0.2.0 is safe for tables that keep the default options. A partial checkpoint that carries `updatedAtId` is read by 0.2.0 from its `updatedAt` only, so records of that timestamp group may be read again.
+- Downgrading to 0.2.0 is safe for tables that keep the default options. 0.2.0 ignores `updatedAtExclusive` and `updatedAtId` and reads from `updatedAt` inclusively, so records of that timestamp may be read again.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/326

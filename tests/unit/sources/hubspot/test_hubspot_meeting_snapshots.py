@@ -163,8 +163,8 @@ def test_incremental_search_forwards_numeric_zero_cursor(generated):
 
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=post), patch("time.sleep"):
         conn, _, _ = consumer("calls", generated)
-        start = {"updatedAt": "2025-01-01T00:00:00.000Z"}
+        start = {"updatedAt": "2025-01-01T00:00:00.000Z", "updatedAtExclusive": True}
         rows, _ = conn.read_table("calls", start, {"meetings_sync_mode": "snapshot", "numeric_value_mode": "decimal"})
         assert {r["id"] for r in rows} == {"1", "2"}
         assert bodies[1]["after"] == 0
-        assert start == {"updatedAt": "2025-01-01T00:00:00.000Z"}
+        assert start == {"updatedAt": "2025-01-01T00:00:00.000Z", "updatedAtExclusive": True}

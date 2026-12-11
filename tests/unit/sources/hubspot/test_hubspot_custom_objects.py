@@ -666,7 +666,10 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
         return _Response({"status": "COMPLETE", "results": results[::-1]})
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    start = {"updatedAt": "2023-01-01T00:00:00.000Z"} if incremental else {}
+    start = (
+        {"updatedAt": "2023-01-01T00:00:00.000Z", "updatedAtExclusive": True}
+        if incremental else {}
+    )
     with mock.patch("requests.get", side_effect=get), mock.patch("requests.post", side_effect=post):
         schema = conn.get_table_schema(table, {})
         target = "garages" if table == "cars" else "cars"
@@ -675,7 +678,7 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
         assert {r["id"]: r[target] for r in rows} == (
             {"1": ["10", "11"], "2": []} if table == "cars" else {"10": ["1"], "11": ["1"]}
         )
-        assert offset == {"updatedAt": stamp}
+        assert offset == {"updatedAt": stamp, "updatedAtExclusive": True}
     assert len(association_calls) == (2 if table == "cars" else 1)
     if table == "cars":
         assert association_calls[1][1]["inputs"] == [{"id": "1", "after": "next-parent-1"}]
@@ -728,7 +731,7 @@ def test_full_refresh_mode_reconciles_association_removal_without_parent_update(
         second, next_offset = conn.read_table("cars", offset, opts)
         assert list(first)[0]["garages"] == ["10"]
         assert list(second)[0]["garages"] == []
-        assert offset == next_offset == {"updatedAt": stamp}
+        assert offset == next_offset == {"updatedAt": stamp, "updatedAtExclusive": True}
     assert associations.call_args_list == [mock.call("2-100", "2-200", ["1"])] * 2
 
 
