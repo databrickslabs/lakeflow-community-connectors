@@ -29,8 +29,12 @@ https://api.hubapi.com
 - 429 responses include a `Retry-After` header. Custom-object schema discovery
   and association reads honour it (falling back to exponential backoff) and
   retry HTTP 429, 500, 502, and 503. CRM object list/search and property
-  requests are not retried; a non-200 response fails the read before the
-  offset is checkpointed.
+  requests are not retried. An unexpected or unhandled status fails the read
+  before the offset is checkpointed. Handled exceptions: association batch
+  reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
+  association GET 404 means the parent is gone, discovery tolerates 403, and
+  a 404/410 from the date-versioned schema route falls back to
+  `/crm/v3/schemas`.
 
 ## Pagination
 
