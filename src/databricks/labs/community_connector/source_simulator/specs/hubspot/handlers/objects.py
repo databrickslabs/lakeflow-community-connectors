@@ -6,7 +6,6 @@ corpus is the single source of that mapping, so association and object
 handlers resolve both standard names and custom ids through it.
 """
 
-import re
 from urllib.parse import parse_qs, urlparse
 
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.batch_read import (
@@ -56,17 +55,3 @@ def serve_custom_objects(prep, spec, corpus):  # pylint: disable=unused-argument
     results, paging = _page(records, int(query.get("after", ["0"])[0]),
                             int(query.get("limit", ["100"])[0]))
     return _build_response(prep, status=200, payload={"results": results, "paging": paging})
-
-
-def serve_custom_search(prep, spec, corpus):  # pylint: disable=unused-argument
-    """POST /crm/objects/2026-09/{objectTypeId}/search for unknown custom ids."""
-    match = re.search(r"/crm/objects/2026-09/([^/]+)/search", prep.url or "")
-    object_type = match.group(1) if match else ""
-    table = corpus_table(corpus, object_type)
-    if table is None:
-        return _unknown_type(prep, object_type)
-    records = [record for record in corpus.get(table) or []
-               if not record.get("archived", False)]
-    results, paging = _page(records, 0, len(records))
-    return _build_response(prep, status=200, payload={
-        "results": results, "paging": paging, "total": len(records)})
