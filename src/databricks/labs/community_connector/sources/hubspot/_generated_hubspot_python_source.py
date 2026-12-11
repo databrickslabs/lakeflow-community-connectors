@@ -2463,10 +2463,6 @@ def register_lakeflow_source(spark):
             self._custom_schema_access_denied = False
             self._custom_objects_failure = None
             self._custom_object_types = {}
-            # Custom tables renamed to a custom_ alias (new in this version; such
-            # names were never readable before). Their schema name would resolve
-            # to another object on the name-addressed v2 property route.
-            self._aliased_custom_tables = set()
             self._custom_object_configs = {}
             # Exposed resource snapshot table name -> built-in table. A custom
             # object that owns a built-in name keeps it, and the built-in table
@@ -2722,8 +2718,6 @@ def register_lakeflow_source(spark):
             configs = self._discovered_object_configs(schemas, names_by_type, custom_types)
 
             self._custom_object_types = custom_types
-            schema_names = {schema["name"].lower() for schema in custom_schemas}
-            self._aliased_custom_tables = set(custom_types) - schema_names
             self._custom_object_configs = {
                 name: configs[name] for name in custom_types
             }
@@ -3171,17 +3165,14 @@ def register_lakeflow_source(spark):
             """
             Fetch object properties from HubSpot Properties API
             """
-            # Master's v2 catalog, addressed by table name for standard and custom
-            # objects alike. The v3/date-versioned catalogs list extra properties,
-            # which would add columns to existing tables. Only aliased custom
-            # tables, which did not exist before, use the stable v3 catalog by
-            # objectTypeId.
-            aliased = object_type in self._aliased_custom_tables
-            url = (
-                f"{self.base_url}/crm/v3/properties/{self._custom_object_types[object_type]}"
-                if aliased
-                else f"{self.base_url}/properties/v2/{object_type}/properties"
-            )
+            # Master's v2 catalog. The v3/date-versioned catalogs list extra
+            # properties, which would add columns to existing tables. Standard
+            # tables keep master's name-addressed route; custom objects must use
+            # their objectTypeId, because HubSpot answers a custom object's name
+            # with 400 "Unable to infer object type" on every route (so master's
+            # name-addressed custom tables could never be read).
+            api_type = self._get_api_object_type(object_type)
+            url = f"{self.base_url}/properties/v2/{api_type}/properties"
 
             try:
                 resp = self._http.get(url, operation="properties GET")
@@ -3193,9 +3184,7 @@ def register_lakeflow_source(spark):
 
                 try:
                     properties = resp.json()
-                    if aliased:
-                        properties = properties["results"]
-                except (KeyError, TypeError, ValueError):
+                except ValueError:
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     ) from None
