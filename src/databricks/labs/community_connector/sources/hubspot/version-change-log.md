@@ -2,6 +2,37 @@
 
 Newest releases first. Versions match `version` in `sources/hubspot/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.4.0 — 2026-12-11 - MINOR
+
+### Changes
+- New resource snapshot tables, each read as a complete snapshot:
+  - `owners` (`id`): active and archived owners.
+  - `pipelines` (`objectTypeId`, `id`): pipelines and their nested stages.
+  - `forms` (`id`): active and archived forms.
+  - `contact_lists` (`listId`): lists with their current and, when available, legacy IDs.
+  - `contact_list_memberships` (`listId`, `recordId`): current members of every discovered contact list.
+  - `form_submissions` (`formId`, `submissionId`): submissions for every discovered form.
+- New table options:
+  - `pipeline_object_types`: an explicit comma-separated set of object types for `pipelines` (default: the built-in pipeline types plus discovered custom objects).
+  - `legacy_list_id_required`: `false` (default) leaves `legacyListId` null when legacy-ID enrichment is unavailable; `true` fails the snapshot instead.
+  - `membership_processing_max_polls` (default 12) and `membership_processing_poll_seconds` (default 5): bound the wait for dynamic lists that are still processing.
+- The README lists the HubSpot Private App scopes each table needs.
+
+### Compatibility
+- Existing tables keep their behavior. A custom object that already owns one of the six new table names keeps it; the built-in table is then exposed as `custom_<name>`, or hidden with a warning if a custom object owns that alias too.
+- Resource snapshots ignore `max_records_per_batch`, so they never publish an incomplete set.
+- While a non-403 custom-schema discovery failure is cached, resource snapshot reads fail closed like the CRM reads.
+- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Downgrading to 0.3.0 is safe for existing tables. The six resource tables and their options are no longer available.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/327
+
 ## 0.3.0 — 2026-12-11 - MINOR
 
 ### Changes
