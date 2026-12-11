@@ -102,7 +102,7 @@ def _no_associations_error(corpus, from_type, to_type, parent_id):
     }
 
 
-def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_associations(prep, _spec, corpus):
     """POST /crm/v4/associations/{from}/{to}/batch/read, shaped like HubSpot.
 
     Linked parents appear in ``results``. Each parent with no links gets its own
@@ -151,7 +151,7 @@ def _parent(corpus, from_type, parent_id):
     )
 
 
-def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_association_pages(prep, _spec, corpus):
     match = re.search(
         r"/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/?]+)", prep.url or ""
     )
@@ -169,7 +169,7 @@ def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argum
     return _build_response(prep, status=200, payload={"results": results, "paging": {}})
 
 
-def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_object(prep, _spec, corpus):
     match = re.search(
         r"/crm/v3/objects/([^/]+)/([^/?]+)$", urlparse(prep.url or "").path
     )

@@ -423,7 +423,7 @@ def test_fresh_association_cursors_are_bounded(generated):
         batch(result("a", [], "three")),
         generated=generated,
     )
-    with association_page_limit(helper.read, 2), pytest.raises(
+    with association_page_limit(helper._advance_parent, 2), pytest.raises(
         RuntimeError, match="page limit"
     ):
         helper.read("contacts", "companies", ["a"])

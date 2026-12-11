@@ -267,19 +267,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
             f"HubSpot schema discovery failed: HTTP {response.status_code}"
         )
 
-    def _discover_custom_objects(self) -> List[str]:  # pylint: disable=too-many-statements
-        """
-        Discover custom objects from HubSpot CRM schemas API
-        """
-        if self._custom_objects is not None:
-            return list(self._custom_objects)
+    def _load_custom_schemas(self) -> List | None:
+        """Return the validated schema list, or ``None`` when access is denied."""
         try:
             resp = self._get_custom_schemas()
         except requests.RequestException as exc:
             raise RuntimeError("HubSpot schema discovery request failed") from exc
         if resp.status_code == 403:
-            self._custom_objects = []
-            return []
+            return None
         if resp.status_code != 200:
             raise RuntimeError(
                 f"HubSpot schema discovery failed: HTTP {resp.status_code}"
@@ -293,6 +288,18 @@ class HubspotLakeflowConnect(LakeflowConnect):
         schemas = payload.get("results")
         if not isinstance(schemas, list):
             raise RuntimeError("Malformed HubSpot schema discovery results")
+        return schemas
+
+    def _discover_custom_objects(self) -> List[str]:
+        """
+        Discover custom objects from HubSpot CRM schemas API
+        """
+        if self._custom_objects is not None:
+            return list(self._custom_objects)
+        schemas = self._load_custom_schemas()
+        if schemas is None:
+            self._custom_objects = []
+            return []
 
         names_by_type = {value: name for name, value in self._STANDARD_OBJECT_TYPES.items()}
         custom_types = {}
@@ -494,7 +501,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
     @staticmethod
     def _association_hydration(table_options: Dict[str, str] | None) -> str:
         """``legacy`` (default) keeps master's association values; ``complete``
-        reads every parent's full association set on every read path."""
+        reads every parent's full association set on every active-record read
+        (delete rows keep [] in both modes, as on master)."""
         mode = (table_options or {}).get("association_hydration", "legacy")
         if mode not in ASSOCIATION_HYDRATION_MODES:
             raise ValueError("association_hydration must be legacy or complete")
@@ -517,7 +525,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         search reads. Columns master could not populate (custom-object
         targets, typed values) are hydrated on full reads only, so all
         columns of a table follow the same rule. ``complete`` hydrates every
-        column on every read.
+        column on every active-record read (full, snapshot, search).
         """
         if hydration == "complete":
             return [], list(associations)

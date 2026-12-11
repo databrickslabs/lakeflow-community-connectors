@@ -84,7 +84,7 @@ change that behavior:
 |---|---|---|
 | `associations` | omitted, empty, or comma-separated names | Fetch all discovered targets, none, or the named subset. Unknown names fail validation. |
 | `association_value_mode` | `ids` (default), `typed` | Emit `array<string>` IDs or structs containing `id`, `typeId`, `category`, and `label`. |
-| `association_hydration` | `legacy` (default), `complete` | `legacy` keeps v0.1.0's association values (see below). `complete` reads every parent's full association set through the v4 association batch API on every read path. |
+| `association_hydration` | `legacy` (default), `complete` | `legacy` keeps v0.1.0's association values (see below). `complete` reads every parent's full association set through the v4 association batch API on every active-record read (full, snapshot, and incremental search). Delete (archived) rows keep `[]`, as in v0.1.0. |
 | `association_sync_mode` | `incremental` (default), `full_refresh` | Refresh relationships with changed parents or rescan all parents as a snapshot so removals can be reconciled. |
 | `custom_object_deletes` | `false` (default), `true` | Opt a custom object into archived-record reconciliation without changing existing defaults. |
 
@@ -100,9 +100,11 @@ of a table follows that one rule; columns v0.1.0 could not fill this way
 (custom-object targets, `association_value_mode=typed`) are read per parent on
 full reads and are also `[]` on incremental reads.
 
-`association_hydration=complete` fills every association column on every read
-path with the parent's complete, de-duplicated association set (IDs in numeric
-order). Because legacy incremental reads wrote `[]`, tables ingested before the
+`association_hydration=complete` fills every association column on every
+active-record read (full, snapshot, and incremental search) with the parent's
+complete, de-duplicated association set (IDs in numeric order). Delete rows
+read from HubSpot's archive keep empty association arrays in both modes, as in
+v0.1.0; they only mark the record as deleted. Because legacy incremental reads wrote `[]`, tables ingested before the
 switch hold empty arrays for rows last written by an incremental read. To
 repair that history, set `association_hydration=complete` and run a one-time
 full refresh of the table; later incremental runs keep the columns complete.
