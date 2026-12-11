@@ -1,6 +1,6 @@
 ---
 name: connector-tester
-description: "Validate a connector implementation by running its pytest suite, diagnosing failures, and applying fixes until all tests pass. Operates in either simulate mode (offline, no creds) or record mode (live, validates simulator drift)."
+description: "Validate a connector implementation by running its pytest suite, diagnosing failures, and applying fixes until all tests pass. Operates in either mode=simulate (offline, no creds) or mode=record (a live run with CONNECTOR_TEST_MODE=live that validates simulator drift)."
 model: opus
 color: red
 memory: local 

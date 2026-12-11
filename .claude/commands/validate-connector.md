@@ -33,7 +33,7 @@ Gate: confirm `{TESTS}/configs/dev_config.json` exists and auth test passes befo
 
 ---
 
-## Step 2 — Record-Mode Tests & Fixes
+## Step 2 — Live-Mode Tests & Fixes
 
 Subagent: `connector-tester` (foreground, wait for completion).
 
