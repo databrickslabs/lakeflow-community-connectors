@@ -2,6 +2,26 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_purview/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 1.1.0 — 2026-12-11 - MINOR
+
+### Changes
+- Three opt-in data quality tables, enabled with the connection option `include_data_quality`: `dq_assets`, `dq_rules` and `dq_rule_results` (latest run per asset). They read the Purview Data Quality API (`2026-01-12-preview`) per business domain and its subdomains, through the data products (where portal-made rules are stored) and the domain's assets outside any data product.
+- `business_domains`, `data_products` and `terms` now follow a `nextLink` after an empty page instead of stopping there, and fail on a page without a records list instead of reading it as empty.
+
+### Compatibility
+- Existing tables keep their schemas and ingestion types. A read that got an empty page with a `nextLink` now continues to the next page.
+- The `dq_*` tables need a Purview role that can read data quality, and read access to the domains' data products and data assets. Tested against the source simulator only (`needs-live-testing`).
+- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0` (adds the upper cap).
+
+### Upgrade instructions
+- No action required. Set `include_data_quality` to `true` on the connection to use the new tables.
+
+### Rollback
+- Safe: downgrading to 1.0.1 removes the three tables and restores the old paging.
+
+### References
+- PR: <link>
+
 ## 1.0.0 — 2026-11-04 - MAJOR
 
 ### Changes

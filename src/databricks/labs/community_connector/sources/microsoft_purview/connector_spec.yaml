@@ -77,6 +77,15 @@ connection:
         Page size (top) for skip/top-paginated endpoints (dataProducts, terms).
         Valid range: 1-1000. Default: 100.
 
+    - name: include_data_quality
+      type: string
+      required: false
+      description: >
+        Set to "true" to enable the dq_assets, dq_rules and dq_rule_results
+        tables, which read the Purview Data Quality API (public preview).
+        Off by default; reading a dq_* table without it fails with an error
+        naming this option.
+
   # ---------------------------------------------------------------------------
   # OAuth 2.0 flow definition (used by the service_principal auth method).
   #   flow      - m2m: client-credentials, non-interactive. Maps to UC's
@@ -99,5 +108,5 @@ connection:
 # parameter of the UC connection to allow them to be passed through.
 # Use a comma-separated string of option names.
 # ============================================================================
-external_options_allowlist: "domain_id,parent_id,keyword,order_by,write_only,page_size"
+external_options_allowlist: "domain_id,parent_id,keyword,order_by,write_only,page_size,include_data_quality"
 

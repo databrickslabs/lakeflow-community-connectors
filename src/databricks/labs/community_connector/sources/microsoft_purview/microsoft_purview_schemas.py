@@ -209,11 +209,69 @@ TERMS_SCHEMA = StructType(
 )
 
 
+# Data quality tables (Purview Data Quality API, preview; opt-in with the
+# ``include_data_quality`` option). Keys include the domain and the data
+# product, because one asset can sit in several products. ``typeProperties``
+# is kept whole as JSON; ``column``, ``columns``, ``condition`` and
+# ``pattern`` are its common keys.
+_DQ_SCOPE_FIELDS = [
+    StructField("businessDomainId", StringType(), False),
+    StructField("dataProductId", StringType(), False),
+    StructField("assetId", StringType(), False),
+]
+
+DQ_ASSETS_SCHEMA = StructType(
+    _DQ_SCOPE_FIELDS
+    + [
+        StructField("fqn", StringType(), True),
+        StructField("purview_tenant_id", StringType(), False),
+    ]
+)
+
+DQ_RULES_SCHEMA = StructType(
+    _DQ_SCOPE_FIELDS
+    + [
+        StructField("id", StringType(), False),
+        StructField("name", StringType(), True),
+        StructField("description", StringType(), True),
+        StructField("type", StringType(), True),
+        StructField("typeProperties", StringType(), True),
+        StructField("status", StringType(), True),
+        StructField("column", StringType(), True),
+        StructField("columns", ArrayType(StringType()), True),
+        StructField("condition", StringType(), True),
+        StructField("pattern", StringType(), True),
+        StructField("purview_tenant_id", StringType(), False),
+    ]
+)
+
+DQ_RULE_RESULTS_SCHEMA = StructType(
+    _DQ_SCOPE_FIELDS
+    + [
+        StructField("id", StringType(), False),
+        StructField("name", StringType(), True),
+        StructField("totalRows", LongType(), True),
+        StructField("passedRows", LongType(), True),
+        StructField("failedRows", LongType(), True),
+        StructField("emptyRows", LongType(), True),
+        StructField("miscastRows", LongType(), True),
+        StructField("score", DoubleType(), True),
+        StructField("assetScore", DoubleType(), True),
+        StructField("purview_tenant_id", StringType(), False),
+    ]
+)
+
+
 TABLE_SCHEMAS: dict[str, StructType] = {
     "business_domains": BUSINESS_DOMAINS_SCHEMA,
     "data_products": DATA_PRODUCTS_SCHEMA,
     "terms": TERMS_SCHEMA,
+    "dq_assets": DQ_ASSETS_SCHEMA,
+    "dq_rules": DQ_RULES_SCHEMA,
+    "dq_rule_results": DQ_RULE_RESULTS_SCHEMA,
 }
+
+DQ_TABLES = ("dq_assets", "dq_rules", "dq_rule_results")
 
 
 # =============================================================================
@@ -247,6 +305,21 @@ TABLE_METADATA: dict[str, dict] = {
         "cursor_field": CURSOR_FIELD,
         "ingestion_type": "cdc",
     },
+    # The DQ API has no modified-since filter, and the latest-run snapshot has
+    # no timestamp, so the DQ tables are snapshots: rule results hold the
+    # latest run per asset.
+    "dq_assets": {
+        "primary_keys": ["businessDomainId", "dataProductId", "assetId"],
+        "ingestion_type": "snapshot",
+    },
+    "dq_rules": {
+        "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+        "ingestion_type": "snapshot",
+    },
+    "dq_rule_results": {
+        "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+        "ingestion_type": "snapshot",
+    },
 }
 
 
@@ -259,6 +332,12 @@ SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 
 # Unified Catalog Data Governance data-plane API version (public preview).
 API_VERSION = "2026-03-20-preview"
+
+# Purview Data Quality API version (public preview, versioned apart from the
+# catalog API), and the ``dataProductId`` it uses for an asset outside any
+# data product.
+DQ_API_VERSION = "2026-01-12-preview"
+STANDALONE_DATA_PRODUCT_ID = "00000000-0000-0000-0000-000000000000"
 
 # Shared data-plane endpoint for the Unified Catalog (not per-account).
 DEFAULT_ENDPOINT = "https://api.purview-service.microsoft.com"
