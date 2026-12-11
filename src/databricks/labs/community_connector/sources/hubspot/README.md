@@ -151,11 +151,40 @@ required to upgrade or to populate associations on newly changed parent rows.
 - **Associations**: contacts, companies, deals, tickets
 - **Schema**: All note properties (discovered dynamically) including standard fields like body, timestamp, and all custom properties
 
-### Custom Objects
-- **Dynamic Discovery**: The connector automatically discovers and supports any custom objects in your HubSpot instance
-- **Primary Key**: `id`
-- **Incremental Strategy**: Cursor-based on `updatedAt`
-- **Schema**: All custom object properties discovered dynamically via HubSpot Properties API
+### Custom object tables
+
+- **Discovery**: `list_tables()` reads `GET /crm-object-schemas/2026-09/schemas`
+  (falling back to `GET /crm/v3/schemas` on 404/410) and adds one table per
+  custom object schema after the nine standard tables.
+- **Table name**: the schema `name`, lowercased. Every API request for the
+  table uses the schema's canonical `objectTypeId` (for example `2-90000001`),
+  so renaming a custom object's labels does not rename the table. A name that
+  collides with a standard table or another custom object fails discovery
+  rather than silently shadowing a table.
+- **Primary key / cursor**: `id` / `updatedAt` (search on `hs_lastmodifieddate`).
+- **Ingestion type**: `cdc`; with `custom_object_deletes=true`, `cdc_with_deletes`
+  (archived records are removed on later runs).
+- **Columns**: `id`, `createdAt`, `updatedAt`, `archived`, one association column
+  per associated table declared in the schema's association definitions, and the
+  nested `properties` struct built from `GET /crm/properties/2026-09/{objectTypeId}`.
+  Association definitions also add a column for the custom object to the
+  associated standard tables (for example `contacts.<custom_object>`). Edges to
+  HubSpot-internal types the connector does not model (such as postal mail) are
+  skipped.
+- **Scopes**: `crm.objects.custom.read` to read records and
+  `crm.schemas.custom.read` to discover schemas, plus the read scope of each
+  associated table.
+
+The bundled simulator corpus (used by the offline test suite) provides one
+example custom object, `lfcc_asset` (objectTypeId `2-90000001`), so simulate-mode
+`list_tables()` returns it as a tenth table:
+
+| Table | Primary Key | Cursor Field | Ingestion type | Associations | Properties |
+|---|---|---|---|---|---|
+| `lfcc_asset` | `id` | `updatedAt` | `cdc` | contacts | `asset_name`, `asset_tier`, `asset_value`, `hs_createdate`, `hs_lastmodifieddate`, `hs_object_id` |
+
+In that corpus `contacts` also gains an `lfcc_asset` association column. A real
+portal lists its own custom objects instead.
 
 ### Common Schema Structure
 All objects follow the same base structure:
