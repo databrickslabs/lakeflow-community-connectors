@@ -33,7 +33,8 @@ https://api.hubapi.com
   Exhausted retries or other unexpected or unhandled statuses fail the read
   before the offset is checkpointed. Handled exceptions: association batch
   reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
-  association GET 404 means the parent is gone, discovery tolerates 403, and
+  association GET 404 counts as "parent gone" only after a GET of the parent
+  object also returns 404, discovery tolerates 403 with a `RuntimeWarning`, and
   a 404/410 from the date-versioned schema route falls back to
   `/crm/v3/schemas`, and (unless `legacy_list_id_required=true`) a failed
   optional legacy list-ID lookup leaves `legacyListId` null.
@@ -69,8 +70,8 @@ when `association_value_mode=typed` is selected.
 
 Custom objects are discovered through
 `GET /crm-object-schemas/2026-09/schemas`. The connector retries HTTP 429 and 5xx
-responses. Discovery 403 is tolerated and leaves standard CRM reads available
-without custom association columns. Other discovery failures are cached and
+responses. Discovery 403 is tolerated with a `RuntimeWarning` and leaves standard
+CRM reads available without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
 columns. Explicit custom-object reads also fail closed when discovery is
 unavailable. If the date-versioned route reports 404 or 410, the connector

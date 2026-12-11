@@ -8,6 +8,7 @@ listing, and association hydration in both directions.
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import requests
@@ -15,6 +16,9 @@ from pyspark.sql.types import ArrayType, LongType, StringType
 
 from databricks.labs.community_connector import source_simulator
 from databricks.labs.community_connector.source_simulator import Simulator
+from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers import (
+    associations as association_handlers,
+)
 from databricks.labs.community_connector.sources.hubspot.hubspot_non_crm import NON_CRM_TABLES
 from tests.unit.sources.hubspot.test_hubspot_custom_objects import _connector_class
 
@@ -283,3 +287,46 @@ def test_no_associations_error_context_uses_live_type_names(table):
     assert outbound["errors"] == [_no_associations(CUSTOM_TABLE, name, parent)]
     inbound = _batch_read(CUSTOM_TYPE_ID, table, "5002").json()  # 5002 has no links
     assert inbound["errors"] == [_no_associations(name, CUSTOM_TABLE, "5002")]
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_per_parent_association_paging_runs_through_the_simulator(simulator, generated):
+    """One parent pages while its batch neighbour is answered as empty.
+
+    rahulkhanna-dbl, 2026-12-10: the per-parent paging path never ran through
+    the simulator. A small page size makes parent 5001 need two batch pages.
+    """
+    assets = simulator.corpus.tables[CUSTOM_TABLE]
+    linked = next(asset for asset in assets if asset["id"] == "5001")
+    linked["contacts"] = ["1000", "1001", "1002"]
+    with mock.patch.object(association_handlers, "ASSOCIATION_PAGE_SIZE", 2):
+        first = _batch_read(CUSTOM_TYPE_ID, "contacts", "5001", "5002").json()
+        assert [t["toObjectId"] for t in first["results"][0]["to"]] == [1000, 1001]
+        assert first["results"][0]["paging"] == {"next": {"after": "2"}}
+        assert first["errors"][0]["context"]["fromObjectId"] == ["5002"]
+        url = (f"https://api.hubapi.com/crm/associations/2026-09/"
+               f"{CUSTOM_TYPE_ID}/contacts/batch/read")
+        rest = requests.post(
+            url, json={"inputs": [{"id": "5001", "after": "2"}]}, timeout=5
+        ).json()
+        assert [t["toObjectId"] for t in rest["results"][0]["to"]] == [1002]
+        assert "paging" not in rest["results"][0]
+
+        conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
+        conn.list_tables()
+        records = _read(conn, CUSTOM_TABLE)
+        assert records["5001"]["contacts"] == ["1000", "1001", "1002"]
+        assert records["5002"]["contacts"] == []
+
+    # The per-parent GET route pages the same links with limit/after.
+    get_url = (f"https://api.hubapi.com/crm/objects/2026-09/{CUSTOM_TYPE_ID}"
+               "/5001/associations/contacts")
+    page = requests.get(get_url, params={"limit": 2}, timeout=5).json()
+    assert [t["toObjectId"] for t in page["results"]] == [1000, 1001]
+    tail = requests.get(
+        get_url, params={"limit": 2, "after": page["paging"]["next"]["after"]}, timeout=5
+    ).json()
+    assert [t["toObjectId"] for t in tail["results"]] == [1002] and tail["paging"] == {}
+    assert conn._associations._read_one(CUSTOM_TYPE_ID, "contacts", "5001") == {
+        "1000", "1001", "1002",
+    }

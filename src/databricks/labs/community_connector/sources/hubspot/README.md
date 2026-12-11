@@ -254,6 +254,11 @@ If historical empty associations need repair, a downstream migration can
 optionally run this mode once, then return to incremental mode. It is not
 required to upgrade or to populate associations on newly changed parent rows.
 
+Switching `association_sync_mode` on an existing table changes its ingestion
+type (`cdc` or `cdc_with_deletes` to `snapshot`, and back). The pipeline builds a
+different flow for each type, so run a full refresh of that destination table
+every time you switch the mode in either direction.
+
 ### Object Details
 
 ### Standard CRM Objects
@@ -442,4 +447,4 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Schema Changes**: Update connector code if HubSpot adds new fields
 
 **Error Handling:**
-Every HubSpot read (discovery, properties, object list, search, and association calls) retries HTTP 429 and 5xx responses and request errors up to five times, honouring `Retry-After`. A response that still fails, or any other unexpected or unhandled status, fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET means the parent no longer exists; custom-object discovery tolerates 403 (standard tables only); a 404 or 410 from the date-versioned schema route falls back to `GET /crm/v3/schemas`; and, unless `legacy_list_id_required=true`, a failed optional legacy list-ID lookup (`/contacts/v1/lists` or `/crm/lists/2026-09/idmapping`) leaves `legacyListId` null instead of failing `contact_lists`. Check the pipeline logs for the failing endpoint and status.
+Every HubSpot read (discovery, properties, object list, search, and association calls) retries HTTP 429 and 5xx responses and request errors up to five times, honouring `Retry-After`. A response that still fails, or any other unexpected or unhandled status, fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET is confirmed with a GET of the parent object, and counts as "parent no longer exists" only when that also returns 404 (if the parent still exists, the read fails); custom-object discovery tolerates 403 (standard tables only) and emits a `RuntimeWarning`; a 404 or 410 from the date-versioned schema route falls back to `GET /crm/v3/schemas`; and, unless `legacy_list_id_required=true`, a failed optional legacy list-ID lookup (`/contacts/v1/lists` or `/crm/lists/2026-09/idmapping`) leaves `legacyListId` null instead of failing `contact_lists`. Check the pipeline logs for the failing endpoint and status.
