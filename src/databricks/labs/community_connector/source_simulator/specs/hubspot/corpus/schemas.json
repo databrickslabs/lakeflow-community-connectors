@@ -1,3 +1,224 @@
 {
-  "results": []
+  "results": [
+    {
+      "labels": {
+        "singular": "LFCC Asset",
+        "plural": "LFCC Assets"
+      },
+      "requiredProperties": [
+        "asset_name"
+      ],
+      "searchableProperties": [
+        "asset_name"
+      ],
+      "primaryDisplayProperty": "asset_name",
+      "secondaryDisplayProperties": [],
+      "description": null,
+      "allowsSensitiveProperties": true,
+      "archived": false,
+      "restorable": true,
+      "metaType": "PORTAL_SPECIFIC",
+      "id": "90000001",
+      "fullyQualifiedName": "p00000000_lfcc_asset",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z",
+      "objectTypeId": "2-90000001",
+      "name": "lfcc_asset",
+      "properties": [
+        {
+          "name": "asset_name",
+          "label": "Asset Name",
+          "type": "string",
+          "fieldType": "text",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": false,
+            "readOnlyValue": false
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive"
+        },
+        {
+          "name": "asset_tier",
+          "label": "Asset Tier",
+          "type": "string",
+          "fieldType": "text",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": false,
+            "readOnlyValue": false
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive"
+        },
+        {
+          "name": "asset_value",
+          "label": "Asset Value",
+          "type": "number",
+          "fieldType": "number",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": false,
+            "readOnlyValue": false
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive"
+        },
+        {
+          "name": "hs_createdate",
+          "label": "Create Date",
+          "type": "datetime",
+          "fieldType": "date",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": true,
+            "readOnlyValue": true
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive",
+          "hubspotDefined": true
+        },
+        {
+          "name": "hs_lastmodifieddate",
+          "label": "Last Modified Date",
+          "type": "datetime",
+          "fieldType": "date",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": true,
+            "readOnlyValue": true
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive",
+          "hubspotDefined": true
+        },
+        {
+          "name": "hs_object_id",
+          "label": "Record ID",
+          "type": "number",
+          "fieldType": "number",
+          "description": "",
+          "groupName": "lfcc_asset_information",
+          "options": [],
+          "displayOrder": -1,
+          "calculated": false,
+          "externalOptions": false,
+          "archived": false,
+          "hasUniqueValue": false,
+          "hidden": false,
+          "modificationMetadata": {
+            "archivable": true,
+            "readOnlyDefinition": true,
+            "readOnlyValue": true
+          },
+          "formField": false,
+          "dataSensitivity": "non_sensitive",
+          "hubspotDefined": true
+        }
+      ],
+      "associations": [
+        {
+          "fromObjectTypeId": "2-90000001",
+          "toObjectTypeId": "0-1",
+          "name": "lfcc_asset_to_contact",
+          "cardinality": "ONE_TO_MANY",
+          "inverseCardinality": "ONE_TO_MANY",
+          "hasUserEnforcedMaxToObjectIds": false,
+          "hasUserEnforcedMaxFromObjectIds": false,
+          "maxToObjectIds": 10000,
+          "maxFromObjectIds": 10000,
+          "id": "1",
+          "createdAt": null,
+          "updatedAt": null
+        },
+        {
+          "fromObjectTypeId": "0-1",
+          "toObjectTypeId": "2-90000001",
+          "name": "lfcc_asset_to_contact",
+          "cardinality": "ONE_TO_MANY",
+          "inverseCardinality": "ONE_TO_MANY",
+          "hasUserEnforcedMaxToObjectIds": false,
+          "hasUserEnforcedMaxFromObjectIds": false,
+          "maxToObjectIds": 10000,
+          "maxFromObjectIds": 10000,
+          "id": "2",
+          "createdAt": null,
+          "updatedAt": null
+        },
+        {
+          "fromObjectTypeId": "2-90000001",
+          "toObjectTypeId": "0-116",
+          "name": "lfcc_asset_to_postal_mail",
+          "cardinality": "ONE_TO_MANY",
+          "inverseCardinality": "ONE_TO_MANY",
+          "hasUserEnforcedMaxToObjectIds": false,
+          "hasUserEnforcedMaxFromObjectIds": false,
+          "maxToObjectIds": 10000,
+          "maxFromObjectIds": 10000,
+          "id": "3",
+          "createdAt": null,
+          "updatedAt": null
+        },
+        {
+          "fromObjectTypeId": "0-116",
+          "toObjectTypeId": "2-90000001",
+          "name": "lfcc_asset_to_postal_mail",
+          "cardinality": "ONE_TO_MANY",
+          "inverseCardinality": "ONE_TO_MANY",
+          "hasUserEnforcedMaxToObjectIds": false,
+          "hasUserEnforcedMaxFromObjectIds": false,
+          "maxToObjectIds": 10000,
+          "maxFromObjectIds": 10000,
+          "id": "4",
+          "createdAt": null,
+          "updatedAt": null
+        }
+      ]
+    }
+  ]
 }

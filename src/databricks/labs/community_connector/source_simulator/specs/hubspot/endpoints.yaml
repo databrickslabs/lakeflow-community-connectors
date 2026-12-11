@@ -1,20 +1,32 @@
-# HubSpot CRM API v3.
+# HubSpot CRM API 2026-09.
 #
 # Connector flow:
-# * ``list_tables`` → GET ``/crm/v3/schemas`` to discover custom objects
-#   (we return empty results so the connector falls back to the standard
-#   set of 9 CRM objects).
-# * ``get_table_schema`` → GET ``/properties/v2/{type}/properties`` to
-#   discover field types (we return [] so the connector builds a minimal
-#   schema with just id/createdAt/updatedAt/archived/associations/properties).
-# * ``read_table`` → GET ``/crm/v3/objects/{table}`` first call;
-#   POST ``/crm/v3/objects/{table}/search`` for incremental reads.
+# * ``list_tables`` → GET ``/crm-object-schemas/2026-09/schemas`` to discover custom objects.
+#   The corpus declares one custom object, ``lfcc_asset`` (objectTypeId
+#   ``2-90000001``), associated with contacts in both directions, so list_tables
+#   returns the 9 standard CRM objects plus ``lfcc_asset``. Its schema also
+#   carries edges to an internal type (0-116 postal mail) the connector skips.
+# * ``get_table_schema`` → GET ``/crm/properties/2026-09/{type}`` to
+#   discover field types. Standard objects share the minimal ``properties``
+#   corpus; the custom object has its own ``lfcc_asset_properties`` corpus.
+# * Custom objects are addressed by objectTypeId on every route. Corpus files
+#   are keyed by the schema ``name``; the handlers resolve ids via ``schemas``.
+# * ``read_table`` → GET ``/crm/objects/2026-09/{table}`` first call;
+#   POST ``/crm/objects/2026-09/{table}/search`` for incremental reads.
 #
 # Response wrapper for listing endpoints: ``{"results": [...], "paging": {}}``
 # with paging empty so the connector terminates after one page.
 
 endpoints:
-  # Discovery — empty schemas → no custom objects.
+  # Discovery — one custom object (lfcc_asset) plus the standard set.
+  - path: /crm-object-schemas/2026-09/schemas
+    method: GET
+    corpus: schemas
+    response:
+      single_entity: true
+      pagination_style: none
+
+  # Compatibility fallback when the date-versioned route is unavailable.
   - path: /crm/v3/schemas
     method: GET
     corpus: schemas
@@ -22,86 +34,121 @@ endpoints:
       single_entity: true
       pagination_style: none
 
+  # Custom-object property definitions; must precede the generic route.
+  - path: /crm/properties/2026-09/2-90000001
+    method: GET
+    corpus: lfcc_asset_properties
+    response:
+      pagination_style: none
+      wrapper: {records_key: results}
+
   # Discovery — properties per object type. The connector handles an empty
   # list by building the minimal base schema.
-  - path: /properties/v2/{object_type}/properties
+  - path: /crm/properties/2026-09/{object_type}
     method: GET
     corpus: properties
     response:
       pagination_style: none
+      wrapper: {records_key: results}
+
+  - path: /crm/associations/2026-09/{from_type}/{to_type}/batch/read
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_associations
+
+  - path: /crm/objects/2026-09/{from_type}/{parent_id}/associations/{to_type}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_association_pages
+
+  - path: /crm/objects/2026-09/{object_type}/{object_id}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.associations:serve_object
 
   # Per-table listing endpoints (GET).
-  - path: /crm/v3/objects/contacts
+  - path: /crm/objects/2026-09/contacts
     method: GET
-    corpus: contacts
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/companies
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/companies
     method: GET
-    corpus: companies
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/deals
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/deals
     method: GET
-    corpus: deals
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/tickets
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/tickets
     method: GET
-    corpus: tickets
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/calls
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/calls
     method: GET
-    corpus: calls
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/emails
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/emails
     method: GET
-    corpus: emails
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/meetings
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/meetings
     method: GET
-    corpus: meetings
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/tasks
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/tasks
     method: GET
-    corpus: tasks
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
-  - path: /crm/v3/objects/notes
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  - path: /crm/objects/2026-09/notes
     method: GET
-    corpus: notes
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
+  # Custom objects are addressed by objectTypeId (lfcc_asset is 2-90000001).
+  # serve_objects resolves the id through the schemas corpus and returns
+  # HubSpot's 400 "Unable to infer object type" for undeclared ids.
+  - path: /crm/objects/2026-09/{object_type}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_objects
 
   # Search endpoint (POST) — used for incremental reads. Same wrapper.
-  - path: /crm/v3/objects/contacts/search
+  - path: /crm/objects/2026-09/contacts/search
     method: POST
     corpus: contacts
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/companies/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/companies/search
     method: POST
     corpus: companies
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/deals/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/deals/search
     method: POST
     corpus: deals
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/tickets/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/tickets/search
     method: POST
     corpus: tickets
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/calls/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/calls/search
     method: POST
     corpus: calls
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/emails/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/emails/search
     method: POST
     corpus: emails
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/meetings/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/meetings/search
     method: POST
     corpus: meetings
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/tasks/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/tasks/search
     method: POST
     corpus: tasks
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
-  - path: /crm/v3/objects/notes/search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  - path: /crm/objects/2026-09/notes/search
     method: POST
     corpus: notes
     response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}, total: 0}}}
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
+  # Custom-object search honors filterGroups, sorts, limit, after and total.
+  # ``corpus`` here only targets synthesize_future_records at lfcc_asset; the
+  # handler serves the request. Undeclared objectTypeIds get HubSpot's 400.
+  - path: /crm/objects/2026-09/{object_type}/search
+    method: POST
+    corpus: lfcc_asset
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.search:serve_search
+    synthesize_future_records: {cursor_field: updatedAt, count: 3}
