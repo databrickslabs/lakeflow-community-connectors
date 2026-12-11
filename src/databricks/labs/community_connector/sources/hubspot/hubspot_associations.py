@@ -1,0 +1,420 @@
+"""Complete association batch reads with independent per-parent pagination.
+
+The injected POST callback owns HTTP status handling, throttling and 429 retries.
+This helper reconciles the returned protocol payload and never returns partial data.
+"""
+
+import time
+from typing import Callable
+from urllib.parse import quote
+
+from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
+    HUBSPOT_MAX_BACKOFF_S,
+    HUBSPOT_MAX_RETRIES,
+)
+
+ASSOCIATION_BATCH_READ_SIZE = 1000
+ASSOCIATION_MIN_INTERVAL_S = 0.11
+ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
+ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
+    "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
+    "INVALID_AUTHENTICATION", "RATE_LIMITS", "INTERNAL_ERROR",
+    "FORBIDDEN", "CONFLICT",
+})
+ASSOCIATION_TYPE_CATEGORIES = frozenset({
+    "HUBSPOT_DEFINED", "INTEGRATOR_DEFINED", "USER_DEFINED", "WORK",
+})
+
+
+def _association_error_labels(errors: list) -> tuple[str, str]:
+    """Emit only fixed diagnostic labels, never arbitrary API error text."""
+    categories, codes = set(), set()
+
+    def label(value):
+        if isinstance(value, str) and value in ASSOCIATION_SAFE_ERROR_LABELS:
+            return value
+        return "UNKNOWN"
+
+    for error in errors:
+        if not isinstance(error, dict):
+            categories.add("UNKNOWN")
+            continue
+        if "category" in error:
+            categories.add(label(error["category"]))
+        details = error.get("errors", [])
+        if not isinstance(details, list):
+            codes.add("UNKNOWN")
+            continue
+        for detail in details:
+            if isinstance(detail, dict) and "code" in detail:
+                codes.add(label(detail["code"]))
+            elif not isinstance(detail, dict):
+                codes.add("UNKNOWN")
+    return "|".join(sorted(categories)) or "NONE", "|".join(sorted(codes)) or "NONE"
+
+
+def _association_identifier(value, kind: str) -> str:
+    # HubSpot may encode object IDs as JSON numbers or strings. Never coerce
+    # booleans, nulls, containers or fractional numbers into plausible IDs.
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return str(value)
+    if isinstance(value, str) and value and value.strip() == value:
+        return value
+    raise RuntimeError(f"Malformed HubSpot association {kind}")
+
+
+def _association_edge(kind: dict) -> tuple[int, str, str | None]:
+    """Return a validated association type, category and optional label."""
+    type_id = kind.get("typeId") if isinstance(kind, dict) else None
+    if (
+        not isinstance(kind, dict)
+        or not isinstance(type_id, int)
+        or isinstance(type_id, bool)
+        or type_id < 0
+        or kind.get("category") not in ASSOCIATION_TYPE_CATEGORIES
+    ):
+        raise RuntimeError("Malformed HubSpot association type")
+    label = kind.get("label")
+    if label in (None, ""):
+        label = None
+    elif not isinstance(label, str):
+        raise RuntimeError("Malformed HubSpot association type")
+    return kind["typeId"], kind["category"], label
+
+
+def _association_next_cursor(result: dict):
+    if "paging" not in result:
+        return None
+    paging = result["paging"]
+    if not isinstance(paging, dict):
+        raise RuntimeError("Malformed HubSpot association paging")
+    if "next" not in paging:
+        return None
+    next_page = paging["next"]
+    if not isinstance(next_page, dict) or "after" not in next_page:
+        raise RuntimeError("Malformed HubSpot association next page")
+    return _association_identifier(next_page["after"], "cursor")
+
+
+class HubspotAssociations:
+    """Read all associations for each requested parent, or raise."""
+
+    def __init__(
+        self,
+        base_url: str,
+        post: Callable[[str, str, dict, float], dict],
+        sleep: Callable[[float], None] = time.sleep,
+        *,
+        get: Callable[[str, str, dict, float], dict | None] | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._post = post
+        self._sleep = sleep
+        self._get = get
+
+    def read(  # pylint: disable=too-many-locals,too-many-nested-blocks,too-many-statements
+        self,
+        from_type: str,
+        to_type: str,
+        parent_ids: list[str],
+        *,
+        with_types: bool = False,
+    ) -> dict[str, list]:
+        """Return sorted unique target IDs or typed edges.
+
+        Five additional attempts are allowed for each unresolved parent/page.
+        Successful pages reset that budget, so legitimate page counts are unlimited.
+        Non-COMPLETE batches are validated but their results are not committed.
+        A COMPLETE batch with errors still commits the parents it returned, and
+        each parent its own NO_ASSOCIATIONS_FOUND error names resolves to no
+        links. When every error is OBJECT_NOT_FOUND, the missing parents are
+        read with the per-parent GET at once; otherwise only they retry.
+
+        The injected ``get`` returns ``None`` when HubSpot answers 404, which
+        means the parent (or its association route) was not found; the
+        reader then confirms against the base object before trusting it.
+        """
+        parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
+        if len(set(parents)) != len(parents):
+            raise RuntimeError("Duplicate HubSpot association requested parent ID")
+        targets = {parent: set() for parent in parents}
+        url = (
+            f"{self.base_url}/crm/associations/2026-09/"
+            f"{from_type}/{to_type}/batch/read"
+        )
+        for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
+            pending = dict.fromkeys(parents[start : start + ASSOCIATION_BATCH_READ_SIZE])
+            retries = dict.fromkeys(pending, 0)
+            pages = dict.fromkeys(pending, 0)
+            seen = {parent: set() for parent in pending}
+            while pending:
+                inputs = [
+                    {"id": parent, **({"after": cursor} if cursor is not None else {})}
+                    for parent, cursor in pending.items()
+                ]
+                data = self._post(
+                    "associations", url, {"inputs": inputs}, ASSOCIATION_MIN_INTERVAL_S
+                )
+                results = self._validate_results(data, pending, with_types=with_types)
+                errors = data.get("errors", [])
+                error_count = data.get("numErrors", 0)
+                if (not isinstance(errors, list) or isinstance(error_count, bool)
+                        or not isinstance(error_count, int) or error_count < 0):
+                    raise RuntimeError("Malformed HubSpot association error envelope")
+                # Validate every NO_ASSOCIATIONS_FOUND error whatever the batch
+                # status, so a malformed one always fails closed with a wrapped
+                # RuntimeError. Only a COMPLETE batch may resolve parents.
+                empty = self._empty_association_parents(data)
+                if data.get("status") != "COMPLETE":
+                    empty = set()
+                # A COMPLETE batch made only of OBJECT_NOT_FOUND errors names
+                # parents HubSpot could not read; the per-parent GET settles
+                # those at once instead of after the whole retry budget.
+                reconcile = self._get is not None and self._can_reconcile_not_found(data)
+                unresolved = []
+                for parent in list(pending):
+                    if parent in empty and parent not in results:
+                        # NO_ASSOCIATIONS_FOUND names its parent in
+                        # context.fromObjectId, so each such parent is answered
+                        # on its own, whatever else the batch carries: record
+                        # the empty set instead of retrying it.
+                        del pending[parent]
+                        continue
+                    # A returned parent page is valid on its own: HubSpot
+                    # answered it. Keep it even when the same batch carries
+                    # errors, and retry only the parents that are missing.
+                    if data.get("status") != "COMPLETE" or parent not in results:
+                        if reconcile and parent not in results:
+                            # GET and batch cursors are not interchangeable, so
+                            # a fresh read replaces any pages already taken.
+                            targets[parent] = self._read_one(
+                                from_type, to_type, parent, with_types=with_types
+                            )
+                            del pending[parent]
+                            continue
+                        if retries[parent] >= HUBSPOT_MAX_RETRIES:
+                            status = data.get("status")
+                            if not isinstance(status, str) or status not in {
+                                "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
+                            }:
+                                status = "MISSING" if status is None else "UNKNOWN"
+                            categories, codes = _association_error_labels(errors)
+                            raise RuntimeError(
+                                "Incomplete HubSpot associations: exhausted retries "
+                                f"(from_type={from_type}, to_type={to_type}, "
+                                f"status={status}, requested={len(pending)}, "
+                                f"returned={len(results)}, errors={len(errors)}, "
+                                f"numErrors={error_count}, "
+                                f"error_categories={categories}, error_codes={codes})"
+                            )
+                        retries[parent] += 1
+                        unresolved.append(retries[parent])
+                        continue
+                    found, cursor = results[parent]
+                    pages[parent] += 1
+                    if pages[parent] > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                        raise RuntimeError("HubSpot association parent exceeded the page limit")
+                    if cursor is not None and cursor in seen[parent]:
+                        raise RuntimeError("Repeated or cyclic HubSpot association cursor")
+                    targets[parent].update(found)
+                    if cursor is None:
+                        del pending[parent]
+                    else:
+                        seen[parent].add(cursor)
+                        pending[parent] = cursor
+                        retries[parent] = 0
+                if unresolved:
+                    self._sleep(min(2.0 ** (max(unresolved) - 1), HUBSPOT_MAX_BACKOFF_S))
+        if not with_types:
+            return {parent: sorted(ids) for parent, ids in targets.items()}
+
+        def edge(item):
+            object_id, type_id, category, label = item
+            return {
+                "id": object_id,
+                "typeId": type_id,
+                "category": category,
+                "label": label,
+            }
+
+        return {
+            parent: sorted(
+                (edge(item) for item in found),
+                key=lambda item: (
+                    item["id"],
+                    -1 if item["typeId"] is None else item["typeId"],
+                    item["category"] or "",
+                    item["label"] or "",
+                ),
+            )
+            for parent, found in targets.items()
+        }
+
+    @staticmethod
+    def _empty_association_parents(data: dict) -> set:
+        """Parents HubSpot explicitly reported as having no associations.
+
+        A parent with no links is not a missing parent: the batch read returns
+        ``status: COMPLETE`` with an ``OBJECT_NOT_FOUND`` error whose
+        ``subCategory`` is ``crm.associations.NO_ASSOCIATIONS_FOUND`` and whose
+        ``context.fromObjectId`` names that parent. Trusting that answer avoids
+        five retries plus two per-parent requests for every association-less
+        record, which otherwise dominates a large snapshot.
+
+        Only the explicit sub-category is trusted. Any other OBJECT_NOT_FOUND
+        (for example a parent that genuinely does not exist) still retries and
+        may still fall back to a per-parent read.
+
+        Every NO_ASSOCIATIONS_FOUND error is validated, whatever its category
+        or the batch status, so a malformed context always raises a wrapped
+        RuntimeError instead of reaching code that would hash its values.
+        """
+        empty = set()
+        errors = data.get("errors")
+        if not isinstance(errors, list):
+            return empty
+        for error in errors:
+            if not isinstance(error, dict):
+                continue
+            if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
+                continue
+            context = error.get("context")
+            if not isinstance(context, dict):
+                raise RuntimeError(
+                    "Malformed HubSpot NO_ASSOCIATIONS_FOUND error context"
+                )
+            parents = context.get("fromObjectId")
+            if not isinstance(parents, list):
+                raise RuntimeError(
+                    "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                )
+            for parent in parents:
+                if not isinstance(parent, str) or not parent:
+                    raise RuntimeError(
+                        "Malformed HubSpot NO_ASSOCIATIONS_FOUND parent IDs"
+                    )
+                if error.get("category") == "OBJECT_NOT_FOUND":
+                    empty.add(parent)
+        return empty
+
+    @staticmethod
+    def _can_reconcile_not_found(data: dict) -> bool:
+        errors = data.get("errors")
+        count = data.get("numErrors")
+        return (
+            data.get("status") == "COMPLETE"
+            and isinstance(data.get("results"), list)
+            and isinstance(errors, list) and bool(errors)
+            and isinstance(count, int) and not isinstance(count, bool)
+            and count == len(errors)
+            and all(isinstance(error, dict) and error.get("category") == "OBJECT_NOT_FOUND"
+                    for error in errors)
+        )
+
+    def _read_one(
+        self, from_type: str, to_type: str, parent: str, *, with_types: bool = False
+    ) -> set:
+        encoded_from = quote(from_type, safe="")
+        encoded_parent = quote(parent, safe="")
+        base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
+        url = f"{base}/associations/{quote(to_type, safe='')}"
+        targets, seen = set(), set()
+        cursor = None
+        pages = 0
+        while True:
+            params = {"limit": 500, **({"after": cursor} if cursor is not None else {})}
+            data = self._get("associations", url, params, ASSOCIATION_MIN_INTERVAL_S)
+            if data is None:
+                if not self._parent_is_live(base, parent):
+                    return set()
+                raise RuntimeError("HubSpot association GET failed for an existing parent")
+            pages += 1
+            if pages > ASSOCIATION_MAX_PAGES_PER_PARENT:
+                raise RuntimeError("HubSpot association parent exceeded the page limit")
+            if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
+                    or any(key in data for key in ("errors", "numErrors", "category"))
+                    or data.get("status", "COMPLETE") != "COMPLETE"):
+                raise RuntimeError("Malformed HubSpot association GET collection")
+            for result in data["results"]:
+                if not isinstance(result, dict):
+                    raise RuntimeError("Malformed HubSpot association GET target")
+                object_id = _association_identifier(
+                    result.get("toObjectId"), "GET target ID"
+                )
+                kinds = result.get("associationTypes")
+                if not isinstance(kinds, list):
+                    raise RuntimeError("Malformed HubSpot association GET target")
+                if with_types:
+                    if not kinds:
+                        targets.add((object_id, None, None, None))
+                    for kind in kinds:
+                        type_id, category, label = _association_edge(kind)
+                        targets.add((object_id, type_id, category, label))
+                else:
+                    targets.add(object_id)
+            cursor = _association_next_cursor(data)
+            if cursor is None:
+                break
+            if cursor in seen:
+                raise RuntimeError("Repeated or cyclic HubSpot association GET cursor")
+            seen.add(cursor)
+        if not targets:
+            # An empty collection cannot establish that the parent still exists.
+            if not self._parent_is_live(base, parent):
+                return set()
+        return targets
+
+    def _parent_is_live(self, base: str, parent: str) -> bool:
+        obj = self._get(
+            "associations",
+            base,
+            {"properties": "hs_object_id", "archived": "false"},
+            ASSOCIATION_MIN_INTERVAL_S,
+        )
+        if obj is None:
+            return False
+        if (not isinstance(obj, dict) or obj.get("archived") is not False
+                or any(key in obj for key in ("errors", "numErrors", "category"))
+                or obj.get("status", "COMPLETE") != "COMPLETE"
+                or _association_identifier(obj.get("id"), "GET parent ID") != parent):
+            raise RuntimeError("Unproven HubSpot association GET parent identity")
+        return True
+
+    @staticmethod
+    def _validate_results(data, pending: dict, *, with_types: bool = False) -> dict:
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed HubSpot association batch")
+        results = data.get("results", [])
+        if not isinstance(results, list):
+            raise RuntimeError("Malformed HubSpot association results")
+        parsed = {}
+        for result in results:
+            if not isinstance(result, dict) or not isinstance(result.get("from"), dict):
+                raise RuntimeError("Malformed HubSpot association parent")
+            parent = _association_identifier(result["from"].get("id"), "parent ID")
+            if parent not in pending or parent in parsed:
+                raise RuntimeError("Unrequested or duplicate HubSpot association parent")
+            if not isinstance(result.get("to"), list):
+                raise RuntimeError("Malformed HubSpot association target list")
+            found = set()
+            for target in result["to"]:
+                if not isinstance(target, dict):
+                    raise RuntimeError("Malformed HubSpot association target")
+                object_id = _association_identifier(
+                    target.get("toObjectId"), "target ID"
+                )
+                validated = []
+                if with_types:
+                    kinds = target.get("associationTypes")
+                    if kinds is not None and not isinstance(kinds, list):
+                        raise RuntimeError("Malformed HubSpot association type")
+                    validated = [_association_edge(kind) for kind in (kinds or [])]
+                if with_types:
+                    if not validated:
+                        found.add((object_id, None, None, None))
+                    for type_id, category, label in validated:
+                        found.add((object_id, type_id, category, label))
+                else:
+                    found.add(object_id)
+            parsed[parent] = (found, _association_next_cursor(result))
+        return parsed
