@@ -1303,7 +1303,7 @@ def register_lakeflow_source(spark):
         # ------------------------------------------------------------------ #
 
         def list_tables(self) -> list[str]:
-            return list(SUPPORTED_TABLES)
+            return [t for t in SUPPORTED_TABLES if self._include_dq or t not in DQ_TABLES]
 
         def get_table_schema(
             self, table_name: str, table_options: dict[str, str]
@@ -1331,7 +1331,7 @@ def register_lakeflow_source(spark):
             if table_name == "terms":
                 return self._read_terms(start_offset, table_options)
             if table_name in DQ_TABLES:
-                if not (self._include_dq or _enabled(table_options.get(_DQ_OPTION))):
+                if not self._include_dq:
                     raise ValueError(
                         f"{table_name} reads the Purview Data Quality API, which is in preview; "
                         f"set the connection option {_DQ_OPTION} to 'true' to enable it"

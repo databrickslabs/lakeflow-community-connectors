@@ -28,7 +28,7 @@ Provide the following **connection-level** options when configuring the connecto
 | `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. | `72f988bf-...` |
 | `endpoint` | string | no | Unified Catalog data-plane base URL. Defaults to the shared endpoint `https://api.purview-service.microsoft.com`. Override only for sovereign / non-public clouds. | `https://api.purview-service.microsoft.com` |
 | `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. | `100` |
-| `include_data_quality` | string | no | `"true"` enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Off by default: reading a `dq_*` table without it fails with an error naming this option. | `true` |
+| `include_data_quality` | string | no | `"true"` enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
 
 Every emitted row carries a non-null `purview_tenant_id` column so tables from multiple Purview tenants can be disambiguated downstream.
 
@@ -67,7 +67,7 @@ The connection can be created through the Lakeflow Community Connector UI ("Add 
 
 ## Supported Objects
 
-The Microsoft Purview connector exposes a **static list** of **6 tables**. The three data quality tables are opt-in (`include_data_quality`), because the Data Quality API is in preview:
+The Microsoft Purview connector exposes **6 tables**. The three data quality tables are opt-in, because the Data Quality API is in preview: they are listed only when the connection sets `include_data_quality` to `true`.
 
 - `business_domains` — governance domains: the top-level organizational structure of the Unified Catalog (functional units, lines of business, data domains, etc.).
 - `data_products` — curated, published collections of data assets with owners, business use, terms of use, documentation, and endorsement status.
@@ -107,9 +107,9 @@ All tables work with no options. Optional table-specific options narrow the extr
 | `business_domains` | None | `write_only` | `write_only=true` maps to the endpoint's `writeOnly` filter (domains the principal can write). |
 | `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). |
 | `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. |
-| `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id`, `include_data_quality` | `domain_id` reads that domain and every subdomain below it. `include_data_quality` can also be set here instead of on the connection. |
+| `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` reads that domain and every subdomain below it. |
 
-To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size, include_data_quality`. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
+To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size`. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
 
 ### Schema highlights
 

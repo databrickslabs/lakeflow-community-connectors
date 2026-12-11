@@ -849,14 +849,19 @@ def _read(conn, table, **table_options):
 
 
 class TestDataQualityTables:
-    def test_listed_but_read_only_with_the_option(self):
-        conn = _connector()
-        assert set(_DQ_TABLES) <= set(conn.list_tables())
+    @pytest.mark.parametrize("options", [{}, {"include_data_quality": "false"}])
+    def test_listed_and_read_only_with_the_connection_option(self, options):
+        # {} is a 1.0.x connection after an upgrade: it has no such option.
+        conn = _connector(**options)
+        assert conn.list_tables() == ["business_domains", "data_products", "terms"]
         for table in _DQ_TABLES:
-            with pytest.raises(ValueError, match="include_data_quality"):
+            with pytest.raises(ValueError, match="connection option include_data_quality"):
                 conn.read_table(table, {}, {})
-        conn._session = _Router(_routes())
-        assert _read(conn, "dq_rules", include_data_quality="true")
+            # A table option doesn't enable them; only the connection option does.
+            with pytest.raises(ValueError, match="connection option include_data_quality"):
+                conn.read_table(table, {}, {"include_data_quality": "true"})
+        assert set(_DQ_TABLES) <= set(_dq().list_tables())
+        assert _read(_dq(), "dq_rules")
 
     def test_snapshots_keyed_by_domain_product_and_asset(self):
         meta = {t: _connector().read_table_metadata(t, {}) for t in _DQ_TABLES}

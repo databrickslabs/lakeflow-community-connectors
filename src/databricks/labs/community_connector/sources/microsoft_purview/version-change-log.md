@@ -9,7 +9,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - `business_domains`, `data_products` and `terms` now follow a `nextLink` after an empty page instead of stopping there, fail on a `nextLink` they already followed, and fail on a page without a records list instead of reading it as empty.
 
 ### Compatibility
-- Existing tables keep their schemas and ingestion types. A read that got an empty page with a `nextLink` now continues to the next page.
+- Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.1. A read that got an empty page with a `nextLink` now continues to the next page.
 - The `dq_*` tables need a Purview role that can read data quality, and read access to the domains' data products and data assets. Tested against the source simulator only (`needs-live-testing`).
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0` (adds the upper cap).
 
