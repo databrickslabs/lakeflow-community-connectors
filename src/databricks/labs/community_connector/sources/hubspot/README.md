@@ -26,7 +26,7 @@ To configure the HubSpot connector, you'll need to provide the following paramet
 7. Store the token securely (you won't be able to see it again)
 
 > **`emails` needs `sales-email-read`.** Without it,
-> `GET /crm/properties/2026-09/emails` and `GET /crm/objects/2026-09/emails`
+> `GET /properties/v2/emails/properties` and `GET /crm/v3/objects/emails`
 > return HTTP 403; with it granted, the properties, object, and search
 > requests for `emails` succeed. The error names an internal scope
 > (`connected-email-data-access`) that does not appear in the Private App
@@ -60,7 +60,8 @@ The HubSpot connector supports the following CRM objects with dynamic schema dis
 
 ### Custom objects and associations
 
-Custom tables keep their lowercase schema names while API requests use HubSpot's
+Custom tables keep their lowercase schema names. Property discovery uses that
+name (as v0.1.0 did); object, search, and association requests use HubSpot's
 canonical `objectTypeId`. Directional schema definitions add association columns
 for standard, custom, and self relationships. Association batch reads page each
 parent independently and fail before checkpointing if a response is incomplete.
@@ -82,14 +83,28 @@ change that behavior:
 |---|---|---|
 | `associations` | omitted, empty, or comma-separated names | Fetch all discovered targets, none, or the named subset. Unknown names fail validation. |
 | `association_value_mode` | `ids` (default), `typed` | Emit `array<string>` IDs or structs containing `id`, `typeId`, `category`, and `label`. |
+| `association_hydration` | `legacy` (default), `complete` | `legacy` keeps v0.1.0's association values (see below). `complete` reads every parent's full association set through the v4 association batch API on every read path. |
 | `association_sync_mode` | `incremental` (default), `full_refresh` | Refresh relationships with changed parents or rescan all parents as a snapshot so removals can be reconciled. |
 | `custom_object_deletes` | `false` (default), `true` | Opt a custom object into archived-record reconciliation without changing existing defaults. |
 
+`association_hydration=legacy` (the default) reproduces v0.1.0 exactly, so
+existing pipelines upgrade without a full refresh: full (snapshot) reads fill
+association columns from HubSpot's list-embedded associations
+(`GET /crm/v3/objects/{type}?associations=...`, values in HubSpot's order), and
+incremental search reads and delete reads write `[]`. Every association column
+of a table follows that one rule; columns v0.1.0 could not fill this way
+(custom-object targets, `association_value_mode=typed`) are read per parent on
+full reads and are also `[]` on incremental reads.
+
+`association_hydration=complete` fills every association column on every read
+path with the parent's complete, de-duplicated association set (IDs in numeric
+order). Because legacy incremental reads wrote `[]`, tables ingested before the
+switch hold empty arrays for rows last written by an incremental read. To
+repair that history, set `association_hydration=complete` and run a one-time
+full refresh of the table; later incremental runs keep the columns complete.
+
 `association_sync_mode=full_refresh` makes the entire table a snapshot, not only
 its association columns; archived-record delete reads do not run in that mode.
-If historical empty associations need repair, a downstream migration can
-optionally run this mode once, then return to incremental mode. It is not
-required to upgrade or to populate associations on newly changed parent rows.
 
 ### Object Details
 
@@ -153,12 +168,12 @@ required to upgrade or to populate associations on newly changed parent rows.
 
 ### Custom object tables
 
-- **Discovery**: `list_tables()` reads `GET /crm-object-schemas/2026-09/schemas`
-  (falling back to `GET /crm/v3/schemas` on 404/410) and adds one table per
-  custom object schema after the nine standard tables.
-- **Table name**: the schema `name`, lowercased. Every API request for the
-  table uses the schema's canonical `objectTypeId` (for example `2-90000001`),
-  so renaming a custom object's labels does not rename the table. A name that
+- **Discovery**: `list_tables()` reads `GET /crm/v3/schemas` and adds one table
+  per custom object schema after the nine standard tables.
+- **Table name**: the schema `name`, lowercased. Object, search, and
+  association requests for the table use the schema's canonical `objectTypeId`
+  (for example `2-90000001`), so renaming a custom object's labels does not
+  rename the table. A name that
   collides with a standard table or another custom object fails discovery
   rather than silently shadowing a table.
 - **Primary key / cursor**: `id` / `updatedAt` (search on `hs_lastmodifieddate`).
@@ -166,7 +181,7 @@ required to upgrade or to populate associations on newly changed parent rows.
   (archived records are removed on later runs).
 - **Columns**: `id`, `createdAt`, `updatedAt`, `archived`, one association column
   per associated table declared in the schema's association definitions, and the
-  nested `properties` struct built from `GET /crm/properties/2026-09/{objectTypeId}`.
+  nested `properties` struct built from `GET /properties/v2/{table}/properties`.
   Association definitions also add a column for the custom object to the
   associated standard tables (for example `contacts.<custom_object>`). Edges to
   HubSpot-internal types the connector does not model (such as postal mail) are
@@ -248,4 +263,4 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **Schema Changes**: Update connector code if HubSpot adds new fields
 
 **Error Handling:**
-Custom-object schema discovery and association reads retry HTTP 429, 500, 502, and 503 (honouring `Retry-After`). CRM object list, search, and property requests are not retried. An unexpected or unhandled status fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET means the parent no longer exists; custom-object discovery tolerates 403 (standard tables only); and a 404 or 410 from the date-versioned schema route falls back to `GET /crm/v3/schemas`. Check the pipeline logs for the failing endpoint and status.
+Custom-object schema discovery and association reads retry HTTP 429, 500, 502, and 503 (honouring `Retry-After`). CRM object list, search, and property requests are not retried. An unexpected or unhandled status fails the read before its offset is checkpointed, so the next run resumes from the last committed cursor. Handled statuses: association batch reads accept HTTP 207 (partial results with per-parent `NO_ASSOCIATIONS_FOUND` errors); a 404 from the per-parent association GET means the parent no longer exists; custom-object discovery tolerates 403 (standard tables only); and any other schema-discovery status fails CRM reads closed. Check the pipeline logs for the failing endpoint and status.

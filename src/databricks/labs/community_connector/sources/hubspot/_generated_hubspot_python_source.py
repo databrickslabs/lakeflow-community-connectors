@@ -657,6 +657,11 @@ def register_lakeflow_source(spark):
         raise RuntimeError(f"Malformed HubSpot association {kind}")
 
 
+    def _association_id_order(value: str) -> tuple:
+        """Order HubSpot's numeric IDs numerically (``9`` before ``10``)."""
+        return (0, int(value), "") if value.isdigit() else (1, 0, value)
+
+
     def _association_edge(kind: dict) -> tuple[int, str, str | None]:
         """Return a validated association type, category and optional label."""
         type_id = kind.get("typeId") if isinstance(kind, dict) else None
@@ -714,7 +719,7 @@ def register_lakeflow_source(spark):
             *,
             with_types: bool = False,
         ) -> dict[str, list]:
-            """Return sorted unique target IDs or typed edges.
+            """Return unique target IDs (numeric order) or typed edges.
 
             Five additional attempts are allowed for each unresolved parent/page.
             Successful pages reset that budget, so legitimate page counts are unlimited.
@@ -727,7 +732,7 @@ def register_lakeflow_source(spark):
                 raise RuntimeError("Duplicate HubSpot association requested parent ID")
             targets = {parent: set() for parent in parents}
             url = (
-                f"{self.base_url}/crm/associations/2026-09/"
+                f"{self.base_url}/crm/v4/associations/"
                 f"{from_type}/{to_type}/batch/read"
             )
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
@@ -828,7 +833,10 @@ def register_lakeflow_source(spark):
                     if unresolved:
                         self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
             if not with_types:
-                return {parent: sorted(ids) for parent, ids in targets.items()}
+                return {
+                    parent: sorted(ids, key=_association_id_order)
+                    for parent, ids in targets.items()
+                }
 
             def edge(item):
                 object_id, type_id, category, label = item
@@ -843,7 +851,7 @@ def register_lakeflow_source(spark):
                 parent: sorted(
                     (edge(item) for item in found),
                     key=lambda item: (
-                        item["id"],
+                        _association_id_order(item["id"]),
                         -1 if item["typeId"] is None else item["typeId"],
                         item["category"] or "",
                         item["label"] or "",
@@ -935,8 +943,11 @@ def register_lakeflow_source(spark):
         ) -> set:
             encoded_from = quote(from_type, safe="")
             encoded_parent = quote(parent, safe="")
-            base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
-            url = f"{base}/associations/{quote(to_type, safe='')}"
+            base = f"{self.base_url}/crm/v3/objects/{encoded_from}/{encoded_parent}"
+            url = (
+                f"{self.base_url}/crm/v4/objects/{encoded_from}/{encoded_parent}"
+                f"/associations/{quote(to_type, safe='')}"
+            )
             targets, seen = set(), set()
             cursor = None
             pages = 0
@@ -1138,10 +1149,8 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
     ########################################################
 
-    HUBSPOT_SCHEMA_ROUTES = (
-        "/crm-object-schemas/2026-09/schemas",
-        "/crm/v3/schemas",
-    )
+    HUBSPOT_SCHEMA_ROUTE = "/crm/v3/schemas"
+    ASSOCIATION_HYDRATION_MODES = ("legacy", "complete")
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1260,6 +1269,13 @@ def register_lakeflow_source(spark):
                 "associations": [],
                 "supports_deletes": False,  # Custom objects don't support archived queries by default
             }
+            # Master's built-in association columns. In the default ``legacy``
+            # hydration mode these keep master's exact values: HubSpot's embedded
+            # list associations on full reads and [] on search and delete reads.
+            self._legacy_associations = {
+                name: tuple(config["associations"])
+                for name, config in self._object_config.items()
+            }
             self._http = HubspotHttpClient(self.auth_header)
             self._associations = HubspotAssociations(
                 self.base_url,
@@ -1342,20 +1358,14 @@ def register_lakeflow_source(spark):
             return standard_tables
 
         def _get_custom_schemas(self):
-            last_status = None
-            for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
-                response = self._http.get(
-                    self.base_url + route, operation="schema discovery GET"
-                )
-                last_status = response.status_code
-                if last_status in {200, 403}:
-                    return response
-                if last_status in {404, 410} and route_index == 0:
-                    continue
-                raise RuntimeError(
-                    f"HubSpot schema discovery failed: HTTP {last_status}"
-                )
-            raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+            response = self._http.get(
+                self.base_url + HUBSPOT_SCHEMA_ROUTE, operation="schema discovery GET"
+            )
+            if response.status_code in {200, 403}:
+                return response
+            raise RuntimeError(
+                f"HubSpot schema discovery failed: HTTP {response.status_code}"
+            )
 
         def _discover_custom_objects(self) -> List[str]:
             """
@@ -1556,6 +1566,44 @@ def register_lakeflow_source(spark):
                 raise ValueError("association_value_mode must be ids or typed")
             return mode
 
+        @staticmethod
+        def _association_hydration(table_options: Dict[str, str] | None) -> str:
+            """``legacy`` (default) keeps master's association values; ``complete``
+            reads every parent's full association set on every read path."""
+            mode = (table_options or {}).get("association_hydration", "legacy")
+            if mode not in ASSOCIATION_HYDRATION_MODES:
+                raise ValueError("association_hydration must be legacy or complete")
+            return mode
+
+        def _association_plan(
+            self,
+            table_name: str,
+            associations: List[str],
+            association_value_mode: str,
+            hydration: str,
+            incremental: bool,
+        ) -> Tuple[List[str], List[str]]:
+            """Split association columns into ``(embedded, hydrated)`` targets.
+
+            ``embedded`` targets ride on the object-list request exactly as on
+            master (``&associations=...``); ``hydrated`` targets are read per
+            parent through the v4 association batch API. In ``legacy`` mode every
+            column follows master's contract: populated by full reads, [] on
+            search reads. Columns master could not populate (custom-object
+            targets, typed values) are hydrated on full reads only, so all
+            columns of a table follow the same rule. ``complete`` hydrates every
+            column on every read.
+            """
+            if hydration == "complete":
+                return [], list(associations)
+            if incremental:
+                return [], []
+            if association_value_mode == "typed":
+                return [], list(associations)
+            builtin = self._legacy_associations.get(table_name, ())
+            embedded = [name for name in associations if name in builtin]
+            return embedded, [name for name in associations if name not in builtin]
+
         def _association_cache_key(
             self, table_name: str, table_options: Dict[str, str] | None
         ) -> tuple:
@@ -1566,6 +1614,7 @@ def register_lakeflow_source(spark):
                 selected,
                 self._association_sync_mode(options),
                 self._association_value_mode(options),
+                self._association_hydration(options),
                 options.get("custom_object_deletes", "false"),
             )
 
@@ -1671,6 +1720,7 @@ def register_lakeflow_source(spark):
             property_names = [prop["name"] for prop in properties]
             associations = self._get_associations_for_object(table_name, table_options)
             association_value_mode = self._association_value_mode(table_options)
+            association_hydration = self._association_hydration(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
             supports_deletes = self._supports_deletes(table_name, table_options)
@@ -1685,6 +1735,7 @@ def register_lakeflow_source(spark):
                 "property_names": property_names,
                 "associations": associations,
                 "association_value_mode": association_value_mode,
+                "association_hydration": association_hydration,
                 "ingestion_type": ingestion_type,
             }
 
@@ -1764,8 +1815,10 @@ def register_lakeflow_source(spark):
             """
             Fetch object properties from HubSpot Properties API
             """
-            api_type = self._get_api_object_type(object_type)
-            url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
+            # Master's v2 catalog, addressed by table name for standard and custom
+            # objects alike. The v3/date-versioned catalogs list extra properties,
+            # which would add columns to existing tables.
+            url = f"{self.base_url}/properties/v2/{object_type}/properties"
 
             try:
                 resp = requests.get(url, headers=self.auth_header, timeout=60)
@@ -1775,7 +1828,13 @@ def register_lakeflow_source(spark):
                         f"{resp.status_code} {resp.text}"
                     )
 
-                return resp.json()["results"]
+                properties = resp.json()
+                if not isinstance(properties, list):
+                    # Master's v2 route returns a bare array of property dicts.
+                    raise RuntimeError(
+                        f"Malformed HubSpot properties response for {object_type}"
+                    )
+                return properties
             except Exception as e:
                 # Re-raise (don't return an error dict): callers iterate this as a
                 # list of property dicts, so a dict here turns a real API error into
@@ -1891,8 +1950,14 @@ def register_lakeflow_source(spark):
                 if checkpoint:
                     records = [r for r in records if r.get("archivedAt", "") > checkpoint]
 
-                # Transform records
-                transformed_records = self._transform_records(records, table_name)
+                # Transform records. Association columns stay [] on delete rows,
+                # as on master.
+                transformed_records = self._transform_records(
+                    records,
+                    table_name,
+                    metadata.get("associations", []),
+                    metadata.get("association_value_mode", "ids"),
+                )
 
                 # Copy archivedAt to updatedAt for consistency with normal flow cursor
                 for i, transformed in enumerate(transformed_records):
@@ -1945,6 +2010,13 @@ def register_lakeflow_source(spark):
             cursor_property_field = metadata.get("cursor_property_field")
             associations = metadata.get("associations", [])
             association_value_mode = metadata.get("association_value_mode", "ids")
+            embedded, hydrated = self._association_plan(
+                table_name,
+                associations,
+                association_value_mode,
+                metadata.get("association_hydration", "legacy"),
+                incremental,
+            )
 
             # Only cap on the incremental path — full-refresh snapshots need
             # to drain everything in a single call to keep the snapshot atomic.
@@ -1972,7 +2044,7 @@ def register_lakeflow_source(spark):
                 else:
                     # Use objects API for full refresh
                     records, after = self._fetch_full_refresh_batch(
-                        table_name, property_names, associations, after, archived=False
+                        table_name, property_names, embedded, after, archived=False
                     )
 
                 if not records:
@@ -2002,7 +2074,7 @@ def register_lakeflow_source(spark):
             # 100-record pages cuts association POST volume by up to 10x. The
             # association reader still chunks and reconciles per parent.
             self._hydrate_associations(
-                table_name, raw_records, associations, association_value_mode
+                table_name, raw_records, hydrated, association_value_mode
             )
             # Transform records
             all_records = self._transform_records(
@@ -2060,13 +2132,16 @@ def register_lakeflow_source(spark):
             """Fetch a batch of records using full refresh API"""
             archived_param = "true" if archived else "false"
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/objects/2026-09/{api_type}?limit=100&archived={archived_param}"
+            url = f"{self.base_url}/crm/v3/objects/{api_type}?limit=100&archived={archived_param}"
 
             if after:
                 url += f"&after={after}"
             if property_names:
                 url += f"&properties={','.join(property_names)}"
-            # Associations are read separately so each parent can be fully paged.
+            if associations:
+                # Master's embedded associations (legacy mode only); complete
+                # hydration reads them per parent instead.
+                url += f"&associations={','.join(associations)}"
 
             resp = requests.get(url, headers=self.auth_header, timeout=60)
             if resp.status_code != 200:
@@ -2123,7 +2198,7 @@ def register_lakeflow_source(spark):
                 search_body["after"] = after
 
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
+            url = f"{self.base_url}/crm/v3/objects/{api_type}/search"
             resp = requests.post(url, headers=self.auth_header, json=search_body, timeout=60)
 
             if resp.status_code != 200:
@@ -2260,7 +2335,7 @@ def register_lakeflow_source(spark):
         def test_connection(self) -> dict:
             """Test the connection to HubSpot API"""
             try:
-                url = f"{self.base_url}/crm/objects/2026-09/contacts?limit=1"
+                url = f"{self.base_url}/crm/v3/objects/contacts?limit=1"
                 resp = requests.get(url, headers=self.auth_header, timeout=60)
 
                 if resp.status_code == 200:
