@@ -266,7 +266,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             )
         return response
 
-    def _discover_custom_objects(self) -> List[str]:  # pylint: disable=too-many-statements
+    def _discover_custom_objects(self) -> List[str]:
         """
         Discover custom objects from HubSpot CRM schemas API
         """
