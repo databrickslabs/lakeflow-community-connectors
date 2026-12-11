@@ -8,6 +8,7 @@ Newest releases first. Versions match `version` in `sources/azure_devops/pyproje
 - `workitems` with the `ids` option now follows the same `System.ChangedDate` watermark as the WIQL path. It used to return the listed items with an unchanged offset, so the first batch of a managed run aborted with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`.
 - `workitems` records the sorted `ids` list in its offset, so changing the list (or switching between `ids` and WIQL) re-reads the selected items once instead of waiting for one of them to change.
 - `System.ChangedDate` values are compared as timestamps, not strings (fractions of different lengths sorted wrongly).
+- `workitems` with `ids` and no `project` emits each listed item once, under its own `System.TeamProject`. The bulk GET ignores the project in its URL, so every item used to come back once per project, with the wrong `project_name` on all but one copy.
 - `workitem_revisions` reads the watermark token from `nextLink` when the last batch has no top-level `continuationToken`, as in Microsoft's documented example. Without it no watermark was saved, the next run re-read every revision with an unchanged offset, and the run aborted the same way.
 
 ### Compatibility

@@ -2108,6 +2108,9 @@ def register_lakeflow_source(spark):
 
             With the ``ids`` table option, only those items are fetched (no
             WIQL discovery), and rows come back only when one of them changes.
+            The bulk GET returns an item whatever project is in its URL, so when
+            ``ids`` spans several projects each item is kept only under its own
+            ``System.TeamProject`` and emitted once.
             The offset also records the sorted ``ids`` list, so changing the
             list (or switching between ``ids`` and WIQL) forces one batch with
             the current state of the selected items.
@@ -2124,6 +2127,7 @@ def register_lakeflow_source(spark):
             start_offset = start_offset or {}
             watermarks: dict[str, str] = dict(start_offset.get("watermarks", {}))
             all_records: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
             # A new id selection (including adding or removing ``ids``) must emit
             # the selected items even if none changed since the watermark.
             selection_changed = start_offset.get("ids") != ids_key
@@ -2137,7 +2141,10 @@ def register_lakeflow_source(spark):
                 records, max_changed = self._fetch_workitems_by_ids(
                     project, ids_to_fetch
                 )
-                all_records.extend(records)
+                for rec in records:
+                    if str(rec.get("id")) not in seen_ids:
+                        seen_ids.add(str(rec.get("id")))
+                        all_records.append(rec)
                 previous = _changed_date_key(watermarks.get(project))
                 current = _changed_date_key(max_changed)
                 if current is not None and (previous is None or current > previous):
@@ -2186,7 +2193,11 @@ def register_lakeflow_source(spark):
         def _fetch_workitems_by_ids(
             self, project: str, ids: list[str]
         ) -> tuple[list[dict[str, Any]], str | None]:
-            """Fetch work items by ID in batches of 200 (ADO bulk GET limit)."""
+            """Fetch work items by ID in batches of 200 (ADO bulk GET limit).
+
+            Items whose ``System.TeamProject`` names another project are dropped:
+            the bulk GET ignores the project in its URL.
+            """
             records: list[dict[str, Any]] = []
             max_changed: str | None = None
             batch_size = 200  # ADO bulk workitems GET hard limit
@@ -2205,6 +2216,12 @@ def register_lakeflow_source(spark):
                 )
                 for item in items:
                     rec = dict(item)
+                    fields = rec.get("fields")
+                    item_project = (
+                        fields.get("System.TeamProject") if isinstance(fields, dict) else None
+                    )
+                    if item_project and item_project.casefold() != project.casefold():
+                        continue
                     rec["organization"] = self.organization
                     rec["project_name"] = project
                     changed_date: str | None = None

@@ -9,7 +9,7 @@ Each test targets a specific past bug or contract so a future regression
 surfaces here instead of being reported by a user.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import patch, MagicMock
 
 import pytest
 
@@ -258,6 +258,32 @@ def test_workitems_new_ids_list_forces_one_batch(conn):
     again, offset2 = conn._read_workitems(offset, {"project": "proj1", "ids": "2,10,15"})
     assert list(again) == []
     assert offset2 == offset
+
+
+def test_workitems_ids_across_projects_emit_each_item_once(conn):
+    """With ``ids`` and no ``project``, every project is read and the bulk GET
+    returns the listed items whatever project is in the URL. Each item must
+    land once, under its own project, and only its project's watermark moves."""
+    body = {
+        "count": 2,
+        "value": [
+            {"id": 1, "rev": 1, "fields": {"System.Id": 1, "System.TeamProject": "ProjA",
+                                           "System.ChangedDate": "2024-01-01T10:00:00Z"}},
+            {"id": 2, "rev": 1, "fields": {"System.Id": 2, "System.TeamProject": "projB",
+                                           "System.ChangedDate": "2024-02-01T10:00:00Z"}},
+        ],
+    }
+    conn._session.get.return_value = _response(json_body=body)
+
+    with patch.object(conn, "_resolve_projects", return_value=["projA", "projB"]):
+        records, offset = conn._read_workitems({}, {"ids": "1,2"})
+
+    records = list(records)
+    assert sorted(r["id"] for r in records) == [1, 2]
+    assert {r["id"]: r["project_name"] for r in records} == {1: "projA", 2: "projB"}
+    assert offset["watermarks"] == {
+        "projA": "2024-01-01T10:00:00Z", "projB": "2024-02-01T10:00:00Z",
+    }
 
 
 def test_workitems_switch_from_ids_to_wiql_forces_one_batch(conn):
