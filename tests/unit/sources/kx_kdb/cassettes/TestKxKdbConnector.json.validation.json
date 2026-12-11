@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-11T01:06:19Z",
+  "generated_at": "2026-12-11T14:38:19Z",
   "endpoints": [],
   "summary": {
     "status": "clean",
@@ -21,7 +21,8 @@
     "managed_full_read_scope": "every date before the first date whose sym column holds an index past the end of the root sym file",
     "q_count_mismatches": 0,
     "q_null_mismatches": 0,
-    "managed_incremental_without_new_dates": "COMPLETED",
+    "managed_incremental_new_date": "COMPLETED: one batch with the next date; the table still equals q",
+    "managed_incremental_without_new_dates": "COMPLETED: no batch",
     "sym_index_guard_managed": "FAILED as expected on the first date with an out-of-range sym index; no rows committed for it",
     "sym_index_guard_q_fixture": "pass",
     "conversion_old_vs_new_mismatches": 0,
