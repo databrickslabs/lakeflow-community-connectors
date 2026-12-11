@@ -136,8 +136,13 @@ archive time, so the connector scans every archived page in
 `(checkpoint, init_ts]` before returning. `max_records_per_batch` then caps the
 rows returned, earliest `archivedAt` first, extended to the end of the last
 `archivedAt` group so the strict `archivedAt > checkpoint` resume skips
-nothing. Invalid records, conflicting duplicate IDs, malformed paging, and
-later-page failures fail the read before publishing a checkpoint.
+nothing. The full-archive scan is unavoidable for ID-ordered archives and
+repeats on every delete batch, so a small `max_records_per_batch` costs one
+full archive listing per batch. Scanned payloads are spooled to a temporary
+SQLite file (not held in memory) and streamed back in `(archivedAt, id)`
+order. Invalid records, conflicting duplicate IDs, malformed paging, and
+later-page failures fail the read before publishing a checkpoint; a partially
+scanned window never produces one.
 Archive reads cover records retained and returned by HubSpot; they do not detect
 hard deletes or records outside the source retention window.
 
@@ -170,9 +175,7 @@ cursor field. Example request body for `contacts` (`_search_body` in
   "filterGroups": [{
     "filters": [
       {"propertyName": "lastmodifieddate", "operator": "GT",
-       "value": "<checkpoint, epoch milliseconds>"},
-      {"propertyName": "lastmodifieddate", "operator": "LTE",
-       "value": "<init_ts, epoch milliseconds>"}
+       "value": "<checkpoint, epoch milliseconds>"}
     ]
   }],
   "sorts": [{"propertyName": "lastmodifieddate", "direction": "ASCENDING"}],
@@ -191,13 +194,18 @@ own between-group offsets) re-reads rows tied at its timestamp, and the PK
 merge stays idempotent. Only an `updatedAtId` offset skips tied rows, and only
 those with an ID at or below it. A first read starts `GTE` the epoch. If the
 batch cap is reached inside a timestamp group, the offset records
-`updatedAtId` so the next read resumes after that ID. The `LTE` upper bound is an init-time timestamp
-(`<init_ts>`) captured once per connector instance, which guarantees
-`Trigger.AvailableNow` termination. When a timestamp walk reaches HubSpot's
+`updatedAtId` so the next read resumes after that ID. As in v0.1.0 there is no
+upper bound: records modified after the connector started are returned too,
+and the incremental offset is capped at the init-time timestamp (`<init_ts>`,
+captured once per connector instance), so the next microbatch short-circuits
+and `Trigger.AvailableNow` terminates. Full reads return the real latest
+`updatedAt`, uncapped, as in v0.1.0. When a timestamp walk reaches HubSpot's
 10,000-result search window, the connector re-reads the last timestamp on that
 page as a tie with `EQ <timestamp>` (plus `hs_object_id GT <last id>` once a
-tie page itself reaches the window), sorted by `hs_object_id`. `limit` is lowered to the remaining `max_records_per_batch`
-budget when that option is set.
+tie page itself reaches the window), sorted by `hs_object_id`; a walk whose
+window ends past `<init_ts>` stops there instead of restarting, so records that
+keep changing cannot keep a read running. `limit` is lowered to the remaining
+`max_records_per_batch` budget when that option is set.
 
 ## References
 

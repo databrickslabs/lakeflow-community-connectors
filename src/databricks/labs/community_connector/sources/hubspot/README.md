@@ -259,10 +259,13 @@ Incremental searches use one sort rule per request. When HubSpot's 10,000-result
 window ends within a timestamp group, the connector replays that group sorted by
 ID and stores both `updatedAt` and `updatedAtId` in a partial checkpoint. A
 configured `max_records_per_batch` can be exceeded to finish a timestamp group;
-the API-cap replay can resume within a group by ID. Searches and returned
-checkpoints are capped at the watermark captured when the connector starts.
-Archive duplicate identities and cursors are tracked in temporary on-disk
-indexes while the window is scanned.
+the API-cap replay can resume within a group by ID. As in v0.1.0, searches have
+no upper bound (records modified after the connector starts are returned) and
+only the incremental checkpoint is capped at the start watermark; full reads
+return the real latest `updatedAt`. Because HubSpot lists archives in ID
+order, every delete batch scans the complete archive window; its payloads,
+duplicate identities and cursors are spooled to a temporary on-disk SQLite file
+rather than held in memory.
 
 Numeric properties remain `BIGINT` by default for backward compatibility;
 fractional values retain the shared parser's existing truncation behavior. Set
