@@ -976,8 +976,12 @@ def register_lakeflow_source(spark):
     #   ``last_id``  canonical Extended JSON of the last _id read, None before page 1
     #   ``snap_at``  epoch seconds at which the snapshot started (the rows' as-of time)
     # phase "stream" (change events after ``token``):
+    #   ``until``             resume token that ends the batch read from this offset: it
+    #                         holds the events in (token, until], at most
+    #                         max_records_per_batch, so reading from the same offset
+    #                         again returns the same events
     #   ``at``                time (epoch seconds) at which ``token`` was last current
-    #   ``idle``              True when ``token`` was moved forward on an idle poll
+    #   ``idle``              True when the batch that ended at this offset had no events
     #   ``start_at``, ``start_at_inc``  cluster time to start from while ``token`` is None
     #   ``lookback``          True for a delete-flow start ``delete_lookback_seconds`` back
     #   ``snapshot_last_id``  last _id of the final snapshot page (to replay that page)
@@ -1265,7 +1269,8 @@ def register_lakeflow_source(spark):
             self._client = None
             # Upper bound (cluster time) for change events read in the current
             # trigger, per (namespace, flow). See _read_stream.
-            self._caps: dict[tuple[str, str], Timestamp] = {}
+            # Per flow: the resume token at the start of this reader's trigger.
+            self._cap_tokens: dict[tuple[str, str], str] = {}
             self._known: set[str] = set()
             # Whether the last empty poll of a flow moved the token (see _empty_poll).
             self._idle_advanced: dict[tuple[str, str], bool] = {}
@@ -1274,7 +1279,7 @@ def register_lakeflow_source(spark):
         def __getstate__(self):
             state = self.__dict__.copy()
             state["_client"] = None
-            state["_caps"] = {}
+            state["_cap_tokens"] = {}
             state["_known"] = set()
             state["_idle_advanced"] = {}
             return state
@@ -1489,12 +1494,14 @@ def register_lakeflow_source(spark):
 
             Used by the stream reader of :class:`MongodbDataSource` (``__init__.py``)
             when Spark replays a batch that was planned but not committed (after a
-            restart). The generic reader re-reads from ``start_offset`` without a
-            bound, which in ``append`` mode can write events of the next batch twice.
+            restart). Change events would come out the same without it: a batch is
+            bounded by the ``until`` token in its start offset, so the generic
+            reader's ``read(start_offset)`` returns the same events. What this adds
+            is the replay of a snapshot page by its ``_id`` range.
 
             Only the wheel path uses this: ``register(spark, "mongodb")`` loads the
             merged single-file source, which registers the generic ``LakeflowSource``,
-            so replays there go through the generic reader (see the README, Step 1).
+            so replays there go through the generic reader (see the README, Limitations).
             """
             cfg = self._config(table_name, table_options)
             if cfg.ingestion_type == "snapshot":
@@ -1586,7 +1593,8 @@ def register_lakeflow_source(spark):
             if cfg.start_mode == "timestamp":
                 # Resolved by the first stream read (start_at_operation_time).
                 start_at = int(float(cfg.start_at_operation_time))
-                return self._offset(cfg, "stream", None, start_at=start_at)
+                return self._offset(cfg, "stream", None, start_at=start_at,
+                                    until=self._current_token(cfg))
             if flow == "delete":
                 # The delete flow is a separate stream that starts slightly after the
                 # upsert flow takes its snapshot token. Start it a little in the past:
@@ -1594,14 +1602,15 @@ def register_lakeflow_source(spark):
                 # snapshot rows, so apply_changes ignores them, and none in the gap
                 # between the two flows is lost.
                 if cfg.delete_lookback == 0:
-                    return self._offset(cfg, "stream", self._current_token(cfg))
+                    token = self._current_token(cfg)
+                    return self._offset(cfg, "stream", token, until=token)
                 now = self._now()
                 start_at = max(now.time - cfg.delete_lookback, 1)
                 return self._offset(cfg, "stream", None, start_at=start_at,
-                                    lookback=True)
+                                    lookback=True, until=self._current_token(cfg))
             token = self._current_token(cfg)
             if cfg.start_mode == "latest":
-                return self._offset(cfg, "stream", token)
+                return self._offset(cfg, "stream", token, until=token)
             # The snapshot's start time is kept in the offsets so that every
             # snapshot row carries the same "as of" time, also on a replay.
             return self._offset(cfg, "snapshot", token, last_id=None, snap_at=int(time.time()))
@@ -1638,7 +1647,8 @@ def register_lakeflow_source(spark):
                 # The last _id is kept so that a replay of this page can stop there.
                 final_id = dumps(docs[-1]["_id"], CANONICAL) if docs else start.get("last_id")
                 return iter(rows), self._offset(cfg, "stream", start["token"],
-                                                snapshot_last_id=final_id, snap_at=snap_at)
+                                                snapshot_last_id=final_id, snap_at=snap_at,
+                                                until=self._current_token(cfg))
             last_id = dumps(docs[-1]["_id"], CANONICAL)
             return iter(rows), self._offset(cfg, "snapshot", start["token"], last_id=last_id,
                                             snap_at=snap_at)
@@ -1690,66 +1700,118 @@ def register_lakeflow_source(spark):
                                     or end.get("idle") or end.get("token") == start.get("token")):
                 return iter([]), end  # the batch had no events
             cap_key = (cfg.namespace, flow)
-            cap = self._caps.get(cap_key)
+            if end is not None:
+                return self._replay_stream(cfg, start, flow, events, end)
+            cap = self._cap_tokens.get(cap_key)
             if cap is None:
                 # Read only changes that existed when this trigger started, so that
                 # Trigger.AvailableNow terminates even under constant writes.
-                cap = self._caps[cap_key] = self._now()
-
-            watch_kwargs = self._watch_kwargs(cfg, start, flow, events)
+                cap = self._cap_tokens[cap_key] = self._current_token(cfg)
+            # The batch read from ``start`` holds the events in (token, until]: both
+            # bounds are in the offset, and every event up to ``until`` existed when
+            # the offset was made, so reading from ``start`` again (the generic
+            # reader's replay) returns the same events.
+            until = start.get("until") or cap
+            probe_to = max(until, cap)
 
             rows: list[dict] = []
             last_token: Optional[str] = None
-            drained = False
+            beyond: Optional[str] = None
             pbrt: Optional[str] = None
-            reached_end = False
-            replay_deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
+            stalled_at: Optional[str] = None
+            deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
             try:
-                with self._collection(cfg).watch(**watch_kwargs) as stream:
-                    while end is not None or len(rows) < cfg.max_records:
+                with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
+                        as stream:
+                    while len(rows) < cfg.max_records:
                         event = stream.try_next()
                         if event is None:
-                            if end is not None and stream.alive and time.monotonic() < replay_deadline:
-                                # Replay: an empty batch only means the server is still
-                                # scanning; the events up to `end` exist, keep polling.
-                                continue
-                            drained = True
                             pbrt = token_data(stream.resume_token)
-                            break
-                        token = token_data(event["_id"])
-                        if end is not None:
-                            if token > end["token"]:
-                                reached_end = True  # `end` itself matched no event of this flow
+                            if pbrt is not None and pbrt >= (until if last_token else probe_to):
+                                break  # the window (and, with no rows, up to the cap) is scanned
+                            if pbrt is not None and pbrt == stalled_at:
+                                # Two empty batches in a row without progress: the stream is
+                                # at the end of the oplog. A token for "now" (until, the cap)
+                                # is a high-water mark that sorts after the last entry, so
+                                # every event before it has been read.
                                 break
-                        elif event.get("clusterTime") and event["clusterTime"] > cap:
-                            break  # newer than this trigger; read it next time
+                            stalled_at = pbrt
+                            if not stream.alive or time.monotonic() >= deadline:
+                                # Returning fewer events than the window holds would make
+                                # a replay return more; fail so that the batch is retried.
+                                raise RuntimeError(
+                                    f"Reading {cfg.namespace} ({flow} flow) did not reach the end "
+                                    f"of its batch within {REPLAY_TIMEOUT_SECONDS} seconds; the "
+                                    "batch will be retried."
+                                )
+                            continue  # the server is still scanning the oplog
+                        token = token_data(event["_id"])
+                        if token > until:
+                            beyond = token  # belongs to a later batch; not consumed
+                            break
                         self._raise_if_terminal(cfg, event)
                         last_token = token
                         row = self._change_row(cfg, event, flow)
                         if row is not None:
                             rows.append(row)
-                        if end is not None and token == end["token"]:
-                            reached_end = True
-                            break
             except pymongo.errors.OperationFailure as exc:
-                return iter([]), self._stream_failure(cfg, start, flow, exc, replay=end is not None)
+                return iter([]), self._stream_failure(cfg, start, flow, exc)
             except decode_errors() as exc:
                 raise self._decode_error(cfg, exc) from exc
 
-            if end is not None:
-                if not reached_end:
-                    # Returning a partial batch would let Spark commit `end` and skip the
-                    # rest of it; fail so that the batch is replayed again.
-                    raise RuntimeError(
-                        f"Replaying a batch of {cfg.namespace} ({flow} flow) did not reach its end "
-                        f"offset within {REPLAY_TIMEOUT_SECONDS} seconds; the batch will be retried."
-                    )
-                return iter(rows), end
             if last_token is not None:
                 self._idle_advanced[cap_key] = False
-                return iter(rows), self._offset(cfg, "stream", last_token)
+                return iter(rows), self._offset(cfg, "stream", last_token, until=probe_to)
+            if beyond is not None and beyond <= cap:
+                # Nothing of this flow in the window, but changes up to the cap follow:
+                # an empty batch that widens the window to the cap.
+                self._idle_advanced[cap_key] = False
+                # ``until`` is a post-batch resume token: everything up to it is scanned.
+                return iter([]), self._offset(cfg, "stream", until, until=cap, idle=True)
+            return self._empty_poll(cfg, start, cap_key, beyond is None, pbrt)
 
-            return self._empty_poll(cfg, start, cap_key, drained, pbrt)
+        def _replay_stream(self, cfg: _TableConfig, start: dict, flow: str,
+                           events: tuple[str, ...], end: dict) -> tuple[Iterator[dict], dict]:
+            """Read exactly the events up to and including ``end`` (a replayed batch)."""
+            import pymongo.errors  # pylint: disable=import-outside-toplevel
+
+            rows: list[dict] = []
+            reached_end = False
+            deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
+            try:
+                with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
+                        as stream:
+                    while True:
+                        event = stream.try_next()
+                        if event is None:
+                            if stream.alive and time.monotonic() < deadline:
+                                # An empty batch only means the server is still
+                                # scanning; the events up to `end` exist, keep polling.
+                                continue
+                            break
+                        token = token_data(event["_id"])
+                        if token > end["token"]:
+                            reached_end = True  # `end` itself matched no event of this flow
+                            break
+                        self._raise_if_terminal(cfg, event)
+                        row = self._change_row(cfg, event, flow)
+                        if row is not None:
+                            rows.append(row)
+                        if token == end["token"]:
+                            reached_end = True
+                            break
+            except pymongo.errors.OperationFailure as exc:
+                return iter([]), self._stream_failure(cfg, start, flow, exc, replay=True)
+            except decode_errors() as exc:
+                raise self._decode_error(cfg, exc) from exc
+            if not reached_end:
+                # Returning a partial batch would let Spark commit `end` and skip the
+                # rest of it; fail so that the batch is replayed again.
+                raise RuntimeError(
+                    f"Replaying a batch of {cfg.namespace} ({flow} flow) did not reach its end "
+                    f"offset within {REPLAY_TIMEOUT_SECONDS} seconds; the batch will be retried."
+                )
+            return iter(rows), end
 
         def _stream_failure(self, cfg: _TableConfig, start: dict, flow: str, exc: Exception,
                             replay: bool = False) -> dict:
@@ -1790,28 +1852,27 @@ def register_lakeflow_source(spark):
 
         def _empty_poll(self, cfg: _TableConfig, start: dict, cap_key: tuple[str, str],
                         drained: bool, pbrt: Optional[str]) -> tuple[Iterator[dict], dict]:
-            """No new event up to the cap: decide the offset to report."""
-            # Move the cap forward for the next trigger
-            # (continuous mode) and report "no more data" for this one.
-            self._caps[cap_key] = self._now()
+            """No event of this flow up to the cap: decide the offset to report."""
+            # Take a new cap on the next poll (continuous mode) and report "no more
+            # data" for this one.
+            now = self._now()
+            self._cap_tokens.pop(cap_key, None)
             if not (drained and pbrt):
                 return iter([]), start
             if not start.get("token"):
                 # A position given as a time is turned into a token once it is read.
-                return iter([]), self._offset(cfg, "stream", pbrt, at=self._caps[cap_key].time,
-                                              idle=True)
+                return iter([]), self._offset(cfg, "stream", pbrt, until=pbrt, at=now.time, idle=True)
             # On an idle collection, move the stored token forward every
             # idle_advance_seconds so that it does not fall behind the oplog window.
             # Never on two polls in a row of this reader: the poll after an advance
             # returns the same offset, which ends Trigger.AvailableNow.
-            idle_for = self._caps[cap_key].time - start.get("at", 0)
+            idle_for = now.time - start.get("at", 0)
             advanced_last_poll = self._idle_advanced.get(cap_key, False)
             self._idle_advanced[cap_key] = False
             if (cfg.idle_advance and not advanced_last_poll and pbrt > start["token"]
                     and idle_for >= cfg.idle_advance):
                 self._idle_advanced[cap_key] = True
-                return iter([]), self._offset(cfg, "stream", pbrt, at=self._caps[cap_key].time,
-                                              idle=True)
+                return iter([]), self._offset(cfg, "stream", pbrt, until=pbrt, at=now.time, idle=True)
             return iter([]), start
 
         def _readable_from(self, cfg: _TableConfig, ts: Timestamp) -> bool:
@@ -1865,7 +1926,8 @@ def register_lakeflow_source(spark):
                 "The %s flow of %s was to start %s seconds back, but the oplog starts later; "
                 "starting at the oldest readable cluster time %s instead.",
                 flow, cfg.namespace, self._now().time - int(start["start_at"]), start_ts)
-            return self._offset(cfg, "stream", None, start_at=start_ts.time, start_at_inc=start_ts.inc)
+            return self._offset(cfg, "stream", None, start_at=start_ts.time, start_at_inc=start_ts.inc,
+                                until=self._current_token(cfg))
 
         @staticmethod
         def _raise_if_terminal(cfg: _TableConfig, event: dict) -> None:
