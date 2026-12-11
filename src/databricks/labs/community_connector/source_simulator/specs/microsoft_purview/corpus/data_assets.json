@@ -1,0 +1,110 @@
+[
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01",
+    "name": "customers",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f01",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/customers"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a02",
+    "name": "orders",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f02",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/orders"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a03",
+    "name": "order_lines",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f03",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/order_lines"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a04",
+    "name": "invoices",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f04",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/invoices"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a05",
+    "name": "payments",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f05",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/payments"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a06",
+    "name": "regions",
+    "type": "General",
+    "source": {
+      "type": "DataMap",
+      "assetId": "4f0b6a1e-0c3d-4e55-8a77-1b2c3d4e5f06",
+      "assetType": "databricks_table",
+      "fqn": "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables/regions"
+    },
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "provisioningState": "Succeeded"
+    }
+  }
+]

@@ -1,0 +1,422 @@
+[
+  {
+    "name": "NotNull_rule_1",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000001",
+    "description": "",
+    "type": "NotNull",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "customer_label"
+      }
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Completeness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "yankee-1-pk1"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "Regex_rule_2",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000002",
+    "description": "",
+    "type": "Regex",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "email"
+      },
+      "pattern": "^[^@]+@[^@]+$"
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Conformity",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "yankee-1-pk1"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "CustomSQL_rule_3",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000003",
+    "description": "",
+    "type": "CustomSQL",
+    "typeProperties": {
+      "condition": "status <> 'Closed' OR closed_on IS NOT NULL",
+      "columns": [
+        {
+          "type": "Column",
+          "value": "status"
+        },
+        {
+          "type": "Column",
+          "value": "closed_on"
+        }
+      ]
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Completeness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "yankee-1-pk1"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "Duplicate_rule_4",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000004",
+    "description": "",
+    "type": "Duplicate",
+    "typeProperties": {
+      "columns": [
+        {
+          "type": "Column",
+          "value": "customer_id"
+        },
+        {
+          "type": "Column",
+          "value": "region_code"
+        }
+      ]
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Uniqueness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "yankee-1-pk1"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "ReferenceCheck_rule_5",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000005",
+    "description": "",
+    "type": "ReferenceCheck",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "region_code"
+      },
+      "referenceAsset": {
+        "type": "DataAssetReference",
+        "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a06"
+      },
+      "referenceDataProduct": {
+        "type": "DataProductReference",
+        "referenceId": "alpha-30-pk0"
+      },
+      "referenceColumn": {
+        "type": "Column",
+        "value": "code"
+      }
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Consistency",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "yankee-1-pk1"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "Unique_rule_6",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000006",
+    "description": "",
+    "type": "Unique",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "order_id"
+      }
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Uniqueness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "hotel-93-pk1"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "alpha-30-pk0"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a02"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "TypeMatch_rule_7",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000007",
+    "description": "",
+    "type": "TypeMatch",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "ordered_on"
+      },
+      "dataType": "date"
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Conformity",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "hotel-93-pk1"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "alpha-30-pk0"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a02"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "CustomTruth_rule_8",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000008",
+    "description": "",
+    "type": "CustomTruth",
+    "typeProperties": {
+      "condition": "{quantity} > 0",
+      "columns": [
+        {
+          "type": "Column",
+          "value": "quantity"
+        }
+      ]
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Accuracy",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "hotel-93-pk1"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "alpha-30-pk0"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a03"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": "Active",
+      "alert": true
+    }
+  },
+  {
+    "name": "NotNull_rule_9",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000009",
+    "description": "",
+    "type": "NotNull",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "load_id"
+      }
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Completeness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "00000000-0000-0000-0000-000000000000"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "5e2b9c40-1111-4a2b-8c3d-000000000001"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+  },
+  {
+    "name": "Unique_rule_10",
+    "id": "b1f6c0de-0000-4c1e-9a00-000000000010",
+    "description": "",
+    "type": "Unique",
+    "typeProperties": {
+      "column": {
+        "type": "Column",
+        "value": "row_key"
+      }
+    },
+    "status": "Active",
+    "score": -1,
+    "dimension": "Uniqueness",
+    "businessDomain": {
+      "type": "BusinessDomainReference",
+      "referenceId": "bravo-78-pk0"
+    },
+    "dataProduct": {
+      "type": "DataProductReference",
+      "referenceId": "00000000-0000-0000-0000-000000000000"
+    },
+    "dataAsset": {
+      "type": "DataAssetReference",
+      "referenceId": "5e2b9c40-1111-4a2b-8c3d-000000000005"
+    },
+    "createdAt": "2026-12-01T08:00:00Z",
+    "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "lastModifiedAt": "2026-12-01T09:00:00Z",
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+  }
+]

@@ -43,11 +43,28 @@ Incremental model:
     (``self._init_ts``) caps the returned cursor so a Trigger.AvailableNow
     microbatch terminates. ``business_domains`` is a ``snapshot`` (low-volume
     governance taxonomy).
+
+Data quality tables (opt-in, ``include_data_quality``; Purview Data Quality
+API ``2026-01-12-preview``):
+    ``dq_assets``, ``dq_rules`` and ``dq_rule_results`` are snapshots read per
+    business domain, its subdomains included, through two paths:
+
+    * Data products: each product of the domain, its data assets (catalog
+      relationships), then ``.../data-products/{p}/data-assets/{a}/rules`` and
+      ``/snapshots`` with the catalog data asset ID. Rules made in the Purview
+      portal are stored here.
+    * Domain ("for asset DQ"): the domain's assets outside any data product
+      (``.../business-domains/{d}/assets``, paged by ``continuationToken``),
+      then ``.../data-assets/{a}/rules`` and ``/snapshots``.
+
+    Rows are deduplicated on the primary key. A 404 on a rules or snapshots
+    call means the asset has no rules or no run yet.
 """
 
 import logging
 from datetime import datetime, timezone
 from typing import Any, Iterator
+from urllib.parse import quote
 
 import requests
 from pyspark.sql.types import StructType
@@ -57,16 +74,23 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     API_VERSION,
     DEFAULT_ENDPOINT,
     DEFAULT_PAGE_SIZE,
+    DQ_API_VERSION,
+    DQ_TABLES,
     MAX_PAGE_SIZE,
+    STANDALONE_DATA_PRODUCT_ID,
     SUPPORTED_TABLES,
     TABLE_METADATA,
     TABLE_SCHEMAS,
 )
 from databricks.labs.community_connector.sources.microsoft_purview.microsoft_purview_utils import (  # pylint: disable=line-too-long
+    api_get,
     empty_structs_to_none,
     next_link_paginate,
     normalize_contacts,
+    page_records,
     skip_top_paginate,
+    token_paginate,
+    type_properties_columns,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -75,12 +99,21 @@ _LOG = logging.getLogger(__name__)
 # survives being copied into a workspace or merged into a single file, where
 # package metadata isn't available. Must equal `version` in pyproject.toml; a
 # unit test enforces that. Answers "which version is my pipeline running?"
-CONNECTOR_VERSION = "1.0.1"
+CONNECTOR_VERSION = "1.1.0"
 
 DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
 # Catalog path prefixes (relative to the data-plane endpoint).
 _CATALOG_BASE = "/datagovernance/catalog"
+_DQ_BASE = "/datagovernance/quality/business-domains"
+_DQ_OPTION = "include_data_quality"
+_DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
+_RULE_FIELDS = ("id", "name", "description", "type", "status")
+_RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
+
+
+def _enabled(value: Any) -> bool:
+    return str(value or "").strip().lower() in ("true", "1", "yes")
 
 
 class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -104,6 +137,8 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             - token: personal/API token fallback used the same way as
               ``access_token`` (``Authorization: Bearer``) for ad-hoc use.
             - page_size: ``top`` page size for skip/top-paginated endpoints.
+            - include_data_quality: ``"true"`` enables the ``dq_*`` tables,
+              which read the Purview Data Quality API (preview).
         """
         super().__init__(options)
         if not MicrosoftPurviewLakeflowConnect._version_logged:
@@ -119,6 +154,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
 
         endpoint = options.get("endpoint") or DEFAULT_ENDPOINT
         self.endpoint = endpoint.rstrip("/")
+        self._include_dq = _enabled(options.get(_DQ_OPTION))
 
         try:
             self._page_size = max(
@@ -191,6 +227,13 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             return self._read_data_products(start_offset, table_options)
         if table_name == "terms":
             return self._read_terms(start_offset, table_options)
+        if table_name in DQ_TABLES:
+            if not (self._include_dq or _enabled(table_options.get(_DQ_OPTION))):
+                raise ValueError(
+                    f"{table_name} reads the Purview Data Quality API, which is in preview; "
+                    f"set the connection option {_DQ_OPTION} to 'true' to enable it"
+                )
+            return self._read_dq(table_name, table_options)
         raise ValueError(f"Unsupported table: {table_name!r}")
 
     # ------------------------------------------------------------------ #
@@ -260,6 +303,130 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         return self._incremental_from_iter(
             record_iter, start_offset, transform=self._shape_term
         )
+
+    # ------------------------------------------------------------------ #
+    # Data quality readers
+    # ------------------------------------------------------------------ #
+
+    def _read_dq(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> tuple[Iterator[dict], dict]:
+        """Read a DQ table as a snapshot, one row per primary key; each scope once."""
+        keys = TABLE_METADATA[table_name]["primary_keys"]
+        rows: dict[tuple, dict[str, Any]] = {}
+        seen: set[tuple] = set()
+        for scope in self._dq_scopes(table_options):
+            scope_key = tuple(scope[k] for k in _DQ_SCOPE)
+            if scope_key in seen:
+                continue
+            seen.add(scope_key)
+            for rec in self._dq_rows(table_name, scope):
+                rows.setdefault(tuple(rec[k] for k in keys), rec)
+        return iter(list(rows.values())), {}
+
+    def _dq_rows(self, table_name: str, scope: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        ids = {k: scope[k] for k in _DQ_SCOPE}
+        if table_name == "dq_assets":
+            yield {
+                **ids,
+                # Only a product scope's assetId is a catalog asset ID.
+                "fqn": scope["fqn"] if "fqn" in scope else self._catalog_fqn(scope["assetId"]),
+                "purview_tenant_id": self.tenant_id,
+            }
+            return
+        leaf = "rules" if table_name == "dq_rules" else "snapshots"
+        body = api_get(
+            self._session, f"{scope['url']}/{leaf}", scope["params"], f"dq_{leaf}", missing_ok=True
+        )
+        if body is None:  # 404: no rules, or no run yet
+            return
+        if table_name == "dq_rules":
+            for raw in page_records(body, None, "dq_rules"):
+                yield {
+                    **ids,
+                    **{k: raw.get(k) for k in _RULE_FIELDS},
+                    **type_properties_columns(raw.get("typeProperties")),
+                    "purview_tenant_id": self.tenant_id,
+                }
+            return
+        for raw in page_records(body, "rules", "dq_snapshots"):
+            yield {
+                **ids,
+                **{k: raw.get(k) for k in _RESULT_FIELDS},
+                "assetScore": body.get("assetScore"),
+                "purview_tenant_id": self.tenant_id,
+            }
+
+    def _dq_scopes(self, table_options: dict[str, str]) -> Iterator[dict[str, Any]]:
+        """Yield one scope per data asset: each domain's data products first, then
+        the domain's assets outside any data product."""
+        seen_products: set[str] = set()
+        dq_params = {"api-version": DQ_API_VERSION}
+        for domain in self._dq_domains(table_options):
+            params = {"api-version": API_VERSION, "top": str(self._page_size), "domainId": domain}
+            url = f"{self.endpoint}{_CATALOG_BASE}/dataProducts"
+            for product in skip_top_paginate(self._session, url, params, "data_products"):
+                pid, pdomain = product.get("id"), product.get("domain") or domain
+                if not pid or pid in seen_products:
+                    continue
+                seen_products.add(pid)
+                rel_url = f"{url}/{quote(pid, safe='')}/relationships"
+                rel_params = {"api-version": API_VERSION, "entityType": "DATAASSET"}
+                for rel in next_link_paginate(
+                    self._session, rel_url, rel_params, "data_product_assets"
+                ):
+                    if rel.get("entityId"):
+                        yield {
+                            "businessDomainId": pdomain,
+                            "dataProductId": pid,
+                            "assetId": rel["entityId"],
+                            "params": dq_params,
+                            "url": f"{self.endpoint}{_DQ_BASE}/{quote(pdomain, safe='')}"
+                            f"/data-products/{quote(pid, safe='')}"
+                            f"/data-assets/{quote(rel['entityId'], safe='')}",
+                        }
+            standalone = dict(dq_params, dataProductId=STANDALONE_DATA_PRODUCT_ID)
+            assets_url = f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}/assets"
+            for raw in token_paginate(self._session, assets_url, standalone, "dq_assets"):
+                if raw.get("assetId"):
+                    yield {
+                        "businessDomainId": domain,
+                        "dataProductId": STANDALONE_DATA_PRODUCT_ID,
+                        "assetId": raw["assetId"],
+                        "fqn": raw.get("fqn"),
+                        "params": standalone,
+                        "url": f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}"
+                        f"/data-assets/{quote(raw['assetId'], safe='')}",
+                    }
+
+    def _dq_domains(self, table_options: dict[str, str]) -> list[str]:
+        """Every business domain, or ``domain_id`` and the subdomains below it
+        (data products made in a subdomain are listed only under it)."""
+        url = f"{self.endpoint}{_CATALOG_BASE}/businessdomains"
+        domains = list(
+            next_link_paginate(self._session, url, {"api-version": API_VERSION}, "business_domains")
+        )
+        root = table_options.get("domain_id")
+        if not root:
+            return [d["id"] for d in domains if d.get("id")]
+        ordered = [root]
+        for domain_id in ordered:  # grows while walking down parentId
+            ordered += [
+                d["id"]
+                for d in domains
+                if d.get("parentId") == domain_id and d.get("id") not in ordered
+            ]
+        return ordered
+
+    def _catalog_fqn(self, asset_id: str) -> str | None:
+        url = f"{self.endpoint}{_CATALOG_BASE}/dataAssets/{quote(asset_id, safe='')}"
+        params = {
+            "api-version": API_VERSION,
+            "includeExtendedProperties": "false",
+            "includeLineage": "false",
+        }
+        source = api_get(self._session, url, params, "data_asset").get("source") or {}
+        return source.get("fqn")
 
     # ------------------------------------------------------------------ #
     # Incremental engine

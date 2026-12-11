@@ -40,6 +40,7 @@ from pyspark.sql.types import (
     VariantType,
     VariantVal,
 )
+from urllib.parse import quote
 import base64
 import logging
 import requests
@@ -762,11 +763,69 @@ def register_lakeflow_source(spark):
     )
 
 
+    # Data quality tables (Purview Data Quality API, preview; opt-in with the
+    # ``include_data_quality`` option). Keys include the domain and the data
+    # product, because one asset can sit in several products. ``typeProperties``
+    # is kept whole as JSON; ``column``, ``columns``, ``condition`` and
+    # ``pattern`` are its common keys.
+    _DQ_SCOPE_FIELDS = [
+        StructField("businessDomainId", StringType(), False),
+        StructField("dataProductId", StringType(), False),
+        StructField("assetId", StringType(), False),
+    ]
+
+    DQ_ASSETS_SCHEMA = StructType(
+        _DQ_SCOPE_FIELDS
+        + [
+            StructField("fqn", StringType(), True),
+            StructField("purview_tenant_id", StringType(), False),
+        ]
+    )
+
+    DQ_RULES_SCHEMA = StructType(
+        _DQ_SCOPE_FIELDS
+        + [
+            StructField("id", StringType(), False),
+            StructField("name", StringType(), True),
+            StructField("description", StringType(), True),
+            StructField("type", StringType(), True),
+            StructField("typeProperties", StringType(), True),
+            StructField("status", StringType(), True),
+            StructField("column", StringType(), True),
+            StructField("columns", ArrayType(StringType()), True),
+            StructField("condition", StringType(), True),
+            StructField("pattern", StringType(), True),
+            StructField("purview_tenant_id", StringType(), False),
+        ]
+    )
+
+    DQ_RULE_RESULTS_SCHEMA = StructType(
+        _DQ_SCOPE_FIELDS
+        + [
+            StructField("id", StringType(), False),
+            StructField("name", StringType(), True),
+            StructField("totalRows", LongType(), True),
+            StructField("passedRows", LongType(), True),
+            StructField("failedRows", LongType(), True),
+            StructField("emptyRows", LongType(), True),
+            StructField("miscastRows", LongType(), True),
+            StructField("score", DoubleType(), True),
+            StructField("assetScore", DoubleType(), True),
+            StructField("purview_tenant_id", StringType(), False),
+        ]
+    )
+
+
     TABLE_SCHEMAS: dict[str, StructType] = {
         "business_domains": BUSINESS_DOMAINS_SCHEMA,
         "data_products": DATA_PRODUCTS_SCHEMA,
         "terms": TERMS_SCHEMA,
+        "dq_assets": DQ_ASSETS_SCHEMA,
+        "dq_rules": DQ_RULES_SCHEMA,
+        "dq_rule_results": DQ_RULE_RESULTS_SCHEMA,
     }
+
+    DQ_TABLES = ("dq_assets", "dq_rules", "dq_rule_results")
 
 
     # =============================================================================
@@ -800,6 +859,21 @@ def register_lakeflow_source(spark):
             "cursor_field": CURSOR_FIELD,
             "ingestion_type": "cdc",
         },
+        # The DQ API has no modified-since filter, and the latest-run snapshot has
+        # no timestamp, so the DQ tables are snapshots: rule results hold the
+        # latest run per asset.
+        "dq_assets": {
+            "primary_keys": ["businessDomainId", "dataProductId", "assetId"],
+            "ingestion_type": "snapshot",
+        },
+        "dq_rules": {
+            "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+            "ingestion_type": "snapshot",
+        },
+        "dq_rule_results": {
+            "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+            "ingestion_type": "snapshot",
+        },
     }
 
 
@@ -812,6 +886,12 @@ def register_lakeflow_source(spark):
 
     # Unified Catalog Data Governance data-plane API version (public preview).
     API_VERSION = "2026-03-20-preview"
+
+    # Purview Data Quality API version (public preview, versioned apart from the
+    # catalog API), and the ``dataProductId`` it uses for an asset outside any
+    # data product.
+    DQ_API_VERSION = "2026-01-12-preview"
+    STANDALONE_DATA_PRODUCT_ID = "00000000-0000-0000-0000-000000000000"
 
     # Shared data-plane endpoint for the Unified Catalog (not per-account).
     DEFAULT_ENDPOINT = "https://api.purview-service.microsoft.com"
@@ -870,15 +950,36 @@ def register_lakeflow_source(spark):
         params: dict[str, str] | None,
         label: str,
         timeout: int = DEFAULT_TIMEOUT,
-    ) -> dict:
-        """GET and return parsed JSON, raising RuntimeError on non-200 responses."""
+        missing_ok: bool = False,
+    ) -> Any:
+        """GET and return parsed JSON, raising RuntimeError on non-200 responses.
+
+        With ``missing_ok``, a 404 returns ``None``: the Data Quality API answers
+        404 for an asset with no rules or no run yet.
+        """
         response = request_with_retry(session, url, params, timeout=timeout)
+        if missing_ok and response.status_code == 404:
+            return None
         if response.status_code != 200:
             raise RuntimeError(
                 f"Microsoft Purview API error for {label}: "
                 f"{response.status_code} {response.text}"
             )
         return response.json()
+
+
+    def page_records(body: Any, records_key: str | None, label: str) -> list:
+        """The records of a page: ``body[records_key]``, or ``body`` itself when
+        ``records_key`` is None. Raises unless that is a list, so a response shape
+        the connector doesn't know fails the read instead of reading as empty."""
+        records = body.get(records_key) if records_key and isinstance(body, dict) else body
+        if not isinstance(records, list):
+            found = sorted(body) if isinstance(body, dict) else type(body).__name__
+            raise RuntimeError(
+                f"Microsoft Purview API returned an unrecognized {label} response: expected "
+                f"a list{f' under {records_key!r}' if records_key else ''}, got {found}"
+            )
+        return records
 
 
     def next_link_paginate(
@@ -896,7 +997,9 @@ def register_lakeflow_source(spark):
         the absolute ``nextLink`` URL from the previous ``PagedX`` body (which
         already embeds ``api-version``, ``$skipToken``/``skip``, and any filters),
         so ``params`` is only applied to the first call. Stops when ``nextLink`` is
-        absent or a page is empty.
+        absent. An empty page with a ``nextLink`` is followed (the link, not the
+        page, says whether more records exist); a ``nextLink`` already followed
+        raises instead of looping.
 
         Used for ``businessdomains`` (``$skipToken`` continuation), ``dataProducts``
         and ``terms`` (``skip``/``top``) — all three share the ``{value, nextLink}``
@@ -904,16 +1007,17 @@ def register_lakeflow_source(spark):
         """
         page_params: dict[str, str] | None = dict(params)
         next_url: str | None = url
+        seen: set[str] = set()
         while next_url:
             body = api_get(session, next_url, page_params, label, timeout=timeout)
-            batch = body.get(records_key) or []
-            yield from batch
+            yield from page_records(body, records_key, label)
 
             next_url = body.get("nextLink")
             # nextLink is a fully-formed absolute URL; don't re-apply query params.
             page_params = None
-            if not batch:
-                break
+            if next_url in seen:
+                raise RuntimeError(f"Microsoft Purview API repeated the nextLink for {label}")
+            seen.add(next_url)
 
 
     def skip_top_paginate(
@@ -934,8 +1038,8 @@ def register_lakeflow_source(spark):
         * ``skip`` advances by the number of records actually returned (not by
           ``top``), so a server that caps ``top`` below the requested size still
           pages correctly instead of stopping early.
-        * Stops on an empty page, or once ``skip`` reaches ``count`` when the
-          response reports it.
+        * Stops on an empty page without a ``nextLink``, or once ``skip`` reaches
+          ``count`` when the response reports it.
         * If a response ever does carry a ``nextLink``, it is followed instead
           (it already embeds ``skip``/``top``), so the helper works with either
           continuation shape.
@@ -953,8 +1057,11 @@ def register_lakeflow_source(spark):
                 page_params["skip"] = str(skip)
                 body = api_get(session, url, page_params, label, timeout=timeout)
 
-            batch = body.get(records_key) or []
+            batch = page_records(body, records_key, label)
+            next_url = body.get("nextLink") or None
             if not batch:
+                if next_url:
+                    continue
                 return
             first_id = batch[0].get("id") if isinstance(batch[0], dict) else None
             if first_id is not None and first_id == prev_first_id:
@@ -964,12 +1071,65 @@ def register_lakeflow_source(spark):
             yield from batch
             skip += len(batch)
 
-            next_url = body.get("nextLink") or None
             if next_url:
                 continue
             count = body.get("count")
             if isinstance(count, int) and skip >= count:
                 return
+
+
+    def token_paginate(
+        session: requests.Session,
+        url: str,
+        params: dict[str, str],
+        label: str,
+        records_key: str = "response",
+        token_key: str = "continuationToken",
+        *,
+        timeout: int = DEFAULT_TIMEOUT,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield records from an endpoint paged by a continuation token.
+
+        The live Data Quality asset list answers ``{"continuationToken": ...,
+        "response": [...]}``. The token goes back as the ``continuationToken``
+        query parameter with the original ``params``; paging ends at a null or
+        empty token. A token already sent raises instead of looping.
+        """
+        page_params = dict(params)
+        seen: set[str] = set()
+        while True:
+            body = api_get(session, url, page_params, label, timeout=timeout)
+            yield from page_records(body, records_key, label)
+            token = body.get(token_key)
+            if not token:
+                return
+            if token in seen:
+                raise RuntimeError(f"Microsoft Purview API repeated the {token_key} for {label}")
+            seen.add(token)
+            page_params = dict(params, **{token_key: token})
+
+
+    def type_properties_columns(props: Any) -> dict[str, Any]:
+        """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
+
+        ``column``/``columns`` are ``{type, value}`` objects, kept as names. Settings
+        the portal puts beside ``typeProperties`` (``filters``, ``threshold``) are
+        not ingested.
+        """
+        props = props if isinstance(props, dict) else {}
+        column = props.get("column")
+        columns = props.get("columns")
+        return {
+            "typeProperties": json.dumps(props, sort_keys=True) if props else None,
+            "column": column.get("value") if isinstance(column, dict) else None,
+            "columns": (
+                [c.get("value") for c in columns if isinstance(c, dict)]
+                if isinstance(columns, list)
+                else None
+            ),
+            "condition": props.get("condition"),
+            "pattern": props.get("pattern"),
+        }
 
 
     def empty_structs_to_none(record: dict[str, Any], schema: Any) -> dict[str, Any]:
@@ -1037,12 +1197,21 @@ def register_lakeflow_source(spark):
     # survives being copied into a workspace or merged into a single file, where
     # package metadata isn't available. Must equal `version` in pyproject.toml; a
     # unit test enforces that. Answers "which version is my pipeline running?"
-    CONNECTOR_VERSION = "1.0.1"
+    CONNECTOR_VERSION = "1.1.0"
 
     DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
     # Catalog path prefixes (relative to the data-plane endpoint).
     _CATALOG_BASE = "/datagovernance/catalog"
+    _DQ_BASE = "/datagovernance/quality/business-domains"
+    _DQ_OPTION = "include_data_quality"
+    _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
+    _RULE_FIELDS = ("id", "name", "description", "type", "status")
+    _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
+
+
+    def _enabled(value: Any) -> bool:
+        return str(value or "").strip().lower() in ("true", "1", "yes")
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1066,6 +1235,8 @@ def register_lakeflow_source(spark):
                 - token: personal/API token fallback used the same way as
                   ``access_token`` (``Authorization: Bearer``) for ad-hoc use.
                 - page_size: ``top`` page size for skip/top-paginated endpoints.
+                - include_data_quality: ``"true"`` enables the ``dq_*`` tables,
+                  which read the Purview Data Quality API (preview).
             """
             super().__init__(options)
             if not MicrosoftPurviewLakeflowConnect._version_logged:
@@ -1081,6 +1252,7 @@ def register_lakeflow_source(spark):
 
             endpoint = options.get("endpoint") or DEFAULT_ENDPOINT
             self.endpoint = endpoint.rstrip("/")
+            self._include_dq = _enabled(options.get(_DQ_OPTION))
 
             try:
                 self._page_size = max(
@@ -1153,6 +1325,13 @@ def register_lakeflow_source(spark):
                 return self._read_data_products(start_offset, table_options)
             if table_name == "terms":
                 return self._read_terms(start_offset, table_options)
+            if table_name in DQ_TABLES:
+                if not (self._include_dq or _enabled(table_options.get(_DQ_OPTION))):
+                    raise ValueError(
+                        f"{table_name} reads the Purview Data Quality API, which is in preview; "
+                        f"set the connection option {_DQ_OPTION} to 'true' to enable it"
+                    )
+                return self._read_dq(table_name, table_options)
             raise ValueError(f"Unsupported table: {table_name!r}")
 
         # ------------------------------------------------------------------ #
@@ -1222,6 +1401,130 @@ def register_lakeflow_source(spark):
             return self._incremental_from_iter(
                 record_iter, start_offset, transform=self._shape_term
             )
+
+        # ------------------------------------------------------------------ #
+        # Data quality readers
+        # ------------------------------------------------------------------ #
+
+        def _read_dq(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> tuple[Iterator[dict], dict]:
+            """Read a DQ table as a snapshot, one row per primary key; each scope once."""
+            keys = TABLE_METADATA[table_name]["primary_keys"]
+            rows: dict[tuple, dict[str, Any]] = {}
+            seen: set[tuple] = set()
+            for scope in self._dq_scopes(table_options):
+                scope_key = tuple(scope[k] for k in _DQ_SCOPE)
+                if scope_key in seen:
+                    continue
+                seen.add(scope_key)
+                for rec in self._dq_rows(table_name, scope):
+                    rows.setdefault(tuple(rec[k] for k in keys), rec)
+            return iter(list(rows.values())), {}
+
+        def _dq_rows(self, table_name: str, scope: dict[str, Any]) -> Iterator[dict[str, Any]]:
+            ids = {k: scope[k] for k in _DQ_SCOPE}
+            if table_name == "dq_assets":
+                yield {
+                    **ids,
+                    # Only a product scope's assetId is a catalog asset ID.
+                    "fqn": scope["fqn"] if "fqn" in scope else self._catalog_fqn(scope["assetId"]),
+                    "purview_tenant_id": self.tenant_id,
+                }
+                return
+            leaf = "rules" if table_name == "dq_rules" else "snapshots"
+            body = api_get(
+                self._session, f"{scope['url']}/{leaf}", scope["params"], f"dq_{leaf}", missing_ok=True
+            )
+            if body is None:  # 404: no rules, or no run yet
+                return
+            if table_name == "dq_rules":
+                for raw in page_records(body, None, "dq_rules"):
+                    yield {
+                        **ids,
+                        **{k: raw.get(k) for k in _RULE_FIELDS},
+                        **type_properties_columns(raw.get("typeProperties")),
+                        "purview_tenant_id": self.tenant_id,
+                    }
+                return
+            for raw in page_records(body, "rules", "dq_snapshots"):
+                yield {
+                    **ids,
+                    **{k: raw.get(k) for k in _RESULT_FIELDS},
+                    "assetScore": body.get("assetScore"),
+                    "purview_tenant_id": self.tenant_id,
+                }
+
+        def _dq_scopes(self, table_options: dict[str, str]) -> Iterator[dict[str, Any]]:
+            """Yield one scope per data asset: each domain's data products first, then
+            the domain's assets outside any data product."""
+            seen_products: set[str] = set()
+            dq_params = {"api-version": DQ_API_VERSION}
+            for domain in self._dq_domains(table_options):
+                params = {"api-version": API_VERSION, "top": str(self._page_size), "domainId": domain}
+                url = f"{self.endpoint}{_CATALOG_BASE}/dataProducts"
+                for product in skip_top_paginate(self._session, url, params, "data_products"):
+                    pid, pdomain = product.get("id"), product.get("domain") or domain
+                    if not pid or pid in seen_products:
+                        continue
+                    seen_products.add(pid)
+                    rel_url = f"{url}/{quote(pid, safe='')}/relationships"
+                    rel_params = {"api-version": API_VERSION, "entityType": "DATAASSET"}
+                    for rel in next_link_paginate(
+                        self._session, rel_url, rel_params, "data_product_assets"
+                    ):
+                        if rel.get("entityId"):
+                            yield {
+                                "businessDomainId": pdomain,
+                                "dataProductId": pid,
+                                "assetId": rel["entityId"],
+                                "params": dq_params,
+                                "url": f"{self.endpoint}{_DQ_BASE}/{quote(pdomain, safe='')}"
+                                f"/data-products/{quote(pid, safe='')}"
+                                f"/data-assets/{quote(rel['entityId'], safe='')}",
+                            }
+                standalone = dict(dq_params, dataProductId=STANDALONE_DATA_PRODUCT_ID)
+                assets_url = f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}/assets"
+                for raw in token_paginate(self._session, assets_url, standalone, "dq_assets"):
+                    if raw.get("assetId"):
+                        yield {
+                            "businessDomainId": domain,
+                            "dataProductId": STANDALONE_DATA_PRODUCT_ID,
+                            "assetId": raw["assetId"],
+                            "fqn": raw.get("fqn"),
+                            "params": standalone,
+                            "url": f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}"
+                            f"/data-assets/{quote(raw['assetId'], safe='')}",
+                        }
+
+        def _dq_domains(self, table_options: dict[str, str]) -> list[str]:
+            """Every business domain, or ``domain_id`` and the subdomains below it
+            (data products made in a subdomain are listed only under it)."""
+            url = f"{self.endpoint}{_CATALOG_BASE}/businessdomains"
+            domains = list(
+                next_link_paginate(self._session, url, {"api-version": API_VERSION}, "business_domains")
+            )
+            root = table_options.get("domain_id")
+            if not root:
+                return [d["id"] for d in domains if d.get("id")]
+            ordered = [root]
+            for domain_id in ordered:  # grows while walking down parentId
+                ordered += [
+                    d["id"]
+                    for d in domains
+                    if d.get("parentId") == domain_id and d.get("id") not in ordered
+                ]
+            return ordered
+
+        def _catalog_fqn(self, asset_id: str) -> str | None:
+            url = f"{self.endpoint}{_CATALOG_BASE}/dataAssets/{quote(asset_id, safe='')}"
+            params = {
+                "api-version": API_VERSION,
+                "includeExtendedProperties": "false",
+                "includeLineage": "false",
+            }
+            source = api_get(self._session, url, params, "data_asset").get("source") or {}
+            return source.get("fqn")
 
         # ------------------------------------------------------------------ #
         # Incremental engine

@@ -20,5 +20,7 @@ class TestMicrosoftPurviewConnector(LakeflowConnectTests):
         # the full read cycle then exercises multi-page paging (the endpoint
         # returns no nextLink; a single-page read once hid a truncation bug).
         "page_size": "2",
+        # The dq_* tables are opt-in; turn them on so the suite reads them too.
+        "include_data_quality": "true",
     }
 

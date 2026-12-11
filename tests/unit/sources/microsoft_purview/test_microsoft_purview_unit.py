@@ -14,6 +14,9 @@ this file targets the pieces that harness does not fully drive:
 * record shaping (``purview_tenant_id`` stamping, contacts normalization).
 """
 
+import json
+import re
+
 import pytest
 
 from databricks.labs.community_connector.sources.microsoft_purview import (
@@ -30,6 +33,7 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     DEFAULT_ENDPOINT,
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
+    TABLE_METADATA,
 )
 from databricks.labs.community_connector.sources.microsoft_purview.microsoft_purview_utils import (  # noqa: E501
     api_get,
@@ -185,12 +189,27 @@ class TestNextLinkPaginate:
         assert session.calls[0] == ("https://x/p1", params)
         assert session.calls[1] == ("https://x/p2", None)
 
-    def test_empty_value_page_stops(self):
-        session = _Session([_Resp(json_body={"value": [], "nextLink": "https://x/p2"})])
+    def test_empty_page_with_next_link_is_followed(self):
+        # The link, not the page, says whether more records exist.
+        session = _Session(
+            [
+                _Resp(json_body={"value": [], "nextLink": "https://x/p2"}),
+                _Resp(json_body={"value": [{"id": "2"}]}),
+            ]
+        )
         out = list(next_link_paginate(session, "https://x/p1", {}, "t"))
-        assert out == []
-        # Must not follow nextLink after an empty page.
-        assert len(session.calls) == 1
+        assert [r["id"] for r in out] == ["2"]
+
+    def test_repeated_next_link_raises(self):
+        page = {"value": [{"id": "1"}], "nextLink": "https://x/p2"}
+        session = _Session([_Resp(json_body=page), _Resp(json_body=page)])
+        with pytest.raises(RuntimeError, match="repeated the nextLink"):
+            list(next_link_paginate(session, "https://x/p1", {}, "t"))
+
+    def test_page_without_a_list_raises(self):
+        session = _Session([_Resp(json_body={"items": []})])
+        with pytest.raises(RuntimeError, match="unrecognized t response"):
+            list(next_link_paginate(session, "https://x/p1", {}, "t"))
 
 
 class TestReaderReadsAllPages:
@@ -253,6 +272,17 @@ class TestSkipTopPaginate:
         out = list(skip_top_paginate(session, "https://x/t", {"top": "2"}, "t"))
         assert [r["id"] for r in out] == ["a", "b", "c"]
         assert len(session.calls) == 2  # no wasted empty-page request
+
+    def test_empty_page_with_next_link_is_followed(self):
+        session = _Session(
+            [
+                _Resp(json_body={"value": [], "nextLink": "https://x/t?skip=0&top=2"}),
+                _Resp(json_body={"value": self._recs("a")}),
+                _Resp(json_body={"value": []}),
+            ]
+        )
+        out = list(skip_top_paginate(session, "https://x/t", {"top": "2"}, "t"))
+        assert [r["id"] for r in out] == ["a"]
 
     def test_stops_on_empty_page_when_no_count(self):
         session = _Session([
@@ -699,3 +729,489 @@ class TestEmptyStructsBecomeNone:
         rec = {"s": {"child": {}}, "arr": [{}, {"a": "x"}], "plain": ""}
         out = mp_utils.empty_structs_to_none(rec, schema)
         assert out == {"s": {"child": None}, "arr": [None, {"a": "x"}], "plain": ""}
+
+
+# --------------------------------------------------------------------------- #
+# Data quality tables (opt-in)
+# --------------------------------------------------------------------------- #
+
+_DOM, _SUB, _PROD, _CAT = "dom-1", "sub-1", "prod-1", "cat-1"
+_ZERO = "00000000-0000-0000-0000-000000000000"
+_FQN = "databricks://ms-1/catalogs/demo/schemas/sales/tables/customers"
+_DQ_TABLES = ["dq_assets", "dq_rules", "dq_rule_results"]
+
+
+def _col(name):
+    return {"type": "Column", "value": name}
+
+
+_RULE = {
+    "id": "rule-1",
+    "name": "NotNull_rule_1",
+    "description": "",
+    "type": "NotNull",
+    "status": "Active",
+    "typeProperties": {"column": _col("customer_label")},
+    # Portal-made rules carry these too; they are not columns of dq_rules.
+    "filters": ["incremental"],
+    "isClonedRule": False,
+}
+_SNAPSHOT = {
+    "assetScore": 0.95,
+    "rules": [
+        dict(
+            _RULE,
+            score=0.95,
+            totalRows=200,
+            passedRows=190,
+            failedRows=0,
+            emptyRows=10,
+            miscastRows=0,
+        )
+    ],
+    "job": {"jobId": "job-1"},
+}
+
+
+class _Router:
+    """A session answering by URL: ``routes`` maps a regex to a ``(url, params)
+    -> _Resp`` function or a list of responses popped in order."""
+
+    def __init__(self, routes):
+        self.routes = [(re.compile(p), r) for p, r in routes.items()]
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append((url, params))
+        for pattern, route in self.routes:
+            if pattern.search(url):
+                return route(url, params) if callable(route) else route.pop(0)
+        raise AssertionError(f"unexpected request {url}")
+
+    def to(self, pattern):
+        return [c for c in self.calls if re.search(pattern, c[0])]
+
+
+def _ok(body):
+    return lambda url, params: _Resp(json_body=body)
+
+
+def _missing(url, params):
+    return _Resp(status=404, text="not found")
+
+
+def _routes(**overrides):
+    """One domain with subdomain ``sub-1``; data product ``prod-1`` lives in the
+    subdomain with one catalog asset. The domain asset list is the live empty
+    body, as for a domain whose rules all live under data products."""
+
+    def products(url, params):
+        rows = [{"id": _PROD, "domain": _SUB}] if params["domainId"] == _SUB else []
+        return _Resp(json_body={"value": rows, "count": len(rows)})
+
+    routes = {
+        "businessdomains": _ok({"value": [{"id": _DOM}, {"id": _SUB, "parentId": _DOM}]}),
+        "dataProducts$": products,
+        "relationships$": _ok({"value": [{"entityId": _CAT}]}),
+        "dataAssets/": _ok({"id": _CAT, "source": {"fqn": _FQN}}),
+        "data-products/[^/]+/data-assets/[^/]+/rules$": _ok([_RULE]),
+        "data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(_SNAPSHOT),
+        "business-domains/[^/]+/assets$": _ok({"continuationToken": None, "response": []}),
+        "business-domains/[^/]+/data-assets/[^/]+/(rules|snapshots)$": _missing,
+    }
+    # Overrides first: the router takes the first pattern that matches.
+    return {**overrides, **{k: v for k, v in routes.items() if k not in overrides}}
+
+
+def _dq(routes=None, **options):
+    conn = _connector(include_data_quality="true", **options)
+    conn._session = _Router(routes or _routes())
+    return conn
+
+
+def _read(conn, table, **table_options):
+    records, offset = conn.read_table(table, {}, table_options)
+    assert offset == {}
+    return list(records)
+
+
+class TestDataQualityTables:
+    def test_listed_but_read_only_with_the_option(self):
+        conn = _connector()
+        assert set(_DQ_TABLES) <= set(conn.list_tables())
+        for table in _DQ_TABLES:
+            with pytest.raises(ValueError, match="include_data_quality"):
+                conn.read_table(table, {}, {})
+        conn._session = _Router(_routes())
+        assert _read(conn, "dq_rules", include_data_quality="true")
+
+    def test_snapshots_keyed_by_domain_product_and_asset(self):
+        meta = {t: _connector().read_table_metadata(t, {}) for t in _DQ_TABLES}
+        assert {m["ingestion_type"] for m in meta.values()} == {"snapshot"}
+        scope = ["businessDomainId", "dataProductId", "assetId"]
+        assert meta["dq_assets"]["primary_keys"] == scope
+        assert (
+            meta["dq_rules"]["primary_keys"]
+            == meta["dq_rule_results"]["primary_keys"]
+            == (scope + ["id"])
+        )
+
+    def test_portal_rule_is_read_through_the_data_product_path(self):
+        # Live: the portal stored its rule under the data product and the catalog
+        # asset ID of a subdomain; the domain-scoped "asset DQ" calls showed nothing.
+        conn = _dq()
+        (rec,) = _read(conn, "dq_rules")
+        assert (rec["businessDomainId"], rec["dataProductId"], rec["assetId"]) == (
+            _SUB,
+            _PROD,
+            _CAT,
+        )
+        assert (rec["id"], rec["type"], rec["column"]) == ("rule-1", "NotNull", "customer_label")
+        assert rec["purview_tenant_id"] == "tenant-abc"
+        ((url, params),) = conn._session.to("/rules$")
+        assert url.endswith(
+            f"/quality/business-domains/{_SUB}/data-products/{_PROD}/data-assets/{_CAT}/rules"
+        )
+        assert params == {"api-version": "2026-01-12-preview"}
+        ((url, params),) = conn._session.to("relationships$")
+        assert params == {"api-version": API_VERSION, "entityType": "DATAASSET"}
+
+    @pytest.mark.parametrize(
+        "rule_type,props",
+        [
+            ("Unique", {"column": _col("id")}),
+            ("Duplicate", {"columns": [_col("id"), _col("region")]}),
+            ("Regex", {"column": _col("email"), "pattern": "^[^@]+@[^@]+$"}),
+            ("TypeMatch", {"column": _col("ordered_on"), "dataType": "date"}),
+            ("CustomTruth", {"condition": "{quantity} > 0", "columns": [_col("quantity")]}),
+            ("CustomSQL", {"condition": "qty > 0", "columns": [_col("qty")]}),
+            (
+                "ReferenceCheck",
+                {
+                    "column": _col("region"),
+                    "referenceColumn": _col("code"),
+                    "referenceAsset": {"type": "DataAssetReference", "referenceId": "c"},
+                    "referenceDataProduct": {"type": "DataProductReference", "referenceId": "p"},
+                },
+            ),
+        ],
+    )
+    def test_live_rule_shapes_keep_type_properties_whole(self, rule_type, props):
+        rule = dict(_RULE, type=rule_type, typeProperties=props)
+        (rec,) = _read(
+            _dq(_routes(**{"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([rule])})),
+            "dq_rules",
+        )
+        assert json.loads(rec["typeProperties"]) == props
+        assert rec["column"] == (props.get("column") or {}).get("value")
+        assert rec["columns"] == (
+            [c["value"] for c in props["columns"]] if "columns" in props else None
+        )
+        assert (rec["condition"], rec["pattern"]) == (props.get("condition"), props.get("pattern"))
+
+    def test_assets_from_both_paths(self):
+        standalone = {"assetId": "dq-9", "fqn": "abfss://lake/raw/orders", "dataProductId": _ZERO}
+        conn = _dq(
+            _routes(
+                **{
+                    "business-domains/[^/]+/assets$": lambda u, p: _Resp(
+                        json_body={
+                            "continuationToken": None,
+                            "response": [standalone] if f"/{_DOM}/" in u else [],
+                        }
+                    )
+                }
+            )
+        )
+        rows = {(r["dataProductId"], r["assetId"]): r["fqn"] for r in _read(conn, "dq_assets")}
+        assert rows == {(_PROD, _CAT): _FQN, (_ZERO, "dq-9"): "abfss://lake/raw/orders"}
+        ((_, params),) = conn._session.to("dataAssets/")
+        assert params["includeLineage"] == "false"
+        # The domain path asks for assets outside any data product only.
+        assert {p["dataProductId"] for _, p in conn._session.to("/assets$")} == {_ZERO}
+
+    def test_rule_results_from_the_latest_snapshot(self):
+        conn = _dq()
+        (rec,) = _read(conn, "dq_rule_results")
+        assert (rec["assetId"], rec["id"], rec["name"]) == (_CAT, "rule-1", "NotNull_rule_1")
+        assert (rec["totalRows"], rec["passedRows"], rec["emptyRows"]) == (200, 190, 10)
+        assert (rec["score"], rec["assetScore"]) == (0.95, 0.95)
+        ((url, params),) = conn._session.to("data-products/.*/snapshots$")
+        assert url.endswith(
+            f"/quality/business-domains/{_SUB}/data-products/{_PROD}/data-assets/{_CAT}/snapshots"
+        )
+        assert params == {"api-version": "2026-01-12-preview"}
+
+    def test_standalone_asset_without_fqn_has_a_null_fqn(self):
+        # Its assetId is a DQ asset ID, not a catalog one: no catalog lookup.
+        conn = _dq(
+            _routes(
+                **{
+                    "business-domains/[^/]+/assets$": lambda u, p: _Resp(
+                        json_body={
+                            "continuationToken": None,
+                            "response": [{"assetId": "dq-9"}] if f"/{_DOM}/" in u else [],
+                        }
+                    )
+                }
+            )
+        )
+        rows = {r["assetId"]: r["fqn"] for r in _read(conn, "dq_assets")}
+        assert rows == {_CAT: _FQN, "dq-9": None}
+        assert [u for u, _ in conn._session.to("dataAssets/")] == [
+            f"https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/{_CAT}"
+        ]
+
+    def test_domain_path_reads_rules_of_assets_outside_products(self):
+        routes = _routes(
+            **{
+                "business-domains/[^/]+/assets$": lambda u, p: _Resp(
+                    json_body={
+                        "continuationToken": None,
+                        "response": [{"assetId": "dq-9", "fqn": "f"}] if f"/{_DOM}/" in u else [],
+                    }
+                ),
+                "business-domains/[^/]+/data-assets/[^/]+/rules$": _ok([dict(_RULE, id="rule-9")]),
+            }
+        )
+        conn = _dq(routes)
+        rows = {(r["dataProductId"], r["id"]) for r in _read(conn, "dq_rules")}
+        assert rows == {(_PROD, "rule-1"), (_ZERO, "rule-9")}
+        ((url, params),) = [c for c in conn._session.to("/rules$") if "dq-9" in c[0]]
+        assert url.endswith(f"/business-domains/{_DOM}/data-assets/dq-9/rules")
+        assert params["dataProductId"] == _ZERO
+
+    def test_asset_list_pages_by_continuation_token(self):
+        # Live shape: {"continuationToken", "response"}, not the documented
+        # {"value", "nextLink"}; the token goes back as a query parameter.
+        pages = [
+            _Resp(json_body={"continuationToken": "t1", "response": [{"assetId": "a1"}]}),
+            _Resp(json_body={"continuationToken": "t2", "response": []}),
+            _Resp(json_body={"continuationToken": None, "response": [{"assetId": "a2"}]}),
+        ]
+        conn = _dq(
+            _routes(
+                **{
+                    "businessdomains": _ok({"value": [{"id": _SUB}]}),
+                    "business-domains/[^/]+/assets$": pages,
+                }
+            )
+        )
+        ids = {r["assetId"] for r in _read(conn, "dq_assets", domain_id=_SUB)}
+        assert ids == {_CAT, "a1", "a2"}
+        tokens = [p.get("continuationToken") for _, p in conn._session.to("/assets$")]
+        assert tokens == [None, "t1", "t2"]
+
+    def test_repeated_continuation_token_raises(self):
+        page = {"continuationToken": "t1", "response": [{"assetId": "a1"}]}
+        conn = _dq(_routes(**{"business-domains/[^/]+/assets$": _ok(page)}))
+        with pytest.raises(RuntimeError, match="repeated the continuationToken"):
+            _read(conn, "dq_assets")
+
+    @pytest.mark.parametrize("body", [{"value": [], "nextLink": None}, {"response": {}}])
+    def test_unknown_asset_list_shape_raises(self, body):
+        conn = _dq(_routes(**{"business-domains/[^/]+/assets$": _ok(body)}))
+        with pytest.raises(RuntimeError, match="unrecognized dq_assets response"):
+            _read(conn, "dq_assets")
+
+    def test_rules_response_that_is_not_a_list_raises(self):
+        conn = _dq(_routes(**{"data-products/[^/]+/data-assets/[^/]+/rules$": _ok({"x": 1})}))
+        with pytest.raises(RuntimeError, match="unrecognized dq_rules response"):
+            _read(conn, "dq_rules")
+
+    def test_domain_id_reads_its_subdomains(self):
+        # Live: the dataProducts domainId filter is exact, and products made in a
+        # subdomain are listed only under it.
+        conn = _dq()
+        rows = _read(conn, "dq_rules", domain_id=_DOM)
+        assert [r["businessDomainId"] for r in rows] == [_SUB]
+        assert [p["domainId"] for _, p in conn._session.to("dataProducts$")] == [_DOM, _SUB]
+
+    def test_404_means_no_rules_or_no_run(self):
+        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/(rules|snapshots)$": _missing})
+        assert _read(_dq(routes), "dq_rules") == []
+        assert _read(_dq(routes), "dq_rule_results") == []
+
+    def test_other_errors_raise(self, monkeypatch):
+        monkeypatch.setattr(mp_utils.time, "sleep", lambda _s: None)
+        routes = _routes(
+            **{
+                "data-products/[^/]+/data-assets/[^/]+/rules$": lambda u, p: _Resp(
+                    status=403, text="denied"
+                )
+            }
+        )
+        with pytest.raises(RuntimeError, match="dq_rules: 403"):
+            _read(_dq(routes), "dq_rules")
+
+    def test_a_scope_listed_twice_is_read_once(self):
+        conn = _dq(_routes(**{"relationships$": _ok({"value": [{"entityId": _CAT}] * 2})}))
+        assert len(_read(conn, "dq_rules")) == 1
+        assert len(conn._session.to("/rules$")) == 1
+
+    @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
+    def test_keys_that_differ_only_in_scope_are_all_kept(self, table):
+        # One rule ID under two assets, one asset in two products; an exact
+        # duplicate row inside one response is kept once.
+        def products(url, params):
+            rows = [{"id": p, "domain": _SUB} for p in ("prod-1", "prod-2")]
+            return _Resp(json_body={"value": rows if params["domainId"] == _SUB else []})
+
+        def relationships(url, params):
+            assets = ["cat-1", "cat-2"] if "/prod-1/" in url else ["cat-1"]
+            return _Resp(json_body={"value": [{"entityId": a} for a in assets]})
+
+        routes = _routes(
+            **{
+                "dataProducts$": products,
+                "relationships$": relationships,
+                "data-products/[^/]+/data-assets/[^/]+/rules$": _ok([_RULE, _RULE]),
+                "data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(
+                    dict(_SNAPSHOT, rules=_SNAPSHOT["rules"] * 2)
+                ),
+            }
+        )
+        keys = {(r["dataProductId"], r["assetId"], r.get("id")) for r in _read(_dq(routes), table)}
+        rule_id = None if table == "dq_assets" else "rule-1"
+        assert keys == {
+            ("prod-1", "cat-1", rule_id),
+            ("prod-1", "cat-2", rule_id),
+            ("prod-2", "cat-1", rule_id),
+        }
+
+    def test_domain_id_reaches_a_grandchild_domain(self):
+        domains = [
+            {"id": _DOM},
+            {"id": _SUB, "parentId": _DOM},
+            {"id": "grand-1", "parentId": _SUB},
+            {"id": "other-1"},
+        ]
+
+        def products(url, params):
+            owner = {"grand-1": "prod-g", "other-1": "prod-o"}.get(params["domainId"])
+            rows = [{"id": owner, "domain": params["domainId"]}] if owner else []
+            return _Resp(json_body={"value": rows})
+
+        conn = _dq(
+            _routes(**{"businessdomains": _ok({"value": domains}), "dataProducts$": products})
+        )
+        rows = _read(conn, "dq_rules", domain_id=_DOM)
+        assert {(r["businessDomainId"], r["dataProductId"]) for r in rows} == {
+            ("grand-1", "prod-g")
+        }
+        queried = dict.fromkeys(p["domainId"] for _, p in conn._session.to("dataProducts$"))
+        assert list(queried) == [_DOM, _SUB, "grand-1"]
+
+    def test_empty_relationship_page_with_next_link_is_followed(self):
+        link = "https://x/datagovernance/catalog/dataProducts/prod-1/relationships?page=2"
+        routes = _routes(
+            **{
+                "relationships": [
+                    _Resp(json_body={"value": [], "nextLink": link}),
+                    _Resp(json_body={"value": [{"entityId": _CAT}]}),
+                ]
+            }
+        )
+        assert len(_read(_dq(routes), "dq_rules")) == 1
+
+
+def _cat(n):
+    return f"7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a{n:02d}"
+
+
+def _dq_asset(n):
+    return f"5e2b9c40-1111-4a2b-8c3d-0000000000{n:02d}"
+
+
+def _rule(n):
+    return f"b1f6c0de-0000-4c1e-9a00-0000000000{n:02d}"
+
+
+def _sim_ids():
+    """Primary keys the simulator corpus must yield, written out by hand."""
+    parent, sub, p_parent, p_sub = "bravo-78-pk0", "hotel-93-pk1", "yankee-1-pk1", "alpha-30-pk0"
+    cat, dq, rule = _cat, _dq_asset, _rule
+    assets = {(parent, p_parent, cat(1))} | {(sub, p_sub, cat(n)) for n in range(2, 7)}
+    assets |= {(parent, _ZERO, dq(n)) for n in range(1, 6)} | {(sub, _ZERO, dq(6))}
+    rules = {(parent, p_parent, cat(1), rule(n)) for n in range(1, 6)}
+    rules |= {
+        (sub, p_sub, cat(2), rule(6)),
+        (sub, p_sub, cat(2), rule(7)),
+        (sub, p_sub, cat(3), rule(8)),
+    }
+    # rule 10 sits on the standalone asset of the asset list's third page.
+    rules |= {(parent, _ZERO, dq(1), rule(9)), (parent, _ZERO, dq(5), rule(10))}
+    results = {k for k in rules if k[3] in {rule(n) for n in (1, 2, 3, 4, 5, 6, 7, 9)}}
+    return {"dq_assets": assets, "dq_rules": rules, "dq_rule_results": results}
+
+
+class TestDataQualityThroughSimulator:
+    """The connector against the simulator: every page of both paths is read,
+    and missing snapshots don't stop the read."""
+
+    @staticmethod
+    def _read_all(table, **table_options):
+        from pathlib import Path
+
+        from databricks.labs.community_connector.source_simulator.simulator import Simulator
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview import (
+            handlers,
+        )
+
+        spec = Path(handlers.__file__).resolve().parents[1]
+        with Simulator(
+            mode="simulate", spec_path=spec / "endpoints.yaml", corpus_dir=spec / "corpus"
+        ):
+            conn = _connector(include_data_quality="true", page_size="2")
+            keys = TABLE_METADATA[table]["primary_keys"]
+            return {tuple(r[k] for k in keys) for r in _read(conn, table, **table_options)}
+
+    @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
+    def test_complete_primary_keys(self, table):
+        expected = _sim_ids()[table]
+        assert self._read_all(table) == expected
+        assert self._read_all(table, domain_id="bravo-78-pk0") == expected
+        assert self._read_all(table, domain_id="hotel-93-pk1") == {
+            k for k in expected if k[0] == "hotel-93-pk1"
+        }
+
+
+class TestDataQualitySimulator:
+    @staticmethod
+    def _serve(name, url):
+        from pathlib import Path
+
+        import requests
+
+        from databricks.labs.community_connector.source_simulator.corpus import CorpusStore
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers import (  # noqa: E501
+            data_quality as h,
+        )
+
+        corpus = CorpusStore.load(Path(h.__file__).resolve().parents[1] / "corpus")
+        return getattr(h, name)(requests.Request("GET", url).prepare(), None, corpus).json()
+
+    def test_relationships_span_three_pages(self):
+        url = (
+            "https://x/datagovernance/catalog/dataProducts/alpha-30-pk0/relationships"
+            "?entityType=DATAASSET"
+        )
+        pages = [self._serve("serve_relationships", url)]
+        while "nextLink" in pages[-1]:
+            pages.append(self._serve("serve_relationships", pages[-1]["nextLink"]))
+        assert len(pages) == 3 and sum(len(p["value"]) for p in pages) == 5
+
+    def test_domain_asset_list_spans_three_pages_in_the_live_shape(self):
+        url = (
+            f"https://x/datagovernance/quality/business-domains/bravo-78-pk0/assets"
+            f"?dataProductId={_ZERO}"
+        )
+        pages = [self._serve("serve_assets", url)]
+        while pages[-1]["continuationToken"]:
+            pages.append(
+                self._serve(
+                    "serve_assets", f"{url}&continuationToken={pages[-1]['continuationToken']}"
+                )
+            )
+        assert len(pages) == 3 and sum(len(p["response"]) for p in pages) == 5
+        assert all(set(p) == {"continuationToken", "response"} for p in pages)
