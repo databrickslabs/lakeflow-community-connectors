@@ -21,4 +21,7 @@ class TestMicrosoftPurviewConnector(LakeflowConnectTests):
         # returns no nextLink; a single-page read once hid a truncation bug).
         "page_size": "2",
     }
+    # Every table's default read drains its corpus (the truncation bug in
+    # #305 was a partial drain), so an empty drain is a failure, not a skip.
+    nonempty_drain_tables = frozenset({"business_domains", "data_products", "terms"})
 
