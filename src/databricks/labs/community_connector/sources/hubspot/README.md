@@ -21,9 +21,35 @@ To configure the HubSpot connector, you'll need to provide the following paramet
 2. Navigate to Settings → Integrations → Private Apps
 3. Click "Create a private app"
 4. Configure the app name and description
-5. Set the required scopes (contacts read permissions)
+5. Grant the read scopes for the tables you will ingest (see [Required HubSpot Private App scopes](#required-hubspot-private-app-scopes))
 6. Create the app and copy the access token
 7. Store the token securely (you won't be able to see it again)
+
+### Required HubSpot Private App scopes
+
+Grant the read scope for every table you ingest. CRM scopes follow the
+"Scope requirements" listed in HubSpot's object API guides.
+
+| Tables | Required HubSpot Private App scopes |
+|---|---|
+| `contacts` | `crm.objects.contacts.read` |
+| `companies` | `crm.objects.companies.read` |
+| `deals` | `crm.objects.deals.read` |
+| `tickets` | `crm.objects.tickets.read` |
+| `calls`, `meetings`, `tasks`, `notes` | `crm.objects.contacts.read` |
+| `emails` | `crm.objects.contacts.read` and `sales-email-read` |
+| Discovered custom objects | `crm.objects.custom.read` |
+| `owners` | `crm.objects.owners.read` |
+| `pipelines` | Read scope for each selected CRM object; `crm.schemas.custom.read` for discovered custom objects |
+| `forms`, `form_submissions` | `forms` |
+| `contact_lists`, `contact_list_memberships` | `crm.lists.read` |
+
+> **`emails` needs `sales-email-read`.** Without it,
+> `GET /crm/properties/2026-09/emails` and `GET /crm/objects/2026-09/emails`
+> return HTTP 403; with it granted, the properties, object, and search
+> requests for `emails` succeed. The error names an internal scope
+> (`connected-email-data-access`) that does not appear in the Private App
+> scope picker; the scope to grant is `sales-email-read`.
 
 ### Create a Unity Catalog Connection
 
@@ -89,12 +115,97 @@ instead. Dynamic lists that are processing are polled before reading memberships
 stable hash of the form identity and raw submission, while `conversionId` remains
 null. This preserves submissions whose responses omit a conversion ID.
 
-| Tables | Required HubSpot Private App scopes |
-|---|---|
-| `owners` | `crm.objects.owners.read` |
-| `pipelines` | Read scope for each selected CRM object; `crm.schemas.custom.read` for discovered custom objects |
-| `forms`, `form_submissions` | `forms` |
-| `contact_lists`, `contact_list_memberships` | `crm.lists.read` |
+#### Resource table columns
+
+Every resource table carries a `payload` column with the raw HubSpot object as
+JSON, so fields that are not modeled as columns are not lost. Nested objects
+noted as "JSON string" are serialized, not typed. Timestamps are ISO-8601
+strings unless stated otherwise.
+
+##### `owners`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `string` | Owner ID (primary key) |
+| `email` | `string` |  |
+| `firstName` | `string` |  |
+| `lastName` | `string` |  |
+| `type` | `string` | Owner type, for example `PERSON` or `QUEUE` |
+| `userId` | `string` | Active user ID, as a string |
+| `userIdIncludingInactive` | `string` | User ID including deactivated users, as a string |
+| `createdAt` | `string` |  |
+| `updatedAt` | `string` |  |
+| `archived` | `boolean` | `true` for rows from the archived listing |
+| `teams` | `array<struct<id:string,name:string,primary:boolean>>` | Teams: `id`, `name`, `primary` |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
+
+##### `pipelines`
+
+| Column | Type | Notes |
+|---|---|---|
+| `objectTypeId` | `string` | Object type the pipeline belongs to, for example `0-3` (primary key part) |
+| `id` | `string` | Pipeline ID (primary key part) |
+| `label` | `string` |  |
+| `createdAt` | `string` |  |
+| `updatedAt` | `string` |  |
+| `displayOrder` | `bigint` |  |
+| `archived` | `boolean` |  |
+| `stages` | `array<struct<id:string,label:string,createdAt:string,updatedAt:string,displayOrder:bigint,metadata:map<string,string>>>` | Stages: `id`, `label`, `createdAt`, `updatedAt`, `displayOrder`, `metadata` (string map; non-string values are JSON-encoded) |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
+
+##### `forms`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `string` | Form ID (primary key) |
+| `name` | `string` |  |
+| `formType` | `string` |  |
+| `createdAt` | `string` |  |
+| `updatedAt` | `string` |  |
+| `archivedAt` | `string` |  |
+| `configuration` | `string` | JSON string |
+| `displayOptions` | `string` | JSON string |
+| `fieldGroups` | `string` | JSON string |
+| `legalConsentOptions` | `string` | JSON string |
+| `archived` | `boolean` | `true` for rows from the archived listing |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
+
+##### `contact_lists`
+
+| Column | Type | Notes |
+|---|---|---|
+| `listId` | `string` | Current list ID (primary key) |
+| `legacyListId` | `string` | Legacy v1 list ID; null when unmapped or enrichment is unavailable |
+| `name` | `string` |  |
+| `objectTypeId` | `string` |  |
+| `processingType` | `string` | `MANUAL`, `DYNAMIC`, or `SNAPSHOT` |
+| `processingStatus` | `string` |  |
+| `createdAt` | `string` |  |
+| `updatedAt` | `string` |  |
+| `additionalProperties` | `string` | JSON string |
+| `listVersion` | `bigint` |  |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
+
+##### `contact_list_memberships`
+
+| Column | Type | Notes |
+|---|---|---|
+| `listId` | `string` | List ID (primary key part) |
+| `recordId` | `string` | Contact record ID (primary key part) |
+| `membershipTimestamp` | `string` |  |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
+
+##### `form_submissions`
+
+| Column | Type | Notes |
+|---|---|---|
+| `formId` | `string` | Form ID (primary key part) |
+| `submissionId` | `string` | `conversionId` when present, otherwise a stable hash (primary key part) |
+| `conversionId` | `string` | Null when HubSpot omits it |
+| `pageUrl` | `string` |  |
+| `submittedAt` | `bigint` | Epoch milliseconds |
+| `values` | `array<struct<name:string,value:string>>` | Submitted values: `name`, `value` |
+| `payload` | `string` | Raw HubSpot source object as JSON (lossless; includes fields not modeled as columns) |
 
 ### Custom objects and associations
 

@@ -83,11 +83,21 @@ hidden custom object may own.
 | Table | Endpoint(s) | Primary key |
 |---|---|---|
 | `owners` | `GET /crm/owners/2026-09` | `id` |
-| `pipelines` | `GET /crm/v3/pipelines/{objectTypeId}` | `objectTypeId`, `id` |
+| `pipelines` | `GET /crm/pipelines/2026-09/{objectTypeId}` | `objectTypeId`, `id` |
 | `forms` | `GET /marketing/v3/forms` | `id` |
 | `contact_lists` | `POST /crm/lists/2026-09/search`; optional v1 ID mapping | `listId` |
 | `contact_list_memberships` | list search, processing-status reads, and `GET /crm/lists/2026-09/{listId}/memberships` | `listId`, `recordId` |
 | `form_submissions` | forms plus `GET /form-integrations/v1/submissions/forms/{formId}` | `formId`, `submissionId` |
+
+Columns per table (types and notes are in the README's "Resource table
+columns"):
+
+- `owners`: `id`, `email`, `firstName`, `lastName`, `type`, `userId`, `userIdIncludingInactive`, `createdAt`, `updatedAt`, `archived`, `teams`, `payload`
+- `pipelines`: `objectTypeId`, `id`, `label`, `createdAt`, `updatedAt`, `displayOrder`, `archived`, `stages`, `payload`
+- `forms`: `id`, `name`, `formType`, `createdAt`, `updatedAt`, `archivedAt`, `configuration`, `displayOptions`, `fieldGroups`, `legalConsentOptions`, `archived`, `payload`
+- `contact_lists`: `listId`, `legacyListId`, `name`, `objectTypeId`, `processingType`, `processingStatus`, `createdAt`, `updatedAt`, `additionalProperties`, `listVersion`, `payload`
+- `contact_list_memberships`: `listId`, `recordId`, `membershipTimestamp`, `payload`
+- `form_submissions`: `formId`, `submissionId`, `conversionId`, `pageUrl`, `submittedAt`, `values`, `payload`
 
 These endpoints are drained as complete snapshots without a Lakeflow continuation
 offset. Pages are emitted incrementally to bound connector memory, but any

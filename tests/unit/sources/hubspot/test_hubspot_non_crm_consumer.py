@@ -9,6 +9,7 @@ from pyspark.sql.datasource import InputPartition
 from pyspark.sql.types import _make_type_verifier
 
 from databricks.labs.community_connector.sources.hubspot import hubspot as source_module
+from databricks.labs.community_connector.sources.hubspot.hubspot_non_crm import HubspotNonCrm
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowBatchReader
 from tests.unit.sources.hubspot.test_hubspot_custom_objects import _connector_class
 
@@ -414,3 +415,16 @@ def test_legacy_list_mapping_posts_in_batches_of_ten_thousand(generated):
     assert [len(batch) for batch in batches] == [10_000, 1]
     assert [value for batch in batches for value in batch] == legacy_ids
     assert [(row["listId"], row["legacyListId"]) for row in rows] == [("7856", legacy_ids[-1])]
+
+
+@pytest.mark.parametrize("table", TABLES)
+def test_readme_documents_every_resource_column_and_type(table):
+    """README "Resource table columns" must match the connector schema exactly."""
+    readme = Path(source_module.__file__).with_name("README.md").read_text()
+    section = readme.split(f"##### `{table}`\n", 1)[1].split("\n#", 1)[0]
+    documented = [
+        tuple(cell.strip().strip("`") for cell in line.split("|")[1:3])
+        for line in section.splitlines() if line.startswith("| `")
+    ]
+    schema = HubspotNonCrm.get_table_schema(table)
+    assert documented == [(f.name, f.dataType.simpleString()) for f in schema.fields]
