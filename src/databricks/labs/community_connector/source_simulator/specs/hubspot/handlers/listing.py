@@ -15,7 +15,7 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
 )
 
 
-def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_objects(prep, _spec, corpus):
     """GET /crm/v3/objects/{type} for standard names and custom objectTypeIds.
 
     Honors ``archived``, ``limit``/``after`` paging and, like HubSpot, embeds

@@ -446,7 +446,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
     @staticmethod
     def _association_hydration(table_options: Dict[str, str] | None) -> str:
         """``legacy`` (default) keeps master's association values; ``complete``
-        reads every parent's full association set on every read path."""
+        reads every parent's full association set on every active-record read
+        (delete rows keep [] in both modes, as on master)."""
         mode = (table_options or {}).get("association_hydration", "legacy")
         if mode not in ASSOCIATION_HYDRATION_MODES:
             raise ValueError("association_hydration must be legacy or complete")
@@ -469,7 +470,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         search reads. Columns master could not populate (custom-object
         targets, typed values) are hydrated on full reads only, so all
         columns of a table follow the same rule. ``complete`` hydrates every
-        column on every read.
+        column on every active-record read (full, snapshot, search).
         """
         if hydration == "complete":
             return [], list(associations)

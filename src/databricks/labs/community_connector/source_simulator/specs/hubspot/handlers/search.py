@@ -37,7 +37,7 @@ def _search_value(record, field):
     return int(raw)
 
 
-def serve_search(prep, spec, corpus):  # pylint: disable=unused-argument
+def serve_search(prep, _spec, corpus):
     match = re.search(r"/crm/v3/objects/([^/]+)/search", prep.url or "")
     table = corpus_table(corpus, match.group(1))
     if table is None:

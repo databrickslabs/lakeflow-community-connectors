@@ -71,7 +71,8 @@ Associations (`association_hydration`):
   `p<portal>_<name>`). Custom-object
   targets and typed values are read per parent (below) on full reads only.
   Incremental search reads and delete reads write `[]`.
-- `complete`: every target on every read path is read per parent with
+- `complete`: every target on every active-record read (full, snapshot and
+  incremental search; delete rows keep `[]` as in v0.1.0) is read per parent with
   `POST /crm/v4/associations/{fromType}/{toType}/batch/read` (1000 inputs per
   call, per-parent `paging.next.after`). Parents the batch cannot resolve fall
   back to `GET /crm/v4/objects/{fromType}/{id}/associations/{toType}`, and an
