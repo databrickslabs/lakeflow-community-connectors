@@ -578,3 +578,35 @@ def test_generic_reader_replays_the_same_rows(fake, ingestion_type, delete_flow)
         coll.delete_one({"_id": i})
     for start, end, rows in batches:
         assert list(reader().readBetweenOffsets(start, end)) == rows
+
+
+def test_empty_batches_inside_the_window_do_not_end_it(fake, monkeypatch):
+    # A server (for example mongos waiting for a shard) can return empty batches
+    # with an unchanged post-batch resume token before events it has not
+    # returned yet. The window ends at its end event, not at such a pause: a
+    # replay would otherwise return the events that the original batch missed.
+    from tests.unit.sources.mongodb import fake_mongo  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest", "max_records_per_batch": "10"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(5)])
+    rows, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                                  with_start=True)
+    assert [r["_id"] for r in rows] == [encode_id(i) for i in range(5)]
+
+    original_try_next = fake_mongo._ChangeStream.try_next  # pylint: disable=protected-access
+    pauses = {}
+
+    def paused_try_next(self):
+        if pauses.get(id(self), 0) < 3:  # three empty batches before every event
+            pauses[id(self)] = pauses.get(id(self), 0) + 1
+            return None
+        pauses[id(self)] = 0
+        return original_try_next(self)
+
+    monkeypatch.setattr(fake_mongo._ChangeStream, "try_next", paused_try_next)  # pylint: disable=protected-access
+    paused, _ = _connector(uri).read_table("log", start, options)
+    assert [r["_id"] for r in paused] == [r["_id"] for r in rows]
