@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-10T22:41:13Z",
+  "generated_at": "2026-12-11T01:06:19Z",
   "endpoints": [],
   "summary": {
     "status": "clean",
@@ -10,11 +10,11 @@
     "endpoints_validated": 0,
     "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0,
-    "record_mode_tests_passed": 310,
+    "record_mode_tests_passed": 312,
     "record_mode_tests_skipped": 5,
-    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit b1f0769)",
+    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit fe21bb5)",
     "framework_wheel": "wheelhouse/_framework/lakeflow_community_connectors-0.1.0-py3-none-any.whl",
-    "runtime": "serverless managed ingestion, DBR 19.16 (PREVIEW channel), Python 3.12, ARM64, KDB-X 5.0 from an offline bundle",
+    "runtime": "serverless managed ingestion, DBR 19.16 (PREVIEW channel), Python 3.12, ARM64, KDB-X 5.0 from an offline bundle pinned by kdbx_offline_bundle_sha256",
     "pipeline_dependencies": "framework and connector wheels only",
     "analysis_worker_pykx": "installed from wheels staged in the license Volume: copied to an owner-only local directory, digest-checked, then pip --no-index --no-deps --require-hashes",
     "managed_full_read_status": "COMPLETED",
