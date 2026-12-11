@@ -33,7 +33,7 @@ Gate: confirm `{TESTS}/configs/dev_config.json` exists and auth test passes befo
 
 ---
 
-## Step 2 — Record-Mode Tests & Fixes
+## Step 2 — Live-Mode Tests & Fixes
 
 Subagent: `connector-tester` (foreground, wait for completion).
 
@@ -44,15 +44,15 @@ Prompt:
 - Live credentials path `{TESTS}/configs/dev_config.json` (passed via `CONNECTOR_TEST_CONFIG_PATH`)
 
 The agent will:
-1. Run pytest in `CONNECTOR_TEST_MODE=record` against the live source.
+1. Run pytest in `CONNECTOR_TEST_MODE=live` against the live source. Use `live`, not `record`: `record` is a deprecated alias that still calls the live API, but the test harness only writes the drift report (`cassettes/*.validation.json`) when the mode is exactly `live`, so a `record` run leaves a stale report.
 2. Inspect the live validator's drift report and fix the simulator spec/corpus first; only fix the connector when an actual API call fails.
 3. Re-seed the corpus from the cassette via `tools.cassette_to_corpus`.
 4. Re-run in default simulate mode to confirm everything still works offline.
 
-After the subagent returns, run a final synchronous record-mode pass yourself to confirm:
+After the subagent returns, run a final synchronous live-mode pass yourself to confirm:
 
 ```bash
-CONNECTOR_TEST_MODE=record \
+CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH={TESTS}/configs/dev_config.json \
   pytest {TESTS}/ -v --tb=short
 ```

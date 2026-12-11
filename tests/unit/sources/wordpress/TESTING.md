@@ -238,8 +238,9 @@ CONNECTOR_TEST_CONFIG_PATH=/absolute/path/to/config.json \
 # -> 18 passed, 3 skipped
 ```
 
-> Use an **absolute** path — `~` is not expanded. `CONNECTOR_TEST_MODE=record` is
-> an accepted alias for `live`.
+> Use an **absolute** path — `~` is not expanded. Use `CONNECTOR_TEST_MODE=live`,
+> not `record`: `record` is a deprecated alias that still hits the live site but
+> skips the drift report (`*.validation.json`).
 
 Artifacts are written next to the test (all gitignored):
 
