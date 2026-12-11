@@ -654,7 +654,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                     event_token = token_data(event["_id"])
                     if event_token > until:  # the end event is gone (cannot happen normally)
                         reached = True
-                        self._look_ahead_event(event_token, cap, ahead)
+                        past_cap = not self._look_ahead_event(event_token, cap, ahead)
                         break
                     self._raise_if_terminal(cfg, event)
                     last_token = event_token
@@ -682,8 +682,9 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             # an empty batch that sets the window to them.
             self._idle_advanced[cap_key] = False
             # A position given as a time stays a time until its first event is read.
-            extra = {k: v for k, v in start.items()
-                     if k in ("start_at", "start_at_inc", "lookback")}
+            # (Not ``lookback``: the start is known to be in the oplog now, and losing
+            # it while a window is planned must fail, not move the start.)
+            extra = {k: v for k, v in start.items() if k in ("start_at", "start_at_inc")}
             return iter([]), self._offset(cfg, "stream", token, until=next_until, idle=True,
                                           **extra)
         return self._empty_poll(cfg, start, cap_key, not past_cap, pbrt)
@@ -764,7 +765,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         """
         code = getattr(exc, "code", None)
         if (code == CHANGE_STREAM_HISTORY_LOST and not replay and not start.get("token")
-                and start.get("lookback")):
+                and start.get("lookback") and not start.get("until")):
             return self._oldest_available_start(cfg, start, flow)
         if code in (CHANGE_STREAM_HISTORY_LOST, CHANGE_STREAM_FATAL_ERROR):
             raise RuntimeError(

@@ -44,7 +44,8 @@ RELAXED = "relaxed"
 #   ``lookback``          True for a delete-flow start ``delete_lookback_seconds`` back
 #   ``snapshot_last_id``  last _id of the final snapshot page (to replay that page)
 #   ``snap_at``           as in phase "snapshot", kept from the snapshot
-OFFSET_VERSION = 1
+# 2: stream batches bounded by ``until`` (offsets of version 1 had no window).
+OFFSET_VERSION = 2
 
 _JSON_OPTIONS: dict = {}
 
