@@ -10,8 +10,12 @@
 # * ``get_table_schema`` → GET ``/properties/v2/{table}/properties`` (a bare
 #   JSON array) to discover field types. Standard objects share the minimal
 #   ``properties`` corpus; the custom object has its own
-#   ``lfcc_asset_properties`` corpus. Like master, the custom object's
-#   properties are addressed by its table name.
+#   ``lfcc_asset_properties`` corpus, addressed by objectTypeId
+#   (``/properties/v2/2-90000001/properties``).
+# * HubSpot resolves custom objects only by objectTypeId: a custom object's
+#   name (``lfcc_asset``) gets 400 "Unable to infer object type from:
+#   lfcc_asset" on properties, objects, search, association and embedded
+#   ``associations=`` routes, and the handlers reproduce that.
 # * Object routes address custom objects by objectTypeId. Corpus files are
 #   keyed by the schema ``name``; the handlers resolve ids via ``schemas``.
 # * ``read_table`` → GET ``/crm/v3/objects/{type}`` for full reads (the
@@ -33,19 +37,12 @@ endpoints:
       single_entity: true
       pagination_style: none
 
-  # Custom-object property definitions; must precede the generic route.
-  - path: /properties/v2/lfcc_asset/properties
-    method: GET
-    corpus: lfcc_asset_properties
-    response:
-      pagination_style: none
-
-  # Discovery — properties per object type, returned as a bare array.
+  # Discovery — properties per object type, returned as a bare array:
+  # standard names share ``properties``; a custom objectTypeId serves
+  # ``<name>_properties``; a custom name gets HubSpot's 400.
   - path: /properties/v2/{object_type}/properties
     method: GET
-    corpus: properties
-    response:
-      pagination_style: none
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects:serve_properties
 
   - path: /crm/v4/associations/{from_type}/{to_type}/batch/read
     method: POST

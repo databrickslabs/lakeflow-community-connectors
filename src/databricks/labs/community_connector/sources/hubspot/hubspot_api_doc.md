@@ -68,7 +68,10 @@ Associations (`association_hydration`):
 
 - `legacy` (default, identical to v0.1.0): full reads request built-in targets
   embedded in the list call, `GET /crm/v3/objects/{type}?associations=a,b`, and
-  copy `associations.<target>.results[].id` in HubSpot's order. Custom-object
+  copy `associations.<target>.results[].id` in HubSpot's order, including
+  repeated IDs (one entry per association type), exactly as v0.1.0. Custom-object
+  targets are never put on `associations=` (HubSpot would key them as
+  `p<portal>_<name>`). Custom-object
   targets and typed values are read per parent (below) on full reads only.
   Incremental search reads and delete reads write `[]`.
 - `complete`: every target on every read path is read per parent with
@@ -88,8 +91,9 @@ unavailable.
 ### Custom object tables
 
 Each schema returned by discovery becomes a table named after the schema `name`
-(lowercased); object, search, and association requests use the canonical
-`objectTypeId`, while property discovery uses the table name. A name
+(lowercased); every request for it (properties, object list, search, archived,
+and associations) uses the canonical `objectTypeId`, because HubSpot answers a
+custom object's name with 400 "Unable to infer object type". A name
 that collides with another table fails discovery. Required scopes:
 `crm.objects.custom.read` and `crm.schemas.custom.read`.
 
@@ -100,7 +104,7 @@ that collides with another table fails discovery. Required scopes:
 
 Columns: `id`, `createdAt`, `updatedAt`, `archived`, one association column per
 target declared in the schema's association definitions, and the nested
-`properties` struct from `GET /properties/v2/{table}/properties`. For
+`properties` struct from `GET /properties/v2/{objectTypeId}/properties`. For
 `lfcc_asset` those are `id`, `createdAt`, `updatedAt`, `archived`, `contacts`, and
 `properties` (`asset_name`, `asset_tier`, `asset_value`, `hs_createdate`,
 `hs_lastmodifieddate`, `hs_object_id`); `contacts` gains an `lfcc_asset` column.
@@ -144,12 +148,12 @@ complete active snapshots because HubSpot rejects archived listing for meetings.
 Each table's column set is discovered at runtime via:
 
 ```
-GET /properties/v2/{table}/properties
+GET /properties/v2/{objectType}/properties
 ```
 
-`{table}` is the table name: the standard object name (for example `contacts`)
-or a custom object's lowercased schema name (for example `lfcc_asset`), as in
-v0.1.0. The response is a bare JSON array of property definitions. Each
+`{objectType}` is the standard object name for the nine standard tables (for
+example `contacts`, exactly as v0.1.0) or a custom object's `objectTypeId` (for
+example `2-90000001`). The response is a bare JSON array of property definitions. Each
 property becomes a field of the nested `properties` struct.
 
 The connector caches the schema per `HubspotLakeflowConnect` instance.

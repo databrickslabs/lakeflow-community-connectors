@@ -115,6 +115,10 @@ def serve_objects(prep, spec, corpus):  # pylint: disable=unused-argument
             if name in selected} if record.get("properties") is not None else None}
                    for record in results]
     targets = [name for name in ",".join(query.get("associations", [])).split(",") if name]
+    for target in targets:
+        if corpus_table(corpus, target) is None:
+            # HubSpot rejects the whole list request for a custom name target.
+            return _unknown_type(prep, target)
     if targets:
         results = [dict(record) for record in results]
         for record in results:
