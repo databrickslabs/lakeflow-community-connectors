@@ -663,6 +663,11 @@ def register_lakeflow_source(spark):
         raise RuntimeError(f"Malformed HubSpot association {kind}")
 
 
+    def _association_id_order(value: str) -> tuple:
+        """Order HubSpot's numeric IDs numerically (``9`` before ``10``)."""
+        return (0, int(value), "") if value.isdigit() else (1, 0, value)
+
+
     def _association_edge(kind: dict) -> tuple[int, str, str | None]:
         """Return a validated association type, category and optional label."""
         type_id = kind.get("typeId") if isinstance(kind, dict) else None
@@ -720,7 +725,7 @@ def register_lakeflow_source(spark):
             *,
             with_types: bool = False,
         ) -> dict[str, list]:
-            """Return sorted unique target IDs or typed edges.
+            """Return unique target IDs (numeric order) or typed edges.
 
             Five additional attempts are allowed for each unresolved parent/page.
             Successful pages reset that budget, so legitimate page counts are unlimited.
@@ -733,7 +738,7 @@ def register_lakeflow_source(spark):
                 raise RuntimeError("Duplicate HubSpot association requested parent ID")
             targets = {parent: set() for parent in parents}
             url = (
-                f"{self.base_url}/crm/associations/2026-09/"
+                f"{self.base_url}/crm/v4/associations/"
                 f"{from_type}/{to_type}/batch/read"
             )
             for start in range(0, len(parents), ASSOCIATION_BATCH_READ_SIZE):
@@ -834,7 +839,10 @@ def register_lakeflow_source(spark):
                     if unresolved:
                         self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
             if not with_types:
-                return {parent: sorted(ids) for parent, ids in targets.items()}
+                return {
+                    parent: sorted(ids, key=_association_id_order)
+                    for parent, ids in targets.items()
+                }
 
             def edge(item):
                 object_id, type_id, category, label = item
@@ -849,7 +857,7 @@ def register_lakeflow_source(spark):
                 parent: sorted(
                     (edge(item) for item in found),
                     key=lambda item: (
-                        item["id"],
+                        _association_id_order(item["id"]),
                         -1 if item["typeId"] is None else item["typeId"],
                         item["category"] or "",
                         item["label"] or "",
@@ -941,8 +949,11 @@ def register_lakeflow_source(spark):
         ) -> set:
             encoded_from = quote(from_type, safe="")
             encoded_parent = quote(parent, safe="")
-            base = f"{self.base_url}/crm/objects/2026-09/{encoded_from}/{encoded_parent}"
-            url = f"{base}/associations/{quote(to_type, safe='')}"
+            base = f"{self.base_url}/crm/v3/objects/{encoded_from}/{encoded_parent}"
+            url = (
+                f"{self.base_url}/crm/v4/objects/{encoded_from}/{encoded_parent}"
+                f"/associations/{quote(to_type, safe='')}"
+            )
             targets, seen = set(), set()
             cursor = None
             pages = 0
@@ -1212,6 +1223,24 @@ def register_lakeflow_source(spark):
         return identity, archived
 
 
+    def _numeric_id_key(identity: str) -> tuple:
+        """Order HubSpot's numeric object IDs numerically, others after them."""
+        return (0, int(identity), "") if identity.isdigit() else (1, 0, identity)
+
+
+    def _cap_archive_window(window, max_records):
+        """Keep the first ``max_records`` archives of an ``archivedAt``-ordered
+        window, extended to the end of the last kept ``archivedAt`` group so a
+        strict ``archivedAt > checkpoint`` resume cannot skip a tied archive."""
+        if max_records is None or len(window) <= max_records:
+            return window
+        last = window[max_records - 1][0]
+        end = max_records
+        while end < len(window) and window[end][0] == last:
+            end += 1
+        return window[:end]
+
+
     def _remember_archive_cursor(seen, next_after) -> None:
         cursor = str(next_after)
         try:
@@ -1308,10 +1337,14 @@ def register_lakeflow_source(spark):
                     if (record.get("updatedAt") or "") > self.checkpoint
                 ]
             if cap_timestamp is not None:
-                self.raw_records = [
-                    record for record in self.raw_records
-                    if (record.get("updatedAt") or "") != cap_timestamp
-                ]
+                if not self.checkpoint or cap_timestamp > self.checkpoint:
+                    # The tie re-read below returns these rows again. Rows at the
+                    # checkpoint itself came from the completed checkpoint drain
+                    # and are kept.
+                    self.raw_records = [
+                        record for record in self.raw_records
+                        if (record.get("updatedAt") or "") != cap_timestamp
+                    ]
                 records = [
                     record for record in records
                     if (record.get("updatedAt") or "") != cap_timestamp
@@ -1347,28 +1380,25 @@ def register_lakeflow_source(spark):
 
         def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
             """Move cursors after a page is buffered; ``False`` ends the read."""
-            tie_finished = False
             if tie_query:
-                if self.after is None and not tie_search_cap:
-                    self.finish_tie()
-                    tie_finished = True
-                elif self.full():
+                if self.full():
+                    # Stop inside the tie with an ID keyset, even when this page
+                    # drained it: the next read resumes after the last ID instead
+                    # of re-draining the whole tie (which, with GTE checkpoints,
+                    # could never make progress past a tie larger than the cap).
                     if tie_page_last_id is None:
                         raise RuntimeError(
                             "HubSpot timestamp tie page has no ID boundary"
                         )
                     self.boundary = (self.boundary[0], tie_page_last_id)
                     self.after = None
-            elif cap_timestamp is None and self.after is None:
-                return False
-
-            if self.full():
-                if tie_query:
-                    if self.boundary is not None or tie_finished:
-                        return False
-                elif self.after is None and cap_timestamp is None:
                     return False
-            return True
+                if self.after is None and not tie_search_cap:
+                    self.finish_tie()
+                return True
+            if cap_timestamp is None and self.after is None:
+                return False
+            return not (self.full() and self.after is None and cap_timestamp is None)
 
 
     ########################################################
@@ -1799,7 +1829,7 @@ def register_lakeflow_source(spark):
                     break
                 self._sleep(interval)
                 parent = self._get(
-                    f"/crm/lists/2026-09/{quote(identity, safe='')}", {}
+                    f"/crm/v3/lists/{quote(identity, safe='')}", {}
                 )
                 if not isinstance(parent, dict) or not isinstance(parent.get("list"), dict):
                     raise RuntimeError("Malformed HubSpot list processing response")
@@ -1830,7 +1860,7 @@ def register_lakeflow_source(spark):
                         "PRIMARY KEY (list_id, record_id))"
                     )
                     for inventory_page in self._page_batches(
-                        "/crm/lists/2026-09/search",
+                        "/crm/v3/lists/search",
                         body=inventory_body,
                         state=state,
                         records_key="lists",
@@ -1863,7 +1893,7 @@ def register_lakeflow_source(spark):
                             parents.append(identity)
                         for identity in parents:
                             route = (
-                                f"/crm/lists/2026-09/{quote(identity, safe='')}/memberships"
+                                f"/crm/v3/lists/{quote(identity, safe='')}/memberships"
                             )
                             for membership_page in self._page_batches(
                                 route, {"limit": 100}, state=state
@@ -1905,7 +1935,7 @@ def register_lakeflow_source(spark):
 
         def _inventory(self, table):
             if table in {"owners", "forms"}:
-                route = "/crm/owners/2026-09" if table == "owners" else "/marketing/v3/forms"
+                route = "/crm/v3/owners" if table == "owners" else "/marketing/v3/forms"
                 for archived in (False, True):
                     params = {"archived": str(archived).lower(), "limit": 100}
                     if table == "forms":
@@ -1917,7 +1947,7 @@ def register_lakeflow_source(spark):
                             yield row
                 return
             for page in self._page_batches(
-                "/crm/lists/2026-09/search",
+                "/crm/v3/lists/search",
                 body={
                     "objectTypeId": "0-1",
                     "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
@@ -1949,7 +1979,7 @@ def register_lakeflow_source(spark):
                     ):
                         raise ValueError("Unsupported HubSpot pipeline object type")
                     for page in self._page_batches(
-                        f"/crm/pipelines/2026-09/{object_type}"
+                        f"/crm/v3/pipelines/{object_type}"
                     ):
                         for source in page:
                             yield _non_crm_with_identity(
@@ -2088,7 +2118,7 @@ def register_lakeflow_source(spark):
         def _store_legacy_mapping(self, connection, requested):
             data = self._post(
                 "non_crm",
-                self.base_url + "/crm/lists/2026-09/idmapping",
+                self.base_url + "/crm/v3/lists/idmapping",
                 list(requested),
                 NON_CRM_MIN_INTERVAL_S,
             )
@@ -2298,13 +2328,110 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_values.py
+    ########################################################
+
+    def decimal_property(value):
+        """Fit exact decimals and binary64 expansions into decimal(38,18)."""
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise ValueError("Invalid HubSpot numeric property") from exc
+        if not number.is_finite():
+            raise ValueError("Nonfinite HubSpot numeric property")
+        def packed(candidate):
+            if candidate == 0:
+                return Decimal(0)
+            sign, digits, exponent = candidate.as_tuple()
+            digits = list(digits)
+            while digits and digits[-1] == 0:
+                digits.pop()
+                exponent += 1
+            scale = max(-exponent, 0)
+            integer_digits = max(len(digits) + exponent, 0)
+            return sign, digits, exponent, scale, integer_digits
+
+        parts = packed(number)
+        if parts == Decimal(0):
+            return Decimal(0)
+        sign, digits, exponent, scale, integer_digits = parts
+        if scale > 18:
+            binary = float(number)
+            if Decimal.from_float(binary) != number:
+                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+            shortest = Decimal(str(binary))
+            if not shortest.is_finite():
+                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+            parts = packed(shortest)
+            if parts == Decimal(0):
+                return Decimal(0)
+            sign, digits, exponent, scale, integer_digits = parts
+        if scale > 18 or integer_digits > 20:
+            raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+        return Decimal((sign, tuple(digits), exponent))
+
+
+    def typed_association_type() -> ArrayType:
+        return ArrayType(
+            StructType(
+                [
+                    StructField("id", StringType(), True),
+                    StructField("typeId", LongType(), True),
+                    StructField("category", StringType(), True),
+                    StructField("label", StringType(), True),
+                ]
+            ),
+            True,
+        )
+
+
+    def extract_associations(
+        record: Dict,
+        expected_associations: List[str],
+        association_value_mode: str = "ids",
+    ) -> Dict:
+        """Extract association IDs or typed edge values from a hydrated record."""
+        associations_data = record.get("associations", {})
+        result = {}
+
+        for association_type in expected_associations:
+            association_list = []
+            if association_type in associations_data:
+                assoc_data = associations_data[association_type]
+                if isinstance(assoc_data, dict) and "results" in assoc_data:
+                    values = assoc_data["results"]
+                elif isinstance(assoc_data, list):
+                    values = assoc_data
+                else:
+                    values = []
+                if association_value_mode == "typed":
+                    association_list = [
+                        {
+                            "id": item.get("id"),
+                            "typeId": item.get("typeId"),
+                            "category": item.get("category"),
+                            "label": item.get("label"),
+                        }
+                        for item in values
+                        if isinstance(item, dict)
+                    ]
+                else:
+                    association_list = [
+                        str(item) if not isinstance(item, dict) else item.get("id", "")
+                        for item in values
+                    ]
+
+            result[association_type] = association_list
+
+        return result
+
+
+    ########################################################
     # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
     ########################################################
 
-    HUBSPOT_SCHEMA_ROUTES = (
-        "/crm-object-schemas/2026-09/schemas",
-        "/crm/v3/schemas",
-    )
+    HUBSPOT_SCHEMA_ROUTE = "/crm/v3/schemas"
+    ASSOCIATION_HYDRATION_MODES = ("legacy", "complete")
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -2336,6 +2463,10 @@ def register_lakeflow_source(spark):
             self._custom_schema_access_denied = False
             self._custom_objects_failure = None
             self._custom_object_types = {}
+            # Custom tables renamed to a custom_ alias (new in this version; such
+            # names were never readable before). Their schema name would resolve
+            # to another object on the name-addressed v2 property route.
+            self._aliased_custom_tables = set()
             self._custom_object_configs = {}
             # Exposed resource snapshot table name -> built-in table. A custom
             # object that owns a built-in name keeps it, and the built-in table
@@ -2423,6 +2554,13 @@ def register_lakeflow_source(spark):
                 "cursor_property_field": "hs_lastmodifieddate",
                 "associations": [],
                 "supports_deletes": False,  # Custom objects don't support archived queries by default
+            }
+            # Master's built-in association columns. In the default ``legacy``
+            # hydration mode these keep master's exact values: HubSpot's embedded
+            # list associations on full reads and [] on search and delete reads.
+            self._legacy_associations = {
+                name: tuple(config["associations"])
+                for name, config in self._object_config.items()
             }
             self._http = HubspotHttpClient(self.auth_header)
             self._associations = HubspotAssociations(
@@ -2549,20 +2687,14 @@ def register_lakeflow_source(spark):
             return route
 
         def _get_custom_schemas(self):
-            last_status = None
-            for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
-                response = self._http.get(
-                    self.base_url + route, operation="schema discovery GET"
-                )
-                last_status = response.status_code
-                if last_status in {200, 403}:
-                    return response
-                if last_status in {404, 410} and route_index == 0:
-                    continue
-                raise RuntimeError(
-                    f"HubSpot schema discovery failed: HTTP {last_status}"
-                )
-            raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+            response = self._http.get(
+                self.base_url + HUBSPOT_SCHEMA_ROUTE, operation="schema discovery GET"
+            )
+            if response.status_code in {200, 403}:
+                return response
+            raise RuntimeError(
+                f"HubSpot schema discovery failed: HTTP {response.status_code}"
+            )
 
         def _discover_custom_objects(self) -> List[str]:
             """
@@ -2590,6 +2722,8 @@ def register_lakeflow_source(spark):
             configs = self._discovered_object_configs(schemas, names_by_type, custom_types)
 
             self._custom_object_types = custom_types
+            schema_names = {schema["name"].lower() for schema in custom_schemas}
+            self._aliased_custom_tables = set(custom_types) - schema_names
             self._custom_object_configs = {
                 name: configs[name] for name in custom_types
             }
@@ -2771,6 +2905,44 @@ def register_lakeflow_source(spark):
                 or cls._association_sync_mode(options) == "full_refresh"
             )
 
+        @staticmethod
+        def _association_hydration(table_options: Dict[str, str] | None) -> str:
+            """``legacy`` (default) keeps master's association values; ``complete``
+            reads every parent's full association set on every read path."""
+            mode = (table_options or {}).get("association_hydration", "legacy")
+            if mode not in ASSOCIATION_HYDRATION_MODES:
+                raise ValueError("association_hydration must be legacy or complete")
+            return mode
+
+        def _association_plan(
+            self,
+            table_name: str,
+            associations: List[str],
+            association_value_mode: str,
+            hydration: str,
+            incremental: bool,
+        ) -> Tuple[List[str], List[str]]:
+            """Split association columns into ``(embedded, hydrated)`` targets.
+
+            ``embedded`` targets ride on the object-list request exactly as on
+            master (``&associations=...``); ``hydrated`` targets are read per
+            parent through the v4 association batch API. In ``legacy`` mode every
+            column follows master's contract: populated by full reads, [] on
+            search reads. Columns master could not populate (custom-object
+            targets, typed values) are hydrated on full reads only, so all
+            columns of a table follow the same rule. ``complete`` hydrates every
+            column on every read.
+            """
+            if hydration == "complete":
+                return [], list(associations)
+            if incremental:
+                return [], []
+            if association_value_mode == "typed":
+                return [], list(associations)
+            builtin = self._legacy_associations.get(table_name, ())
+            embedded = [name for name in associations if name in builtin]
+            return embedded, [name for name in associations if name not in builtin]
+
         def _association_cache_key(
             self, table_name: str, table_options: Dict[str, str] | None
         ) -> tuple:
@@ -2782,6 +2954,7 @@ def register_lakeflow_source(spark):
                 self._association_sync_mode(options),
                 self._association_value_mode(options),
                 self._numeric_value_mode(options),
+                self._association_hydration(options),
                 options.get("custom_object_deletes", "false"),
                 options.get("calls_deletes", "false"),
                 options.get("meetings_sync_mode", "incremental"),
@@ -2896,6 +3069,7 @@ def register_lakeflow_source(spark):
             associations = self._get_associations_for_object(table_name, table_options)
             association_value_mode = self._association_value_mode(table_options)
             numeric_value_mode = self._numeric_value_mode(table_options)
+            association_hydration = self._association_hydration(table_options)
 
             # Use cdc_with_deletes only for tables that support archived queries
             supports_deletes = self._supports_deletes(table_name, table_options)
@@ -2911,6 +3085,7 @@ def register_lakeflow_source(spark):
                 "associations": associations,
                 "association_value_mode": association_value_mode,
                 "numeric_value_mode": numeric_value_mode,
+                "association_hydration": association_hydration,
                 "ingestion_type": ingestion_type,
             }
 
@@ -2996,8 +3171,17 @@ def register_lakeflow_source(spark):
             """
             Fetch object properties from HubSpot Properties API
             """
-            api_type = self._get_api_object_type(object_type)
-            url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
+            # Master's v2 catalog, addressed by table name for standard and custom
+            # objects alike. The v3/date-versioned catalogs list extra properties,
+            # which would add columns to existing tables. Only aliased custom
+            # tables, which did not exist before, use the stable v3 catalog by
+            # objectTypeId.
+            aliased = object_type in self._aliased_custom_tables
+            url = (
+                f"{self.base_url}/crm/v3/properties/{self._custom_object_types[object_type]}"
+                if aliased
+                else f"{self.base_url}/properties/v2/{object_type}/properties"
+            )
 
             try:
                 resp = self._http.get(url, operation="properties GET")
@@ -3008,12 +3192,15 @@ def register_lakeflow_source(spark):
                     )
 
                 try:
-                    properties = resp.json()["results"]
+                    properties = resp.json()
+                    if aliased:
+                        properties = properties["results"]
                 except (KeyError, TypeError, ValueError):
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     ) from None
                 if not isinstance(properties, list):
+                    # Master's v2 route returns a bare array of property dicts.
                     raise RuntimeError(
                         f"Malformed HubSpot properties response for {object_type}"
                     )
@@ -3099,6 +3286,15 @@ def register_lakeflow_source(spark):
             associations = metadata.get("associations", [])
             association_value_mode = metadata.get("association_value_mode", "ids")
             numeric_value_mode = metadata.get("numeric_value_mode", "bigint")
+            # A snapshot is a full read: legacy embeds built-in targets on the
+            # list call and reads the rest per parent; complete reads all per parent.
+            embedded, hydrated = self._association_plan(
+                table_name,
+                associations,
+                association_value_mode,
+                metadata.get("association_hydration", "legacy"),
+                False,
+            )
 
             def pages():
                 after = None
@@ -3114,7 +3310,7 @@ def register_lakeflow_source(spark):
                             if page_count >= self._SNAPSHOT_MAX_PAGES:
                                 raise RuntimeError("HubSpot snapshot exceeded the page limit")
                             records, next_after = self._fetch_full_refresh_batch(
-                                table_name, property_names, associations, after, archived=False,
+                                table_name, property_names, embedded, after, archived=False,
                             )
                             page_count += 1
                             if not records and next_after is not None:
@@ -3161,7 +3357,7 @@ def register_lakeflow_source(spark):
                                 if len(recent_hashes) > self._SNAPSHOT_CURSOR_HISTORY:
                                     recent_set.remove(recent_hashes.pop(0))
                             self._hydrate_associations(
-                                table_name, unique_records, associations, association_value_mode,
+                                table_name, unique_records, hydrated, association_value_mode,
                             )
                             for record in unique_records:
                                 yield self._transform_single_record(
@@ -3176,7 +3372,16 @@ def register_lakeflow_source(spark):
             return pages()
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Drain the frozen archive window before advancing its checkpoint.
+            """Read archived records in ``(checkpoint, init_ts]``, as on v0.1.0.
+
+            The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
+            (or the incoming checkpoint when nothing new was archived), capped at
+            the init-time bound. ``max_records_per_batch`` caps the rows returned
+            per call. HubSpot lists archives in ID order, not ``archivedAt``
+            order, so the full window is scanned (deduplicated and validated)
+            and the batch is cut at the earliest archive times, never inside a
+            group sharing one ``archivedAt``. The next call's strict
+            ``archivedAt > checkpoint`` filter therefore skips nothing.
 
             Args:
                 table_name: Name of the table to read deleted records from
@@ -3207,24 +3412,36 @@ def register_lakeflow_source(spark):
             if checkpoint is not None and checkpoint >= upper:
                 return iter([]), start
 
-            # Get discovered properties (no associations needed for deletes)
             metadata = self.read_table_metadata(table_name, table_options)
-            rows = self._archive_rows(
-                table_name,
-                metadata.get("property_names", []),
-                metadata.get("numeric_value_mode", "bigint"),
-                upper,
-                checkpoint,
-            )
-            return rows, {"updatedAt": self._init_ts}
+            properties = metadata.get("property_names", [])
+            window = self._archive_window(table_name, properties, upper, checkpoint)
+            window = _cap_archive_window(window, self._parse_max_records(table_options))
+            rows = []
+            for archived, record in window:
+                # Association columns stay [] on delete rows, as on v0.1.0.
+                row = self._transform_single_record(
+                    record,
+                    table_name,
+                    metadata.get("associations", []),
+                    metadata.get("association_value_mode", "ids"),
+                    properties,
+                    metadata.get("numeric_value_mode", "bigint"),
+                )
+                row["updatedAt"] = archived
+                rows.append(row)
+            if not rows:
+                return rows, ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
+            return rows, {"updatedAt": min(rows[-1]["updatedAt"], self._init_ts)}
 
-        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+        def _archive_window(self, table_name, properties, upper, checkpoint):
+            """Return ``[(archivedAt, record)]`` in ``(checkpoint, upper]``, each ID once,
+            ordered by ``(archivedAt, id)``."""
             with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
                 seen = sqlite3.connect(f"{directory}/seen.sqlite3")
                 try:
                     seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
                     seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                    window = []
                     after = None
                     page_count = 0
                     while True:
@@ -3241,18 +3458,10 @@ def register_lakeflow_source(spark):
                             if key is None:
                                 continue
                             identity, archived = key
-                            row = self._transform_single_record(
+                            window.append((
+                                archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                                 {**record, "id": identity},
-                                table_name,
-                                [],
-                                "ids",
-                                properties,
-                                numeric_mode,
-                            )
-                            row["updatedAt"] = archived.isoformat(
-                                timespec="milliseconds"
-                            ).replace("+00:00", "Z")
-                            yield row
+                            ))
                         if next_after is None:
                             break
                         _remember_archive_cursor(seen, next_after)
@@ -3260,6 +3469,8 @@ def register_lakeflow_source(spark):
                         time.sleep(0.1)
                 finally:
                     seen.close()
+            window.sort(key=lambda item: (item[0], _numeric_id_key(item[1]["id"])))
+            return window
 
         def _read_data(
             self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -3282,6 +3493,13 @@ def register_lakeflow_source(spark):
             property_names = metadata.get("property_names", [])
             associations = metadata.get("associations", [])
             association_value_mode = metadata.get("association_value_mode", "ids")
+            embedded, hydrated = self._association_plan(
+                table_name,
+                associations,
+                association_value_mode,
+                metadata.get("association_hydration", "legacy"),
+                incremental,
+            )
 
             # Only cap on the incremental path — full-refresh snapshots need
             # to drain everything in a single call to keep the snapshot atomic.
@@ -3291,9 +3509,19 @@ def register_lakeflow_source(spark):
             boundary_id = start_offset.get("updatedAtId") if start_offset else None
             if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
                 raise RuntimeError("Malformed HubSpot timestamp tie cursor")
+            # Every incremental read first drains the checkpoint timestamp itself
+            # (EQ, by object ID), then walks strictly past it. A checkpoint without
+            # updatedAtId (v0.1.0's offsets, and this connector's own between-tie
+            # offsets) promises nothing about rows at that timestamp, so the read is
+            # GTE, as on v0.1.0: rows tied at the checkpoint are re-read and the PK
+            # merge stays idempotent. With updatedAtId the drain resumes after that
+            # ID (keyset), which is the only path that skips checkpoint-tied rows.
+            boundary = None
+            if incremental and checkpoint:
+                boundary = (checkpoint, str(boundary_id) if boundary_id is not None else None)
             scan = HubspotIncrementalScan(
                 checkpoint,
-                (checkpoint, str(boundary_id)) if boundary_id is not None else None,
+                boundary,
                 start_offset or {},
                 max_records,
             )
@@ -3302,14 +3530,14 @@ def register_lakeflow_source(spark):
                     table_name, property_names, metadata.get("cursor_property_field"), scan
                 )
             else:
-                self._scan_full_refresh(table_name, property_names, associations, scan)
+                self._scan_full_refresh(table_name, property_names, embedded, scan)
 
             # Hydrate once per read, not once per page: the association batch-read
             # API accepts 1000 inputs per POST, so collecting parents across
             # 100-record pages cuts association POST volume by up to 10x. The
             # association reader still chunks and reconciles per parent.
             self._hydrate_associations(
-                table_name, scan.raw_records, associations, association_value_mode
+                table_name, scan.raw_records, hydrated, association_value_mode
             )
             # Transform records
             all_records = self._transform_records(
@@ -3434,13 +3662,16 @@ def register_lakeflow_source(spark):
             """Fetch a batch of records using full refresh API"""
             archived_param = "true" if archived else "false"
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/objects/2026-09/{api_type}?limit=100&archived={archived_param}"
+            url = f"{self.base_url}/crm/v3/objects/{api_type}?limit=100&archived={archived_param}"
 
             if after is not None:
                 url += f"&after={after}"
             if property_names:
                 url += f"&properties={','.join(property_names)}"
-            # Associations are read separately so each parent can be fully paged.
+            if associations:
+                # Master's embedded associations (legacy mode only); complete
+                # hydration reads them per parent instead.
+                url += f"&associations={','.join(associations)}"
 
             resp = self._http.get(url, operation="object-list GET")
             if resp.status_code != 200:
@@ -3497,7 +3728,7 @@ def register_lakeflow_source(spark):
                 search_body["after"] = after
 
             api_type = self._get_api_object_type(table_name)
-            url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
+            url = f"{self.base_url}/crm/v3/objects/{api_type}/search"
             resp = self._http.post(
                 url, search_body, operation="object-search POST"
             )
@@ -3585,45 +3816,9 @@ def register_lakeflow_source(spark):
 
             return transformed_record
 
-        @staticmethod
-        def _decimal_property(value):
-            """Fit exact decimals and binary64 expansions into decimal(38,18)."""
-            try:
-                number = Decimal(str(value))
-            except InvalidOperation as exc:
-                raise ValueError("Invalid HubSpot numeric property") from exc
-            if not number.is_finite():
-                raise ValueError("Nonfinite HubSpot numeric property")
-            def packed(candidate):
-                if candidate == 0:
-                    return Decimal(0)
-                sign, digits, exponent = candidate.as_tuple()
-                digits = list(digits)
-                while digits and digits[-1] == 0:
-                    digits.pop()
-                    exponent += 1
-                scale = max(-exponent, 0)
-                integer_digits = max(len(digits) + exponent, 0)
-                return sign, digits, exponent, scale, integer_digits
-
-            parts = packed(number)
-            if parts == Decimal(0):
-                return Decimal(0)
-            sign, digits, exponent, scale, integer_digits = parts
-            if scale > 18:
-                binary = float(number)
-                if Decimal.from_float(binary) != number:
-                    raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
-                shortest = Decimal(str(binary))
-                if not shortest.is_finite():
-                    raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
-                parts = packed(shortest)
-                if parts == Decimal(0):
-                    return Decimal(0)
-                sign, digits, exponent, scale, integer_digits = parts
-            if scale > 18 or integer_digits > 20:
-                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
-            return Decimal((sign, tuple(digits), exponent))
+        _decimal_property = staticmethod(decimal_property)
+        _typed_association_type = staticmethod(typed_association_type)
+        _extract_associations = staticmethod(extract_associations)
 
         def _sanitize_properties(
             self,
@@ -3650,65 +3845,10 @@ def register_lakeflow_source(spark):
                     output[name] = value
             return output
 
-        @staticmethod
-        def _typed_association_type() -> ArrayType:
-            return ArrayType(
-                StructType(
-                    [
-                        StructField("id", StringType(), True),
-                        StructField("typeId", LongType(), True),
-                        StructField("category", StringType(), True),
-                        StructField("label", StringType(), True),
-                    ]
-                ),
-                True,
-            )
-
-        @staticmethod
-        def _extract_associations(
-            record: Dict,
-            expected_associations: List[str],
-            association_value_mode: str = "ids",
-        ) -> Dict:
-            """Extract association IDs or typed edge values from a hydrated record."""
-            associations_data = record.get("associations", {})
-            result = {}
-
-            for association_type in expected_associations:
-                association_list = []
-                if association_type in associations_data:
-                    assoc_data = associations_data[association_type]
-                    if isinstance(assoc_data, dict) and "results" in assoc_data:
-                        values = assoc_data["results"]
-                    elif isinstance(assoc_data, list):
-                        values = assoc_data
-                    else:
-                        values = []
-                    if association_value_mode == "typed":
-                        association_list = [
-                            {
-                                "id": item.get("id"),
-                                "typeId": item.get("typeId"),
-                                "category": item.get("category"),
-                                "label": item.get("label"),
-                            }
-                            for item in values
-                            if isinstance(item, dict)
-                        ]
-                    else:
-                        association_list = [
-                            str(item) if not isinstance(item, dict) else item.get("id", "")
-                            for item in values
-                        ]
-
-                result[association_type] = association_list
-
-            return result
-
         def test_connection(self) -> dict:
             """Test the connection to HubSpot API"""
             try:
-                url = f"{self.base_url}/crm/objects/2026-09/contacts?limit=1"
+                url = f"{self.base_url}/crm/v3/objects/contacts?limit=1"
                 resp = self._http.get(url, operation="connection-test GET")
 
                 if resp.status_code == 200:

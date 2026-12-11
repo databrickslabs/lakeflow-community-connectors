@@ -15,7 +15,7 @@ def test_object_listing_archive_pages_and_property_projection():
         {"id": "2", "archived": True, "properties": {"keep": "yes", "drop": "no"}},
         {"id": "3", "archived": True, "properties": None},
     ]}
-    url = "https://api.hubapi.com/crm/objects/2026-09/calls"
+    url = "https://api.hubapi.com/crm/v3/objects/calls"
 
     def read(**params):
         prep = Request("GET", url, params=params).prepare()
@@ -34,7 +34,7 @@ def test_object_listing_archive_pages_and_property_projection():
 
 def test_search_does_not_return_archived_parents():
     corpus = {"calls": [{"id": "1", "archived": True}, {"id": "2", "archived": False}]}
-    prep = Request("POST", "https://api.hubapi.com/crm/objects/2026-09/calls/search",
+    prep = Request("POST", "https://api.hubapi.com/crm/v3/objects/calls/search",
                    json={"limit": 100}).prepare()
     data = serve_search(prep, None, corpus).json()
     assert [record["id"] for record in data["results"]] == ["2"]
@@ -46,7 +46,7 @@ def test_search_honors_eq_and_rejects_unknown_operators():
         {"id": "8", "updatedAt": "2026-01-01T00:00:00.000Z", "properties": {}},
         {"id": "9", "updatedAt": "2026-01-02T00:00:00.000Z", "properties": {}},
     ]}
-    url = "https://api.hubapi.com/crm/objects/2026-09/calls/search"
+    url = "https://api.hubapi.com/crm/v3/objects/calls/search"
     body = {"filterGroups": [{"filters": [
         {"propertyName": "hs_lastmodifieddate", "operator": "EQ", "value": "1767225600000"},
         {"propertyName": "hs_object_id", "operator": "GT", "value": "7"},

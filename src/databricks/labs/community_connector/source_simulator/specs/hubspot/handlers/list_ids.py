@@ -102,7 +102,7 @@ def _parse_id_list(raw: Any) -> list[str]:
 
 
 def serve_list(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
-    """GET /crm/lists/2026-09/{listId}: the processing-status poll.
+    """GET /crm/v3/lists/{listId}: the processing-status poll.
 
     The connector polls a list whose inventory row says ``PROCESSING`` until
     HubSpot reports ``COMPLETE``. The simulator models a list that finishes

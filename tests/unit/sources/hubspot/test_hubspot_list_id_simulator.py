@@ -21,7 +21,7 @@ def test_simulator_maps_distinct_legacy_and_current_list_ids():
 
     mapping_request = Request(
         "POST",
-        "https://api.hubapi.com/crm/lists/2026-09/idmapping",
+        "https://api.hubapi.com/crm/v3/lists/idmapping",
         json=["1000001", "missing"],
     ).prepare()
     mapping = serve_list_id_mapping(mapping_request, None, corpus).json()
@@ -38,7 +38,7 @@ def test_simulator_list_search_reports_total_and_offset_pages():
         {"listId": "a", "objectTypeId": "0-1", "processingType": "MANUAL"},
         {"listId": "b", "objectTypeId": "0-1", "processingType": "DYNAMIC"},
     ]}
-    url = "https://api.hubapi.com/crm/lists/2026-09/search"
+    url = "https://api.hubapi.com/crm/v3/lists/search"
     body = {"objectTypeId": "0-1", "processingTypes": ["MANUAL", "DYNAMIC"], "count": 1}
     first = serve_list_search(Request("POST", url, json=body).prepare(), None, corpus).json()
     assert first == {

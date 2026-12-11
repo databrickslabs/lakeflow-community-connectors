@@ -1,7 +1,7 @@
 """Resolve HubSpot custom objects, which the API addresses by objectTypeId.
 
 Corpus files are named after the schema's ``name`` (``lfcc_asset.json``), while
-HubSpot routes use the ``objectTypeId`` (``2-90000001``). The ``schemas``
+HubSpot object routes use the ``objectTypeId`` (``2-90000001``). The ``schemas``
 corpus is the single source of that mapping, so association and object
 handlers resolve both standard names and custom ids through it.
 """

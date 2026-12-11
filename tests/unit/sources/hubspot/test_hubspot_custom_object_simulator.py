@@ -91,22 +91,57 @@ def test_custom_object_read_hydrates_associations_both_directions(generated):
 
 
 @pytest.mark.usefixtures("simulated")
+@pytest.mark.parametrize("generated", [False, True])
+def test_default_incremental_reads_keep_master_empty_associations(generated):
+    """``legacy`` (default): search reads write [] like master; ``complete``
+    hydrates the same records per parent."""
+    conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
+    conn.list_tables()
+    start = {"updatedAt": "2024-01-01T00:00:00.000Z"}
+    records, _ = conn.read_table("contacts", dict(start), {})
+    legacy = {record["id"]: record for record in records}
+    assert legacy["1000"][CUSTOM_TABLE] == [] and legacy["1000"]["companies"] == []
+    records, _ = conn.read_table(
+        "contacts", dict(start), {"association_hydration": "complete"}
+    )
+    complete = {record["id"]: record for record in records}
+    assert complete["1000"][CUSTOM_TABLE] == ["5001"]
+    records, _ = conn.read_table(
+        CUSTOM_TABLE, dict(start), {"association_hydration": "complete"}
+    )
+    assert {r["id"]: r["contacts"] for r in records}["5001"] == ["1000"]
+
+
+@pytest.mark.usefixtures("simulated")
+def test_object_listing_embeds_requested_associations_like_hubspot():
+    response = requests.get(
+        "https://api.hubapi.com/crm/v3/objects/contacts",
+        params={"limit": 100, "archived": "false", "associations": f"companies,{CUSTOM_TABLE}"},
+        timeout=5,
+    )
+    contacts = {r["id"]: r for r in response.json()["results"]}
+    assert contacts["1000"]["associations"] == {CUSTOM_TABLE: {"results": [
+        {"id": "5001", "type": f"contact_to_{CUSTOM_TABLE}"}]}}
+    assert "associations" not in contacts["1001"]
+
+
+@pytest.mark.usefixtures("simulated")
 def test_undeclared_custom_object_type_is_a_hubspot_400_not_unknown_endpoint():
-    base = "https://api.hubapi.com/crm/objects/2026-09/2-123"
+    base = "https://api.hubapi.com/crm/v3/objects/2-123"
     listing = requests.get(base, timeout=5)
     search = requests.post(f"{base}/search", json={"limit": 10}, timeout=5)
     for response in (listing, search):
         assert response.status_code == 400
         assert "Unable to infer object type from: 2-123" in response.json()["message"]
     declared = requests.post(
-        f"https://api.hubapi.com/crm/objects/2026-09/{CUSTOM_TYPE_ID}/search",
+        f"https://api.hubapi.com/crm/v3/objects/{CUSTOM_TYPE_ID}/search",
         json={"limit": 10}, timeout=5,
     )
     assert declared.status_code == 200
     assert {"5001", "5002"} <= {r["id"] for r in declared.json()["results"]}
 
 
-SEARCH_URL = f"https://api.hubapi.com/crm/objects/2026-09/{CUSTOM_TYPE_ID}/search"
+SEARCH_URL = f"https://api.hubapi.com/crm/v3/objects/{CUSTOM_TYPE_ID}/search"
 NOW_MS = str(int(datetime.now(timezone.utc).timestamp() * 1000))
 
 
@@ -199,7 +234,7 @@ def test_custom_object_incremental_read_advances_without_skips(simulator, genera
 
 
 def _batch_read(from_type, to_type, *parent_ids):
-    url = f"https://api.hubapi.com/crm/associations/2026-09/{from_type}/{to_type}/batch/read"
+    url = f"https://api.hubapi.com/crm/v4/associations/{from_type}/{to_type}/batch/read"
     return requests.post(url, json={"inputs": [{"id": i} for i in parent_ids]}, timeout=5)
 
 

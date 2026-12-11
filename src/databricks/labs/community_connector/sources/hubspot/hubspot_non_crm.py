@@ -336,7 +336,7 @@ class HubspotNonCrm:
                 break
             self._sleep(interval)
             parent = self._get(
-                f"/crm/lists/2026-09/{quote(identity, safe='')}", {}
+                f"/crm/v3/lists/{quote(identity, safe='')}", {}
             )
             if not isinstance(parent, dict) or not isinstance(parent.get("list"), dict):
                 raise RuntimeError("Malformed HubSpot list processing response")
@@ -367,7 +367,7 @@ class HubspotNonCrm:
                     "PRIMARY KEY (list_id, record_id))"
                 )
                 for inventory_page in self._page_batches(
-                    "/crm/lists/2026-09/search",
+                    "/crm/v3/lists/search",
                     body=inventory_body,
                     state=state,
                     records_key="lists",
@@ -400,7 +400,7 @@ class HubspotNonCrm:
                         parents.append(identity)
                     for identity in parents:
                         route = (
-                            f"/crm/lists/2026-09/{quote(identity, safe='')}/memberships"
+                            f"/crm/v3/lists/{quote(identity, safe='')}/memberships"
                         )
                         for membership_page in self._page_batches(
                             route, {"limit": 100}, state=state
@@ -442,7 +442,7 @@ class HubspotNonCrm:
 
     def _inventory(self, table):
         if table in {"owners", "forms"}:
-            route = "/crm/owners/2026-09" if table == "owners" else "/marketing/v3/forms"
+            route = "/crm/v3/owners" if table == "owners" else "/marketing/v3/forms"
             for archived in (False, True):
                 params = {"archived": str(archived).lower(), "limit": 100}
                 if table == "forms":
@@ -454,7 +454,7 @@ class HubspotNonCrm:
                         yield row
             return
         for page in self._page_batches(
-            "/crm/lists/2026-09/search",
+            "/crm/v3/lists/search",
             body={
                 "objectTypeId": "0-1",
                 "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
@@ -486,7 +486,7 @@ class HubspotNonCrm:
                 ):
                     raise ValueError("Unsupported HubSpot pipeline object type")
                 for page in self._page_batches(
-                    f"/crm/pipelines/2026-09/{object_type}"
+                    f"/crm/v3/pipelines/{object_type}"
                 ):
                     for source in page:
                         yield _non_crm_with_identity(
@@ -625,7 +625,7 @@ class HubspotNonCrm:
     def _store_legacy_mapping(self, connection, requested):
         data = self._post(
             "non_crm",
-            self.base_url + "/crm/lists/2026-09/idmapping",
+            self.base_url + "/crm/v3/lists/idmapping",
             list(requested),
             NON_CRM_MIN_INTERVAL_S,
         )

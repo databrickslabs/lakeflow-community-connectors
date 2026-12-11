@@ -48,7 +48,7 @@ def test_processing_list_is_polled_until_complete(processing_corpus, generated):
 
 def test_list_poll_route_reports_complete_and_404s_unknown_lists():
     corpus = {"contact_lists": [{"listId": "a", "processingStatus": "PROCESSING"}]}
-    url = "https://api.hubapi.com/crm/lists/2026-09/"
+    url = "https://api.hubapi.com/crm/v3/lists/"
     found = serve_list(Request("GET", url + "a").prepare(), None, corpus)
     assert found.json() == {"list": {"listId": "a", "processingStatus": "COMPLETE"}}
     assert corpus["contact_lists"][0]["processingStatus"] == "PROCESSING"

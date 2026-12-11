@@ -70,7 +70,8 @@ def test_independent_cursors_reordered_parents_and_duplicate_targets():
         batch(result("b", ["7"])),
     )
     assert helper.read("contacts", "2-123", ["a", "b"]) == {
-        "a": ["10", "2", "3"], "b": ["7", "8", "9"]
+        # Numeric order, matching HubSpot's own ID ordering ("2" before "10").
+        "a": ["2", "3", "10"], "b": ["7", "8", "9"]
     }
     assert inputs(post) == [
         [{"id": "a"}, {"id": "b"}],
@@ -80,7 +81,7 @@ def test_independent_cursors_reordered_parents_and_duplicate_targets():
     for call in post.call_args_list:
         assert call.args[0] == "associations"
         assert call.args[1] == (
-            "https://example.invalid/crm/associations/2026-09/contacts/2-123/batch/read"
+            "https://example.invalid/crm/v4/associations/contacts/2-123/batch/read"
         )
         assert call.args[3] == 0.11
     sleep.assert_not_called()
@@ -389,9 +390,10 @@ def test_association_404_for_live_parent_fails_instead_of_dropping_edges(generat
 
 def test_simulator_association_and_parent_routes_confirm_404():
     corpus = {"deals": [{"id": "live", "archived": False}]}
-    base = "https://api.hubapi.com/crm/objects/2026-09/deals"
-    association = Request("GET", f"{base}/missing/associations/contacts").prepare()
-    parent = Request("GET", f"{base}/missing").prepare()
+    association = Request(
+        "GET", "https://api.hubapi.com/crm/v4/objects/deals/missing/associations/contacts"
+    ).prepare()
+    parent = Request("GET", "https://api.hubapi.com/crm/v3/objects/deals/missing").prepare()
     assert serve_association_pages(association, None, corpus).status_code == 404
     assert serve_object(parent, None, corpus).status_code == 404
 
@@ -528,7 +530,7 @@ def test_association_get_page_maps_404_to_none_and_raises_other_statuses(generat
     """The 404->None branch only runs against the real transport statuses."""
     connector = transport_connector(generated)
     connector._http._sleep = Mock()
-    url = "https://api.hubapi.com/crm/objects/2026-09/deals/1/associations/contacts"
+    url = "https://api.hubapi.com/crm/v4/objects/deals/1/associations/contacts"
     with patch("requests.get", return_value=_HttpResponse(status_code=404)) as get:
         assert connector._get_association_page(
             "associations", url, {"limit": 500}, 0
@@ -557,7 +559,8 @@ def test_failed_get_reconciliation_returns_no_connector_rows_or_checkpoint(gener
     connector._non_crm_route = Mock(return_value=None)
     connector.list_tables = Mock(return_value=["deals"])
     connector.read_table_metadata = Mock(return_value={"property_names": [],
-        "cursor_property_field": "hs_lastmodifieddate", "associations": ["contacts"]})
+        "cursor_property_field": "hs_lastmodifieddate", "associations": ["contacts"],
+        "association_hydration": "complete"})
     records = [{"id": parent, "updatedAt": "2020-01-01T00:00:00Z"} for parent in ["a", "b"]]
     connector._fetch_incremental_batch = Mock(return_value=(records, None, None))
     connector._transform_records = Mock()

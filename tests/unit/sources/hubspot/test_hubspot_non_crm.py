@@ -66,7 +66,7 @@ def test_partitions_pagination_and_identical_duplicate(table):
         "false", "false", "true",
     ]
     assert get.call_args_list[1].kwargs["params"]["after"] == "next"
-    expected = "/crm/owners/2026-09" if table == "owners" else "/marketing/v3/forms"
+    expected = "/crm/v3/owners" if table == "owners" else "/marketing/v3/forms"
     assert all(c.args[0] == "https://example.invalid" + expected for c in get.call_args_list)
     if table == "forms":
         assert get.call_args.kwargs["params"]["formTypes"] == "all"
@@ -84,7 +84,7 @@ def test_lists_post_body_and_body_offset():
     assert [r["legacyListId"] for r in rows] == [None, None]
     first, second = post.call_args_list
     assert first.args == (
-        "non_crm", "https://example.invalid/crm/lists/2026-09/search",
+        "non_crm", "https://example.invalid/crm/v3/lists/search",
         {"objectTypeId": "0-1", "processingTypes": ["MANUAL", "DYNAMIC", "SNAPSHOT"],
          "additionalProperties": [], "count": 500}, 0.11,
     )
@@ -106,7 +106,7 @@ def test_memberships_all_lists_composite_keys_and_full_rescan_removal():
     }
     assert [(r["listId"], r["recordId"]) for r in second] == [("2", "10")]
     assert get.call_args_list[1].kwargs["params"] == {"limit": 100, "after": "x"}
-    assert get.call_args_list[2].args[0].endswith("/crm/lists/2026-09/2/memberships")
+    assert get.call_args_list[2].args[0].endswith("/crm/v3/lists/2/memberships")
     assert post.call_count == 2
 
 
@@ -343,7 +343,7 @@ def test_error_after_successful_page_aborts_snapshot_without_body_leak(status):
         with pytest.raises(RuntimeError, match=f"HTTP {status}") as error:
             list(read.read_table("owners", {}))
     assert str(error.value) == (
-        f"HubSpot non-CRM GET /crm/owners/2026-09 failed: HTTP {status}"
+        f"HubSpot non-CRM GET /crm/v3/owners failed: HTTP {status}"
     )
     assert get.call_count == 2
 
@@ -487,7 +487,7 @@ def test_contact_lists_include_current_and_legacy_ids():
     assert [(row["listId"], row["legacyListId"]) for row in rows] == [
         ("7856", "4836"), ("57", "16"),
     ]
-    assert post.call_args_list[0].args[1].endswith("/crm/lists/2026-09/idmapping")
+    assert post.call_args_list[0].args[1].endswith("/crm/v3/lists/idmapping")
     assert post.call_args_list[0].args[2] == ["4836", "16", "999"]
 
 

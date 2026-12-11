@@ -174,6 +174,24 @@ def _archived_record_identity(record, seen, upper, checkpoint):
     return identity, archived
 
 
+def _numeric_id_key(identity: str) -> tuple:
+    """Order HubSpot's numeric object IDs numerically, others after them."""
+    return (0, int(identity), "") if identity.isdigit() else (1, 0, identity)
+
+
+def _cap_archive_window(window, max_records):
+    """Keep the first ``max_records`` archives of an ``archivedAt``-ordered
+    window, extended to the end of the last kept ``archivedAt`` group so a
+    strict ``archivedAt > checkpoint`` resume cannot skip a tied archive."""
+    if max_records is None or len(window) <= max_records:
+        return window
+    last = window[max_records - 1][0]
+    end = max_records
+    while end < len(window) and window[end][0] == last:
+        end += 1
+    return window[:end]
+
+
 def _remember_archive_cursor(seen, next_after) -> None:
     cursor = str(next_after)
     try:
@@ -270,10 +288,14 @@ class HubspotIncrementalScan:
                 if (record.get("updatedAt") or "") > self.checkpoint
             ]
         if cap_timestamp is not None:
-            self.raw_records = [
-                record for record in self.raw_records
-                if (record.get("updatedAt") or "") != cap_timestamp
-            ]
+            if not self.checkpoint or cap_timestamp > self.checkpoint:
+                # The tie re-read below returns these rows again. Rows at the
+                # checkpoint itself came from the completed checkpoint drain
+                # and are kept.
+                self.raw_records = [
+                    record for record in self.raw_records
+                    if (record.get("updatedAt") or "") != cap_timestamp
+                ]
             records = [
                 record for record in records
                 if (record.get("updatedAt") or "") != cap_timestamp
@@ -309,25 +331,22 @@ class HubspotIncrementalScan:
 
     def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
         """Move cursors after a page is buffered; ``False`` ends the read."""
-        tie_finished = False
         if tie_query:
-            if self.after is None and not tie_search_cap:
-                self.finish_tie()
-                tie_finished = True
-            elif self.full():
+            if self.full():
+                # Stop inside the tie with an ID keyset, even when this page
+                # drained it: the next read resumes after the last ID instead
+                # of re-draining the whole tie (which, with GTE checkpoints,
+                # could never make progress past a tie larger than the cap).
                 if tie_page_last_id is None:
                     raise RuntimeError(
                         "HubSpot timestamp tie page has no ID boundary"
                     )
                 self.boundary = (self.boundary[0], tie_page_last_id)
                 self.after = None
-        elif cap_timestamp is None and self.after is None:
-            return False
-
-        if self.full():
-            if tie_query:
-                if self.boundary is not None or tie_finished:
-                    return False
-            elif self.after is None and cap_timestamp is None:
                 return False
-        return True
+            if self.after is None and not tie_search_cap:
+                self.finish_tie()
+            return True
+        if cap_timestamp is None and self.after is None:
+            return False
+        return not (self.full() and self.after is None and cap_timestamp is None)
