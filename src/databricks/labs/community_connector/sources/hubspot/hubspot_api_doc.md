@@ -35,7 +35,8 @@ https://api.hubapi.com
   reads accept 207 (per-parent `NO_ASSOCIATIONS_FOUND` errors), a per-parent
   association GET 404 means the parent is gone, discovery tolerates 403, and
   a 404/410 from the date-versioned schema route falls back to
-  `/crm/v3/schemas`.
+  `/crm/v3/schemas`, and (unless `legacy_list_id_required=true`) a failed
+  optional legacy list-ID lookup leaves `legacyListId` null.
 
 ## Pagination
 
