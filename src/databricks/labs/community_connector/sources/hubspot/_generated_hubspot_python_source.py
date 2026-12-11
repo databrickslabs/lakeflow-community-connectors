@@ -1463,16 +1463,10 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
-    # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot_locks.py
     ########################################################
 
-    HUBSPOT_SCHEMA_ROUTES = (
-        "/crm-object-schemas/2026-09/schemas",
-        "/crm/v3/schemas",
-    )
-
-
-    class _PicklableLock:
+    class PicklableLock:
         """A lock that pickles by re-creating itself.
 
         Spark pickles the connector to ship it to executors, and a bare
@@ -1494,6 +1488,17 @@ def register_lakeflow_source(spark):
 
         def __setstate__(self, _state):
             self._lock = threading.Lock()
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/hubspot/hubspot.py
+    ########################################################
+
+    HUBSPOT_SCHEMA_ROUTES = (
+        "/crm-object-schemas/2026-09/schemas",
+        "/crm/v3/schemas",
+    )
+
 
 
     class HubspotLakeflowConnect(LakeflowConnect):
@@ -1528,7 +1533,7 @@ def register_lakeflow_source(spark):
             # in request order. A dict under a lock keeps registration idempotent
             # when two reads name the same table concurrently.
             self._named_custom_tables = {}
-            self._named_custom_tables_lock = _PicklableLock()
+            self._named_custom_tables_lock = PicklableLock()
             self._custom_object_types = {}
             self._custom_object_configs = {}
 
