@@ -404,17 +404,43 @@ def test_discovery_failure_fails_standard_reads_closed(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_unsupported_custom_table_error_names_the_discovery_failure(generated):
-    """The pipeline error alone must explain why a custom table is missing."""
+@pytest.mark.parametrize("read", [
+    "get_table_schema", "read_table_metadata", "read_table", "read_table_deletes",
+])
+def test_named_custom_table_stays_listed_after_discovery_failure(generated, read):
+    """rahulkhanna-dbl, 2026-12-10: keep the named custom tables listed.
+
+    A failed discovery cannot list custom tables, but a name the caller has
+    requested stays listed, and its read fails closed with the cached
+    discovery error rather than "Unsupported table".
+    """
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
-    with mock.patch(
-        "requests.get", return_value=_Response(status_code=500)
-    ), pytest.warns(RuntimeWarning):
-        with pytest.raises(ValueError, match="Unsupported table: cars") as exc_info:
-            conn.read_table("cars", {}, {})
-    assert "discovery failed" in str(exc_info.value)
-    assert "status=500" in str(exc_info.value)
+    calls = {
+        "get_table_schema": lambda table: conn.get_table_schema(table, {}),
+        "read_table_metadata": lambda table: conn.read_table_metadata(table, {}),
+        "read_table": lambda table: conn.read_table(table, {}, {}),
+        "read_table_deletes": lambda table: conn.read_table_deletes(table, {}, {}),
+    }
+    standard = list(conn._STANDARD_OBJECT_TYPES)
+    with mock.patch("requests.get", return_value=_Response(status_code=500)):
+        with pytest.warns(RuntimeWarning, match="tables only"):
+            assert conn.list_tables() == standard
+        for table in ("cars", "cars", "contacts"):
+            with pytest.raises(RuntimeError, match="status=500") as exc_info:
+                calls[read](table)
+            assert "Unsupported table" not in str(exc_info.value)
+        assert conn.list_tables() == standard + ["cars"]
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_successful_discovery_still_rejects_unknown_tables(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    schemas = [{"name": "Cars", "objectTypeId": "2-100", "associations": []}]
+    with mock.patch("requests.get", return_value=_Response({"results": schemas})):
+        with pytest.raises(ValueError, match="Unsupported table: trucks"):
+            conn.get_table_schema("trucks", {})
+        assert conn.list_tables() == list(conn._STANDARD_OBJECT_TYPES) + ["cars"]
 
 
 @pytest.mark.parametrize("generated", [False, True])

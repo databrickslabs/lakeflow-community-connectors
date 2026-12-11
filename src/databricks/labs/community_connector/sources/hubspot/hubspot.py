@@ -55,6 +55,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
         self._metadata_cache = {}
         self._custom_objects = None
         self._custom_objects_failure = None
+        # Custom table names a caller asked for while discovery was failing.
+        self._named_custom_tables = []
         self._custom_object_types = {}
         self._custom_object_configs = {}
 
@@ -228,6 +230,12 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     RuntimeWarning,
                     stacklevel=2,
                 )
+        if self._custom_objects_failure is not None:
+            # Discovery cannot name custom tables, but the caller already has:
+            # keep those listed so their reads fail with the discovery error.
+            standard_tables.extend(
+                name for name in self._named_custom_tables if name not in standard_tables
+            )
 
         return standard_tables
 
@@ -399,18 +407,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         discovery failure so the pipeline error alone is debuggable.
         """
         supported_tables = self.list_tables()
-        if table_name not in supported_tables:
-            detail = (
-                " Custom-object discovery failed earlier: "
-                f"{self._custom_objects_failure}."
-                if self._custom_objects_failure
-                else ""
-            )
+        if self._custom_objects_failure is None and table_name not in supported_tables:
             raise ValueError(
                 f"Unsupported table: {table_name}. "
-                f"Supported tables are: {supported_tables}.{detail}"
+                f"Supported tables are: {supported_tables}."
             )
         if self._custom_objects_failure is not None:
+            # A failed discovery cannot tell a custom table from an unknown
+            # name: keep the requested name listed (rahulkhanna-dbl,
+            # 2026-12-10) and fail closed with the cached discovery error.
+            if table_name not in supported_tables:
+                self._named_custom_tables.append(table_name)
             raise RuntimeError(
                 "HubSpot custom-object discovery failed earlier: "
                 f"{self._custom_objects_failure}. Refusing to read "

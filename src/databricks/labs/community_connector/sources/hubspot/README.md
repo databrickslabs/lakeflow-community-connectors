@@ -73,7 +73,8 @@ standard CRM tables remain readable. Other discovery failures are cached for
 the process, leave standard tables listable, and fail CRM reads closed so a
 partial schema cannot be written. Use a new connector instance to retry
 discovery. Explicitly reading a custom table fails closed when it cannot be
-discovered.
+discovered: the table name you request stays in `list_tables()`, and its read
+raises the cached discovery error.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:
