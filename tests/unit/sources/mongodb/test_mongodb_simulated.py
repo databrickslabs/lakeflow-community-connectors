@@ -647,3 +647,20 @@ def test_a_planned_delete_window_fails_when_its_history_is_lost(fake, monkeypatc
     with_lookback = dict(planned, lookback=True)  # also with the look-back flag
     with pytest.raises(RuntimeError, match="no longer in the oplog"):
         _connector(uri).read_table_deletes("c", with_lookback, {})
+
+
+def test_a_planned_window_is_read_to_its_end_after_the_batch_size_shrinks(fake):
+    # The generic reader replays read(start) with the options of the new run: a
+    # smaller max_records_per_batch must not cut a batch planned with a larger one.
+    uri, db = fake
+    coll = db.create_collection("log")
+    planned = {"ingestion_type": "append", "start_mode": "latest", "max_records_per_batch": "4"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, planned)
+    coll.insert_many([{"_id": i} for i in range(6)])
+    rows, start, _ = next_batch(lambda o: conn.read_table("log", o, planned), offset,
+                                with_start=True)
+    assert len(rows) == 4
+    smaller = dict(planned, max_records_per_batch="2")
+    replayed, _ = _connector(uri).read_table("log", start, smaller)
+    assert list(replayed) == rows

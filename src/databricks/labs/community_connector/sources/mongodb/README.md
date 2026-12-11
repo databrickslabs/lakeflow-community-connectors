@@ -149,7 +149,7 @@ These are set directly under each `table` object in the pipeline spec:
 | `start_at_operation_time` | | Epoch seconds, for `start_mode=timestamp`. Must be within the oplog window. |
 | `full_document` | `updateLookup` | `updateLookup` reads the current document for each update. `required` uses post-images (needs `changeStreamPreAndPostImages` on the collection) and gives the document as of the update, failing when one is missing. `whenAvailable` uses post-images when they exist and otherwise the current document. |
 | `document_format` | `variant` (`string` for `ingestion_type=snapshot`) | `variant` or `string` (JSON text). `ingestion_type=snapshot` needs `string`: the snapshot is applied by comparing whole rows, and VARIANT values cannot be compared. |
-| `max_records_per_batch` | `10000` | Maximum rows per micro-batch. |
+| `max_records_per_batch` | `10000` | Maximum rows per micro-batch. For change events it applies when a batch is planned: a batch planned before the option changed keeps its size when it is replayed. |
 | `snapshot_batch_size` | `10000` | Documents per snapshot page. |
 | `max_await_time_ms` | `1000` | How long one change stream poll waits for new events, at most `60000`. |
 | `delete_lookback_seconds` | `86400` | How far back the delete flow starts on its first run. When the oplog is shorter, it starts at the oldest point the oplog still holds. |

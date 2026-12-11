@@ -34,8 +34,9 @@ RELAXED = "relaxed"
 #   ``snap_at``  epoch seconds at which the snapshot started (the rows' as-of time)
 # phase "stream" (change events after ``token``):
 #   ``until``             token of the event of this flow that ends the batch read
-#                         from this offset: it holds the events in (token, until], at
-#                         most max_records_per_batch, so reading from the same offset
+#                         from this offset: it holds the events in (token, until] (at
+#                         most max_records_per_batch when it was planned; always read
+#                         to the end), so reading from the same offset
 #                         again returns the same events. Absent: no events (the read
 #                         looks for the next ones)
 #   ``at``                time (epoch seconds) at which ``token`` was last current

@@ -622,10 +622,12 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             # Trigger.AvailableNow terminates even under constant writes.
             cap = self._cap_tokens[cap_key] = self._current_token(cfg)
         # The batch read from ``start`` holds the events of this flow in
-        # (token, until], at most max_records_per_batch. ``until`` is the token
-        # of an event of this flow that existed when the offset was made, so
-        # reading from ``start`` again (the generic reader's replay) returns the
-        # same events, and the window ends when that event is read.
+        # (token, until]. ``until`` is the token of an event of this flow that
+        # existed when the offset was made (found by reading ahead at most
+        # max_records_per_batch events), so reading from ``start`` again (the
+        # generic reader's replay) returns the same events, and the window ends
+        # when that event is read. The window is always read to its end: the
+        # batch size option may have changed since the batch was planned.
         until = start.get("until")
         token = start.get("token")
         reached = until is None or (token is not None and until <= token)
@@ -639,7 +641,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         try:
             with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
                     as stream:
-                while not reached and len(rows) < cfg.max_records:
+                while not reached:
                     event = stream.try_next()
                     if event is None:
                         if not stream.alive or time.monotonic() >= deadline:
@@ -675,8 +677,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         next_until = ahead[-1] if ahead else None
         if last_token is not None:
             self._idle_advanced[cap_key] = False
-            return iter(rows), self._offset(cfg, "stream", last_token,
-                                            until=next_until if reached else until)
+            return iter(rows), self._offset(cfg, "stream", last_token, until=next_until)
         if next_until is not None:
             # Nothing of this flow in the window, and changes up to the cap follow:
             # an empty batch that sets the window to them.
