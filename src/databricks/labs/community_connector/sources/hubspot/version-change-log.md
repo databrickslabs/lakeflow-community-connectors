@@ -39,7 +39,7 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 - Incremental reads finish every record that shares the current `updatedAt` before they advance the checkpoint. When HubSpot's 10,000-result search window ends inside a timestamp group, the connector replays that group sorted by ID and stores `updatedAtId` next to `updatedAt` in a partial checkpoint.
 - Searches and returned checkpoints are capped at the watermark captured when the connector starts.
 - Checkpoints whose timestamp group is complete carry `updatedAtExclusive: true`, and the next read starts strictly after `updatedAt`. A checkpoint with neither `updatedAtExclusive` nor `updatedAtId` was written by 0.2.0, which could stop inside a timestamp group when `max_records_per_batch` was set; the first read re-reads that exact timestamp by object ID, then continues after it.
-- Archive (delete) reads stream page by page, with duplicate identities and cursors tracked in temporary on-disk indexes instead of memory.
+- Archive (delete) reads stream page by page, with duplicate identities and cursors tracked in temporary on-disk indexes instead of memory. They return every record archived after the checkpoint, including records archived after the connector starts; the delete checkpoint stays capped at the start watermark, so a later read may return those records again, and the primary-key merge absorbs the repeat.
 - Every read retries HTTP 429, 5xx and request errors up to five times, honouring numeric or HTTP-date `Retry-After`.
 - New table options, all opt-in with defaults that keep 0.2.0 behavior:
   - `calls_deletes`: `false` (default) or `true` (reconcile archived calls; `calls` uses `cdc_with_deletes`).
@@ -78,7 +78,7 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 ### Compatibility
 - Standard tables gain one nullable association column per discovered custom object associated with them (for example `contacts.<custom_object>`). Existing columns keep their names and types.
 - Custom-object tables stay `cdc` unless `custom_object_deletes=true`.
-- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns. A 403 lists standard tables only and emits a `RuntimeWarning`.
+- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns; a custom table name the caller requests stays listed and its read raises the discovery error. A 403 lists standard tables only and emits a `RuntimeWarning`.
 - Switching `association_sync_mode` on an existing table changes its ingestion type and needs a full refresh of that table.
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 

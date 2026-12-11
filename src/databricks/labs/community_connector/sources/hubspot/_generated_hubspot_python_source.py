@@ -735,12 +735,15 @@ def register_lakeflow_source(spark):
         return parsed.astimezone(timezone.utc)
 
 
-    def _archived_record_identity(record, seen, upper, checkpoint):
-        """Return ``(identity, archivedAt)`` for a new in-window archive record.
+    def _archived_record_identity(record, seen, checkpoint):
+        """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
 
-        Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
-        window or an exact repeat of one already yielded; a repeat with different
-        content fails the read.
+        Returns ``None`` for a record archived at or before the checkpoint, or an
+        exact repeat of one already yielded; a repeat with different content
+        fails the read. Records archived after the connector started are
+        returned too, as on master: the delete checkpoint stays capped at the
+        start watermark, so a later read returns them again and the primary-key
+        merge absorbs the repeat.
         """
         if not isinstance(record, dict) or record.get("archived") is not True:
             raise RuntimeError("Malformed HubSpot archive record")
@@ -753,9 +756,7 @@ def register_lakeflow_source(spark):
             raise RuntimeError("Malformed HubSpot archive identity")
         identity = str(raw_id)
         archived = _archive_time(record.get("archivedAt"))
-        if archived > upper or (
-            checkpoint is not None and archived <= checkpoint
-        ):
+        if checkpoint is not None and archived <= checkpoint:
             return None
         record_hash = hashlib.sha256(
             json.dumps(
@@ -2311,6 +2312,8 @@ def register_lakeflow_source(spark):
             self._custom_objects = None
             self._custom_schema_access_denied = False
             self._custom_objects_failure = None
+            # Custom table names a caller asked for while discovery was failing.
+            self._named_custom_tables = []
             self._custom_object_types = {}
             self._custom_object_configs = {}
             # Exposed resource snapshot table name -> built-in table. A custom
@@ -2512,6 +2515,10 @@ def register_lakeflow_source(spark):
                         RuntimeWarning,
                         stacklevel=2,
                     )
+            if self._custom_objects_failure is not None:
+                # Discovery cannot name custom tables, but the caller already has:
+                # keep those listed so their reads fail with the discovery error.
+                return list(self._named_custom_tables)
             return list(self._custom_objects or [])
 
         def _non_crm_route(self, table_name: str) -> str | None:
@@ -2669,31 +2676,32 @@ def register_lakeflow_source(spark):
             )
 
         def _validate_supported_table(self, table_name: str) -> None:
-            """Reject unknown tables, naming any cached discovery failure.
+            """Reject unknown tables, and fail closed on a cached discovery failure.
 
-            A failed custom-object discovery is cached for the connector instance
-            and drops every custom table from the supported list, so the error for
-            a missing custom table must name that failure to be debuggable on its
-            own. Standard CRM reads fail closed on cached non-403 failures to avoid
-            writing rows without discovered association columns.
+            A failed custom-object discovery is cached for the connector instance.
+            Any table name requested while it is cached stays listed, and every
+            read (standard, custom or resource) raises the cached failure, so a
+            degraded schema is never written. Standard CRM reads fail closed on
+            cached non-403 failures to avoid writing rows without discovered
+            association columns.
             """
             supported_tables = self.list_tables()
-            if table_name not in supported_tables:
+            if self._custom_objects_failure is None and table_name not in supported_tables:
                 detail = (
-                    " Custom-object discovery failed earlier: "
-                    f"{self._custom_objects_failure}."
-                    if self._custom_objects_failure
-                    else (
-                        " Custom-object discovery returned HTTP 403; verify schema "
-                        "permissions before reading a custom table."
-                        if self._custom_schema_access_denied else ""
-                    )
+                    " Custom-object discovery returned HTTP 403; verify schema "
+                    "permissions before reading a custom table."
+                    if self._custom_schema_access_denied else ""
                 )
                 raise ValueError(
                     f"Unsupported table: {table_name}. "
                     f"Supported tables are: {supported_tables}.{detail}"
                 )
             if self._custom_objects_failure is not None:
+                # A failed discovery cannot tell a custom table from an unknown
+                # name: keep the requested name listed (rahulkhanna-dbl,
+                # 2026-12-10) and fail closed with the cached discovery error.
+                if table_name not in supported_tables:
+                    self._named_custom_tables.append(table_name)
                 raise RuntimeError(
                     "HubSpot custom-object discovery failed earlier: "
                     f"{self._custom_objects_failure}. Refusing to read {table_name} "
@@ -3156,7 +3164,7 @@ def register_lakeflow_source(spark):
             return pages()
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Drain the frozen archive window before advancing its checkpoint.
+            """Drain every archive past the checkpoint; checkpoint at the start watermark.
 
             Args:
                 table_name: Name of the table to read deleted records from
@@ -3178,13 +3186,17 @@ def register_lakeflow_source(spark):
             if not self._supports_deletes(table_name, table_options):
                 return iter([]), start
 
-            upper = _archive_time(self._init_ts)
+            watermark = _archive_time(self._init_ts)
             checkpoint = (
                 _archive_time(start["updatedAt"])
                 if "updatedAt" in start
                 else None
             )
-            if checkpoint is not None and checkpoint >= upper:
+            # The returned checkpoint is capped at the start watermark, so a
+            # caught-up read in this instance returns the same offset and the
+            # delete flow terminates. Records archived after the start are read
+            # in the first pass and again by a later instance, harmlessly.
+            if checkpoint is not None and checkpoint >= watermark:
                 return iter([]), start
 
             # Get discovered properties (no associations needed for deletes)
@@ -3193,13 +3205,12 @@ def register_lakeflow_source(spark):
                 table_name,
                 metadata.get("property_names", []),
                 metadata.get("numeric_value_mode", "bigint"),
-                upper,
                 checkpoint,
             )
             return rows, {"updatedAt": self._init_ts}
 
-        def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
-            """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+        def _archive_rows(self, table_name, properties, numeric_mode, checkpoint):
+            """Lazily yield each record archived after ``checkpoint`` once."""
             with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
                 seen = sqlite3.connect(f"{directory}/seen.sqlite3")
                 try:
@@ -3217,7 +3228,7 @@ def register_lakeflow_source(spark):
                         if not records and next_after is not None:
                             raise RuntimeError("Empty HubSpot archive page has pagination")
                         for record in records:
-                            key = _archived_record_identity(record, seen, upper, checkpoint)
+                            key = _archived_record_identity(record, seen, checkpoint)
                             if key is None:
                                 continue
                             identity, archived = key

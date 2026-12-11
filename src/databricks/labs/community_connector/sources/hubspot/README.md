@@ -231,7 +231,8 @@ standard CRM tables remain readable. Other discovery failures are cached for
 the process, leave standard tables listable, and fail CRM reads closed so a
 partial schema cannot be written. Use a new connector instance to retry
 discovery. Explicitly reading a custom table fails closed when it cannot be
-discovered. Resource snapshots also fail closed on non-403 discovery failures,
+discovered: the table name you request stays in `list_tables()`, and its read
+raises the cached discovery error. Resource snapshots also fail closed on non-403 discovery failures,
 so a missing custom-object type cannot produce an incomplete `pipelines` table.
 When schema discovery returns 403, the connector retains built-in resource
 routes and `pipelines` uses built-in object types only. A custom object that owns
@@ -392,8 +393,10 @@ The association options above are optional source-specific table configurations.
 ### Activity reliability and numeric values
 
 Activity incrementals finish every record sharing the current timestamp before
-advancing their checkpoint. Archive reads drain the complete frozen window, and
-meetings can opt into complete active snapshots because HubSpot does not support
+advancing their checkpoint. Archive reads drain every page and return every record
+archived after the checkpoint, including records archived after the connector
+started; the delete checkpoint stays at the start time, so a later read may return
+those again, harmlessly. Meetings can opt into complete active snapshots because HubSpot does not support
 their archive listing. Read-only GETs and POSTs retry `429` and `5xx` responses
 up to five times and honor numeric or HTTP-date `Retry-After` values.
 

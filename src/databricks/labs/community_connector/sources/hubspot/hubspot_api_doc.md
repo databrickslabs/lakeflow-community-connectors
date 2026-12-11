@@ -74,7 +74,8 @@ responses. Discovery 403 is tolerated with a `RuntimeWarning` and leaves standar
 CRM reads available without custom association columns. Other discovery failures are cached and
 CRM reads fail closed to avoid writing rows without discovered association
 columns. Explicit custom-object reads also fail closed when discovery is
-unavailable. If the date-versioned route reports 404 or 410, the connector
+unavailable; a requested custom table name stays listed and its read raises
+the cached discovery error. If the date-versioned route reports 404 or 410, the connector
 falls back to `GET /crm/v3/schemas` for tenant compatibility.
 
 A custom object keeps the table name it already owns. When that name belongs
@@ -152,8 +153,11 @@ connector emits these via `read_table_deletes`:
 - `contacts`, `companies`, `deals`, `tickets`, `emails`, `tasks`, `notes`
 - `calls` only when `calls_deletes=true`
 
-The connector drains every archived page before committing the frozen archive-time
-window. Archive listing is not ordered by archive time, so this scan ignores
+The connector drains every archived page and returns every record archived after
+the checkpoint, including records archived after the connector started. The
+returned delete checkpoint is capped at the connector's start time, so a later
+read can return those records again; the primary-key merge absorbs the repeat.
+Archive listing is not ordered by archive time, so this scan ignores
 `max_records_per_batch`. Invalid records, conflicting duplicate IDs, malformed
 paging, and later-page failures fail the read before publishing a checkpoint.
 Archive reads cover records retained and returned by HubSpot; they do not detect
