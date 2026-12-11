@@ -1241,8 +1241,9 @@ def register_lakeflow_source(spark):
         """On-disk archive window: dedupe state, seen cursors and payloads.
 
         HubSpot lists archives in ID order, not ``archivedAt`` order, so a batch
-        can only be cut after the whole ``(checkpoint, init_ts]`` window has been
-        scanned. The window lives in a temporary SQLite file, never in memory;
+        can only be cut after every retained archive after the checkpoint has
+        been scanned; only the published offset is capped at init_ts. The
+        window lives in a temporary SQLite file, never in memory;
         rows are streamed back one at a time in ``(archivedAt, id)`` order.
         """
 
