@@ -634,18 +634,7 @@ def test_concurrent_reads_register_a_named_custom_table_once(generated):
     assert tables == list(conn._STANDARD_OBJECT_TYPES) + ["cars"] + resources
 
 
-@pytest.mark.parametrize("generated", [
-    False,
-    pytest.param(True, marks=pytest.mark.xfail(
-        strict=True, raises=AttributeError,
-        reason=(
-            "pre-existing on 1dac449: HubspotNonCrm.get_table_schema uses "
-            "@lru_cache, which cloudpickle pickles by qualified name, and in the "
-            "generated single-file source that class is local to "
-            "register_lakeflow_source"
-        ),
-    )),
-])
+@pytest.mark.parametrize("generated", [False, True])
 def test_connector_with_named_custom_tables_still_pickles(generated):
     """Spark ships the connector to executors: the lock must not block pickling."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
@@ -659,6 +648,37 @@ def test_connector_with_named_custom_tables_still_pickles(generated):
     assert copy.list_tables() == conn.list_tables()
     with copy._named_custom_tables_lock:
         pass
+
+
+def _generated_source(options):
+    path = Path(hubspot_module.__file__).with_name("_generated_hubspot_python_source.py")
+    registry = mock.Mock()
+    runpy.run_path(str(path))["register_lakeflow_source"](
+        SimpleNamespace(dataSource=registry)
+    )
+    return registry.register.call_args.args[0](options)
+
+
+@pytest.mark.parametrize("table", ["owners", "pipelines", "contact_list_memberships"])
+def test_generated_source_pickles_after_a_resource_schema_is_built(table):
+    """The generated DataSource and connector survive cloudpickle.
+
+    HubspotNonCrm.get_table_schema used functools.lru_cache, which cloudpickle
+    pickles by qualified name; in the generated single-file source that class
+    is local to register_lakeflow_source, so both failed with "Can't get local
+    object". The per-instance cache must also survive the round trip.
+    """
+    source = _generated_source({"access_token": "test-only-token"})
+    conn = source.lakeflow_connect
+    conn._http._sleep = lambda _seconds: None  # a Mock would not pickle
+    with mock.patch("requests.get", return_value=_Response({"results": []})):
+        schema = conn.get_table_schema(table, {})
+        assert conn._non_crm.get_table_schema(table) is conn._non_crm.get_table_schema(table)
+    copied_source = cloudpickle.loads(cloudpickle.dumps(source))
+    copied_conn = cloudpickle.loads(cloudpickle.dumps(conn))
+    for copy in (copied_source.lakeflow_connect, copied_conn):
+        assert copy._non_crm.get_table_schema(table) == schema
+        assert copy.list_tables() == conn.list_tables()
 
 
 @pytest.mark.parametrize("generated", [False, True])

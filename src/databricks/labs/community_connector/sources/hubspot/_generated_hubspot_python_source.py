@@ -8,7 +8,6 @@
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 from typing import (
     Any,
     Callable,
@@ -1580,6 +1579,10 @@ def register_lakeflow_source(spark):
             self._post = post
             self._sleep = sleep
             self._http = http or HubspotHttpClient(auth_header, sleep=sleep)
+            # Schemas built once per table for this instance. A plain dict, not
+            # functools.lru_cache: cloudpickle pickles an lru_cache wrapper by its
+            # qualified name, which the generated single-file source cannot resolve.
+            self._table_schemas = {}
 
         @staticmethod
         def list_tables() -> list[str]:
@@ -1592,9 +1595,15 @@ def register_lakeflow_source(spark):
             return {"primary_keys": list(NON_CRM_KEYS[table]), "cursor_field": None,
                     "ingestion_type": "snapshot"}
 
+        def get_table_schema(self, table) -> StructType:
+            """Return the table's schema, built once per table for this instance."""
+            schema = self._table_schemas.get(table)
+            if schema is None:
+                schema = self._table_schemas[table] = self._build_table_schema(table)
+            return schema
+
         @staticmethod
-        @lru_cache(maxsize=None)
-        def get_table_schema(table) -> StructType:
+        def _build_table_schema(table) -> StructType:
             HubspotNonCrm.read_table_metadata(table)
             team = StructType(_non_crm_fields(["id", "name"]) +
                               _non_crm_fields(["primary"], BooleanType()))

@@ -426,5 +426,5 @@ def test_readme_documents_every_resource_column_and_type(table):
         tuple(cell.strip().strip("`") for cell in line.split("|")[1:3])
         for line in section.splitlines() if line.startswith("| `")
     ]
-    schema = HubspotNonCrm.get_table_schema(table)
+    schema = HubspotNonCrm._build_table_schema(table)
     assert documented == [(f.name, f.dataType.simpleString()) for f in schema.fields]
