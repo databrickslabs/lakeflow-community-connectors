@@ -25,6 +25,13 @@ To configure the HubSpot connector, you'll need to provide the following paramet
 6. Create the app and copy the access token
 7. Store the token securely (you won't be able to see it again)
 
+> **`emails` needs `sales-email-read`.** Without it,
+> `GET /crm/properties/2026-09/emails` and `GET /crm/objects/2026-09/emails`
+> return HTTP 403; with it granted, the properties, object, and search
+> requests for `emails` succeed. The error names an internal scope
+> (`connected-email-data-access`) that does not appear in the Private App
+> scope picker; the scope to grant is `sales-email-read`.
+
 ### Create a Unity Catalog Connection
 
 A Unity Catalog connection for this connector can be created in two ways via the UI:
