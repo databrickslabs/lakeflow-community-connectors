@@ -57,6 +57,7 @@ import math
 import requests
 import sqlite3
 import tempfile
+import threading
 import warnings
 
 
@@ -1471,6 +1472,30 @@ def register_lakeflow_source(spark):
     )
 
 
+    class _PicklableLock:
+        """A lock that pickles by re-creating itself.
+
+        Spark pickles the connector to ship it to executors, and a bare
+        ``threading.Lock`` cannot be pickled. A fresh lock per copy is right: a
+        lock only guards state within one process.
+        """
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc_info):
+            return self._lock.__exit__(*exc_info)
+
+        def __getstate__(self):
+            return {}
+
+        def __setstate__(self, _state):
+            self._lock = threading.Lock()
+
+
     class HubspotLakeflowConnect(LakeflowConnect):
         _ARCHIVE_MAX_PAGES = 100_000
         _STANDARD_OBJECT_TYPES = {
@@ -1499,8 +1524,11 @@ def register_lakeflow_source(spark):
             self._metadata_cache = {}
             self._custom_objects = None
             self._custom_objects_failure = None
-            # Custom table names a caller asked for while discovery was failing.
-            self._named_custom_tables = []
+            # Custom table names a caller asked for while discovery was failing,
+            # in request order. A dict under a lock keeps registration idempotent
+            # when two reads name the same table concurrently.
+            self._named_custom_tables = {}
+            self._named_custom_tables_lock = _PicklableLock()
             self._custom_object_types = {}
             self._custom_object_configs = {}
 
@@ -1684,9 +1712,9 @@ def register_lakeflow_source(spark):
             if self._custom_objects_failure is not None:
                 # Discovery cannot name custom tables, but the caller already has:
                 # keep those listed so their reads fail with the discovery error.
-                standard_tables.extend(
-                    name for name in self._named_custom_tables if name not in standard_tables
-                )
+                with self._named_custom_tables_lock:
+                    named = list(self._named_custom_tables)
+                standard_tables.extend(name for name in named if name not in standard_tables)
 
             return standard_tables
 
@@ -1868,7 +1896,8 @@ def register_lakeflow_source(spark):
                 # name: keep the requested name listed (rahulkhanna-dbl,
                 # 2026-12-10) and fail closed with the cached discovery error.
                 if table_name not in supported_tables:
-                    self._named_custom_tables.append(table_name)
+                    with self._named_custom_tables_lock:
+                        self._named_custom_tables.setdefault(table_name, None)
                 raise RuntimeError(
                     "HubSpot custom-object discovery failed earlier: "
                     f"{self._custom_objects_failure}. Refusing to read "
