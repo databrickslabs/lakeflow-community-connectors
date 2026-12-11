@@ -1,0 +1,83 @@
+# Elasticsearch Community Connector Spec
+# This file defines the specification for the connector including
+# connection parameters and allowlist options.
+
+# ============================================================================
+# Connection Parameters
+# These are provided when creating the Unity Catalog connection.
+# ============================================================================
+display_name: Elasticsearch
+connection:
+  auth_methods:
+    - name: api_key
+      description: >
+        Elasticsearch API key, sent as "Authorization: ApiKey <api_key>".
+        Recommended; create it with read and view_index_metadata privileges
+        on the indices to ingest.
+      parameters:
+        - name: api_key
+          type: string
+          required: true
+          secret: true
+          description: >
+            The encoded API key (the "encoded" value returned when the key is
+            created, i.e. base64 of id:api_key).
+
+    - name: bearer
+      description: >
+        Bearer token (for example a service account token or an OAuth / OIDC
+        access token), sent as "Authorization: Bearer <token>".
+      parameters:
+        - name: token
+          type: string
+          required: true
+          secret: true
+          description: Bearer token.
+
+    - name: basic
+      description: HTTP Basic authentication with a native or realm user.
+      parameters:
+        - name: username
+          type: string
+          required: true
+          description: Elasticsearch user name.
+        - name: password
+          type: string
+          required: true
+          secret: true
+          description: Password of the user.
+
+  # Shared parameters (apply to all authentication methods)
+  parameters:
+    - name: endpoint
+      type: string
+      required: true
+      description: >
+        HTTPS base URL of the cluster including port (plain http:// is
+        rejected so credentials are never sent unencrypted), for example
+        https://my-deployment.es.us-east-1.aws.elastic.cloud:443 or
+        https://es.internal.example.com:9200.
+
+    - name: authentication
+      type: string
+      required: false
+      description: >
+        Optional explicit method: API_KEY, BEARER or BASIC. When omitted, the
+        connector uses the method whose credentials are set (api_key, then
+        token, then username and password).
+
+    - name: verify_ssl
+      type: boolean
+      required: false
+      description: >
+        Set to false to skip TLS certificate verification, for example for a
+        cluster with a self-signed certificate. Defaults to true.
+
+# ============================================================================
+# External Options Allowlist
+# These table-specific options must be included in the externalOptionsAllowList
+# parameter of the UC connection to allow them to be passed through.
+# Use a comma-separated string of option names.
+# If no table-specific options are needed, set to empty string or omit.
+# ============================================================================
+external_options_allowlist: "array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive"
