@@ -2,6 +2,34 @@
 
 Newest releases first. Versions match `version` in `sources/hubspot/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.3.0 — 2026-12-11 - MINOR
+
+### Changes
+- Incremental reads finish every record that shares the current `updatedAt` before they advance the checkpoint. When HubSpot's 10,000-result search window ends inside a timestamp group, the connector replays that group sorted by ID and stores `updatedAtId` next to `updatedAt` in a partial checkpoint.
+- Searches and returned checkpoints are capped at the watermark captured when the connector starts.
+- Archive (delete) reads stream page by page, with duplicate identities and cursors tracked in temporary on-disk indexes instead of memory.
+- Every read retries HTTP 429, 5xx and request errors up to five times, honouring numeric or HTTP-date `Retry-After`.
+- New table options, all opt-in with defaults that keep 0.2.0 behavior:
+  - `calls_deletes`: `false` (default) or `true` (reconcile archived calls; `calls` uses `cdc_with_deletes`).
+  - `meetings_sync_mode`: `incremental` (default) or `snapshot` (complete active-meetings snapshot).
+  - `numeric_value_mode`: `bigint` (default) or `decimal` (`DECIMAL(38,18)`, exact values).
+
+### Compatibility
+- `calls` and `meetings` keep their 0.2.0 ingestion types unless the new options are set.
+- A configured `max_records_per_batch` can be exceeded to finish a timestamp group.
+- Numeric properties stay `BIGINT` by default, with the shared parser's truncation of fractional values. In `decimal` mode, values that cannot be represented exactly fail the read before checkpointing.
+- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
+
+### Upgrade instructions
+- No action required.
+- Setting `meetings_sync_mode`, `calls_deletes` or `numeric_value_mode` on an existing table changes its ingestion type or column types; run a full refresh of that table when you change them.
+
+### Rollback
+- Downgrading to 0.2.0 is safe for tables that keep the default options. A partial checkpoint that carries `updatedAtId` is read by 0.2.0 from its `updatedAt` only, so records of that timestamp group may be read again.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/326
+
 ## 0.2.0 — 2026-12-11 - MINOR
 
 ### Changes
