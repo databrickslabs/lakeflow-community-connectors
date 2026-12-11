@@ -13,6 +13,9 @@ from datetime import datetime, timezone
 
 HUBSPOT_SEARCH_PAGE_LIMIT = 100
 HUBSPOT_SEARCH_RESULT_CAP = 10_000
+# Offset key 0.3.0 sets when every record at ``updatedAt`` has been read, so
+# the next search starts strictly after it. 0.2.0 offsets never carry it.
+OFFSET_EXCLUSIVE_KEY = "updatedAtExclusive"
 
 
 def _search_cap_timestamp(records, after):

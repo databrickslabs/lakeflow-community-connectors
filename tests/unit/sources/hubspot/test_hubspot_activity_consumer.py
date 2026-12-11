@@ -18,8 +18,17 @@ from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers
 )
 from databricks.labs.community_connector.sources.hubspot import hubspot as module
 from databricks.labs.community_connector.sources.hubspot.hubspot import HubspotLakeflowConnect
+from databricks.labs.community_connector.sources.hubspot.hubspot_cursors import (
+    OFFSET_EXCLUSIVE_KEY,
+)
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowStreamReader
 from tests.unit.sources.hubspot.test_hubspot_custom_objects import _connector_class
+
+
+def checkpoint(updated_at):
+    """An offset as 0.3.0 writes it once a timestamp group is complete."""
+    return {"updatedAt": updated_at, OFFSET_EXCLUSIVE_KEY: True}
+
 
 STAMP = "2026-01-02T00:00:00.000Z"
 FIELDS = {
@@ -103,7 +112,7 @@ def test_nonempty_activity_fields_survive_reader(table, incremental, generated):
     api = ActivityAPI(table)
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         _, schema, stream = consumer(table, generated)
-        start = {"updatedAt": "2026-01-01T00:00:00.000Z"} if incremental else {}
+        start = checkpoint("2026-01-01T00:00:00.000Z") if incremental else {}
         rows, end = stream.read(start)
         rows = list(rows)
     assert len(rows) == 1
@@ -133,12 +142,12 @@ def test_unrepresentable_numeric_property_fails_before_checkpoint(generated, num
     api = ActivityAPI("meetings", number=number)
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
-        start = {"updatedAt": "2026-01-01T00:00:00.000Z"}
+        start = checkpoint("2026-01-01T00:00:00.000Z")
         with pytest.raises((ValueError, RuntimeError), match="numeric|decimal|number"):
             list(conn.read_table(
                 "meetings", start, {"numeric_value_mode": "decimal"}
             )[0])
-    assert start == {"updatedAt": "2026-01-01T00:00:00.000Z"}
+    assert start == checkpoint("2026-01-01T00:00:00.000Z")
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -215,7 +224,7 @@ def test_search_cap_replays_boundary_timestamp_in_id_order(generated):
         "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
     })
     rows, _ = conn._read_data(
-        "meetings", {"updatedAt": "2026-01-01T00:00:00.000Z"},
+        "meetings", checkpoint("2026-01-01T00:00:00.000Z"),
         incremental=True, table_options={"associations": ""},
     )
     assert list(rows)[0]["id"] == "7"
@@ -237,7 +246,7 @@ def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
         "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
     })
     rows, _ = conn._read_data(
-        "meetings", {"updatedAt": STAMP}, incremental=True,
+        "meetings", checkpoint(STAMP), incremental=True,
         table_options={"associations": ""},
     )
     assert list(rows) == []
@@ -265,12 +274,12 @@ def test_record_cap_drains_the_complete_timestamp_group(generated):
     conn._fetch_incremental_batch = fetch
 
     rows, offset = conn._read_data(
-        "meetings", {"updatedAt": "2026-01-01T00:00:00.000Z"}, incremental=True,
+        "meetings", checkpoint("2026-01-01T00:00:00.000Z"), incremental=True,
         table_options={"associations": "", "max_records_per_batch": "2"},
     )
 
     assert [row["id"] for row in rows] == ["1", "2", "3", "4"]
-    assert offset == {"updatedAt": STAMP}
+    assert offset == checkpoint(STAMP)
     assert fetch.call_count == 2
 
 
@@ -295,7 +304,7 @@ def test_search_cap_partial_timestamp_replays_from_id_offset(generated):
         ([], None, None),
     ])
     conn._fetch_incremental_batch = fetch
-    start = {"updatedAt": "2026-01-01T00:00:00.000Z"}
+    start = checkpoint("2026-01-01T00:00:00.000Z")
 
     first_rows, first_offset = conn._read_data(
         "meetings", start, incremental=True,
@@ -309,7 +318,7 @@ def test_search_cap_partial_timestamp_replays_from_id_offset(generated):
     assert [row["id"] for row in first_rows] == ["1", "2"]
     assert first_offset == {"updatedAt": STAMP, "updatedAtId": "2"}
     assert [row["id"] for row in second_rows] == ["3"]
-    assert second_offset == {"updatedAt": STAMP}
+    assert second_offset == checkpoint(STAMP)
 
 
 def test_search_cap_uses_real_simulator_tie_break_and_watermark():
@@ -338,7 +347,7 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
     })
     with patch("requests.post", side_effect=post), patch("time.sleep"):
         rows, offset = conn._read_data(
-            "meetings", {"updatedAt": "2026-01-01T00:00:00.000Z"},
+            "meetings", checkpoint("2026-01-01T00:00:00.000Z"),
             incremental=True, table_options={"associations": ""},
         )
         rows = list(rows)
@@ -353,7 +362,7 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
         any(item["operator"] == "LTE" for item in group["filters"])
         for body in bodies for group in body["filterGroups"]
     )
-    assert offset == {"updatedAt": STAMP}
+    assert offset == checkpoint(STAMP)
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -383,7 +392,7 @@ def test_full_scan_cursor_is_capped_at_start_watermark(generated):
     conn._fetch_full_refresh_batch = Mock(return_value=([future], None))
     rows, offset = conn._read_data("deals", {}, incremental=False, table_options={})
     assert len(list(rows)) == 1
-    assert offset == {"updatedAt": conn._init_ts}
+    assert offset == checkpoint(conn._init_ts)
 
 
 def test_activity_opt_ins_are_available_through_managed_ingestion():
@@ -391,3 +400,68 @@ def test_activity_opt_ins_are_available_through_managed_ingestion():
     assert "calls_deletes" in spec
     assert "meetings_sync_mode" in spec
     assert "custom_object_deletes" in spec
+
+
+def _contacts_reader(generated, options):
+    if generated:
+        registry = Mock()
+        path = Path(module.__file__).with_name("_generated_hubspot_python_source.py")
+        runpy.run_path(str(path))["register_lakeflow_source"](SimpleNamespace(dataSource=registry))
+        source = registry.register.call_args.args[0](options)
+        return source.simpleStreamReader(source.lakeflow_connect.get_table_schema(
+            "contacts", options
+        ))
+    conn = HubspotLakeflowConnect(options)
+    return LakeflowStreamReader(options, conn.get_table_schema("contacts", options), conn)
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_legacy_checkpoint_inside_a_timestamp_group_resumes_the_group(generated):
+    """A 0.2.0 checkpoint written mid-tie must not skip the rest of the tie.
+
+    200 contacts share updatedAt=T. With max_records_per_batch=100, 0.2.0
+    returned ids 1-100 and checkpointed {updatedAt: T}. 0.3.0 must re-read T
+    by object ID (ids 1-100 once more, merged idempotently by primary key)
+    and then read ids 101-200, instead of searching GT T.
+    """
+    tie = "2026-01-02T00:00:00.000Z"
+    corpus = {"contacts": [
+        {"id": str(identity), "createdAt": tie, "updatedAt": tie,
+         "archived": False, "properties": {"lastmodifieddate": tie}}
+        for identity in range(1, 201)
+    ]}
+
+    def get(url, **_kwargs):
+        if url.endswith("/schemas"):
+            return Mock(status_code=200, json=lambda: {"results": []})
+        assert "/crm/properties/2026-09/contacts" in url, url
+        properties = [{"name": "lastmodifieddate", "type": "datetime"}]
+        return Mock(status_code=200, json=lambda: {"results": properties})
+
+    def post(url, **kwargs):
+        prep = Request("POST", url, json=kwargs["json"]).prepare()
+        return serve_search(prep, None, corpus)
+
+    options = {
+        "access_token": "offline", "tableName": "contacts",
+        "max_records_per_batch": "100", "associations": "",
+    }
+    legacy = {"updatedAt": tie}  # what 0.2.0 checkpointed after ids 1-100
+    batches, offset = [], legacy
+    with patch("requests.get", side_effect=get), patch("requests.post", side_effect=post), \
+            patch("time.sleep"):
+        stream = _contacts_reader(generated, options)
+        for _ in range(5):
+            rows, end = stream.read(offset)
+            batches.append([row["id"] for row in rows])
+            if end == offset:
+                break
+            offset = end
+    read = [identity for batch in batches for identity in batch]
+    assert set(map(int, read)) >= set(range(101, 201)), "0.3.0 skipped the rest of the tie"
+    # The only repeat is the one idempotent re-read of ids 1-100.
+    assert sorted(map(int, read)) == list(range(1, 201))
+    assert [list(map(int, batch)) for batch in batches[:2]] == [
+        list(range(1, 101)), list(range(101, 201)),
+    ]
+    assert offset == checkpoint(tie)

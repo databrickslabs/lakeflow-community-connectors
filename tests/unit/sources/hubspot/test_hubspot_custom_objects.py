@@ -1,6 +1,7 @@
 """Custom table aliases must resolve to objectTypeId on every API read path."""
 
 import runpy
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -508,7 +509,8 @@ def test_discovery_rule_covers_standard_delete_early_returns(
 
     with mock.patch("requests.get", side_effect=get), mock.patch("time.sleep"):
         if status == 403:
-            rows, end = conn.read_table_deletes(table, start, {})
+            with pytest.warns(RuntimeWarning, match="HTTP 403"):
+                rows, end = conn.read_table_deletes(table, start, {})
             assert list(rows) == [] and end == start
             return
         with pytest.warns(RuntimeWarning, match="tables only"):
@@ -534,7 +536,12 @@ def test_read_table_deletes_rejects_unknown_tables(generated, status):
         if status == 500:
             with pytest.warns(RuntimeWarning, match="tables only"):
                 conn.list_tables()
-        with pytest.raises(ValueError, match=r"^Unsupported table: not_a_table\b") as exc_info:
+        expected = (
+            pytest.warns(RuntimeWarning, match="HTTP 403") if status == 403 else nullcontext()
+        )
+        with expected, pytest.raises(
+            ValueError, match=r"^Unsupported table: not_a_table\b"
+        ) as exc_info:
             conn.read_table_deletes("not_a_table", {}, {})
     assert type(exc_info.value) is ValueError
 
@@ -857,7 +864,10 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
         return _Response({"status": "COMPLETE", "results": results[::-1]})
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    start = {"updatedAt": "2023-01-01T00:00:00.000Z"} if incremental else {}
+    start = (
+        {"updatedAt": "2023-01-01T00:00:00.000Z", "updatedAtExclusive": True}
+        if incremental else {}
+    )
     with mock.patch("requests.get", side_effect=get), mock.patch("requests.post", side_effect=post):
         schema = conn.get_table_schema(table, {})
         target = "garages" if table == "cars" else "cars"
@@ -866,7 +876,7 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
         assert {r["id"]: r[target] for r in rows} == (
             {"1": ["10", "11"], "2": []} if table == "cars" else {"10": ["1"], "11": ["1"]}
         )
-        assert offset == {"updatedAt": stamp}
+        assert offset == {"updatedAt": stamp, "updatedAtExclusive": True}
     assert len(association_calls) == (2 if table == "cars" else 1)
     if table == "cars":
         assert association_calls[1][1]["inputs"] == [{"id": "1", "after": "next-parent-1"}]

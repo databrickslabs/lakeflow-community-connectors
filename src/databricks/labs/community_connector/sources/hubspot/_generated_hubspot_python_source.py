@@ -613,6 +613,9 @@ def register_lakeflow_source(spark):
 
     HUBSPOT_SEARCH_PAGE_LIMIT = 100
     HUBSPOT_SEARCH_RESULT_CAP = 10_000
+    # Offset key 0.3.0 sets when every record at ``updatedAt`` has been read, so
+    # the next search starts strictly after it. 0.2.0 offsets never carry it.
+    OFFSET_EXCLUSIVE_KEY = "updatedAtExclusive"
 
 
     def _search_cap_timestamp(records, after):
@@ -3268,12 +3271,17 @@ def register_lakeflow_source(spark):
             boundary_id = start_offset.get("updatedAtId") if start_offset else None
             if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
                 raise RuntimeError("Malformed HubSpot timestamp tie cursor")
-            scan = HubspotIncrementalScan(
-                checkpoint,
-                (checkpoint, str(boundary_id)) if boundary_id is not None else None,
-                start_offset or {},
-                max_records,
-            )
+            boundary = (checkpoint, str(boundary_id)) if boundary_id is not None else None
+            if (
+                incremental and checkpoint and boundary is None
+                and not start_offset.get(OFFSET_EXCLUSIVE_KEY)
+            ):
+                # A 0.2.0 checkpoint may have stopped inside its timestamp group
+                # (max_records_per_batch). Re-read that timestamp once by object
+                # ID before moving past it; rows already merged by primary key
+                # are rewritten unchanged.
+                boundary = (checkpoint, None)
+            scan = HubspotIncrementalScan(checkpoint, boundary, start_offset or {}, max_records)
             if incremental:
                 self._scan_incremental(
                     table_name, property_names, metadata.get("cursor_property_field"), scan
@@ -3307,6 +3315,10 @@ def register_lakeflow_source(spark):
             offset = {"updatedAt": latest_updated} if latest_updated else {}
             if scan.boundary is not None and scan.boundary[1] is not None:
                 offset["updatedAtId"] = scan.boundary[1]
+            elif offset:
+                # Every record at updatedAt has been read: resume strictly after
+                # it. Offsets without this key or updatedAtId are 0.2.0 offsets.
+                offset[OFFSET_EXCLUSIVE_KEY] = True
             return all_records, offset
 
         def _scan_full_refresh(self, table_name, property_names, scan):
