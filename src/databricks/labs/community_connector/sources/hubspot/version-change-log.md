@@ -53,7 +53,7 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 
 ### Upgrade instructions
-- No action required for tables that keep the default options. On the first incremental read after the upgrade, each table re-reads the records at its checkpoint's `updatedAt` once, so rows a 0.2.0 batch left unread in that timestamp group are ingested. Rows read again merge by primary key.
+- No action required for tables that keep the default options. During the initial incremental reads after upgrading, the checkpoint timestamp is replayed once; this may span multiple microbatches. Rows a 0.2.0 batch left unread in that timestamp group are ingested, and rows read again merge by primary key.
 - Setting `meetings_sync_mode`, `calls_deletes` or `numeric_value_mode` on an existing table changes its ingestion type or column types; run a full refresh of that table when you change them.
 
 ### Rollback
