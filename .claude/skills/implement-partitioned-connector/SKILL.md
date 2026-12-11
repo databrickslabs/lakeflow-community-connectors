@@ -49,6 +49,8 @@ class MyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
 ### Additional from SupportsPartitionedStream (streaming partitioning)
 
+For each table whose partition planner pins a target for the entire run, use `requires_trigger_available_now(table_name)` if later data needs a fresh reader. The framework checks this before planning offsets. A worker can replay partitions already planned for the run.
+
 - **`latest_offset(table_name, table_options, start_offset=None)`** — Return the most recent offset available. Called by Spark every micro-batch. `start_offset` is the current committed offset (`{}` on the first call). Return a dict with primitive values (str, int, bool). Micro-batch sizing (rows per batch, time window, etc.) is the connector's responsibility — use table_options (e.g. `window_days`, `max_records_per_batch`) to control it. The engine always requests "all available" and does not pass an admission-control hint.
 - **`get_partitions(table_name, table_options, start_offset=None, end_offset=None)`** — Overrides the batch version with optional offset params. When `start_offset` and `end_offset` are both `None`, behave as batch (partition the entire table). When offsets are provided, partition only the given range. Return an empty list when `start_offset == end_offset`.
 - **`is_partitioned(table_name)`** *(optional override)* — Return `False` for tables that should fall back to `simpleStreamReader`. Default is `True`.

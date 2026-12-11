@@ -7,33 +7,21 @@ that the correct SDP calls are made with the correct parameters.
 """
 
 import json
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Mock pyspark modules before importing ingestion_pipeline
+from databricks.labs.community_connector.pipeline import ingest, ingestion_pipeline
+
 mock_sdp = MagicMock()
-mock_pyspark = MagicMock()
-mock_pyspark.pipelines = mock_sdp
-mock_pyspark.sql = MagicMock()
-mock_pyspark.sql.functions = MagicMock()
-mock_pyspark.sql.functions.col = MagicMock(side_effect=lambda x: f"col({x})")
-mock_pyspark.sql.functions.expr = MagicMock(side_effect=lambda x: f"expr({x})")
-
-sys.modules["pyspark"] = mock_pyspark
-sys.modules["pyspark.pipelines"] = mock_sdp
-sys.modules["pyspark.sql"] = mock_pyspark.sql
-sys.modules["pyspark.sql.functions"] = mock_pyspark.sql.functions
-
-# Now import the module under test
-# pylint: disable=wrong-import-position
-from databricks.labs.community_connector.pipeline import ingest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def reset_mocks():
-    """Reset all mocks before each test."""
+def reset_mocks(monkeypatch):
+    """Replace the pipeline's Spark bindings for the duration of each test."""
+    monkeypatch.setattr(ingestion_pipeline, "sdp", mock_sdp)
+    monkeypatch.setattr(ingestion_pipeline, "col", lambda x: f"col({x})")
+    monkeypatch.setattr(ingestion_pipeline, "expr", lambda x: f"expr({x})")
     mock_sdp.reset_mock()
     mock_sdp.view = MagicMock(side_effect=lambda name: lambda f: f)
     mock_sdp.append_flow = MagicMock(side_effect=lambda name, target: lambda f: f)
@@ -927,7 +915,7 @@ class TestGetTableMetadataOptions:
         }
 
     def test_get_table_metadata_with_empty_table_configs_as_json(self):
-        """Test that _get_table_metadata passes empty configs as JSON when tables have no configurations."""
+        """Tables without configuration pass empty JSON configs to _get_table_metadata."""
 
         mock_spark = MagicMock()
 
