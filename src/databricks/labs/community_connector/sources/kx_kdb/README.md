@@ -281,6 +281,8 @@ Example table selection:
   table with columns such as `Price` and `price` fails schema inference with an
   error naming both. Rename one of them in the HDB.
 - Dates written earlier than the committed offset (backfills) are not read.
+  This includes a table directory that appears for a date the offset has
+  already passed, so each table's dates must land in date order.
 - Completeness relies on the writer creating `.d` after the column files, as
   `.Q.dpft` does. A writer that creates `.d` first or rewrites columns in
   place is detected only with `min_partition_age_minutes`, or when a column

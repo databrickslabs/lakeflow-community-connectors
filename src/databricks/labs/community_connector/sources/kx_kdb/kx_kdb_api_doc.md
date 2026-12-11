@@ -108,7 +108,9 @@ complete, the batch stops before it and the offset does not move past it. Any
 other incomplete date ends the batch just before it, so the dates before it
 are committed, and then fails the next batch with the partition path and
 reason; it is never skipped. A date without the table's directory (a sparse
-table) is admitted as empty and checked again in later batches.
+table) is admitted as empty, and the offset moves past it: a table directory
+that appears later for that date is not read. Each table's dates must
+therefore land in date order.
 
 With `missing_columns` set to `null`, an older date whose `.d` lists columns
 without a file is admitted if at least one column has a file; the missing
