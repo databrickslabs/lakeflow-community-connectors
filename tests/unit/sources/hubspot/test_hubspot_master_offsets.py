@@ -101,7 +101,7 @@ def test_delete_offset_is_latest_archived_at_and_honors_the_batch_cap(generated)
             patch("time.sleep"):
         # No checkpoint and a cap of 1: 6, then the whole 00:00:03 group (5, 7)
         # is not split, so a strict "> offset" resume skips nothing. 8 was
-        # archived after init and waits for a later run.
+        # archived after init: returned like v0.1.0, with the offset capped.
         rows, offset = conn.read_table_deletes("contacts", {}, {"max_records_per_batch": "1"})
         rows = list(rows)
         assert [row["id"] for row in rows] == ["6"]
@@ -110,13 +110,12 @@ def test_delete_offset_is_latest_archived_at_and_honors_the_batch_cap(generated)
         rows, offset = conn.read_table_deletes("contacts", offset, {"max_records_per_batch": "1"})
         assert [row["id"] for row in rows] == ["5", "7"]
         assert offset == {"updatedAt": "2026-01-02T00:00:03.000Z"}
-        # Caught up: nothing new keeps the incoming (v0.1.0-format) checkpoint.
+        rows, offset = conn.read_table_deletes("contacts", offset, {})
+        assert [row["id"] for row in rows] == ["8"]
+        assert offset == {"updatedAt": INIT}
+        # Caught up at the init-time cap: short-circuit, offset unchanged.
         rows, repeat = conn.read_table_deletes("contacts", offset, {})
         assert list(rows) == [] and repeat == offset
-        rows, empty = conn.read_table_deletes(
-            "contacts", {"updatedAt": "2026-01-02T00:00:03.000Z"}, {}
-        )
-        assert list(rows) == [] and empty == {"updatedAt": "2026-01-02T00:00:03.000Z"}
     with patch("requests.get", return_value=_Response({"results": []})), patch("time.sleep"):
         rows, none = conn.read_table_deletes("contacts", {}, {})
         assert list(rows) == [] and none == {}
@@ -233,3 +232,14 @@ def test_delete_spool_directory_is_removed(consume):
         del rows
         gc.collect()
     assert not os.path.exists(created[0])
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_delete_read_with_nothing_new_keeps_the_v010_checkpoint(generated):
+    conn = _discovered(generated)
+    conn.read_table_metadata = Mock(return_value=dict(METADATA))
+    archives = {"results": [_archived(5, "2026-01-02T00:00:01.000Z")]}
+    checkpoint = {"updatedAt": "2026-01-02T00:00:03.000Z"}
+    with patch("requests.get", return_value=_Response(archives)), patch("time.sleep"):
+        rows, offset = conn.read_table_deletes("contacts", dict(checkpoint), {})
+    assert list(rows) == [] and offset == checkpoint

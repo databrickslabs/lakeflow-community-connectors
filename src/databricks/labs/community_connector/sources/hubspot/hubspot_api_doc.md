@@ -171,8 +171,10 @@ connector emits these via `read_table_deletes`:
 The delete offset keeps v0.1.0's format and meaning: `{"updatedAt": <latest
 archivedAt emitted>}`, capped at the init-time bound (the incoming checkpoint,
 or `{}`, when nothing new was archived). Archive listing is ordered by ID, not
-archive time, so the connector scans every archived page in
-`(checkpoint, init_ts]` before returning. `max_records_per_batch` then caps the
+archive time, so the connector scans every archived page for records archived
+after the checkpoint before returning (like v0.1.0 there is no upper bound:
+records archived after the connector started are included, and only the
+offset is capped). `max_records_per_batch` then caps the
 rows returned, earliest `archivedAt` first, extended to the end of the last
 `archivedAt` group so the strict `archivedAt > checkpoint` resume skips
 nothing. The full-archive scan is unavoidable for ID-ordered archives and

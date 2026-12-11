@@ -1198,12 +1198,13 @@ def register_lakeflow_source(spark):
         return parsed.astimezone(timezone.utc)
 
 
-    def _archived_record_identity(record, seen, upper, checkpoint):
-        """Return ``(identity, archivedAt)`` for a new in-window archive record.
+    def _archived_record_identity(record, seen, checkpoint):
+        """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
 
-        Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
-        window or an exact repeat of one already yielded; a repeat with different
-        content fails the read.
+        Returns ``None`` for a record archived at or before the checkpoint, or an
+        exact repeat of one already seen; a repeat with different content fails
+        the read. Like v0.1.0 there is no upper bound: records archived after the
+        connector started are included (the offset is capped at init time).
         """
         if not isinstance(record, dict) or record.get("archived") is not True:
             raise RuntimeError("Malformed HubSpot archive record")
@@ -1216,9 +1217,7 @@ def register_lakeflow_source(spark):
             raise RuntimeError("Malformed HubSpot archive identity")
         identity = str(raw_id)
         archived = _archive_time(record.get("archivedAt"))
-        if archived > upper or (
-            checkpoint is not None and archived <= checkpoint
-        ):
+        if checkpoint is not None and archived <= checkpoint:
             return None
         record_hash = hashlib.sha256(
             json.dumps(
@@ -3419,7 +3418,7 @@ def register_lakeflow_source(spark):
             return pages()
 
         def read_table_deletes(self, table_name, start_offset, table_options):
-            """Read archived records in ``(checkpoint, init_ts]``, as on v0.1.0.
+            """Read records archived after the checkpoint, as on v0.1.0.
 
             The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
             (or the incoming checkpoint when nothing new was archived), capped at
@@ -3465,7 +3464,7 @@ def register_lakeflow_source(spark):
             spool = HubspotArchiveSpool()
             try:
                 self._spool_archives(
-                    spool, table_name, metadata.get("property_names", []), upper, checkpoint
+                    spool, table_name, metadata.get("property_names", []), checkpoint
                 )
                 cutoff = spool.cutoff(self._parse_max_records(table_options))
             except BaseException:
@@ -3495,9 +3494,9 @@ def register_lakeflow_source(spark):
                 row["updatedAt"] = archived
                 yield row
 
-        def _spool_archives(self, spool, table_name, properties, upper, checkpoint):
-            """Scan every archive page into ``spool``: each ID once, in
-            ``(checkpoint, upper]``, validated, with cursor cycles rejected."""
+        def _spool_archives(self, spool, table_name, properties, checkpoint):
+            """Scan every archive page into ``spool``: each ID once, archived after
+            ``checkpoint``, validated, with cursor cycles rejected."""
             after = None
             page_count = 0
             while True:
@@ -3510,7 +3509,7 @@ def register_lakeflow_source(spark):
                 if not records and next_after is not None:
                     raise RuntimeError("Empty HubSpot archive page has pagination")
                 for record in records:
-                    key = _archived_record_identity(record, spool.seen, upper, checkpoint)
+                    key = _archived_record_identity(record, spool.seen, checkpoint)
                     if key is None:
                         continue
                     identity, archived = key

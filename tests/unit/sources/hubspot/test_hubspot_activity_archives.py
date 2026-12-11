@@ -61,26 +61,28 @@ def test_activity_archives_drain_pages_and_respect_frozen_window(table, generate
             stream.options["calls_deletes"] = "true"
         # max_records_per_batch=1 is honored, earliest archivedAt first (the
         # list is in ID order), and the offset is the latest archivedAt
-        # emitted, as on v0.1.0. 3 (archived after init) stays out.
+        # emitted, as on v0.1.0. Like v0.1.0, 3 (archived after init) is
+        # returned too and the offset is capped at init time.
         seen = []
         end = dict(START)
-        for expected_id, expected_end in (("2", "2026-03-01T00:00:00.000Z"),
-                                          ("1", "2026-03-03T00:00:00.000Z")):
+        for expected_id, archived_at, expected_end in (
+            ("2", "2026-03-01T00:00:00.000Z", "2026-03-01T00:00:00.000Z"),
+            ("1", "2026-03-03T00:00:00.000Z", "2026-03-03T00:00:00.000Z"),
+            ("3", "2026-03-05T00:00:00.000Z", UPPER),
+        ):
             api.archive_calls = 0  # the fake bounds calls per scan
             rows, end = stream.read(end)
             rows = list(rows)
             assert [row.id for row in rows] == [expected_id]
-            assert rows[0].archived is True and rows[0].updatedAt == expected_end
+            assert rows[0].archived is True and rows[0].updatedAt == archived_at
             _make_type_verifier(schema)(rows[0])
             assert end == {"updatedAt": expected_end}
             seen.append(expected_id)
+        # Caught up at the init-time cap: short-circuit without listing.
         api.archive_calls = 0
         rows, repeat = stream.read(end)
-        assert list(rows) == [] and repeat == end
-        calls = api.archive_calls
-        rows, caught_up = stream.read({"updatedAt": UPPER})
-        assert list(rows) == [] and caught_up == {"updatedAt": UPPER}
-        assert api.archive_calls == calls and seen == ["2", "1"]
+        assert list(rows) == [] and repeat == end == {"updatedAt": UPPER}
+        assert api.archive_calls == 0 and seen == ["2", "1", "3"]
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -156,7 +158,7 @@ def test_identical_duplicate_archive_rows_are_deduplicated(generated):
         rows, _ = conn.read_table_deletes(
             "calls", dict(START), {"calls_deletes": "true"}
         )
-        assert [row["id"] for row in rows] == ["1"]
+        assert [row["id"] for row in rows] == ["1", "3"]
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -171,8 +173,9 @@ def test_archive_window_is_validated_before_the_offset_is_returned(generated):
             "calls", dict(START), {"calls_deletes": "true"}
         )
         assert api.archive_calls == 3
-        assert [row["id"] for row in rows] == ["2", "1"]
-        assert offset == {"updatedAt": "2026-03-03T00:00:00.000Z"}
+        # 3 was archived after init: returned as on v0.1.0, offset capped.
+        assert [row["id"] for row in rows] == ["2", "1", "3"]
+        assert offset == {"updatedAt": UPPER}
 
 
 @pytest.mark.parametrize("generated", [False, True])
