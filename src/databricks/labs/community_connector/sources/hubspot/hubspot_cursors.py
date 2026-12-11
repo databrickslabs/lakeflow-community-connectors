@@ -8,10 +8,7 @@ connector owns every HTTP request and every pause between pages.
 
 import hashlib
 import json
-import shutil
 import sqlite3
-import tempfile
-import weakref
 from datetime import datetime, timezone
 
 HUBSPOT_SEARCH_PAGE_LIMIT = 100
@@ -61,6 +58,7 @@ def _epoch_ms(timestamp: str) -> int:
 def _search_body(
     cursor_property_field: str,
     start_offset: dict,
+    init_ts: str,
     boundary: tuple | None,
     limit: int,
     property_names: list | None,
@@ -70,8 +68,7 @@ def _search_body(
     Without a boundary the search walks the cursor property upward from the
     checkpoint. With a ``(timestamp, id)`` boundary it pages one timestamp by
     object ID, which is how a timestamp tie larger than a page is drained.
-    Like v0.1.0 there is no upper bound: records modified after the
-    connector started are returned too (the offset is capped at init time).
+    Both are capped at the connector's init time.
     """
     last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
 
@@ -81,6 +78,11 @@ def _search_body(
     except:
         last_updated_ms = 0
 
+    upper_filter = {
+        "propertyName": cursor_property_field,
+        "operator": "LTE",
+        "value": str(_epoch_ms(init_ts)),
+    }
     if boundary is None:
         filter_groups = [{"filters": [
             {
@@ -88,6 +90,7 @@ def _search_body(
                 "operator": "GT" if start_offset.get("updatedAt") else "GTE",
                 "value": str(last_updated_ms),
             },
+            upper_filter,
         ]}]
         sorts = [{"propertyName": cursor_property_field, "direction": "ASCENDING"}]
     else:
@@ -98,6 +101,7 @@ def _search_body(
                 "operator": "EQ",
                 "value": str(_epoch_ms(boundary_updated)),
             },
+            upper_filter,
         ]
         if boundary_id is not None:
             filters.insert(1, {
@@ -128,13 +132,12 @@ def _archive_time(value):
     return parsed.astimezone(timezone.utc)
 
 
-def _archived_record_identity(record, seen, checkpoint):
-    """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
+def _archived_record_identity(record, seen, upper, checkpoint):
+    """Return ``(identity, archivedAt)`` for a new in-window archive record.
 
-    Returns ``None`` for a record archived at or before the checkpoint, or an
-    exact repeat of one already seen; a repeat with different content fails
-    the read. Like v0.1.0 there is no upper bound: records archived after the
-    connector started are included (the offset is capped at init time).
+    Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
+    window or an exact repeat of one already yielded; a repeat with different
+    content fails the read.
     """
     if not isinstance(record, dict) or record.get("archived") is not True:
         raise RuntimeError("Malformed HubSpot archive record")
@@ -147,7 +150,9 @@ def _archived_record_identity(record, seen, checkpoint):
         raise RuntimeError("Malformed HubSpot archive identity")
     identity = str(raw_id)
     archived = _archive_time(record.get("archivedAt"))
-    if checkpoint is not None and archived <= checkpoint:
+    if archived > upper or (
+        checkpoint is not None and archived <= checkpoint
+    ):
         return None
     record_hash = hashlib.sha256(
         json.dumps(
@@ -167,70 +172,6 @@ def _archived_record_identity(record, seen, checkpoint):
         "INSERT INTO ids VALUES (?, ?)", (identity, record_hash)
     )
     return identity, archived
-
-
-class HubspotArchiveSpool:
-    """On-disk archive window: dedupe state, seen cursors and payloads.
-
-    HubSpot lists archives in ID order, not ``archivedAt`` order, so a batch
-    can only be cut after every retained archive after the checkpoint has
-    been scanned; only the published offset is capped at init_ts. The
-    window lives in a temporary SQLite file, never in memory;
-    rows are streamed back one at a time in ``(archivedAt, id)`` order.
-    """
-
-    _ORDER = "ORDER BY archived, numeric IS NULL, numeric, identity"
-
-    def __init__(self) -> None:
-        # The spool outlives read_table_deletes (rows stream afterwards), so
-        # close() removes the directory instead of a with-block.
-        self._directory = tempfile.mkdtemp(prefix="hubspot-archive-")
-        # Also clean up if the row stream is dropped without being consumed.
-        self._cleanup = weakref.finalize(self, shutil.rmtree, self._directory, True)
-        self.seen = sqlite3.connect(f"{self._directory}/seen.sqlite3")
-        self.seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
-        self.seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
-        self.seen.execute(
-            "CREATE TABLE window (archived TEXT, numeric INTEGER, identity TEXT, payload TEXT)"
-        )
-
-    def add(self, archived: str, record: dict) -> None:
-        identity = record["id"]
-        numeric = int(identity) if identity.isdigit() and len(identity) < 19 else None
-        self.seen.execute(
-            "INSERT INTO window VALUES (?, ?, ?, ?)",
-            (archived, numeric, identity, json.dumps(record, separators=(",", ":"))),
-        )
-
-    def cutoff(self, max_records) -> str | None:
-        """The last ``archivedAt`` to emit: the whole window, or the first
-        ``max_records`` rows extended to the end of their ``archivedAt`` group
-        (so a strict ``archivedAt > checkpoint`` resume skips nothing)."""
-        if max_records is None:
-            return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
-        row = self.seen.execute(
-            f"SELECT archived FROM window {self._ORDER} LIMIT 1 OFFSET ?",
-            (max_records - 1,),
-        ).fetchone()
-        if row is not None:
-            return row[0]
-        return self.seen.execute("SELECT MAX(archived) FROM window").fetchone()[0]
-
-    def rows(self, cutoff: str):
-        """Yield ``(archivedAt, record)`` up to ``cutoff``, then clean up."""
-        try:
-            cursor = self.seen.execute(
-                f"SELECT archived, payload FROM window WHERE archived <= ? {self._ORDER}",
-                (cutoff,),
-            )
-            for archived, payload in cursor:
-                yield archived, json.loads(payload)
-        finally:
-            self.close()
-
-    def close(self) -> None:
-        self.seen.close()
-        self._cleanup()
 
 
 def _remember_archive_cursor(seen, next_after) -> None:
@@ -329,14 +270,10 @@ class HubspotIncrementalScan:
                 if (record.get("updatedAt") or "") > self.checkpoint
             ]
         if cap_timestamp is not None:
-            if not self.checkpoint or cap_timestamp > self.checkpoint:
-                # The tie re-read below returns these rows again. Rows at the
-                # checkpoint itself came from the completed checkpoint drain
-                # and are kept.
-                self.raw_records = [
-                    record for record in self.raw_records
-                    if (record.get("updatedAt") or "") != cap_timestamp
-                ]
+            self.raw_records = [
+                record for record in self.raw_records
+                if (record.get("updatedAt") or "") != cap_timestamp
+            ]
             records = [
                 record for record in records
                 if (record.get("updatedAt") or "") != cap_timestamp
@@ -372,22 +309,25 @@ class HubspotIncrementalScan:
 
     def advance(self, tie_query, tie_page_last_id, tie_search_cap, cap_timestamp) -> bool:
         """Move cursors after a page is buffered; ``False`` ends the read."""
+        tie_finished = False
         if tie_query:
-            if self.full():
-                # Stop inside the tie with an ID keyset, even when this page
-                # drained it: the next read resumes after the last ID instead
-                # of re-draining the whole tie (which, with GTE checkpoints,
-                # could never make progress past a tie larger than the cap).
+            if self.after is None and not tie_search_cap:
+                self.finish_tie()
+                tie_finished = True
+            elif self.full():
                 if tie_page_last_id is None:
                     raise RuntimeError(
                         "HubSpot timestamp tie page has no ID boundary"
                     )
                 self.boundary = (self.boundary[0], tie_page_last_id)
                 self.after = None
-                return False
-            if self.after is None and not tie_search_cap:
-                self.finish_tie()
-            return True
-        if cap_timestamp is None and self.after is None:
+        elif cap_timestamp is None and self.after is None:
             return False
-        return not (self.full() and self.after is None and cap_timestamp is None)
+
+        if self.full():
+            if tie_query:
+                if self.boundary is not None or tie_finished:
+                    return False
+            elif self.after is None and cap_timestamp is None:
+                return False
+        return True

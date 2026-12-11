@@ -8,8 +8,6 @@ listing, and association hydration in both directions.
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest import mock
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
@@ -93,128 +91,22 @@ def test_custom_object_read_hydrates_associations_both_directions(generated):
 
 
 @pytest.mark.usefixtures("simulated")
-@pytest.mark.parametrize("generated", [False, True])
-def test_default_incremental_reads_keep_master_empty_associations(generated):
-    """``legacy`` (default): search reads write [] like master; ``complete``
-    hydrates the same records per parent."""
-    conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
-    conn.list_tables()
-    start = {"updatedAt": "2024-01-01T00:00:00.000Z"}
-    records, _ = conn.read_table("contacts", dict(start), {})
-    legacy = {record["id"]: record for record in records}
-    assert legacy["1000"][CUSTOM_TABLE] == [] and legacy["1000"]["companies"] == []
-    records, _ = conn.read_table(
-        "contacts", dict(start), {"association_hydration": "complete"}
-    )
-    complete = {record["id"]: record for record in records}
-    assert complete["1000"][CUSTOM_TABLE] == ["5001"]
-    records, _ = conn.read_table(
-        CUSTOM_TABLE, dict(start), {"association_hydration": "complete"}
-    )
-    assert {r["id"]: r["contacts"] for r in records}["5001"] == ["1000"]
-
-
-@pytest.mark.usefixtures("simulated")
-def test_object_listing_embeds_requested_associations_like_hubspot():
-    """HubSpot keys an embedded custom target by its fullyQualifiedName."""
-    response = requests.get(
-        "https://api.hubapi.com/crm/v3/objects/contacts",
-        params={"limit": 100, "archived": "false", "associations": f"companies,{CUSTOM_TYPE_ID}"},
-        timeout=5,
-    )
-    contacts = {r["id"]: r for r in response.json()["results"]}
-    assert contacts["1000"]["associations"] == {"p00000000_lfcc_asset": {"results": [
-        {"id": "5001", "type": f"contact_to_{CUSTOM_TABLE}"}]}}
-    assert "associations" not in contacts["1001"]
-
-
-NAME_ROUTES = [
-    ("GET", f"/properties/v2/{CUSTOM_TABLE}/properties", None),
-    ("GET", f"/crm/v3/objects/{CUSTOM_TABLE}", None),
-    ("GET", f"/crm/v3/objects/{CUSTOM_TABLE}?archived=true", None),
-    ("POST", f"/crm/v3/objects/{CUSTOM_TABLE}/search", {"limit": 10}),
-    ("GET", f"/crm/v3/objects/contacts?associations=companies,{CUSTOM_TABLE}", None),
-    ("POST", f"/crm/v4/associations/contacts/{CUSTOM_TABLE}/batch/read", {"inputs": [{"id": "1000"}]}),
-    ("POST", f"/crm/v4/associations/{CUSTOM_TABLE}/contacts/batch/read", {"inputs": [{"id": "5001"}]}),
-    ("GET", f"/crm/v4/objects/{CUSTOM_TABLE}/5001/associations/contacts", None),
-    ("GET", f"/crm/v4/objects/contacts/1000/associations/{CUSTOM_TABLE}", None),
-    ("GET", f"/crm/v3/objects/{CUSTOM_TABLE}/5001", None),
-]
-
-
-@pytest.mark.usefixtures("simulated")
-@pytest.mark.parametrize("method,path,body", NAME_ROUTES)
-def test_custom_object_name_is_rejected_like_hubspot(method, path, body):
-    """HubSpot resolves custom objects only by objectTypeId (live probe)."""
-    response = requests.request(method, f"https://api.hubapi.com{path}", json=body, timeout=5)
-    assert response.status_code == 400
-    assert response.json()["message"] == f"Unable to infer object type from: {CUSTOM_TABLE}"
-
-
-@pytest.mark.usefixtures("simulated")
-def test_custom_object_properties_are_served_by_object_type_id():
-    response = requests.get(
-        f"https://api.hubapi.com/properties/v2/{CUSTOM_TYPE_ID}/properties", timeout=5
-    )
-    assert response.status_code == 200
-    assert "asset_name" in {prop["name"] for prop in response.json()}
-
-
-@pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("hydration", ["legacy", "complete"])
-def test_custom_table_schema_and_reads_never_address_it_by_name(
-    simulator, generated, hydration
-):
-    """The lfcc_asset schema and every read path go through the objectTypeId,
-    and custom targets never ride on the embedded associations= list."""
-    seen = []
-    real = requests.Session.send
-
-    def spy(session, prepared, **kwargs):
-        seen.append(prepared.url)
-        return real(session, prepared, **kwargs)
-
-    conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
-    options = {"association_hydration": hydration}
-    with mock.patch.object(requests.Session, "send", spy):
-        conn.list_tables()
-        schema = conn.get_table_schema(CUSTOM_TABLE, options)
-        assert "asset_name" in schema["properties"].dataType.fieldNames()
-        assert set(_read_with(conn, CUSTOM_TABLE, {}, options)) == {"5001", "5002"}
-        assert _read_with(conn, CUSTOM_TABLE, {"updatedAt": "2024-01-01T00:00:00.000Z"}, options)
-        contacts = _read_with(conn, "contacts", {}, options)
-        assert contacts["1000"][CUSTOM_TABLE] == ["5001"]
-    assert seen, "simulator traffic was not observed"
-    for url in seen:
-        parsed = urlparse(url)
-        assert CUSTOM_TABLE not in parsed.path, url
-        embedded = parse_qs(parsed.query).get("associations", [""])[0].split(",")
-        assert CUSTOM_TABLE not in embedded and CUSTOM_TYPE_ID not in embedded, url
-    _ = simulator
-
-
-def _read_with(conn, table, start, options):
-    records, _ = conn.read_table(table, dict(start), options)
-    return {record["id"]: record for record in records}
-
-
-@pytest.mark.usefixtures("simulated")
 def test_undeclared_custom_object_type_is_a_hubspot_400_not_unknown_endpoint():
-    base = "https://api.hubapi.com/crm/v3/objects/2-123"
+    base = "https://api.hubapi.com/crm/objects/2026-09/2-123"
     listing = requests.get(base, timeout=5)
     search = requests.post(f"{base}/search", json={"limit": 10}, timeout=5)
     for response in (listing, search):
         assert response.status_code == 400
         assert "Unable to infer object type from: 2-123" in response.json()["message"]
     declared = requests.post(
-        f"https://api.hubapi.com/crm/v3/objects/{CUSTOM_TYPE_ID}/search",
+        f"https://api.hubapi.com/crm/objects/2026-09/{CUSTOM_TYPE_ID}/search",
         json={"limit": 10}, timeout=5,
     )
     assert declared.status_code == 200
     assert {"5001", "5002"} <= {r["id"] for r in declared.json()["results"]}
 
 
-SEARCH_URL = f"https://api.hubapi.com/crm/v3/objects/{CUSTOM_TYPE_ID}/search"
+SEARCH_URL = f"https://api.hubapi.com/crm/objects/2026-09/{CUSTOM_TYPE_ID}/search"
 NOW_MS = str(int(datetime.now(timezone.utc).timestamp() * 1000))
 
 
@@ -307,7 +199,7 @@ def test_custom_object_incremental_read_advances_without_skips(simulator, genera
 
 
 def _batch_read(from_type, to_type, *parent_ids):
-    url = f"https://api.hubapi.com/crm/v4/associations/{from_type}/{to_type}/batch/read"
+    url = f"https://api.hubapi.com/crm/associations/2026-09/{from_type}/{to_type}/batch/read"
     return requests.post(url, json={"inputs": [{"id": i} for i in parent_ids]}, timeout=5)
 
 

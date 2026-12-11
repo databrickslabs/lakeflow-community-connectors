@@ -18,7 +18,7 @@ class SnapshotAPI(ActivityAPI):
         self.active_calls = 0
 
     def get(self, url, **kwargs):
-        if urlparse(url).path != f"/crm/v3/objects/{self.table}":
+        if urlparse(url).path != f"/crm/objects/2026-09/{self.table}":
             return super().get(url, **kwargs)
         query = parse_qs(urlparse(url).query)
         assert query["archived"] == ["false"], "meetings cannot list archives"
@@ -80,7 +80,7 @@ def test_meeting_snapshot_bounds_cursor_history_and_total_pages(generated):
     cursors = ["a", "b", "c", "a"]
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/v3/objects/meetings":
+        if urlparse(url).path != "/crm/objects/2026-09/meetings":
             return api.get(url, **kwargs)
         index = api.active_calls
         api.active_calls += 1
@@ -224,7 +224,7 @@ def test_numeric_zero_cursor_is_followed_not_treated_as_end(generated):
     calls = []
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/v3/objects/meetings":
+        if urlparse(url).path != "/crm/objects/2026-09/meetings":
             return api.get(url, **kwargs)
         calls.append(url)
         payload = ({"results": [api.parent()], "paging": {"next": {"after": 0}}}
@@ -249,7 +249,7 @@ def test_error_envelope_never_becomes_authoritative_snapshot(generated, envelope
     api = SnapshotAPI()
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/v3/objects/meetings":
+        if urlparse(url).path != "/crm/objects/2026-09/meetings":
             return api.get(url, **kwargs)
         payload = {"results": [api.parent()] if nonempty else [], **envelope}
         return Mock(status_code=200, json=lambda: copy.deepcopy(payload))
@@ -275,10 +275,6 @@ def test_incremental_search_forwards_numeric_zero_cursor(generated):
         if not url.endswith("/search"):
             return api.post(url, **kwargs)
         body = kwargs["json"]
-        if any(item["operator"] == "EQ"
-               for group in body["filterGroups"] for item in group["filters"]):
-            # The checkpoint-timestamp drain: nothing was modified at 2025-01-01.
-            return Mock(status_code=200, json=lambda: {"results": [], "paging": {}})
         bodies.append(copy.deepcopy(body))
         assert len(bodies) <= 2, "incremental cursor zero was lost"
         payload = ({"results": [api.parent()], "paging": {"next": {"after": 0}}}

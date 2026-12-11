@@ -3,7 +3,6 @@
 import copy
 import json
 import runpy
-from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,13 +48,13 @@ class ActivityAPI:
         self.requests.append(("GET", url, kwargs))
         if url.endswith("/schemas"):
             payload = {"results": []}
-        elif "/properties/v2/" in url:
-            payload = [{"name": name, "type": (
+        elif "/crm/properties/2026-09/" in url:
+            payload = {"results": [{"name": name, "type": (
                 "number" if name in {"custom_decimal_metric", "hs_call_duration"} else
                 "bool" if name == "custom_boolean" else "string"
-            )} for name in self.properties]
+            )} for name in self.properties]}
         else:
-            assert urlparse(url).path == f"/crm/v3/objects/{self.table}"
+            assert urlparse(url).path == f"/crm/objects/2026-09/{self.table}"
             payload = {"results": [self.parent()]}
         return Mock(status_code=200, json=lambda: copy.deepcopy(payload))
 
@@ -66,14 +65,9 @@ class ActivityAPI:
     def post(self, url, **kwargs):
         self.requests.append(("POST", url, kwargs))
         if url.endswith("/search"):
-            # Honor the checkpoint-timestamp drain's EQ filter: the parent is
-            # only modified at STAMP.
-            stamp_ms = str(int(datetime.fromisoformat(STAMP.replace("Z", "+00:00")).timestamp() * 1000))
-            eq = [item["value"] for group in kwargs["json"]["filterGroups"]
-                  for item in group["filters"] if item["operator"] == "EQ"]
-            payload = {"results": [self.parent()] if all(v == stamp_ms for v in eq) else []}
+            payload = {"results": [self.parent()]}
         else:
-            assert "/crm/v4/associations/" in url
+            assert "/crm/associations/2026-09/" in url
             payload = {"status": "COMPLETE", "results": [
                 {"from": {"id": item["id"]}, "to": []} for item in kwargs["json"]["inputs"]
             ]}
@@ -128,7 +122,7 @@ def test_nonempty_activity_fields_survive_reader(table, incremental, generated):
                        for group in body["filterGroups"] for item in group["filters"])
         else:
             url = next(url for method, url, _ in api.requests
-                       if urlparse(url).path == f"/crm/v3/objects/{table}")
+                       if urlparse(url).path == f"/crm/objects/2026-09/{table}")
             requested = parse_qs(urlparse(url).query)["properties"][0].split(",")
             assert set(api.properties) <= set(requested)
 
@@ -214,9 +208,7 @@ def test_search_cap_replays_boundary_timestamp_in_id_order(generated):
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
     records = [{"id": "7", "updatedAt": STAMP, "properties": {}}]
-    # First the checkpoint-timestamp drain (nothing at 01-01), then the walk.
-    fetch = Mock(side_effect=[([], None, None), (records, 10_000, None),
-                              (records, None, None), ([], None, None)])
+    fetch = Mock(side_effect=[(records, 10_000, None), (records, None, None), ([], None, None)])
     conn._fetch_incremental_batch = fetch
     conn.read_table_metadata = Mock(return_value={
         "property_names": [], "associations": [], "association_value_mode": "ids",
@@ -227,10 +219,9 @@ def test_search_cap_replays_boundary_timestamp_in_id_order(generated):
         incremental=True, table_options={"associations": ""},
     )
     assert list(rows)[0]["id"] == "7"
-    assert fetch.call_args_list[0].args[5] == ("2026-01-01T00:00:00.000Z", None)
-    assert fetch.call_args_list[1].args[5] is None
-    assert fetch.call_args_list[2].args[5] == (STAMP, None)
-    assert fetch.call_args_list[3].args[5] is None
+    assert fetch.call_args_list[0].args[5] is None
+    assert fetch.call_args_list[1].args[5] == (STAMP, None)
+    assert fetch.call_args_list[2].args[5] is None
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -239,24 +230,19 @@ def test_search_cap_resumes_when_checkpoint_filters_entire_page(generated):
     with patch("requests.get", side_effect=api.get), patch("requests.post", side_effect=api.post):
         conn, _, _ = consumer("meetings", generated)
     records = [{"id": "7", "updatedAt": STAMP, "properties": {}}]
-    # The checkpoint drain re-reads the row tied at STAMP (GTE, like v0.1.0);
-    # the strict walk past STAMP then hits the cap with only filtered rows.
-    fetch = Mock(side_effect=[(records, None, None), (records, 10_000, None),
-                              (records, None, None), ([], None, None)])
+    fetch = Mock(side_effect=[(records, 10_000, None), (records, None, None), ([], None, None)])
     conn._fetch_incremental_batch = fetch
     conn.read_table_metadata = Mock(return_value={
         "property_names": [], "associations": [], "association_value_mode": "ids",
         "numeric_value_mode": "bigint", "cursor_property_field": "hs_lastmodifieddate",
     })
-    rows, offset = conn._read_data(
+    rows, _ = conn._read_data(
         "meetings", {"updatedAt": STAMP}, incremental=True,
         table_options={"associations": ""},
     )
-    assert [row["id"] for row in rows] == ["7"]
-    assert offset == {"updatedAt": STAMP}
-    assert fetch.call_args_list[0].args[5] == (STAMP, None)
-    assert fetch.call_args_list[2].args[5] == (STAMP, None)
-    assert fetch.call_args_list[3].args[5] is None
+    assert list(rows) == []
+    assert fetch.call_args_list[1].args[5] == (STAMP, None)
+    assert fetch.call_args_list[2].args[5] is None
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -275,8 +261,7 @@ def test_record_cap_drains_the_complete_timestamp_group(generated):
         {"id": "3", "updatedAt": STAMP, "properties": {}},
         {"id": "4", "updatedAt": STAMP, "properties": {}},
     ]
-    fetch = Mock(side_effect=[([], None, None), (first_page, "next", None),
-                              (second_page, None, None)])
+    fetch = Mock(side_effect=[(first_page, "next", None), (second_page, None, None)])
     conn._fetch_incremental_batch = fetch
 
     rows, offset = conn._read_data(
@@ -286,7 +271,7 @@ def test_record_cap_drains_the_complete_timestamp_group(generated):
 
     assert [row["id"] for row in rows] == ["1", "2", "3", "4"]
     assert offset == {"updatedAt": STAMP}
-    assert fetch.call_count == 3
+    assert fetch.call_count == 2
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -304,7 +289,6 @@ def test_search_cap_partial_timestamp_replays_from_id_offset(generated):
     ]
     second_tie_page = [{"id": "3", "updatedAt": STAMP, "properties": {}}]
     fetch = Mock(side_effect=[
-        ([], None, None),  # checkpoint drain at 01-01
         (initial_page, 10_000, None),
         (first_tie_page, 10_000, None),
         (second_tie_page, None, None),
@@ -360,18 +344,14 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
         rows = list(rows)
     assert len(rows) == 10_001
     assert rows[-1]["id"] == "10001"
-    assert len(bodies) == 203
+    assert len(bodies) == 202
     assert all(len(body["sorts"]) == 1 for body in bodies)
-    # bodies[0] drains the checkpoint timestamp itself (EQ, by object ID).
-    assert bodies[0]["sorts"][0]["propertyName"] == "hs_object_id"
-    assert bodies[0]["filterGroups"][0]["filters"][0]["operator"] == "EQ"
-    assert bodies[1]["sorts"][0]["propertyName"] == "hs_lastmodifieddate"
-    assert bodies[101]["sorts"][0]["propertyName"] == "hs_object_id"
-    assert bodies[201]["filterGroups"][0]["filters"][1]["operator"] == "GT"
-    # Like v0.1.0, searches have no init-time upper bound.
-    assert not any(
-        item["operator"] == "LTE"
-        for body in bodies for group in body["filterGroups"] for item in group["filters"]
+    assert bodies[0]["sorts"][0]["propertyName"] == "hs_lastmodifieddate"
+    assert bodies[100]["sorts"][0]["propertyName"] == "hs_object_id"
+    assert bodies[200]["filterGroups"][0]["filters"][1]["operator"] == "GT"
+    assert all(
+        any(item["operator"] == "LTE" for item in group["filters"])
+        for body in bodies for group in body["filterGroups"]
     )
     assert offset == {"updatedAt": STAMP}
 
@@ -379,7 +359,9 @@ def test_search_cap_uses_real_simulator_tie_break_and_watermark():
 @pytest.mark.parametrize("generated", [False, True])
 def test_property_fetch_initializes_decimal_sanitization(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    response = Mock(status_code=200, json=lambda: [{"name": "amount", "type": "number"}])
+    response = Mock(status_code=200, json=lambda: {
+        "results": [{"name": "amount", "type": "number"}]
+    })
     with patch("requests.get", return_value=response):
         assert conn._get_object_properties("meetings") == [
             {"name": "amount", "type": "number"}
@@ -390,8 +372,7 @@ def test_property_fetch_initializes_decimal_sanitization(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_full_scan_cursor_is_masters_real_latest_updated_at(generated):
-    """v0.1.0 never capped a full read's offset at init time."""
+def test_full_scan_cursor_is_capped_at_start_watermark(generated):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._init_ts = "2026-01-01T00:00:00.000Z"
     future = {"id": "7", "updatedAt": "2027-01-01T00:00:00.000Z", "properties": {}}
@@ -402,7 +383,7 @@ def test_full_scan_cursor_is_masters_real_latest_updated_at(generated):
     conn._fetch_full_refresh_batch = Mock(return_value=([future], None))
     rows, offset = conn._read_data("deals", {}, incremental=False, table_options={})
     assert len(list(rows)) == 1
-    assert offset == {"updatedAt": "2027-01-01T00:00:00.000Z"}
+    assert offset == {"updatedAt": conn._init_ts}
 
 
 def test_activity_opt_ins_are_available_through_managed_ingestion():

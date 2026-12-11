@@ -20,7 +20,7 @@ def empty_custom_schema_discovery():
     discovery = Mock(status_code=200, json=lambda: {"results": []})
 
     def get(url, **_kwargs):
-        assert url.endswith("/crm/v3/schemas"), url
+        assert url.endswith("/crm-object-schemas/2026-09/schemas"), url
         return discovery
 
     with patch("requests.get", side_effect=get):
@@ -56,7 +56,7 @@ def test_snapshot_consumer_nested_rows_and_empty_rescan(generated, table):
                 {"listId": row["listId"]} for row in fixtures["contact_lists"]
             ]
             return Mock(status_code=200, json=lambda: {"lists": rows, "has-more": False})
-        if url.endswith("/crm/v3/lists/idmapping"):
+        if url.endswith("/crm/lists/2026-09/idmapping"):
             pairs = [] if empty else [
                 {"listId": row["listId"], "legacyListId": row["listId"]}
                 for row in fixtures["contact_lists"]
@@ -70,7 +70,7 @@ def test_snapshot_consumer_nested_rows_and_empty_rescan(generated, table):
             name = "form_submissions"
         elif "/pipelines/" in url:
             name = "pipelines"
-        elif url.endswith("/crm/v3/owners"):
+        elif "/owners/" in url:
             name = "owners"
         elif "/lists/" in url:
             name = "contact_lists"
@@ -116,14 +116,14 @@ def test_membership_batch_reader_lazily_drains_every_page(generated):
     membership_calls = 0
 
     def post(url, **_kwargs):
-        assert url.endswith("/crm/v3/lists/search")
+        assert url.endswith("/crm/lists/2026-09/search")
         return Mock(status_code=200, json=lambda: {
             "lists": [list_row], "hasMore": False, "offset": 0, "total": 1,
         })
 
     def get(url, **kwargs):
         nonlocal membership_calls
-        assert url.endswith("/crm/v3/lists/list-1/memberships")
+        assert url.endswith("/crm/lists/2026-09/list-1/memberships")
         membership_calls += 1
         start = (membership_calls - 1) * 100
         count = 100 if membership_calls < 3 else 5
@@ -383,7 +383,7 @@ def test_legacy_list_mapping_posts_in_batches_of_ten_thousand(generated):
     batches = []
 
     def get(url, params=None, **_kwargs):
-        if url.endswith("/crm/v3/schemas"):
+        if url.endswith("/crm-object-schemas/2026-09/schemas"):
             return Mock(status_code=200, json=lambda: {"results": []})
         assert url.endswith("/contacts/v1/lists"), url
         start, count = int(params.get("offset", 0)), int(params["count"])
@@ -393,7 +393,7 @@ def test_legacy_list_mapping_posts_in_batches_of_ten_thousand(generated):
         return Mock(status_code=200, json=lambda: payload)
 
     def post(url, **kwargs):
-        if url.endswith("/crm/v3/lists/idmapping"):
+        if url.endswith("/crm/lists/2026-09/idmapping"):
             requested = list(kwargs["json"])
             batches.append(requested)
             pairs = [{"listId": "7856", "legacyListId": value}
@@ -401,7 +401,7 @@ def test_legacy_list_mapping_posts_in_batches_of_ten_thousand(generated):
             payload = {"legacyListIdsToIdsMapping": pairs,
                        "missingLegacyListIds": [v for v in requested if v != legacy_ids[-1]]}
             return Mock(status_code=200, json=lambda: payload)
-        assert url.endswith("/crm/v3/lists/search"), url
+        assert url.endswith("/crm/lists/2026-09/search"), url
         return Mock(status_code=200, json=lambda: {
             "lists": [current], "hasMore": False, "offset": 1, "total": 1})
 

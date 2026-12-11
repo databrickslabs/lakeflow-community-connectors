@@ -7,6 +7,7 @@ import time
 import warnings
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Dict, Iterator, List, Tuple
 
 import requests
@@ -25,11 +26,6 @@ from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sources.hubspot.hubspot_associations import (
     HubspotAssociations,
 )
-from databricks.labs.community_connector.sources.hubspot.hubspot_values import (
-    decimal_property,
-    extract_associations,
-    typed_association_type,
-)
 from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
     HubspotHttpClient,
 )
@@ -45,18 +41,16 @@ from databricks.labs.community_connector.sources.hubspot.hubspot_schemas import 
 from databricks.labs.community_connector.sources.hubspot.hubspot_cursors import (
     HubspotIncrementalScan,
     _archive_time,
-    HubspotArchiveSpool,
     _archived_record_identity,
     _remember_archive_cursor,
     _search_body,
     _validate_snapshot_page,
 )
 
-# Master's (v0.1.0) routes. Existing tables must keep reading the same API
-# surface: HubSpot's date-versioned routes return a different property
-# catalog, which would change existing table schemas.
-HUBSPOT_SCHEMA_ROUTE = "/crm/v3/schemas"
-ASSOCIATION_HYDRATION_MODES = ("legacy", "complete")
+HUBSPOT_SCHEMA_ROUTES = (
+    "/crm-object-schemas/2026-09/schemas",
+    "/crm/v3/schemas",
+)
 
 
 class HubspotLakeflowConnect(LakeflowConnect):
@@ -175,13 +169,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
             "cursor_property_field": "hs_lastmodifieddate",
             "associations": [],
             "supports_deletes": False,  # Custom objects don't support archived queries by default
-        }
-        # Master's built-in association columns. In the default ``legacy``
-        # hydration mode these keep master's exact values: HubSpot's embedded
-        # list associations on full reads and [] on search and delete reads.
-        self._legacy_associations = {
-            name: tuple(config["associations"])
-            for name, config in self._object_config.items()
         }
         self._http = HubspotHttpClient(self.auth_header)
         self._associations = HubspotAssociations(
@@ -308,14 +295,20 @@ class HubspotLakeflowConnect(LakeflowConnect):
         return route
 
     def _get_custom_schemas(self):
-        response = self._http.get(
-            self.base_url + HUBSPOT_SCHEMA_ROUTE, operation="schema discovery GET"
-        )
-        if response.status_code in {200, 403}:
-            return response
-        raise RuntimeError(
-            f"HubSpot schema discovery failed: HTTP {response.status_code}"
-        )
+        last_status = None
+        for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+            response = self._http.get(
+                self.base_url + route, operation="schema discovery GET"
+            )
+            last_status = response.status_code
+            if last_status in {200, 403}:
+                return response
+            if last_status in {404, 410} and route_index == 0:
+                continue
+            raise RuntimeError(
+                f"HubSpot schema discovery failed: HTTP {last_status}"
+            )
+        raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
 
     def _discover_custom_objects(self) -> List[str]:
         """
@@ -524,45 +517,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
             or cls._association_sync_mode(options) == "full_refresh"
         )
 
-    @staticmethod
-    def _association_hydration(table_options: Dict[str, str] | None) -> str:
-        """``legacy`` (default) keeps master's association values; ``complete``
-        reads every parent's full association set on every active-record read
-        (delete rows keep [] in both modes, as on master)."""
-        mode = (table_options or {}).get("association_hydration", "legacy")
-        if mode not in ASSOCIATION_HYDRATION_MODES:
-            raise ValueError("association_hydration must be legacy or complete")
-        return mode
-
-    def _association_plan(
-        self,
-        table_name: str,
-        associations: List[str],
-        association_value_mode: str,
-        hydration: str,
-        incremental: bool,
-    ) -> Tuple[List[str], List[str]]:
-        """Split association columns into ``(embedded, hydrated)`` targets.
-
-        ``embedded`` targets ride on the object-list request exactly as on
-        master (``&associations=...``); ``hydrated`` targets are read per
-        parent through the v4 association batch API. In ``legacy`` mode every
-        column follows master's contract: populated by full reads, [] on
-        search reads. Columns master could not populate (custom-object
-        targets, typed values) are hydrated on full reads only, so all
-        columns of a table follow the same rule. ``complete`` hydrates every
-        column on every active-record read (full, snapshot, search).
-        """
-        if hydration == "complete":
-            return [], list(associations)
-        if incremental:
-            return [], []
-        if association_value_mode == "typed":
-            return [], list(associations)
-        builtin = self._legacy_associations.get(table_name, ())
-        embedded = [name for name in associations if name in builtin]
-        return embedded, [name for name in associations if name not in builtin]
-
     def _association_cache_key(
         self, table_name: str, table_options: Dict[str, str] | None
     ) -> tuple:
@@ -574,7 +528,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
             self._association_sync_mode(options),
             self._association_value_mode(options),
             self._numeric_value_mode(options),
-            self._association_hydration(options),
             options.get("custom_object_deletes", "false"),
             options.get("calls_deletes", "false"),
             options.get("meetings_sync_mode", "incremental"),
@@ -689,7 +642,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
         associations = self._get_associations_for_object(table_name, table_options)
         association_value_mode = self._association_value_mode(table_options)
         numeric_value_mode = self._numeric_value_mode(table_options)
-        association_hydration = self._association_hydration(table_options)
 
         # Use cdc_with_deletes only for tables that support archived queries
         supports_deletes = self._supports_deletes(table_name, table_options)
@@ -705,7 +657,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
             "associations": associations,
             "association_value_mode": association_value_mode,
             "numeric_value_mode": numeric_value_mode,
-            "association_hydration": association_hydration,
             "ingestion_type": ingestion_type,
         }
 
@@ -791,14 +742,8 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         Fetch object properties from HubSpot Properties API
         """
-        # Master's v2 catalog. The v3/date-versioned catalogs list extra
-        # properties, which would add columns to existing tables. Standard
-        # tables keep master's name-addressed route; custom objects must use
-        # their objectTypeId, because HubSpot answers a custom object's name
-        # with 400 "Unable to infer object type" on every route (so master's
-        # name-addressed custom tables could never be read).
         api_type = self._get_api_object_type(object_type)
-        url = f"{self.base_url}/properties/v2/{api_type}/properties"
+        url = f"{self.base_url}/crm/properties/2026-09/{api_type}"
 
         try:
             resp = self._http.get(url, operation="properties GET")
@@ -809,13 +754,12 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 )
 
             try:
-                properties = resp.json()
-            except ValueError:
+                properties = resp.json()["results"]
+            except (KeyError, TypeError, ValueError):
                 raise RuntimeError(
                     f"Malformed HubSpot properties response for {object_type}"
                 ) from None
             if not isinstance(properties, list):
-                # Master's v2 route returns a bare array of property dicts.
                 raise RuntimeError(
                     f"Malformed HubSpot properties response for {object_type}"
                 )
@@ -901,15 +845,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
         associations = metadata.get("associations", [])
         association_value_mode = metadata.get("association_value_mode", "ids")
         numeric_value_mode = metadata.get("numeric_value_mode", "bigint")
-        # A snapshot is a full read: legacy embeds built-in targets on the
-        # list call and reads the rest per parent; complete reads all per parent.
-        embedded, hydrated = self._association_plan(
-            table_name,
-            associations,
-            association_value_mode,
-            metadata.get("association_hydration", "legacy"),
-            False,
-        )
 
         def pages():
             after = None
@@ -925,7 +860,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                         if page_count >= self._SNAPSHOT_MAX_PAGES:
                             raise RuntimeError("HubSpot snapshot exceeded the page limit")
                         records, next_after = self._fetch_full_refresh_batch(
-                            table_name, property_names, embedded, after, archived=False,
+                            table_name, property_names, associations, after, archived=False,
                         )
                         page_count += 1
                         if not records and next_after is not None:
@@ -972,7 +907,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                             if len(recent_hashes) > self._SNAPSHOT_CURSOR_HISTORY:
                                 recent_set.remove(recent_hashes.pop(0))
                         self._hydrate_associations(
-                            table_name, unique_records, hydrated, association_value_mode,
+                            table_name, unique_records, associations, association_value_mode,
                         )
                         for record in unique_records:
                             yield self._transform_single_record(
@@ -987,18 +922,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         return pages()
 
     def read_table_deletes(self, table_name, start_offset, table_options):
-        """Read records archived after the checkpoint, as on v0.1.0.
-
-        The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
-        (or the incoming checkpoint when nothing new was archived), capped at
-        the init-time bound. ``max_records_per_batch`` caps the rows returned
-        per call. HubSpot lists archives in ID order, not ``archivedAt``
-        order, so every call scans the full window (deduplicated and
-        validated, spooled to a temporary SQLite file rather than memory)
-        and cuts the batch at the earliest archive times, never inside a
-        group sharing one ``archivedAt``. The next call's strict
-        ``archivedAt > checkpoint`` filter therefore skips nothing, and no
-        checkpoint is returned for a partially scanned window.
+        """Drain the frozen archive window before advancing its checkpoint.
 
         Args:
             table_name: Name of the table to read deleted records from
@@ -1029,68 +953,59 @@ class HubspotLakeflowConnect(LakeflowConnect):
         if checkpoint is not None and checkpoint >= upper:
             return iter([]), start
 
+        # Get discovered properties (no associations needed for deletes)
         metadata = self.read_table_metadata(table_name, table_options)
-        spool = HubspotArchiveSpool()
-        try:
-            self._spool_archives(
-                spool, table_name, metadata.get("property_names", []), checkpoint
-            )
-            cutoff = spool.cutoff(self._parse_max_records(table_options))
-        except BaseException:
-            spool.close()
-            raise
-        if cutoff is None:
-            spool.close()
-            return iter([]), ({"updatedAt": start["updatedAt"]} if "updatedAt" in start else {})
-        # The checkpoint is published only once the whole window is scanned.
-        return (
-            self._archive_rows(spool, cutoff, table_name, metadata),
-            {"updatedAt": min(cutoff, self._init_ts)},
+        rows = self._archive_rows(
+            table_name,
+            metadata.get("property_names", []),
+            metadata.get("numeric_value_mode", "bigint"),
+            upper,
+            checkpoint,
         )
+        return rows, {"updatedAt": self._init_ts}
 
-    def _archive_rows(self, spool, cutoff, table_name, metadata):
-        """Stream spooled archive rows up to ``cutoff`` as delete rows."""
-        for archived, record in spool.rows(cutoff):
-            # Association columns stay [] on delete rows, as on v0.1.0.
-            row = self._transform_single_record(
-                record,
-                table_name,
-                metadata.get("associations", []),
-                metadata.get("association_value_mode", "ids"),
-                metadata.get("property_names", []),
-                metadata.get("numeric_value_mode", "bigint"),
-            )
-            row["updatedAt"] = archived
-            yield row
-
-    def _spool_archives(self, spool, table_name, properties, checkpoint):
-        """Scan every archive page into ``spool``: each ID once, archived after
-        ``checkpoint``, validated, with cursor cycles rejected."""
-        after = None
-        page_count = 0
-        while True:
-            if page_count >= self._SNAPSHOT_MAX_PAGES:
-                raise RuntimeError("HubSpot archive exceeded the page limit")
-            records, next_after = self._fetch_full_refresh_batch(
-                table_name, properties, associations=[], after=after, archived=True
-            )
-            page_count += 1
-            if not records and next_after is not None:
-                raise RuntimeError("Empty HubSpot archive page has pagination")
-            for record in records:
-                key = _archived_record_identity(record, spool.seen, checkpoint)
-                if key is None:
-                    continue
-                identity, archived = key
-                spool.add(
-                    archived.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                    {**record, "id": identity},
-                )
-            if next_after is None:
-                return
-            _remember_archive_cursor(spool.seen, next_after)
-            after = next_after
-            time.sleep(0.1)
+    def _archive_rows(self, table_name, properties, numeric_mode, upper, checkpoint):
+        """Lazily yield each archived record in ``(checkpoint, upper]`` once."""
+        with tempfile.TemporaryDirectory(prefix="hubspot-archive-") as directory:
+            seen = sqlite3.connect(f"{directory}/seen.sqlite3")
+            try:
+                seen.execute("CREATE TABLE ids (identity TEXT PRIMARY KEY, row_hash TEXT)")
+                seen.execute("CREATE TABLE cursors (cursor TEXT PRIMARY KEY)")
+                after = None
+                page_count = 0
+                while True:
+                    if page_count >= self._SNAPSHOT_MAX_PAGES:
+                        raise RuntimeError("HubSpot archive exceeded the page limit")
+                    records, next_after = self._fetch_full_refresh_batch(
+                        table_name, properties, associations=[], after=after, archived=True
+                    )
+                    page_count += 1
+                    if not records and next_after is not None:
+                        raise RuntimeError("Empty HubSpot archive page has pagination")
+                    for record in records:
+                        key = _archived_record_identity(record, seen, upper, checkpoint)
+                        if key is None:
+                            continue
+                        identity, archived = key
+                        row = self._transform_single_record(
+                            {**record, "id": identity},
+                            table_name,
+                            [],
+                            "ids",
+                            properties,
+                            numeric_mode,
+                        )
+                        row["updatedAt"] = archived.isoformat(
+                            timespec="milliseconds"
+                        ).replace("+00:00", "Z")
+                        yield row
+                    if next_after is None:
+                        break
+                    _remember_archive_cursor(seen, next_after)
+                    after = next_after
+                    time.sleep(0.1)
+            finally:
+                seen.close()
 
     def _read_data(
         self, table_name: str, start_offset: dict = None, incremental: bool = False,
@@ -1113,13 +1028,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
         property_names = metadata.get("property_names", [])
         associations = metadata.get("associations", [])
         association_value_mode = metadata.get("association_value_mode", "ids")
-        embedded, hydrated = self._association_plan(
-            table_name,
-            associations,
-            association_value_mode,
-            metadata.get("association_hydration", "legacy"),
-            incremental,
-        )
 
         # Only cap on the incremental path — full-refresh snapshots need
         # to drain everything in a single call to keep the snapshot atomic.
@@ -1129,19 +1037,9 @@ class HubspotLakeflowConnect(LakeflowConnect):
         boundary_id = start_offset.get("updatedAtId") if start_offset else None
         if boundary_id is not None and (not checkpoint or not str(boundary_id).strip()):
             raise RuntimeError("Malformed HubSpot timestamp tie cursor")
-        # Every incremental read first drains the checkpoint timestamp itself
-        # (EQ, by object ID), then walks strictly past it. A checkpoint without
-        # updatedAtId (v0.1.0's offsets, and this connector's own between-tie
-        # offsets) promises nothing about rows at that timestamp, so the read is
-        # GTE, as on v0.1.0: rows tied at the checkpoint are re-read and the PK
-        # merge stays idempotent. With updatedAtId the drain resumes after that
-        # ID (keyset), which is the only path that skips checkpoint-tied rows.
-        boundary = None
-        if incremental and checkpoint:
-            boundary = (checkpoint, str(boundary_id) if boundary_id is not None else None)
         scan = HubspotIncrementalScan(
             checkpoint,
-            boundary,
+            (checkpoint, str(boundary_id)) if boundary_id is not None else None,
             start_offset or {},
             max_records,
         )
@@ -1150,14 +1048,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 table_name, property_names, metadata.get("cursor_property_field"), scan
             )
         else:
-            self._scan_full_refresh(table_name, property_names, embedded, scan)
+            self._scan_full_refresh(table_name, property_names, associations, scan)
 
         # Hydrate once per read, not once per page: the association batch-read
         # API accepts 1000 inputs per POST, so collecting parents across
         # 100-record pages cuts association POST volume by up to 10x. The
         # association reader still chunks and reconciles per parent.
         self._hydrate_associations(
-            table_name, scan.raw_records, hydrated, association_value_mode
+            table_name, scan.raw_records, associations, association_value_mode
         )
         # Transform records
         all_records = self._transform_records(
@@ -1169,17 +1067,15 @@ class HubspotLakeflowConnect(LakeflowConnect):
             metadata.get("numeric_value_mode", "bigint"),
         )
 
-        # As on v0.1.0: cap an incremental cursor at the init-time bound so
-        # the next call eventually short-circuits; a full read returns the
-        # real latest updatedAt.
+        # Cap the returned cursor at the init-time bound so the next call
+        # eventually short-circuits.
         latest_updated = scan.latest_updated
-        if incremental and latest_updated and latest_updated > self._init_ts:
+        if latest_updated and latest_updated > self._init_ts:
             latest_updated = self._init_ts
 
         offset = {"updatedAt": latest_updated} if latest_updated else {}
         if scan.boundary is not None and scan.boundary[1] is not None:
-            # A partial tie group resumes at its own timestamp, after its ID.
-            offset = {"updatedAt": scan.boundary[0], "updatedAtId": scan.boundary[1]}
+            offset["updatedAtId"] = scan.boundary[1]
         return all_records, offset
 
     def _scan_full_refresh(self, table_name, property_names, associations, scan):
@@ -1220,15 +1116,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
             else:
                 records, cap_timestamp = scan.accept_search_page(records)
                 tie_page_last_id, tie_search_cap = None, False
-                if cap_timestamp is not None and cap_timestamp > self._init_ts:
-                    # Never restart a 10k-capped walk past the init time:
-                    # with no upper bound (as on v0.1.0) records modified
-                    # during the read could otherwise keep it running. The
-                    # dropped cap-timestamp rows are newer than init_ts, and
-                    # the capped offset re-reads them on the next run.
-                    scan.raw_records.extend(records)
-                    scan.observe(records)
-                    break
 
             if not records:
                 continue_read, pause = scan.empty_page(tie_query, tie_search_cap, cap_timestamp)
@@ -1293,16 +1180,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """Fetch a batch of records using full refresh API"""
         archived_param = "true" if archived else "false"
         api_type = self._get_api_object_type(table_name)
-        url = f"{self.base_url}/crm/v3/objects/{api_type}?limit=100&archived={archived_param}"
+        url = f"{self.base_url}/crm/objects/2026-09/{api_type}?limit=100&archived={archived_param}"
 
         if after is not None:
             url += f"&after={after}"
         if property_names:
             url += f"&properties={','.join(property_names)}"
-        if associations:
-            # Master's embedded associations (legacy mode only); complete
-            # hydration reads them per parent instead.
-            url += f"&associations={','.join(associations)}"
+        # Associations are read separately so each parent can be fully paged.
 
         resp = self._http.get(url, operation="object-list GET")
         if resp.status_code != 200:
@@ -1352,14 +1236,14 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """Fetch a batch of records using incremental search API"""
         last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
         search_body = _search_body(
-            cursor_property_field, start_offset, boundary, limit, property_names
+            cursor_property_field, start_offset, self._init_ts, boundary, limit, property_names
         )
 
         if after is not None:
             search_body["after"] = after
 
         api_type = self._get_api_object_type(table_name)
-        url = f"{self.base_url}/crm/v3/objects/{api_type}/search"
+        url = f"{self.base_url}/crm/objects/2026-09/{api_type}/search"
         resp = self._http.post(
             url, search_body, operation="object-search POST"
         )
@@ -1447,9 +1331,45 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
         return transformed_record
 
-    _decimal_property = staticmethod(decimal_property)
-    _typed_association_type = staticmethod(typed_association_type)
-    _extract_associations = staticmethod(extract_associations)
+    @staticmethod
+    def _decimal_property(value):
+        """Fit exact decimals and binary64 expansions into decimal(38,18)."""
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise ValueError("Invalid HubSpot numeric property") from exc
+        if not number.is_finite():
+            raise ValueError("Nonfinite HubSpot numeric property")
+        def packed(candidate):
+            if candidate == 0:
+                return Decimal(0)
+            sign, digits, exponent = candidate.as_tuple()
+            digits = list(digits)
+            while digits and digits[-1] == 0:
+                digits.pop()
+                exponent += 1
+            scale = max(-exponent, 0)
+            integer_digits = max(len(digits) + exponent, 0)
+            return sign, digits, exponent, scale, integer_digits
+
+        parts = packed(number)
+        if parts == Decimal(0):
+            return Decimal(0)
+        sign, digits, exponent, scale, integer_digits = parts
+        if scale > 18:
+            binary = float(number)
+            if Decimal.from_float(binary) != number:
+                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+            shortest = Decimal(str(binary))
+            if not shortest.is_finite():
+                raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+            parts = packed(shortest)
+            if parts == Decimal(0):
+                return Decimal(0)
+            sign, digits, exponent, scale, integer_digits = parts
+        if scale > 18 or integer_digits > 20:
+            raise ValueError("HubSpot numeric property exceeds decimal(38,18)")
+        return Decimal((sign, tuple(digits), exponent))
 
     def _sanitize_properties(
         self,
@@ -1476,10 +1396,65 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 output[name] = value
         return output
 
+    @staticmethod
+    def _typed_association_type() -> ArrayType:
+        return ArrayType(
+            StructType(
+                [
+                    StructField("id", StringType(), True),
+                    StructField("typeId", LongType(), True),
+                    StructField("category", StringType(), True),
+                    StructField("label", StringType(), True),
+                ]
+            ),
+            True,
+        )
+
+    @staticmethod
+    def _extract_associations(
+        record: Dict,
+        expected_associations: List[str],
+        association_value_mode: str = "ids",
+    ) -> Dict:
+        """Extract association IDs or typed edge values from a hydrated record."""
+        associations_data = record.get("associations", {})
+        result = {}
+
+        for association_type in expected_associations:
+            association_list = []
+            if association_type in associations_data:
+                assoc_data = associations_data[association_type]
+                if isinstance(assoc_data, dict) and "results" in assoc_data:
+                    values = assoc_data["results"]
+                elif isinstance(assoc_data, list):
+                    values = assoc_data
+                else:
+                    values = []
+                if association_value_mode == "typed":
+                    association_list = [
+                        {
+                            "id": item.get("id"),
+                            "typeId": item.get("typeId"),
+                            "category": item.get("category"),
+                            "label": item.get("label"),
+                        }
+                        for item in values
+                        if isinstance(item, dict)
+                    ]
+                else:
+                    association_list = [
+                        str(item) if not isinstance(item, dict) else item.get("id", "")
+                        for item in values
+                    ]
+
+            result[association_type] = association_list
+
+        return result
+
     def test_connection(self) -> dict:
         """Test the connection to HubSpot API"""
         try:
-            url = f"{self.base_url}/crm/v3/objects/contacts?limit=1"
+            url = f"{self.base_url}/crm/objects/2026-09/contacts?limit=1"
             resp = self._http.get(url, operation="connection-test GET")
 
             if resp.status_code == 200:

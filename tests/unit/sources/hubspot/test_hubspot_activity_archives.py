@@ -28,7 +28,7 @@ class ArchiveAPI(ActivityAPI):
         return {**self.parent(), "id": identity, "archived": True, "archivedAt": stamp}
 
     def get(self, url, **kwargs):
-        if urlparse(url).path != f"/crm/v3/objects/{self.table}":
+        if urlparse(url).path != f"/crm/objects/2026-09/{self.table}":
             return super().get(url, **kwargs)
         query = parse_qs(urlparse(url).query)
         assert query["archived"] == ["true"]
@@ -59,30 +59,18 @@ def test_activity_archives_drain_pages_and_respect_frozen_window(table, generate
         stream.options.update({IS_DELETE_FLOW: "true", "max_records_per_batch": "1"})
         if table == "calls":
             stream.options["calls_deletes"] = "true"
-        # max_records_per_batch=1 is honored, earliest archivedAt first (the
-        # list is in ID order), and the offset is the latest archivedAt
-        # emitted, as on v0.1.0. Like v0.1.0, 3 (archived after init) is
-        # returned too and the offset is capped at init time.
-        seen = []
-        end = dict(START)
-        for expected_id, archived_at, expected_end in (
-            ("2", "2026-03-01T00:00:00.000Z", "2026-03-01T00:00:00.000Z"),
-            ("1", "2026-03-03T00:00:00.000Z", "2026-03-03T00:00:00.000Z"),
-            ("3", "2026-03-05T00:00:00.000Z", UPPER),
-        ):
-            api.archive_calls = 0  # the fake bounds calls per scan
-            rows, end = stream.read(end)
-            rows = list(rows)
-            assert [row.id for row in rows] == [expected_id]
-            assert rows[0].archived is True and rows[0].updatedAt == archived_at
-            _make_type_verifier(schema)(rows[0])
-            assert end == {"updatedAt": expected_end}
-            seen.append(expected_id)
-        # Caught up at the init-time cap: short-circuit without listing.
-        api.archive_calls = 0
+        rows, end = stream.read(dict(START))
+        rows = list(rows)
+        assert {row.id for row in rows} == {"1", "2"}
+        assert all(row.archived is True for row in rows)
+        assert {row.updatedAt for row in rows} == {
+            "2026-03-03T00:00:00.000Z", "2026-03-01T00:00:00.000Z"}
+        for row in rows:
+            _make_type_verifier(schema)(row)
+        assert end == {"updatedAt": UPPER}
+        calls = api.archive_calls
         rows, repeat = stream.read(end)
-        assert list(rows) == [] and repeat == end == {"updatedAt": UPPER}
-        assert api.archive_calls == 0 and seen == ["2", "1", "3"]
+        assert list(rows) == [] and repeat == end and api.archive_calls == calls
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -158,13 +146,11 @@ def test_identical_duplicate_archive_rows_are_deduplicated(generated):
         rows, _ = conn.read_table_deletes(
             "calls", dict(START), {"calls_deletes": "true"}
         )
-        assert [row["id"] for row in rows] == ["1", "3"]
+        assert [row["id"] for row in rows] == ["1"]
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_archive_window_is_validated_before_the_offset_is_returned(generated):
-    """Every page is scanned before returning, so the v0.1.0 offset (latest
-    archivedAt emitted) never skips an unscanned, unordered page."""
+def test_archive_rows_stream_before_later_pages(generated):
     api = ArchiveAPI("calls")
     with patch("requests.get", side_effect=api.get), patch("time.sleep", return_value=None):
         conn, _, _ = consumer("calls", generated)
@@ -172,9 +158,14 @@ def test_archive_window_is_validated_before_the_offset_is_returned(generated):
         rows, offset = conn.read_table_deletes(
             "calls", dict(START), {"calls_deletes": "true"}
         )
+        assert not isinstance(rows, list)
+        assert api.archive_calls == 0
+        assert next(rows)["id"] == "1"
+        assert api.archive_calls == 1
+        assert next(rows)["id"] == "2"
+        assert api.archive_calls == 2
+        assert list(rows) == []
         assert api.archive_calls == 3
-        # 3 was archived after init: returned as on v0.1.0, offset capped.
-        assert [row["id"] for row in rows] == ["2", "1", "3"]
         assert offset == {"updatedAt": UPPER}
 
 
@@ -183,7 +174,7 @@ def test_archive_fresh_cursors_have_a_total_page_bound(generated):
     api = ArchiveAPI("calls")
 
     def get(url, **kwargs):
-        if urlparse(url).path != "/crm/v3/objects/calls":
+        if urlparse(url).path != "/crm/objects/2026-09/calls":
             return api.get(url, **kwargs)
         index = api.archive_calls
         api.archive_calls += 1
@@ -196,6 +187,10 @@ def test_archive_fresh_cursors_have_a_total_page_bound(generated):
         conn, _, _ = consumer("calls", generated)
         conn._init_ts = UPPER
         conn._SNAPSHOT_MAX_PAGES = 2
+        rows, _ = conn.read_table_deletes(
+            "calls", dict(START), {"calls_deletes": "true"}
+        )
+        assert next(rows)["id"] == "0"
+        assert next(rows)["id"] == "1"
         with pytest.raises(RuntimeError, match="archive.*page limit"):
-            conn.read_table_deletes("calls", dict(START), {"calls_deletes": "true"})
-        assert api.archive_calls == 2
+            next(rows)
