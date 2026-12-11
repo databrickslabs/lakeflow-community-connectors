@@ -858,7 +858,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         )
 
     def read_table_deletes(self, table_name, start_offset, table_options):
-        """Read archived records in ``(checkpoint, init_ts]``, as on v0.1.0.
+        """Read records archived after the checkpoint, as on v0.1.0.
 
         The offset keeps v0.1.0's meaning: the latest ``archivedAt`` emitted
         (or the incoming checkpoint when nothing new was archived), capped at
@@ -900,7 +900,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
         spool = HubspotArchiveSpool()
         try:
             self._spool_archives(
-                spool, table_name, metadata.get("property_names", []), upper, checkpoint
+                spool, table_name, metadata.get("property_names", []), checkpoint
             )
             cutoff = spool.cutoff(self._parse_max_records(table_options))
         except BaseException:
@@ -930,9 +930,9 @@ class HubspotLakeflowConnect(LakeflowConnect):
             row["updatedAt"] = archived
             yield row
 
-    def _spool_archives(self, spool, table_name, properties, upper, checkpoint):
-        """Scan every archive page into ``spool``: each ID once, in
-        ``(checkpoint, upper]``, validated, with cursor cycles rejected."""
+    def _spool_archives(self, spool, table_name, properties, checkpoint):
+        """Scan every archive page into ``spool``: each ID once, archived after
+        ``checkpoint``, validated, with cursor cycles rejected."""
         after = None
         page_count = 0
         while True:
@@ -945,7 +945,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
             if not records and next_after is not None:
                 raise RuntimeError("Empty HubSpot archive page has pagination")
             for record in records:
-                key = _archived_record_identity(record, spool.seen, upper, checkpoint)
+                key = _archived_record_identity(record, spool.seen, checkpoint)
                 if key is None:
                     continue
                 identity, archived = key

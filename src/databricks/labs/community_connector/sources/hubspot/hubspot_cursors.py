@@ -128,12 +128,13 @@ def _archive_time(value):
     return parsed.astimezone(timezone.utc)
 
 
-def _archived_record_identity(record, seen, upper, checkpoint):
-    """Return ``(identity, archivedAt)`` for a new in-window archive record.
+def _archived_record_identity(record, seen, checkpoint):
+    """Return ``(identity, archivedAt)`` for a new archive record past the checkpoint.
 
-    Returns ``None`` for a record outside the frozen ``(checkpoint, upper]``
-    window or an exact repeat of one already yielded; a repeat with different
-    content fails the read.
+    Returns ``None`` for a record archived at or before the checkpoint, or an
+    exact repeat of one already seen; a repeat with different content fails
+    the read. Like v0.1.0 there is no upper bound: records archived after the
+    connector started are included (the offset is capped at init time).
     """
     if not isinstance(record, dict) or record.get("archived") is not True:
         raise RuntimeError("Malformed HubSpot archive record")
@@ -146,9 +147,7 @@ def _archived_record_identity(record, seen, upper, checkpoint):
         raise RuntimeError("Malformed HubSpot archive identity")
     identity = str(raw_id)
     archived = _archive_time(record.get("archivedAt"))
-    if archived > upper or (
-        checkpoint is not None and archived <= checkpoint
-    ):
+    if checkpoint is not None and archived <= checkpoint:
         return None
     record_hash = hashlib.sha256(
         json.dumps(
