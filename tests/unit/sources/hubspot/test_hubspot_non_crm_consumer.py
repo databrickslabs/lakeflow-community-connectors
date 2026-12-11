@@ -371,3 +371,46 @@ def test_membership_snapshot_rejects_conflicting_membership(generated, boundary)
     with patch("requests.get", side_effect=get), patch("requests.post", side_effect=post):
         with pytest.raises(RuntimeError, match="Conflicting duplicate HubSpot non-CRM"):
             list(reader.read(InputPartition(None)))
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_legacy_list_mapping_posts_in_batches_of_ten_thousand(generated):
+    """10,001 legacy IDs map in two idmapping POSTs: 10,000 then 1."""
+    legacy_ids = [str(100_000 + index) for index in range(10_001)]
+    current = {"listId": "7856", "objectTypeId": "0-1", "processingType": "MANUAL",
+               "processingStatus": "COMPLETE", "name": "Synthetic"}
+    batches = []
+
+    def get(url, params=None, **_kwargs):
+        if url.endswith("/crm-object-schemas/2026-09/schemas"):
+            return Mock(status_code=200, json=lambda: {"results": []})
+        assert url.endswith("/contacts/v1/lists"), url
+        start, count = int(params.get("offset", 0)), int(params["count"])
+        page = [{"listId": value} for value in legacy_ids[start:start + count]]
+        more = start + count < len(legacy_ids)
+        payload = {"lists": page, "has-more": more, **({"offset": start + count} if more else {})}
+        return Mock(status_code=200, json=lambda: payload)
+
+    def post(url, **kwargs):
+        if url.endswith("/crm/lists/2026-09/idmapping"):
+            requested = list(kwargs["json"])
+            batches.append(requested)
+            pairs = [{"listId": "7856", "legacyListId": value}
+                     for value in requested if value == legacy_ids[-1]]
+            payload = {"legacyListIdsToIdsMapping": pairs,
+                       "missingLegacyListIds": [v for v in requested if v != legacy_ids[-1]]}
+            return Mock(status_code=200, json=lambda: payload)
+        assert url.endswith("/crm/lists/2026-09/search"), url
+        return Mock(status_code=200, json=lambda: {
+            "lists": [current], "hasMore": False, "offset": 1, "total": 1})
+
+    conn = _connector_class(generated)({"access_token": "offline"})
+    conn._http._sleep = lambda _: None
+    conn._non_crm._http._sleep = lambda _: None
+    with patch("requests.get", side_effect=get), patch("requests.post", side_effect=post):
+        records, _ = conn.read_table("contact_lists", {}, {"legacy_list_id_required": "true"})
+        rows = list(records)
+
+    assert [len(batch) for batch in batches] == [10_000, 1]
+    assert [value for batch in batches for value in batch] == legacy_ids
+    assert [(row["listId"], row["legacyListId"]) for row in rows] == [("7856", legacy_ids[-1])]
