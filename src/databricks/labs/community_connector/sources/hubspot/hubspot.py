@@ -191,8 +191,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
 
     def _get_association_page(
         self, kind: str, url: str, params: dict, min_interval: float
-    ) -> dict:
-        """GET one association page without exposing response bodies in errors."""
+    ) -> dict | None:
+        """GET one association page without exposing response bodies in errors.
+
+        Returns ``None`` on HTTP 404, the sentinel for "not found": the parent
+        or its association route does not exist. The association reader then
+        checks the base object and raises unless the parent is gone too.
+        """
         response = self._http.get(
             url,
             operation="association GET",
@@ -248,20 +253,18 @@ class HubspotLakeflowConnect(LakeflowConnect):
         return standard_tables
 
     def _get_custom_schemas(self):
-        last_status = None
-        for route_index, route in enumerate(HUBSPOT_SCHEMA_ROUTES):
+        """Return the first schema route's 200 or 403 response, or raise."""
+        primary, fallback = HUBSPOT_SCHEMA_ROUTES
+        response = self._http.get(self.base_url + primary, operation="schema discovery GET")
+        if response.status_code in {404, 410}:
             response = self._http.get(
-                self.base_url + route, operation="schema discovery GET"
+                self.base_url + fallback, operation="schema discovery GET"
             )
-            last_status = response.status_code
-            if last_status in {200, 403}:
-                return response
-            if last_status in {404, 410} and route_index == 0:
-                continue
+        if response.status_code not in {200, 403}:
             raise RuntimeError(
-                f"HubSpot schema discovery failed: HTTP {last_status}"
+                f"HubSpot schema discovery failed: HTTP {response.status_code}"
             )
-        raise RuntimeError(f"HubSpot schema discovery failed: HTTP {last_status}")
+        return response
 
     def _discover_custom_objects(self) -> List[str]:  # pylint: disable=too-many-statements
         """
@@ -269,17 +272,17 @@ class HubspotLakeflowConnect(LakeflowConnect):
         """
         if self._custom_objects is not None:
             return list(self._custom_objects)
-        try:
-            resp = self._get_custom_schemas()
-        except requests.RequestException as exc:
-            raise RuntimeError("HubSpot schema discovery request failed") from exc
+        resp = self._get_custom_schemas()
         if resp.status_code == 403:
+            warnings.warn(
+                "HubSpot custom-object discovery returned HTTP 403 (missing "
+                "crm.schemas.custom.read scope?); listing standard tables only, "
+                "without custom objects or their association columns",
+                RuntimeWarning,
+                stacklevel=3,
+            )
             self._custom_objects = []
             return []
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"HubSpot schema discovery failed: HTTP {resp.status_code}"
-            )
         try:
             payload = resp.json()
         except (TypeError, ValueError):
@@ -850,7 +853,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                     if page_count >= self._ARCHIVE_MAX_PAGES:
                         raise RuntimeError("HubSpot archive exceeded the page limit")
                     records, next_after = self._fetch_full_refresh_batch(
-                        table_name, properties, associations=[], after=after, archived=True
+                        table_name, properties, after=after, archived=True
                     )
                     page_count += 1
                     if not records and next_after is not None:
@@ -921,7 +924,7 @@ class HubspotLakeflowConnect(LakeflowConnect):
                 table_name, property_names, metadata.get("cursor_property_field"), scan
             )
         else:
-            self._scan_full_refresh(table_name, property_names, associations, scan)
+            self._scan_full_refresh(table_name, property_names, scan)
 
         # Hydrate once per read, not once per page: the association batch-read
         # API accepts 1000 inputs per POST, so collecting parents across
@@ -951,13 +954,13 @@ class HubspotLakeflowConnect(LakeflowConnect):
             offset["updatedAtId"] = scan.boundary[1]
         return all_records, offset
 
-    def _scan_full_refresh(self, table_name, property_names, associations, scan):
+    def _scan_full_refresh(self, table_name, property_names, scan):
         """Buffer every active-object page, validating snapshot identities."""
         snapshot_ids, snapshot_cursors = set(), set()
         while True:
             # Use objects API for full refresh
             records, scan.after = self._fetch_full_refresh_batch(
-                table_name, property_names, associations, scan.after, archived=False
+                table_name, property_names, scan.after, archived=False
             )
             _validate_snapshot_page(records, scan.after, snapshot_ids, snapshot_cursors)
             if not records:
@@ -1046,7 +1049,6 @@ class HubspotLakeflowConnect(LakeflowConnect):
         self,
         table_name: str,
         property_names: List[str],
-        associations: List[str],
         after: str = None,
         archived: bool = False,
     ):

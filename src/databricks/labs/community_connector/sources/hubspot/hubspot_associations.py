@@ -8,10 +8,13 @@ import time
 from typing import Callable
 from urllib.parse import quote
 
+from databricks.labs.community_connector.sources.hubspot.hubspot_http import (
+    HUBSPOT_MAX_BACKOFF_S,
+    HUBSPOT_MAX_RETRIES,
+)
+
 ASSOCIATION_BATCH_READ_SIZE = 1000
 ASSOCIATION_MIN_INTERVAL_S = 0.11
-ASSOCIATION_MAX_RETRIES = 5
-ASSOCIATION_MAX_BACKOFF_S = 30.0
 ASSOCIATION_MAX_PAGES_PER_PARENT = 10_000
 ASSOCIATION_SAFE_ERROR_LABELS = frozenset({
     "VALIDATION_ERROR", "OBJECT_NOT_FOUND", "MISSING_SCOPES",
@@ -102,7 +105,7 @@ class HubspotAssociations:
         post: Callable[[str, str, dict, float], dict],
         sleep: Callable[[float], None] = time.sleep,
         *,
-        get: Callable[[str, str, dict, float], dict] | None = None,
+        get: Callable[[str, str, dict, float], dict | None] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._post = post
@@ -122,8 +125,14 @@ class HubspotAssociations:
         Five additional attempts are allowed for each unresolved parent/page.
         Successful pages reset that budget, so legitimate page counts are unlimited.
         Non-COMPLETE batches are validated but their results are not committed.
-        A COMPLETE batch with errors still commits the parents it returned;
-        only parents missing from the response retry.
+        A COMPLETE batch with errors still commits the parents it returned, and
+        each parent its own NO_ASSOCIATIONS_FOUND error names resolves to no
+        links. When every error is OBJECT_NOT_FOUND, the missing parents are
+        read with the per-parent GET at once; otherwise only they retry.
+
+        The injected ``get`` returns ``None`` when HubSpot answers 404, which
+        means the parent (or its association route) was not found; the
+        reader then confirms against the base object before trusting it.
         """
         parents = [_association_identifier(parent, "requested parent ID") for parent in parent_ids]
         if len(set(parents)) != len(parents):
@@ -158,58 +167,44 @@ class HubspotAssociations:
                 empty = self._empty_association_parents(data)
                 if data.get("status") != "COMPLETE":
                     empty = set()
-                # NO_ASSOCIATIONS_FOUND errors name their parent in
-                # context.fromObjectId, so this one error kind is reliably
-                # attributable to a parent HubSpot explicitly answered. A
-                # batch whose errors are all explained carries no real
-                # failure; anything else still sends the batch's parents
-                # through the retry branch.
-                explained = [
-                    error for error in errors if self._explains_empty_parents(error, empty)
-                ]
-                has_errors = (
-                    len(errors) > len(explained) or error_count > len(explained)
-                )
+                # A COMPLETE batch made only of OBJECT_NOT_FOUND errors names
+                # parents HubSpot could not read; the per-parent GET settles
+                # those at once instead of after the whole retry budget.
+                reconcile = self._get is not None and self._can_reconcile_not_found(data)
                 unresolved = []
                 for parent in list(pending):
-                    if parent in empty and parent not in results and not has_errors:
-                        # HubSpot answers a parent with no links explicitly, so
-                        # this is a result rather than a failure: record the
-                        # empty set and move on instead of retrying and then
-                        # asking for each parent again individually.
+                    if parent in empty and parent not in results:
+                        # NO_ASSOCIATIONS_FOUND names its parent in
+                        # context.fromObjectId, so each such parent is answered
+                        # on its own, whatever else the batch carries: record
+                        # the empty set instead of retrying it.
                         del pending[parent]
                         continue
                     # A returned parent page is valid on its own: HubSpot
                     # answered it. Keep it even when the same batch carries
                     # errors, and retry only the parents that are missing.
                     if data.get("status") != "COMPLETE" or parent not in results:
-                        if retries[parent] >= ASSOCIATION_MAX_RETRIES:
-                            if self._get is not None and self._can_reconcile_not_found(data):
-                                # GET and batch cursors are not interchangeable.
-                                # Complete fresh reads before replacing any old pages.
-                                reconciled = {
-                                    item: self._read_one(
-                                        from_type, to_type, item, with_types=with_types
-                                    )
-                                    for item in pending
-                                }
-                                targets.update(reconciled)
-                                pending.clear()
-                                break
+                        if reconcile and parent not in results:
+                            # GET and batch cursors are not interchangeable, so
+                            # a fresh read replaces any pages already taken.
+                            targets[parent] = self._read_one(
+                                from_type, to_type, parent, with_types=with_types
+                            )
+                            del pending[parent]
+                            continue
+                        if retries[parent] >= HUBSPOT_MAX_RETRIES:
                             status = data.get("status")
                             if not isinstance(status, str) or status not in {
                                 "COMPLETE", "PENDING", "PROCESSING", "CANCELED"
                             }:
                                 status = "MISSING" if status is None else "UNKNOWN"
-                            errors = data.get("errors", [])
-                            error_count = len(errors) if isinstance(errors, list) else "malformed"
                             categories, codes = _association_error_labels(errors)
                             raise RuntimeError(
                                 "Incomplete HubSpot associations: exhausted retries "
                                 f"(from_type={from_type}, to_type={to_type}, "
                                 f"status={status}, requested={len(pending)}, "
-                                f"returned={len(results)}, errors={error_count}, "
-                                f"numErrors={data.get('numErrors', 0)}, "
+                                f"returned={len(results)}, errors={len(errors)}, "
+                                f"numErrors={error_count}, "
                                 f"error_categories={categories}, error_codes={codes})"
                             )
                         retries[parent] += 1
@@ -229,7 +224,7 @@ class HubspotAssociations:
                         pending[parent] = cursor
                         retries[parent] = 0
                 if unresolved:
-                    self._sleep(min(2.0 ** (max(unresolved) - 1), ASSOCIATION_MAX_BACKOFF_S))
+                    self._sleep(min(2.0 ** (max(unresolved) - 1), HUBSPOT_MAX_BACKOFF_S))
         if not with_types:
             return {parent: sorted(ids) for parent, ids in targets.items()}
 
@@ -301,23 +296,6 @@ class HubspotAssociations:
                 if error.get("category") == "OBJECT_NOT_FOUND":
                     empty.add(parent)
         return empty
-
-    @staticmethod
-    def _explains_empty_parents(error, empty: set) -> bool:
-        """Whether an error only names parents already proven empty.
-
-        Never hashes payload values: ``empty`` holds validated strings, so a
-        non-string entry is simply unexplained and keeps the batch retrying.
-        """
-        if not isinstance(error, dict) or error.get("category") != "OBJECT_NOT_FOUND":
-            return False
-        if "NO_ASSOCIATIONS_FOUND" not in str(error.get("subCategory") or ""):
-            return False
-        context = error.get("context")
-        parents = context.get("fromObjectId") if isinstance(context, dict) else None
-        return isinstance(parents, list) and all(
-            isinstance(parent, str) and parent in empty for parent in parents
-        )
 
     @staticmethod
     def _can_reconcile_not_found(data: dict) -> bool:

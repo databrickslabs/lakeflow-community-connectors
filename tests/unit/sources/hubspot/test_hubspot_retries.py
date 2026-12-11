@@ -20,7 +20,7 @@ def test_retry_after_http_date_and_504_are_retried(generated):
     connector._http._sleep = sleep = Mock()
     limited = _response(504, headers={"Retry-After": "Wed, 01 Jan 2031 00:00:00 GMT"})
     with patch("requests.get", side_effect=[limited, _response(200)]):
-        connector._fetch_full_refresh_batch("deals", [], [])
+        connector._fetch_full_refresh_batch("deals", [])
     sleep.assert_called_once_with(30.0)
 
 
@@ -31,7 +31,7 @@ def test_primary_object_get_retries_transient_status_with_safe_backoff(generated
     connector = _connector_class(generated)({"access_token": "PRIVATE_TOKEN"})
     connector._http._sleep = sleep = Mock()
     with patch("requests.get", side_effect=[transient, success]) as get:
-        rows, after = connector._fetch_full_refresh_batch("deals", [], [])
+        rows, after = connector._fetch_full_refresh_batch("deals", [])
 
     assert rows == [] and after is None
     assert get.call_count == 2
@@ -60,7 +60,7 @@ def test_safe_get_retries_request_exception_without_leaking_it(generated):
     connector = _connector_class(generated)({"access_token": "PRIVATE_TOKEN"})
     connector._http._sleep = sleep = Mock()
     with patch("requests.get", side_effect=[requests.RequestException("PRIVATE_EXCEPTION"), success]) as get:
-        rows, after = connector._fetch_full_refresh_batch("deals", [], [])
+        rows, after = connector._fetch_full_refresh_batch("deals", [])
 
     assert rows == [] and after is None
     assert get.call_count == 2
@@ -73,7 +73,7 @@ def test_permanent_failure_is_immediate_and_sanitized(generated):
     with patch("requests.get", return_value=rejected) as get:
         connector = _connector_class(generated)({"access_token": "PRIVATE_TOKEN"})
         with pytest.raises(RuntimeError) as raised:
-            connector._fetch_full_refresh_batch("deals", [], [])
+            connector._fetch_full_refresh_batch("deals", [])
 
     assert get.call_count == 1
     assert "400" in str(raised.value)

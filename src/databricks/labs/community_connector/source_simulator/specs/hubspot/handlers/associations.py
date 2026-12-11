@@ -1,7 +1,7 @@
 """Serve complete association batches from the selected parent corpus."""
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.batch_read import (
     _build_response,
@@ -72,6 +72,18 @@ def _association_types(corpus, from_type, to_type, link):
              "fromObjectTypeId": None, "toObjectTypeId": None}]
 
 
+# Links per parent per page. HubSpot pages each parent's links on its own, so
+# one batch can return a cursor for one parent and a final page for another.
+ASSOCIATION_PAGE_SIZE = 500
+
+
+def _page(links, after, limit):
+    """Return one page of links and the cursor for the next page, if any."""
+    start = int(after) if after is not None and str(after).isdigit() else 0
+    end = start + limit
+    return links[start:end], (str(end) if end < len(links) else None)
+
+
 def _edges(corpus, from_type, to_type, links):
     edges = []
     for link in links:
@@ -103,7 +115,9 @@ def _no_associations_error(corpus, from_type, to_type, parent_id):
 def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     """POST /crm/associations/2026-09/{from}/{to}/batch/read, shaped like HubSpot.
 
-    Linked parents appear in ``results``. Each parent with no links gets its own
+    Linked parents appear in ``results``, paged per parent: an input ``after``
+    resumes that parent, and ``paging.next.after`` is set while links remain.
+    Each parent with no links gets its own
     NO_ASSOCIATIONS_FOUND error instead of an empty ``to`` list; any such
     error turns the response into HTTP 207 with ``numErrors``, and a batch
     where no parent is linked returns ``results: []``. A fully linked batch is
@@ -124,8 +138,11 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
         if not links:
             errors.append(_no_associations_error(corpus, from_type, to_type, parent_id))
             continue
-        results.append({"from": {"id": parent_id},
-                        "to": _edges(corpus, from_type, to_type, links)})
+        page, after = _page(links, item.get("after"), ASSOCIATION_PAGE_SIZE)
+        result = {"from": {"id": parent_id}, "to": _edges(corpus, from_type, to_type, page)}
+        if after is not None:
+            result["paging"] = {"next": {"after": after}}
+        results.append(result)
     payload = {
         "completedAt": "2024-01-01T00:00:00.020Z",
         "status": "COMPLETE",
@@ -156,9 +173,12 @@ def serve_association_pages(prep, spec, corpus):  # pylint: disable=unused-argum
     parent = _parent(corpus, from_type, parent_id)
     if parent is None:
         return _build_response(prep, status=404, payload={"message": "parent not found"})
-    links = _links(parent, to_type, corpus)
-    results = _edges(corpus, from_type, to_type, links)
-    return _build_response(prep, status=200, payload={"results": results, "paging": {}})
+    query = parse_qs(urlparse(prep.url or "").query)
+    limit = int((query.get("limit") or [ASSOCIATION_PAGE_SIZE])[0])
+    page, after = _page(_links(parent, to_type, corpus), (query.get("after") or [None])[0], limit)
+    paging = {"next": {"after": after}} if after is not None else {}
+    results = _edges(corpus, from_type, to_type, page)
+    return _build_response(prep, status=200, payload={"results": results, "paging": paging})
 
 
 def serve_object(prep, spec, corpus):  # pylint: disable=unused-argument
