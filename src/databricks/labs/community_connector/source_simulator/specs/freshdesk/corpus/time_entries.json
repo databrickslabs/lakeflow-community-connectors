@@ -1,0 +1,72 @@
+[
+  {
+    "id": 1000,
+    "ticket_id": 85462,
+    "agent_id": 96571,
+    "company_id": 31888,
+    "billable": true,
+    "note": "lima-487",
+    "timer_running": true,
+    "time_spent": "whiskey-980",
+    "executed_at": "2024-01-04T05:23:16Z",
+    "start_time": "2024-01-08T03:14:56Z",
+    "created_at": "2024-01-12T19:24:45Z",
+    "updated_at": "2024-01-27T06:29:52Z"
+  },
+  {
+    "id": 1001,
+    "ticket_id": 63814,
+    "agent_id": 5405,
+    "company_id": 52972,
+    "billable": true,
+    "note": "xray-854",
+    "timer_running": false,
+    "time_spent": "kilo-623",
+    "executed_at": "2024-01-26T23:38:32Z",
+    "start_time": "2024-01-09T02:52:43Z",
+    "created_at": "2024-01-21T02:26:41Z",
+    "updated_at": "2024-01-14T06:15:48Z"
+  },
+  {
+    "id": 1002,
+    "ticket_id": 59662,
+    "agent_id": 69934,
+    "company_id": 31266,
+    "billable": true,
+    "note": "alpha-914",
+    "timer_running": true,
+    "time_spent": "whiskey-885",
+    "executed_at": "2024-01-21T20:55:13Z",
+    "start_time": "2024-01-13T16:07:22Z",
+    "created_at": "2024-01-05T05:19:20Z",
+    "updated_at": "2024-01-01T20:49:53Z"
+  },
+  {
+    "id": 1003,
+    "ticket_id": 72153,
+    "agent_id": 80545,
+    "company_id": 79584,
+    "billable": true,
+    "note": "foxtrot-224",
+    "timer_running": true,
+    "time_spent": "uniform-961",
+    "executed_at": "2024-01-30T23:45:36Z",
+    "start_time": "2024-01-27T03:51:00Z",
+    "created_at": "2024-01-04T19:14:20Z",
+    "updated_at": "2024-01-29T07:17:54Z"
+  },
+  {
+    "id": 1004,
+    "ticket_id": 27497,
+    "agent_id": 46259,
+    "company_id": 86387,
+    "billable": false,
+    "note": "kilo-263",
+    "timer_running": true,
+    "time_spent": "papa-570",
+    "executed_at": "2024-01-16T04:31:55Z",
+    "start_time": "2024-01-30T09:30:54Z",
+    "created_at": "2024-01-20T19:25:57Z",
+    "updated_at": "2024-01-26T05:10:50Z"
+  }
+]

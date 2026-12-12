@@ -1,0 +1,177 @@
+[
+  {
+    "id": 1000,
+    "name": "papa-887",
+    "email": "golf-377",
+    "phone": "uniform-662",
+    "mobile": "delta-549",
+    "twitter_id": "oscar-643",
+    "unique_external_id": "juliet-346",
+    "address": "romeo-456",
+    "description": "zulu-943",
+    "job_title": "bravo-344",
+    "language": "charlie-417",
+    "time_zone": "uniform-702",
+    "company_id": 26468,
+    "other_companies": [
+      {
+        "company_id": 1,
+        "view_all_tickets": true
+      }
+    ],
+    "active": true,
+    "deleted": false,
+    "contact_type": "lima-365",
+    "social_handler": {
+      "twitter": "@x"
+    },
+    "facebook_id": 51703,
+    "csat_rating": 70175,
+    "preferred_source": "whiskey-464",
+    "custom_fields": {
+      "cf_tier": "a"
+    },
+    "created_at": "2024-01-22T19:15:11Z",
+    "updated_at": "2024-01-01T00:00:00Z"
+  },
+  {
+    "id": 1001,
+    "name": "delta-857",
+    "email": "lima-659",
+    "phone": "bravo-468",
+    "mobile": "alpha-828",
+    "twitter_id": "mike-754",
+    "unique_external_id": "juliet-768",
+    "address": "zulu-654",
+    "description": "golf-397",
+    "job_title": "echo-467",
+    "language": "india-263",
+    "time_zone": "india-424",
+    "company_id": 39701,
+    "other_companies": [
+      {
+        "company_id": 1,
+        "view_all_tickets": true
+      }
+    ],
+    "active": true,
+    "deleted": true,
+    "contact_type": "xray-318",
+    "social_handler": {
+      "twitter": "@x"
+    },
+    "facebook_id": 25644,
+    "csat_rating": 78106,
+    "preferred_source": "echo-443",
+    "custom_fields": {
+      "cf_tier": "a"
+    },
+    "created_at": "2024-01-11T09:19:22Z",
+    "updated_at": "2024-01-01T01:00:00Z"
+  },
+  {
+    "id": 1002,
+    "name": "hotel-736",
+    "email": "whiskey-967",
+    "phone": "delta-666",
+    "mobile": "victor-867",
+    "twitter_id": "mike-116",
+    "unique_external_id": "golf-719",
+    "address": "romeo-620",
+    "description": "bravo-615",
+    "job_title": "oscar-966",
+    "language": "delta-435",
+    "time_zone": "charlie-516",
+    "company_id": 85262,
+    "other_companies": [
+      {
+        "company_id": 1,
+        "view_all_tickets": true
+      }
+    ],
+    "active": true,
+    "deleted": true,
+    "contact_type": "juliet-264",
+    "social_handler": {
+      "twitter": "@x"
+    },
+    "facebook_id": 41023,
+    "csat_rating": 12232,
+    "preferred_source": "zulu-382",
+    "custom_fields": {
+      "cf_tier": "a"
+    },
+    "created_at": "2024-01-11T01:46:55Z",
+    "updated_at": "2024-01-01T02:00:00Z"
+  },
+  {
+    "id": 1003,
+    "name": "juliet-771",
+    "email": "uniform-863",
+    "phone": "whiskey-463",
+    "mobile": "delta-226",
+    "twitter_id": "charlie-148",
+    "unique_external_id": "victor-777",
+    "address": "yankee-996",
+    "description": "hotel-203",
+    "job_title": "foxtrot-410",
+    "language": "papa-570",
+    "time_zone": "juliet-771",
+    "company_id": 9643,
+    "other_companies": [
+      {
+        "company_id": 1,
+        "view_all_tickets": true
+      }
+    ],
+    "active": true,
+    "deleted": false,
+    "contact_type": "xray-209",
+    "social_handler": {
+      "twitter": "@x"
+    },
+    "facebook_id": 67429,
+    "csat_rating": 67617,
+    "preferred_source": "victor-683",
+    "custom_fields": {
+      "cf_tier": "a"
+    },
+    "created_at": "2024-01-23T09:56:11Z",
+    "updated_at": "2024-01-01T03:00:00Z"
+  },
+  {
+    "id": 1004,
+    "name": "india-310",
+    "email": "yankee-127",
+    "phone": "quebec-563",
+    "mobile": "victor-456",
+    "twitter_id": "romeo-603",
+    "unique_external_id": "golf-416",
+    "address": "sierra-633",
+    "description": "xray-800",
+    "job_title": "foxtrot-593",
+    "language": "romeo-968",
+    "time_zone": "victor-308",
+    "company_id": 8097,
+    "other_companies": [
+      {
+        "company_id": 1,
+        "view_all_tickets": true
+      }
+    ],
+    "active": true,
+    "deleted": false,
+    "contact_type": "lima-254",
+    "social_handler": {
+      "twitter": "@x"
+    },
+    "facebook_id": 24954,
+    "csat_rating": 62955,
+    "preferred_source": "uniform-556",
+    "custom_fields": {
+      "cf_tier": "a"
+    },
+    "created_at": "2024-01-28T14:08:09Z",
+    "updated_at": "2024-01-01T04:00:00Z"
+  }
+]
