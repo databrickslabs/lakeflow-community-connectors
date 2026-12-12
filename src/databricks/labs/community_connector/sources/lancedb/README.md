@@ -90,6 +90,8 @@ Run the pipeline from the Databricks UI or schedule it as a recurring job.
   - `append` — only rows whose `cursor_field` is above the last-synced value are appended (in batches).
 - Rows written to LanceDB while a run is in progress are picked up by the next run.
 
+> **Use triggered runs, not continuous mode.** Each run pins the table version it starts on and keeps that pin until the run ends (see [How reads work](#how-reads-work)). This is what lets a run finish on a table that receives writes all the time. A long-lived stream therefore never moves past its first version: a pipeline in continuous mode, or a Spark stream with a `ProcessingTime` or continuous trigger, reads the table as it was when the stream started and sees no newer rows until it restarts. Run the pipeline as triggered updates, manually or on a schedule (each update is an `AvailableNow` run with a fresh pin). Continuous mode is not supported.
+
 ---
 
 ## Supported Tables
@@ -100,7 +102,7 @@ There is **no fixed table list** — every table in your LanceDB project is disc
 
 Every mode reads with a plain table scan: the connector sends LanceDB's query endpoint an empty vector, which skips the similarity search and returns rows in storage order. It pages through the table `batch_size` rows at a time, asking each time for rows after the last `_rowid` it received, so the order cannot shift between pages. This is **not** a similarity search — every matching row comes back.
 
-The first time a run touches a table, the connector reads the table's current **version** and pins every query of that run to it. A run therefore reads one consistent snapshot, and rows written while it runs are picked up by the next run, so a run on a table that receives writes all the time still finishes.
+The first time a run touches a table, the connector reads the table's current **version** and pins every query of that run to it. A run therefore reads one consistent snapshot, and rows written while it runs are picked up by the next run, so a run on a table that receives writes all the time still finishes. The pin is not refreshed during a run, which is why continuous mode is not supported (see [Step 4](#step-4-run-and-schedule-the-pipeline)).
 
 The query API has no ORDER BY, so paging relies on the plain scan returning rows in `_rowid` order. That order was checked on LanceDB Cloud with 49,484 rows across 21 fragments, including deleted and updated rows, at page sizes from 1 to 10,000. The connector also checks it on every read. Each page must be strictly increasing in `_rowid` and start after the previous page, and when a scan finishes, its row count must match the service's `count_rows` for the same filter and table version. If either check fails, the read stops with an error rather than skipping rows.
 
