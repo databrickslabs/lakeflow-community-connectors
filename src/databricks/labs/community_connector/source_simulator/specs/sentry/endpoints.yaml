@@ -1,0 +1,83 @@
+# Sentry list endpoints. Synthetic fixtures; a custom handler models the Link-header
+# cursor pagination, the issues lastSeen query and the releases start/end window.
+endpoints:
+  - path: /api/0/organizations/{org}/projects/
+    method: GET
+    corpus: projects
+    handler: databricks.labs.community_connector.source_simulator.specs.sentry.handlers:list_resources
+    strict_params: true
+    response:
+      pagination_style: none
+    params:
+      "per_page":
+        role: ignore
+      "cursor":
+        role: ignore
+  - path: /api/0/organizations/{org}/teams/
+    method: GET
+    corpus: teams
+    handler: databricks.labs.community_connector.source_simulator.specs.sentry.handlers:list_resources
+    strict_params: true
+    response:
+      pagination_style: none
+    params:
+      "per_page":
+        role: ignore
+      "cursor":
+        role: ignore
+      "detailed":
+        role: ignore
+  - path: /api/0/organizations/{org}/members/
+    method: GET
+    corpus: organization_members
+    handler: databricks.labs.community_connector.source_simulator.specs.sentry.handlers:list_resources
+    strict_params: true
+    response:
+      pagination_style: none
+    params:
+      "cursor":
+        role: ignore
+  - path: /api/0/projects/{org}/{project}/issues/
+    method: GET
+    corpus: issues
+    handler: databricks.labs.community_connector.source_simulator.specs.sentry.handlers:list_resources
+    strict_params: true
+    synthesize_future_records:
+      cursor_field: lastSeen
+      count: 3
+    response:
+      pagination_style: none
+    params:
+      "query":
+        role: ignore
+      "sort":
+        role: ignore
+      "limit":
+        role: ignore
+      "cursor":
+        role: ignore
+      "collapse":
+        role: ignore
+  - path: /api/0/organizations/{org}/releases/
+    method: GET
+    corpus: releases
+    handler: databricks.labs.community_connector.source_simulator.specs.sentry.handlers:list_resources
+    strict_params: true
+    synthesize_future_records:
+      cursor_field: dateCreated
+      count: 3
+    response:
+      pagination_style: none
+    params:
+      "per_page":
+        role: ignore
+      "cursor":
+        role: ignore
+      "sort":
+        role: ignore
+      "start":
+        role: ignore
+      "end":
+        role: ignore
+      "project":
+        role: ignore
