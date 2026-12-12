@@ -69,7 +69,10 @@ DEFAULT_IDLE_ADVANCE_SECONDS = 300
 CLOCK_SKEW_SECONDS = 5
 MIN_LOOKBACK_SECONDS = 60
 SNAPSHOT_SEQUENCE = "0"
-REPLAY_TIMEOUT_SECONDS = 300
+# A read of a planned batch fails (and Spark retries the batch) only when the
+# change stream makes no progress for this long: no event and no move of the
+# post-batch resume token. A long oplog scan on a busy cluster keeps going.
+NO_PROGRESS_TIMEOUT_SECONDS = 300
 MAX_INCREMENT = 2**32 - 1
 
 # MongoDB server error codes
@@ -171,6 +174,24 @@ class _TableConfig:  # pylint: disable=too-many-instance-attributes,too-few-publ
             opts.get("idle_advance_seconds"), DEFAULT_IDLE_ADVANCE_SECONDS,
             "idle_advance_seconds", minimum=0
         )
+
+
+class _Progress:
+    """Tracks whether a change stream read still makes progress."""
+
+    def __init__(self) -> None:
+        self._pbrt: Optional[str] = None
+        self._at = time.monotonic()
+
+    def event(self) -> None:
+        self._at = time.monotonic()
+
+    def may_wait(self, stream) -> bool:
+        """After an empty batch: True while the stream is alive and not stalled."""
+        pbrt = token_data(stream.resume_token)
+        if pbrt != self._pbrt:
+            self._pbrt, self._at = pbrt, time.monotonic()
+        return stream.alive and time.monotonic() - self._at < NO_PROGRESS_TIMEOUT_SECONDS
 
 
 class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
@@ -637,22 +658,23 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         ahead: list[str] = []  # tokens of the events after the window, up to the cap
         past_cap = False
         pbrt: Optional[str] = None
-        deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
+        progress = _Progress()
         try:
             with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
                     as stream:
                 while not reached:
                     event = stream.try_next()
                     if event is None:
-                        if not stream.alive or time.monotonic() >= deadline:
+                        if not progress.may_wait(stream):
                             # Returning fewer events than the window holds would make
                             # a replay return more; fail so that the batch is retried.
                             raise RuntimeError(
-                                f"Reading {cfg.namespace} ({flow} flow) did not reach the end "
-                                f"of its batch within {REPLAY_TIMEOUT_SECONDS} seconds; the "
-                                "batch will be retried."
+                                f"Reading {cfg.namespace} ({flow} flow) made no progress for "
+                                f"{NO_PROGRESS_TIMEOUT_SECONDS} seconds before the end of its "
+                                "batch; the batch will be retried."
                             )
                         continue  # the server is still scanning the oplog
+                    progress.event()
                     event_token = token_data(event["_id"])
                     if event_token > until:  # the end event is gone (cannot happen normally)
                         reached = True
@@ -721,18 +743,19 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
 
         rows: list[dict] = []
         reached_end = False
-        deadline = time.monotonic() + REPLAY_TIMEOUT_SECONDS
+        progress = _Progress()
         try:
             with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
                     as stream:
                 while True:
                     event = stream.try_next()
                     if event is None:
-                        if stream.alive and time.monotonic() < deadline:
+                        if progress.may_wait(stream):
                             # An empty batch only means the server is still
                             # scanning; the events up to `end` exist, keep polling.
                             continue
                         break
+                    progress.event()
                     token = token_data(event["_id"])
                     if token > end["token"]:
                         reached_end = True  # `end` itself matched no event of this flow
@@ -752,8 +775,9 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             # Returning a partial batch would let Spark commit `end` and skip the
             # rest of it; fail so that the batch is replayed again.
             raise RuntimeError(
-                f"Replaying a batch of {cfg.namespace} ({flow} flow) did not reach its end "
-                f"offset within {REPLAY_TIMEOUT_SECONDS} seconds; the batch will be retried."
+                f"Replaying a batch of {cfg.namespace} ({flow} flow) made no progress for "
+                f"{NO_PROGRESS_TIMEOUT_SECONDS} seconds before its end offset; the batch will be "
+                "retried."
             )
         return iter(rows), end
 
