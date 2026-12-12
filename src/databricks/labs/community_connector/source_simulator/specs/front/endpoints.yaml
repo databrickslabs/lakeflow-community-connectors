@@ -1,0 +1,96 @@
+# Front Core API list endpoints. The simulator returns the whole corpus in one page.
+endpoints:
+  - path: /conversations
+    method: GET
+    corpus: conversations
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+    params:
+      "q[statuses][]":
+        role: ignore
+      "limit":
+        role: ignore
+      "page_token":
+        role: ignore
+  - path: /contacts
+    method: GET
+    corpus: contacts
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+    params:
+      "limit":
+        role: ignore
+      "page_token":
+        role: ignore
+  - path: /accounts
+    method: GET
+    corpus: accounts
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+    params:
+      "limit":
+        role: ignore
+      "page_token":
+        role: ignore
+      "sort_by":
+        role: ignore
+      "sort_order":
+        role: ignore
+  - path: /teammates
+    method: GET
+    corpus: teammates
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+  - path: /inboxes
+    method: GET
+    corpus: inboxes
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+  - path: /tags
+    method: GET
+    corpus: tags
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: _results
+        extras:
+          _pagination:
+            next: null
+    params:
+      "limit":
+        role: ignore
+      "page_token":
+        role: ignore
+      "sort_by":
+        role: ignore
