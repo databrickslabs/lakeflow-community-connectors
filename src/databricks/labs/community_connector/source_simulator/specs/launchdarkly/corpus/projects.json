@@ -1,0 +1,143 @@
+[
+  {
+    "_id": "yankee-6-pk0",
+    "key": "foxtrot-887",
+    "name": "tango-945",
+    "includeInSnippetByDefault": false,
+    "defaultClientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": true
+    },
+    "tags": [
+      "tango-457"
+    ],
+    "defaultReleasePipelineKey": "golf-789",
+    "_access": {
+      "denied": [
+        {
+          "action": "tango-792"
+        }
+      ],
+      "allowed": []
+    },
+    "_links": {}
+  },
+  {
+    "_id": "sierra-1-pk1",
+    "key": "yankee-586",
+    "name": "alpha-561",
+    "includeInSnippetByDefault": false,
+    "defaultClientSideAvailability": {
+      "usingMobileKey": true,
+      "usingEnvironmentId": true
+    },
+    "tags": [
+      "quebec-662"
+    ],
+    "defaultReleasePipelineKey": "papa-520",
+    "_access": {
+      "denied": [
+        {
+          "action": "oscar-621"
+        },
+        {
+          "action": "sierra-196"
+        }
+      ],
+      "allowed": [
+        {
+          "action": "oscar-459"
+        }
+      ]
+    },
+    "_links": {
+      "key_0": {
+        "href": "tango-229",
+        "type": "echo-875"
+      }
+    }
+  },
+  {
+    "_id": "bravo-33-pk2",
+    "key": "oscar-799",
+    "name": "oscar-946",
+    "includeInSnippetByDefault": true,
+    "defaultClientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": true
+    },
+    "tags": [],
+    "defaultReleasePipelineKey": "november-133",
+    "_access": {
+      "denied": [],
+      "allowed": []
+    },
+    "_links": {
+      "key_0": {
+        "href": "golf-522",
+        "type": "november-177"
+      },
+      "key_1": {
+        "href": "tango-837",
+        "type": "tango-912"
+      }
+    }
+  },
+  {
+    "_id": "whiskey--pk3",
+    "key": "yankee-878",
+    "name": "oscar-661",
+    "includeInSnippetByDefault": false,
+    "defaultClientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": false
+    },
+    "tags": [
+      "lima-349",
+      "delta-176"
+    ],
+    "defaultReleasePipelineKey": "charlie-942",
+    "_access": {
+      "denied": [
+        {
+          "action": "xray-483"
+        },
+        {
+          "action": "yankee-912"
+        }
+      ],
+      "allowed": [
+        {
+          "action": "bravo-123"
+        }
+      ]
+    },
+    "_links": {}
+  },
+  {
+    "_id": "golf-131-pk4",
+    "key": "foxtrot-843",
+    "name": "india-651",
+    "includeInSnippetByDefault": true,
+    "defaultClientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": false
+    },
+    "tags": [],
+    "defaultReleasePipelineKey": "victor-649",
+    "_access": {
+      "denied": [],
+      "allowed": []
+    },
+    "_links": {
+      "key_0": {
+        "href": "tango-936",
+        "type": "echo-465"
+      },
+      "key_1": {
+        "href": "whiskey-681",
+        "type": "bravo-965"
+      }
+    }
+  }
+]
