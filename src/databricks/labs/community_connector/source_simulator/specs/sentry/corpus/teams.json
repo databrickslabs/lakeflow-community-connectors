@@ -1,0 +1,113 @@
+[
+  {
+    "id": "alpha-65-pk0",
+    "slug": "lima-131",
+    "name": "juliet-190",
+    "dateCreated": "2024-01-05T15:25:50Z",
+    "isMember": true,
+    "teamRole": "charlie-592",
+    "flags": {
+      "idp:provisioned": true
+    },
+    "access": [
+      "hotel-548",
+      "foxtrot-531"
+    ],
+    "hasAccess": false,
+    "isPending": true,
+    "memberCount": 18278,
+    "avatar": {
+      "avatarType": "juliet-787",
+      "avatarUuid": "lima-753",
+      "avatarUrl": "whiskey-609"
+    }
+  },
+  {
+    "id": "tango-64-pk1",
+    "slug": "echo-231",
+    "name": "whiskey-957",
+    "dateCreated": "2024-01-22T09:13:48Z",
+    "isMember": true,
+    "teamRole": "charlie-473",
+    "flags": {
+      "idp:provisioned": false
+    },
+    "access": [],
+    "hasAccess": true,
+    "isPending": true,
+    "memberCount": 49357,
+    "avatar": {
+      "avatarType": "kilo-631",
+      "avatarUuid": "yankee-264",
+      "avatarUrl": "quebec-920"
+    }
+  },
+  {
+    "id": "golf-685-pk2",
+    "slug": "india-902",
+    "name": "uniform-544",
+    "dateCreated": "2024-01-02T15:57:28Z",
+    "isMember": false,
+    "teamRole": "charlie-771",
+    "flags": {
+      "idp:provisioned": true
+    },
+    "access": [
+      "uniform-274"
+    ],
+    "hasAccess": false,
+    "isPending": true,
+    "memberCount": 35073,
+    "avatar": {
+      "avatarType": "india-139",
+      "avatarUuid": "romeo-264",
+      "avatarUrl": "romeo-889"
+    }
+  },
+  {
+    "id": "echo-740-pk3",
+    "slug": "quebec-970",
+    "name": "whiskey-392",
+    "dateCreated": "2024-01-12T18:35:05Z",
+    "isMember": true,
+    "teamRole": "india-145",
+    "flags": {
+      "idp:provisioned": false
+    },
+    "access": [
+      "foxtrot-605",
+      "mike-431"
+    ],
+    "hasAccess": true,
+    "isPending": false,
+    "memberCount": 76709,
+    "avatar": {
+      "avatarType": "xray-992",
+      "avatarUuid": "alpha-964",
+      "avatarUrl": "november-659"
+    }
+  },
+  {
+    "id": "kilo-808-pk4",
+    "slug": "hotel-426",
+    "name": "lima-369",
+    "dateCreated": "2024-01-17T04:52:02Z",
+    "isMember": true,
+    "teamRole": "bravo-410",
+    "flags": {
+      "idp:provisioned": true
+    },
+    "access": [
+      "quebec-180",
+      "mike-963"
+    ],
+    "hasAccess": false,
+    "isPending": true,
+    "memberCount": 25459,
+    "avatar": {
+      "avatarType": "quebec-222",
+      "avatarUuid": "echo-781",
+      "avatarUrl": "charlie-266"
+    }
+  }
+]

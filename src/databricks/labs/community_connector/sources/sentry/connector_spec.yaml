@@ -1,0 +1,29 @@
+display_name: Sentry
+connection:
+  parameters:
+    - name: auth_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        Sentry auth token (Internal Integration token or organization/personal token)
+        with read scopes for the tables you ingest (org:read, event:read,
+        project:releases, member:read).
+    - name: organization
+      type: string
+      required: true
+      description: Organization slug.
+    - name: hostname
+      type: string
+      required: false
+      description: >
+        Sentry host for self-hosted or regional instances, for example de.sentry.io.
+        Defaults to sentry.io.
+    - name: projects
+      type: string
+      required: false
+      description: >
+        Comma-separated project slugs that restrict the issues and releases tables.
+        Empty means all projects the token can access.
+external_options_allowlist: "start_timestamp,max_records_per_batch,window_seconds"
+experimental: true
