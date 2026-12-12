@@ -1,0 +1,258 @@
+[
+  {
+    "uri": "https://api.calendly.com/scheduled_events/EVT0",
+    "id": "EVT0",
+    "name": "bravo-925",
+    "status": "active",
+    "start_time": "2024-02-01T10:00:00Z",
+    "end_time": "2024-02-01T10:30:00Z",
+    "event_type": "charlie-697",
+    "created_at": "2024-01-01T09:00:00Z",
+    "updated_at": "2024-01-10T09:00:00Z",
+    "meeting_notes_plain": "tango-873",
+    "meeting_notes_html": "india-273",
+    "location": {
+      "type": "tango-116",
+      "location": "oscar-949",
+      "join_url": "delta-763",
+      "status": "charlie-467",
+      "additional_info": "hotel-946",
+      "data": "echo-612"
+    },
+    "invitees_counter": {
+      "active": 36247,
+      "limit": 74643,
+      "total": 85091
+    },
+    "event_memberships": [
+      {
+        "user": "kilo-987",
+        "user_email": "tango-939",
+        "user_name": "papa-184",
+        "buffered_start_time": "2024-01-06T07:59:22Z",
+        "buffered_end_time": "2024-01-10T16:24:22Z"
+      }
+    ],
+    "event_guests": [
+      {
+        "email": "india-462",
+        "created_at": "2024-01-31T08:34:33Z",
+        "updated_at": "2024-01-12T09:15:36Z"
+      }
+    ],
+    "calendar_event": {
+      "kind": "mike-312",
+      "external_id": "victor-556"
+    },
+    "cancellation": {
+      "canceled_by": "echo-835",
+      "canceler_type": "xray-583",
+      "reason": "golf-848",
+      "created_at": "2024-01-16T09:10:06Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/scheduled_events/EVT1",
+    "id": "EVT1",
+    "name": "echo-678",
+    "status": "canceled",
+    "start_time": "2024-02-02T10:00:00Z",
+    "end_time": "2024-02-02T10:30:00Z",
+    "event_type": "echo-730",
+    "created_at": "2024-01-02T09:00:00Z",
+    "updated_at": "2024-01-11T09:00:00Z",
+    "meeting_notes_plain": "kilo-291",
+    "meeting_notes_html": "uniform-773",
+    "location": {
+      "type": "victor-325",
+      "location": "romeo-792",
+      "join_url": "charlie-776",
+      "status": "alpha-916",
+      "additional_info": "hotel-877",
+      "data": "romeo-945"
+    },
+    "invitees_counter": {
+      "active": 6110,
+      "limit": 99835,
+      "total": 26127
+    },
+    "event_memberships": [
+      {
+        "user": "echo-236",
+        "user_email": "charlie-838",
+        "user_name": "india-132",
+        "buffered_start_time": "2024-01-18T01:54:28Z",
+        "buffered_end_time": "2024-01-21T20:56:17Z"
+      }
+    ],
+    "event_guests": [],
+    "calendar_event": {
+      "kind": "victor-551",
+      "external_id": "uniform-979"
+    },
+    "cancellation": {
+      "canceled_by": "whiskey-102",
+      "canceler_type": "delta-432",
+      "reason": "lima-806",
+      "created_at": "2024-01-15T18:30:16Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/scheduled_events/EVT2",
+    "id": "EVT2",
+    "name": "charlie-683",
+    "status": "active",
+    "start_time": "2024-02-03T10:00:00Z",
+    "end_time": "2024-02-03T10:30:00Z",
+    "event_type": "india-384",
+    "created_at": "2024-01-03T09:00:00Z",
+    "updated_at": "2024-01-12T09:00:00Z",
+    "meeting_notes_plain": "victor-947",
+    "meeting_notes_html": "xray-499",
+    "location": {
+      "type": "lima-706",
+      "location": "victor-979",
+      "join_url": "alpha-581",
+      "status": "kilo-576",
+      "additional_info": "yankee-381",
+      "data": "zulu-932"
+    },
+    "invitees_counter": {
+      "active": 84196,
+      "limit": 76725,
+      "total": 8594
+    },
+    "event_memberships": [
+      {
+        "user": "mike-310",
+        "user_email": "tango-279",
+        "user_name": "zulu-308",
+        "buffered_start_time": "2024-01-29T20:53:34Z",
+        "buffered_end_time": "2024-01-18T03:51:31Z"
+      },
+      {
+        "user": "juliet-800",
+        "user_email": "quebec-489",
+        "user_name": "november-363",
+        "buffered_start_time": "2024-01-21T03:57:57Z",
+        "buffered_end_time": "2024-01-18T23:37:34Z"
+      }
+    ],
+    "event_guests": [],
+    "calendar_event": {
+      "kind": "lima-635",
+      "external_id": "lima-275"
+    },
+    "cancellation": {
+      "canceled_by": "papa-764",
+      "canceler_type": "zulu-306",
+      "reason": "papa-279",
+      "created_at": "2024-01-20T04:44:32Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/scheduled_events/EVT3",
+    "id": "EVT3",
+    "name": "echo-787",
+    "status": "canceled",
+    "start_time": "2024-02-04T10:00:00Z",
+    "end_time": "2024-02-04T10:30:00Z",
+    "event_type": "bravo-321",
+    "created_at": "2024-01-04T09:00:00Z",
+    "updated_at": "2024-01-13T09:00:00Z",
+    "meeting_notes_plain": "kilo-833",
+    "meeting_notes_html": "yankee-729",
+    "location": {
+      "type": "whiskey-149",
+      "location": "uniform-464",
+      "join_url": "zulu-363",
+      "status": "juliet-765",
+      "additional_info": "echo-910",
+      "data": "lima-519"
+    },
+    "invitees_counter": {
+      "active": 75976,
+      "limit": 15149,
+      "total": 96667
+    },
+    "event_memberships": [
+      {
+        "user": "mike-495",
+        "user_email": "november-596",
+        "user_name": "yankee-131",
+        "buffered_start_time": "2024-01-12T17:35:15Z",
+        "buffered_end_time": "2024-01-14T04:52:25Z"
+      }
+    ],
+    "event_guests": [],
+    "calendar_event": {
+      "kind": "mike-396",
+      "external_id": "echo-608"
+    },
+    "cancellation": {
+      "canceled_by": "quebec-165",
+      "canceler_type": "zulu-534",
+      "reason": "whiskey-791",
+      "created_at": "2024-01-26T15:08:06Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/scheduled_events/EVT4",
+    "id": "EVT4",
+    "name": "india-569",
+    "status": "active",
+    "start_time": "2024-02-05T10:00:00Z",
+    "end_time": "2024-02-05T10:30:00Z",
+    "event_type": "zulu-140",
+    "created_at": "2024-01-05T09:00:00Z",
+    "updated_at": "2024-01-14T09:00:00Z",
+    "meeting_notes_plain": "kilo-397",
+    "meeting_notes_html": "whiskey-663",
+    "location": {
+      "type": "delta-557",
+      "location": "juliet-700",
+      "join_url": "xray-857",
+      "status": "romeo-391",
+      "additional_info": "quebec-770",
+      "data": "kilo-346"
+    },
+    "invitees_counter": {
+      "active": 21523,
+      "limit": 93044,
+      "total": 98567
+    },
+    "event_memberships": [
+      {
+        "user": "alpha-940",
+        "user_email": "sierra-623",
+        "user_name": "papa-567",
+        "buffered_start_time": "2024-01-18T10:00:28Z",
+        "buffered_end_time": "2024-01-06T16:16:01Z"
+      },
+      {
+        "user": "uniform-354",
+        "user_email": "foxtrot-416",
+        "user_name": "papa-999",
+        "buffered_start_time": "2024-01-12T03:54:53Z",
+        "buffered_end_time": "2024-01-10T16:53:58Z"
+      }
+    ],
+    "event_guests": [
+      {
+        "email": "quebec-565",
+        "created_at": "2024-01-15T18:00:34Z",
+        "updated_at": "2024-01-30T04:37:22Z"
+      }
+    ],
+    "calendar_event": {
+      "kind": "lima-150",
+      "external_id": "whiskey-776"
+    },
+    "cancellation": {
+      "canceled_by": "delta-387",
+      "canceler_type": "foxtrot-325",
+      "reason": "golf-156",
+      "created_at": "2024-01-01T12:33:00Z"
+    }
+  }
+]

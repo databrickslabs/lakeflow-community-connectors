@@ -1,0 +1,264 @@
+[
+  {
+    "uri": "https://api.calendly.com/event_types/ET0",
+    "name": "zulu-639",
+    "slug": "papa-830",
+    "color": "kilo-585",
+    "kind": "oscar-549",
+    "type": "golf-742",
+    "pooling_type": "charlie-406",
+    "booking_method": "xray-242",
+    "locale": "delta-685",
+    "internal_note": "mike-830",
+    "active": true,
+    "admin_managed": false,
+    "secret": false,
+    "is_paid": false,
+    "duration": 67.09,
+    "duration_options": [
+      64637
+    ],
+    "position": 48481,
+    "scheduling_url": "echo-519",
+    "description_plain": "juliet-734",
+    "description_html": "golf-162",
+    "created_at": "2024-01-12T06:22:14Z",
+    "updated_at": "2024-01-10T09:00:00Z",
+    "deleted_at": "2024-01-12T10:52:35Z",
+    "profile": {
+      "type": "xray-617",
+      "name": "lima-783",
+      "owner": "foxtrot-909"
+    },
+    "locations": [
+      {
+        "kind": "sierra-241",
+        "location": "bravo-224",
+        "additional_info": "delta-478",
+        "phone_number": "uniform-468"
+      },
+      {
+        "kind": "juliet-595",
+        "location": "yankee-919",
+        "additional_info": "victor-854",
+        "phone_number": "echo-324"
+      }
+    ],
+    "custom_questions": [
+      {
+        "type": "papa-361",
+        "name": "hotel-613",
+        "position": 15384,
+        "enabled": true,
+        "required": true,
+        "include_other": true,
+        "answer_choices": [
+          "whiskey-986"
+        ]
+      },
+      {
+        "type": "oscar-994",
+        "name": "bravo-956",
+        "position": 89663,
+        "enabled": false,
+        "required": false,
+        "include_other": false,
+        "answer_choices": [
+          "sierra-171",
+          "alpha-279"
+        ]
+      }
+    ]
+  },
+  {
+    "uri": "https://api.calendly.com/event_types/ET1",
+    "name": "sierra-350",
+    "slug": "oscar-904",
+    "color": "juliet-327",
+    "kind": "november-265",
+    "type": "tango-233",
+    "pooling_type": "whiskey-226",
+    "booking_method": "tango-989",
+    "locale": "juliet-490",
+    "internal_note": "golf-196",
+    "active": true,
+    "admin_managed": false,
+    "secret": false,
+    "is_paid": false,
+    "duration": 82.38,
+    "duration_options": [],
+    "position": 21505,
+    "scheduling_url": "victor-902",
+    "description_plain": "papa-179",
+    "description_html": "tango-815",
+    "created_at": "2024-01-30T01:17:03Z",
+    "updated_at": "2024-01-11T09:00:00Z",
+    "deleted_at": "2024-01-11T01:00:13Z",
+    "profile": {
+      "type": "xray-562",
+      "name": "lima-823",
+      "owner": "hotel-957"
+    },
+    "locations": [],
+    "custom_questions": [
+      {
+        "type": "kilo-419",
+        "name": "sierra-721",
+        "position": 5983,
+        "enabled": true,
+        "required": true,
+        "include_other": false,
+        "answer_choices": []
+      },
+      {
+        "type": "india-971",
+        "name": "echo-892",
+        "position": 26607,
+        "enabled": true,
+        "required": false,
+        "include_other": false,
+        "answer_choices": []
+      }
+    ]
+  },
+  {
+    "uri": "https://api.calendly.com/event_types/ET2",
+    "name": "quebec-830",
+    "slug": "sierra-944",
+    "color": "zulu-100",
+    "kind": "mike-585",
+    "type": "tango-946",
+    "pooling_type": "victor-571",
+    "booking_method": "papa-772",
+    "locale": "yankee-298",
+    "internal_note": "xray-823",
+    "active": true,
+    "admin_managed": true,
+    "secret": false,
+    "is_paid": true,
+    "duration": 243.98,
+    "duration_options": [],
+    "position": 83218,
+    "scheduling_url": "papa-871",
+    "description_plain": "uniform-170",
+    "description_html": "romeo-849",
+    "created_at": "2024-01-09T23:13:11Z",
+    "updated_at": "2024-01-12T09:00:00Z",
+    "deleted_at": "2024-01-19T04:24:14Z",
+    "profile": {
+      "type": "xray-267",
+      "name": "juliet-833",
+      "owner": "whiskey-170"
+    },
+    "locations": [
+      {
+        "kind": "charlie-491",
+        "location": "echo-918",
+        "additional_info": "victor-873",
+        "phone_number": "oscar-125"
+      },
+      {
+        "kind": "oscar-768",
+        "location": "quebec-252",
+        "additional_info": "romeo-981",
+        "phone_number": "golf-993"
+      }
+    ],
+    "custom_questions": []
+  },
+  {
+    "uri": "https://api.calendly.com/event_types/ET3",
+    "name": "delta-856",
+    "slug": "delta-934",
+    "color": "papa-188",
+    "kind": "hotel-376",
+    "type": "lima-457",
+    "pooling_type": "romeo-998",
+    "booking_method": "yankee-401",
+    "locale": "delta-237",
+    "internal_note": "uniform-748",
+    "active": true,
+    "admin_managed": false,
+    "secret": false,
+    "is_paid": true,
+    "duration": 223.17,
+    "duration_options": [],
+    "position": 8879,
+    "scheduling_url": "bravo-878",
+    "description_plain": "golf-926",
+    "description_html": "lima-686",
+    "created_at": "2024-01-25T01:48:31Z",
+    "updated_at": "2024-01-13T09:00:00Z",
+    "deleted_at": "2024-01-26T21:31:32Z",
+    "profile": {
+      "type": "echo-996",
+      "name": "whiskey-882",
+      "owner": "alpha-497"
+    },
+    "locations": [],
+    "custom_questions": []
+  },
+  {
+    "uri": "https://api.calendly.com/event_types/ET4",
+    "name": "lima-990",
+    "slug": "papa-423",
+    "color": "zulu-306",
+    "kind": "quebec-599",
+    "type": "uniform-446",
+    "pooling_type": "uniform-738",
+    "booking_method": "foxtrot-620",
+    "locale": "quebec-681",
+    "internal_note": "yankee-618",
+    "active": true,
+    "admin_managed": false,
+    "secret": true,
+    "is_paid": true,
+    "duration": 332.89,
+    "duration_options": [],
+    "position": 98627,
+    "scheduling_url": "sierra-999",
+    "description_plain": "oscar-639",
+    "description_html": "xray-775",
+    "created_at": "2024-01-05T12:59:57Z",
+    "updated_at": "2024-01-14T09:00:00Z",
+    "deleted_at": "2024-01-26T00:45:44Z",
+    "profile": {
+      "type": "uniform-238",
+      "name": "romeo-901",
+      "owner": "november-360"
+    },
+    "locations": [
+      {
+        "kind": "foxtrot-705",
+        "location": "quebec-249",
+        "additional_info": "november-818",
+        "phone_number": "whiskey-763"
+      }
+    ],
+    "custom_questions": [
+      {
+        "type": "bravo-820",
+        "name": "juliet-289",
+        "position": 29244,
+        "enabled": false,
+        "required": false,
+        "include_other": false,
+        "answer_choices": [
+          "zulu-787",
+          "oscar-923"
+        ]
+      },
+      {
+        "type": "oscar-605",
+        "name": "echo-916",
+        "position": 8586,
+        "enabled": false,
+        "required": false,
+        "include_other": false,
+        "answer_choices": [
+          "yankee-348"
+        ]
+      }
+    ]
+  }
+]
