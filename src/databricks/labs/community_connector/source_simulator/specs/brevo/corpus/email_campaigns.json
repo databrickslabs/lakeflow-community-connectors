@@ -1,0 +1,523 @@
+[
+  {
+    "id": 1000,
+    "name": "uniform-798",
+    "subject": "sierra-782",
+    "subjectA": "golf-251",
+    "subjectB": "yankee-528",
+    "type": "echo-254",
+    "status": "golf-147",
+    "createdAt": "2024-01-01T00:00:00Z",
+    "modifiedAt": "2024-01-01T12:00:00Z",
+    "scheduledAt": "2024-01-01T06:00:00Z",
+    "sentDate": "charlie-484",
+    "htmlContent": "november-119",
+    "header": "charlie-251",
+    "footer": "whiskey-365",
+    "previewText": "oscar-529",
+    "replyTo": "kilo-808",
+    "toField": "foxtrot-485",
+    "tag": "zulu-230",
+    "shareLink": "mike-936",
+    "testSent": true,
+    "abTesting": false,
+    "mirrorActive": false,
+    "inlineImageActivation": true,
+    "sendAtBestTime": true,
+    "splitRule": 80785,
+    "winnerCriteria": "sierra-907",
+    "winnerDelay": 9095,
+    "utmCampaignValue": "juliet-991",
+    "utmMedium": "lima-867",
+    "utmSource": "india-915",
+    "sender": {
+      "id": 66907,
+      "name": "november-942",
+      "email": "hotel-171"
+    },
+    "recipients": {
+      "lists": [
+        66691,
+        83681
+      ],
+      "exclusionLists": [],
+      "segments": [
+        87182,
+        59832
+      ],
+      "excludedSegments": []
+    },
+    "emailExpirationDate": {
+      "duration": 44280,
+      "unit": "papa-785"
+    },
+    "statistics": {
+      "globalStats": {
+        "appleMppOpens": 58965,
+        "clickers": 69082,
+        "complaints": 28339,
+        "delivered": 86048,
+        "hardBounces": 76023,
+        "softBounces": 21452,
+        "opensRate": 101.11,
+        "sent": 38124,
+        "trackableViews": 69363,
+        "trackableViewsRate": 757.25,
+        "uniqueClicks": 83080,
+        "uniqueViews": 52123,
+        "unsubscriptions": 94480,
+        "viewed": 32320,
+        "estimatedViews": 60016,
+        "deferred": 39230
+      },
+      "campaignStats": [],
+      "linksStats": {
+        "key_0": 42979,
+        "key_1": 85284
+      },
+      "statsByDomain": {},
+      "mirrorClick": 31960,
+      "remaining": 78848
+    }
+  },
+  {
+    "id": 1001,
+    "name": "hotel-843",
+    "subject": "yankee-523",
+    "subjectA": "oscar-916",
+    "subjectB": "foxtrot-631",
+    "type": "mike-670",
+    "status": "zulu-914",
+    "createdAt": "2024-01-02T00:00:00Z",
+    "modifiedAt": "2024-01-02T12:00:00Z",
+    "scheduledAt": "2024-01-02T06:00:00Z",
+    "sentDate": "alpha-148",
+    "htmlContent": "sierra-375",
+    "header": "mike-178",
+    "footer": "quebec-702",
+    "previewText": "victor-839",
+    "replyTo": "golf-302",
+    "toField": "echo-793",
+    "tag": "tango-672",
+    "shareLink": "sierra-863",
+    "testSent": false,
+    "abTesting": true,
+    "mirrorActive": false,
+    "inlineImageActivation": false,
+    "sendAtBestTime": false,
+    "splitRule": 21873,
+    "winnerCriteria": "november-891",
+    "winnerDelay": 74014,
+    "utmCampaignValue": "juliet-920",
+    "utmMedium": "golf-421",
+    "utmSource": "mike-177",
+    "sender": {
+      "id": 56104,
+      "name": "echo-481",
+      "email": "papa-882"
+    },
+    "recipients": {
+      "lists": [],
+      "exclusionLists": [
+        13515
+      ],
+      "segments": [],
+      "excludedSegments": []
+    },
+    "emailExpirationDate": {
+      "duration": 5937,
+      "unit": "papa-854"
+    },
+    "statistics": {
+      "globalStats": {
+        "appleMppOpens": 80853,
+        "clickers": 57440,
+        "complaints": 78847,
+        "delivered": 75984,
+        "hardBounces": 73808,
+        "softBounces": 16616,
+        "opensRate": 894.42,
+        "sent": 76201,
+        "trackableViews": 61826,
+        "trackableViewsRate": 332.4,
+        "uniqueClicks": 92177,
+        "uniqueViews": 26574,
+        "unsubscriptions": 53825,
+        "viewed": 87304,
+        "estimatedViews": 41059,
+        "deferred": 79614
+      },
+      "campaignStats": [],
+      "linksStats": {
+        "key_0": 34037
+      },
+      "statsByDomain": {
+        "key_0": {
+          "appleMppOpens": 91436,
+          "clickers": 94778,
+          "complaints": 91282,
+          "delivered": 18722,
+          "hardBounces": 1207,
+          "softBounces": 43094,
+          "opensRate": 598.44,
+          "sent": 93114,
+          "trackableViews": 90539,
+          "trackableViewsRate": 322.61,
+          "uniqueClicks": 14321,
+          "uniqueViews": 16795,
+          "unsubscriptions": 40343,
+          "viewed": 40388,
+          "estimatedViews": 43404,
+          "deferred": 67816
+        }
+      },
+      "mirrorClick": 28625,
+      "remaining": 388
+    }
+  },
+  {
+    "id": 1002,
+    "name": "golf-109",
+    "subject": "papa-924",
+    "subjectA": "delta-886",
+    "subjectB": "hotel-306",
+    "type": "foxtrot-690",
+    "status": "kilo-692",
+    "createdAt": "2024-01-03T00:00:00Z",
+    "modifiedAt": "2024-01-03T12:00:00Z",
+    "scheduledAt": "2024-01-03T06:00:00Z",
+    "sentDate": "foxtrot-364",
+    "htmlContent": "yankee-235",
+    "header": "echo-979",
+    "footer": "victor-535",
+    "previewText": "uniform-181",
+    "replyTo": "alpha-161",
+    "toField": "india-555",
+    "tag": "juliet-324",
+    "shareLink": "foxtrot-834",
+    "testSent": true,
+    "abTesting": true,
+    "mirrorActive": true,
+    "inlineImageActivation": true,
+    "sendAtBestTime": true,
+    "splitRule": 91497,
+    "winnerCriteria": "november-152",
+    "winnerDelay": 98733,
+    "utmCampaignValue": "lima-750",
+    "utmMedium": "lima-113",
+    "utmSource": "charlie-231",
+    "sender": {
+      "id": 1614,
+      "name": "whiskey-520",
+      "email": "foxtrot-702"
+    },
+    "recipients": {
+      "lists": [
+        44460,
+        47652
+      ],
+      "exclusionLists": [
+        3134,
+        79264
+      ],
+      "segments": [
+        22584
+      ],
+      "excludedSegments": []
+    },
+    "emailExpirationDate": {
+      "duration": 50889,
+      "unit": "uniform-371"
+    },
+    "statistics": {
+      "globalStats": {
+        "appleMppOpens": 46861,
+        "clickers": 55096,
+        "complaints": 60082,
+        "delivered": 35665,
+        "hardBounces": 25365,
+        "softBounces": 8757,
+        "opensRate": 686.82,
+        "sent": 85079,
+        "trackableViews": 75085,
+        "trackableViewsRate": 515.39,
+        "uniqueClicks": 38712,
+        "uniqueViews": 84161,
+        "unsubscriptions": 16078,
+        "viewed": 39694,
+        "estimatedViews": 49749,
+        "deferred": 35973
+      },
+      "campaignStats": [
+        {
+          "appleMppOpens": 77097,
+          "clickers": 61190,
+          "complaints": 59318,
+          "delivered": 25717,
+          "hardBounces": 36970,
+          "softBounces": 37223,
+          "opensRate": 471.98,
+          "sent": 18042,
+          "trackableViews": 59459,
+          "trackableViewsRate": 434.32,
+          "uniqueClicks": 57507,
+          "uniqueViews": 6810,
+          "unsubscriptions": 85767,
+          "viewed": 65079,
+          "estimatedViews": 74118,
+          "deferred": 16639,
+          "listId": 19904
+        }
+      ],
+      "linksStats": {
+        "key_0": 47790
+      },
+      "statsByDomain": {
+        "key_0": {
+          "appleMppOpens": 2503,
+          "clickers": 28825,
+          "complaints": 71096,
+          "delivered": 40255,
+          "hardBounces": 15956,
+          "softBounces": 51691,
+          "opensRate": 238.87,
+          "sent": 7809,
+          "trackableViews": 31005,
+          "trackableViewsRate": 791.49,
+          "uniqueClicks": 80885,
+          "uniqueViews": 47415,
+          "unsubscriptions": 48693,
+          "viewed": 85051,
+          "estimatedViews": 29800,
+          "deferred": 19884
+        },
+        "key_1": {
+          "appleMppOpens": 53941,
+          "clickers": 100,
+          "complaints": 77554,
+          "delivered": 73961,
+          "hardBounces": 13125,
+          "softBounces": 55264,
+          "opensRate": 351.84,
+          "sent": 31339,
+          "trackableViews": 900,
+          "trackableViewsRate": 788.93,
+          "uniqueClicks": 10215,
+          "uniqueViews": 14388,
+          "unsubscriptions": 98279,
+          "viewed": 99071,
+          "estimatedViews": 67404,
+          "deferred": 83086
+        }
+      },
+      "mirrorClick": 78492,
+      "remaining": 33839
+    }
+  },
+  {
+    "id": 1003,
+    "name": "bravo-842",
+    "subject": "sierra-857",
+    "subjectA": "sierra-256",
+    "subjectB": "golf-913",
+    "type": "alpha-161",
+    "status": "romeo-201",
+    "createdAt": "2024-01-04T00:00:00Z",
+    "modifiedAt": "2024-01-04T12:00:00Z",
+    "scheduledAt": "2024-01-04T06:00:00Z",
+    "sentDate": "whiskey-274",
+    "htmlContent": "lima-413",
+    "header": "papa-987",
+    "footer": "november-129",
+    "previewText": "alpha-904",
+    "replyTo": "whiskey-353",
+    "toField": "zulu-794",
+    "tag": "oscar-189",
+    "shareLink": "juliet-632",
+    "testSent": false,
+    "abTesting": false,
+    "mirrorActive": true,
+    "inlineImageActivation": false,
+    "sendAtBestTime": false,
+    "splitRule": 23494,
+    "winnerCriteria": "delta-292",
+    "winnerDelay": 82450,
+    "utmCampaignValue": "uniform-465",
+    "utmMedium": "foxtrot-429",
+    "utmSource": "bravo-137",
+    "sender": {
+      "id": 59891,
+      "name": "xray-166",
+      "email": "november-682"
+    },
+    "recipients": {
+      "lists": [
+        75879
+      ],
+      "exclusionLists": [
+        52576
+      ],
+      "segments": [
+        52568
+      ],
+      "excludedSegments": [
+        29309
+      ]
+    },
+    "emailExpirationDate": {
+      "duration": 45232,
+      "unit": "oscar-809"
+    },
+    "statistics": {
+      "globalStats": {
+        "appleMppOpens": 94880,
+        "clickers": 14092,
+        "complaints": 83822,
+        "delivered": 1408,
+        "hardBounces": 47629,
+        "softBounces": 35205,
+        "opensRate": 625.78,
+        "sent": 70043,
+        "trackableViews": 28022,
+        "trackableViewsRate": 850.03,
+        "uniqueClicks": 50616,
+        "uniqueViews": 75017,
+        "unsubscriptions": 83979,
+        "viewed": 57703,
+        "estimatedViews": 3816,
+        "deferred": 82618
+      },
+      "campaignStats": [
+        {
+          "appleMppOpens": 24427,
+          "clickers": 70252,
+          "complaints": 98307,
+          "delivered": 19132,
+          "hardBounces": 35285,
+          "softBounces": 56063,
+          "opensRate": 866.8,
+          "sent": 92031,
+          "trackableViews": 50925,
+          "trackableViewsRate": 969.03,
+          "uniqueClicks": 94637,
+          "uniqueViews": 12829,
+          "unsubscriptions": 914,
+          "viewed": 15578,
+          "estimatedViews": 93662,
+          "deferred": 35372,
+          "listId": 24250
+        }
+      ],
+      "linksStats": {
+        "key_0": 67371
+      },
+      "statsByDomain": {
+        "key_0": {
+          "appleMppOpens": 74508,
+          "clickers": 12654,
+          "complaints": 14452,
+          "delivered": 93263,
+          "hardBounces": 49316,
+          "softBounces": 71841,
+          "opensRate": 140.74,
+          "sent": 89328,
+          "trackableViews": 4777,
+          "trackableViewsRate": 435.74,
+          "uniqueClicks": 83667,
+          "uniqueViews": 34868,
+          "unsubscriptions": 74866,
+          "viewed": 86420,
+          "estimatedViews": 16432,
+          "deferred": 94562
+        }
+      },
+      "mirrorClick": 87353,
+      "remaining": 30791
+    }
+  },
+  {
+    "id": 1004,
+    "name": "uniform-878",
+    "subject": "foxtrot-358",
+    "subjectA": "whiskey-123",
+    "subjectB": "zulu-946",
+    "type": "quebec-171",
+    "status": "foxtrot-243",
+    "createdAt": "2024-01-05T00:00:00Z",
+    "modifiedAt": "2024-01-05T12:00:00Z",
+    "scheduledAt": "2024-01-05T06:00:00Z",
+    "sentDate": "romeo-835",
+    "htmlContent": "kilo-574",
+    "header": "november-844",
+    "footer": "xray-471",
+    "previewText": "papa-888",
+    "replyTo": "india-572",
+    "toField": "tango-539",
+    "tag": "delta-909",
+    "shareLink": "bravo-943",
+    "testSent": false,
+    "abTesting": false,
+    "mirrorActive": true,
+    "inlineImageActivation": false,
+    "sendAtBestTime": false,
+    "splitRule": 53955,
+    "winnerCriteria": "golf-727",
+    "winnerDelay": 14989,
+    "utmCampaignValue": "uniform-335",
+    "utmMedium": "juliet-447",
+    "utmSource": "whiskey-590",
+    "sender": {
+      "id": 87671,
+      "name": "victor-326",
+      "email": "charlie-502"
+    },
+    "recipients": {
+      "lists": [
+        42627,
+        53098
+      ],
+      "exclusionLists": [
+        59326,
+        51279
+      ],
+      "segments": [
+        65246
+      ],
+      "excludedSegments": [
+        97669,
+        44988
+      ]
+    },
+    "emailExpirationDate": {
+      "duration": 38516,
+      "unit": "tango-813"
+    },
+    "statistics": {
+      "globalStats": {
+        "appleMppOpens": 40704,
+        "clickers": 35395,
+        "complaints": 1976,
+        "delivered": 58053,
+        "hardBounces": 42580,
+        "softBounces": 7325,
+        "opensRate": 415.8,
+        "sent": 37041,
+        "trackableViews": 66253,
+        "trackableViewsRate": 763.03,
+        "uniqueClicks": 75119,
+        "uniqueViews": 19266,
+        "unsubscriptions": 50883,
+        "viewed": 78326,
+        "estimatedViews": 92389,
+        "deferred": 16973
+      },
+      "campaignStats": [],
+      "linksStats": {
+        "key_0": 37512
+      },
+      "statsByDomain": {},
+      "mirrorClick": 91968,
+      "remaining": 47535
+    }
+  }
+]

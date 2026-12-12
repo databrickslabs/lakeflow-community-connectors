@@ -1,0 +1,100 @@
+[
+  {
+    "id": 1000,
+    "email": "papa-887",
+    "emailBlacklisted": true,
+    "smsBlacklisted": false,
+    "whatsappBlacklisted": true,
+    "createdAt": "2024-01-01T00:00:00Z",
+    "modifiedAt": "2024-01-01T12:00:00Z",
+    "listIds": [
+      31500
+    ],
+    "listUnsubscribed": [
+      45687,
+      7720
+    ],
+    "consentGroups": [],
+    "attributes": {}
+  },
+  {
+    "id": 1001,
+    "email": "delta-857",
+    "emailBlacklisted": false,
+    "smsBlacklisted": true,
+    "whatsappBlacklisted": false,
+    "createdAt": "2024-01-02T00:00:00Z",
+    "modifiedAt": "2024-01-02T12:00:00Z",
+    "listIds": [
+      85617
+    ],
+    "listUnsubscribed": [
+      26821,
+      38044
+    ],
+    "consentGroups": [],
+    "attributes": {
+      "key_0": "india-263"
+    }
+  },
+  {
+    "id": 1002,
+    "email": "hotel-736",
+    "emailBlacklisted": true,
+    "smsBlacklisted": false,
+    "whatsappBlacklisted": true,
+    "createdAt": "2024-01-03T00:00:00Z",
+    "modifiedAt": "2024-01-03T12:00:00Z",
+    "listIds": [],
+    "listUnsubscribed": [
+      58732,
+      12521
+    ],
+    "consentGroups": [
+      "charlie-516"
+    ],
+    "attributes": {
+      "key_0": "hotel-618",
+      "key_1": "yankee-336"
+    }
+  },
+  {
+    "id": 1003,
+    "email": "juliet-771",
+    "emailBlacklisted": false,
+    "smsBlacklisted": true,
+    "whatsappBlacklisted": true,
+    "createdAt": "2024-01-04T00:00:00Z",
+    "modifiedAt": "2024-01-04T12:00:00Z",
+    "listIds": [],
+    "listUnsubscribed": [],
+    "consentGroups": [],
+    "attributes": {
+      "key_0": "papa-570"
+    }
+  },
+  {
+    "id": 1004,
+    "email": "india-310",
+    "emailBlacklisted": true,
+    "smsBlacklisted": false,
+    "whatsappBlacklisted": false,
+    "createdAt": "2024-01-05T00:00:00Z",
+    "modifiedAt": "2024-01-05T12:00:00Z",
+    "listIds": [
+      68301,
+      94890
+    ],
+    "listUnsubscribed": [
+      20944,
+      63124
+    ],
+    "consentGroups": [
+      "victor-308",
+      "bravo-179"
+    ],
+    "attributes": {
+      "key_0": "lima-254"
+    }
+  }
+]
