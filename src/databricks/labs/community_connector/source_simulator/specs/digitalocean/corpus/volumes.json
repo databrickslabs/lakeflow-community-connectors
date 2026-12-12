@@ -1,0 +1,124 @@
+[
+  {
+    "id": "papa-488-pk0",
+    "name": "november-138",
+    "description": "juliet-672",
+    "size_gigabytes": 2508,
+    "created_at": "2024-01-09T11:12:04Z",
+    "droplet_ids": [],
+    "tags": [
+      "mike-553"
+    ],
+    "filesystem_type": "xray-947",
+    "filesystem_label": "golf-653",
+    "region": {
+      "slug": "bravo-906",
+      "name": "quebec-312",
+      "sizes": [
+        "india-396",
+        "delta-868"
+      ],
+      "available": false,
+      "features": [
+        "tango-245"
+      ]
+    }
+  },
+  {
+    "id": "whiskey--pk1",
+    "name": "tango-228",
+    "description": "juliet-300",
+    "size_gigabytes": 7967,
+    "created_at": "2024-01-01T05:19:24Z",
+    "droplet_ids": [],
+    "tags": [
+      "kilo-569"
+    ],
+    "filesystem_type": "whiskey-775",
+    "filesystem_label": "oscar-978",
+    "region": {
+      "slug": "echo-678",
+      "name": "india-676",
+      "sizes": [
+        "romeo-762"
+      ],
+      "available": false,
+      "features": []
+    }
+  },
+  {
+    "id": "hotel-34-pk2",
+    "name": "yankee-255",
+    "description": "zulu-398",
+    "size_gigabytes": 85068,
+    "created_at": "2024-01-04T13:13:17Z",
+    "droplet_ids": [],
+    "tags": [
+      "alpha-462",
+      "zulu-750"
+    ],
+    "filesystem_type": "oscar-441",
+    "filesystem_label": "bravo-407",
+    "region": {
+      "slug": "charlie-194",
+      "name": "papa-582",
+      "sizes": [],
+      "available": false,
+      "features": [
+        "kilo-914"
+      ]
+    }
+  },
+  {
+    "id": "yankee-5-pk3",
+    "name": "bravo-362",
+    "description": "echo-338",
+    "size_gigabytes": 39658,
+    "created_at": "2024-01-17T12:50:08Z",
+    "droplet_ids": [
+      84510
+    ],
+    "tags": [
+      "alpha-821",
+      "golf-231"
+    ],
+    "filesystem_type": "alpha-480",
+    "filesystem_label": "tango-764",
+    "region": {
+      "slug": "whiskey-250",
+      "name": "sierra-505",
+      "sizes": [
+        "alpha-334"
+      ],
+      "available": true,
+      "features": [
+        "juliet-913"
+      ]
+    }
+  },
+  {
+    "id": "echo-281-pk4",
+    "name": "whiskey-798",
+    "description": "tango-453",
+    "size_gigabytes": 29226,
+    "created_at": "2024-01-26T08:08:26Z",
+    "droplet_ids": [
+      48016
+    ],
+    "tags": [],
+    "filesystem_type": "golf-769",
+    "filesystem_label": "victor-477",
+    "region": {
+      "slug": "november-896",
+      "name": "quebec-757",
+      "sizes": [
+        "xray-665"
+      ],
+      "available": true,
+      "features": [
+        "kilo-940",
+        "uniform-913"
+      ]
+    }
+  }
+]
