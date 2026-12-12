@@ -1,0 +1,23 @@
+display_name: Chargebee
+connection:
+  parameters:
+    - name: site
+      type: string
+      required: true
+      description: >
+        Chargebee site sub-domain (for example `acme` for `acme.chargebee.com`).
+    - name: site_api_key
+      type: string
+      required: true
+      description: >
+        Chargebee API key (a read-only key is sufficient). Sent as the HTTP Basic username.
+    - name: start_date
+      type: string
+      required: false
+      description: >
+        ISO-8601 timestamp (for example `2024-01-01T00:00:00Z`). Records updated before it are
+        not read on the initial sync. When omitted, the sync starts at the oldest record.
+
+external_options_allowlist: "window_seconds,max_records_per_batch,lookback_seconds"
+
+experimental: true

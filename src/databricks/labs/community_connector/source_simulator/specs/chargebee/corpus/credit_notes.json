@@ -1,0 +1,889 @@
+[
+  {
+    "id": "whiskey--pk0",
+    "object": "mike-522",
+    "customer_id": "uniform-169",
+    "subscription_id": "charlie-267",
+    "reference_invoice_id": "lima-507",
+    "type": "sierra-589",
+    "reason_code": "mike-188",
+    "create_reason_code": "whiskey-314",
+    "status": "quebec-165",
+    "vat_number": "sierra-113",
+    "vat_number_prefix": "bravo-605",
+    "date": 8838,
+    "refunded_at": 24956,
+    "voided_at": 13663,
+    "generated_at": 16189,
+    "updated_at": 1704067200,
+    "price_type": "alpha-683",
+    "currency_code": "alpha-150",
+    "base_currency_code": "oscar-691",
+    "local_currency_code": "mike-820",
+    "exchange_rate": 723.01,
+    "total": 5059,
+    "amount_allocated": 78777,
+    "amount_refunded": 39816,
+    "amount_available": 15283,
+    "sub_total": 75491,
+    "round_off_amount": 69556,
+    "fractional_correction": 83145,
+    "total_in_local_currency": 39321,
+    "sub_total_in_local_currency": 25503,
+    "is_vat_moss_registered": false,
+    "is_digital": true,
+    "deleted": true,
+    "customer_notes": "whiskey-693",
+    "channel": "kilo-625",
+    "business_entity_id": "sierra-778",
+    "resource_version": 6929,
+    "billing_address": {
+      "first_name": "yankee-733",
+      "last_name": "bravo-753",
+      "email": "quebec-239",
+      "company": "lima-106",
+      "phone": "alpha-716",
+      "line1": "papa-492",
+      "line2": "romeo-988",
+      "line3": "whiskey-968",
+      "city": "mike-773",
+      "state_code": "hotel-888",
+      "state": "mike-144",
+      "country": "november-849",
+      "zip": "mike-567",
+      "validation_status": "quebec-957",
+      "object": "delta-305"
+    },
+    "shipping_address": {
+      "first_name": "whiskey-139",
+      "last_name": "alpha-873",
+      "email": "india-913",
+      "company": "zulu-592",
+      "phone": "mike-594",
+      "line1": "quebec-852",
+      "line2": "mike-994",
+      "line3": "sierra-730",
+      "city": "victor-925",
+      "state_code": "zulu-659",
+      "state": "xray-365",
+      "country": "papa-314",
+      "zip": "romeo-553",
+      "validation_status": "victor-592",
+      "object": "papa-907"
+    },
+    "line_items": [],
+    "line_item_tiers": [
+      {
+        "line_item_id": "charlie-844",
+        "starting_unit": 6462,
+        "ending_unit": 22405,
+        "quantity_used": 67649,
+        "unit_amount": 68188,
+        "starting_unit_in_decimal": "delta-981",
+        "ending_unit_in_decimal": "yankee-940",
+        "quantity_used_in_decimal": "victor-283",
+        "unit_amount_in_decimal": "alpha-599",
+        "object": "tango-796"
+      }
+    ],
+    "line_item_discounts": [
+      {
+        "line_item_id": "zulu-455",
+        "discount_type": "india-607",
+        "entity_id": "papa-691",
+        "discount_amount": 70449
+      }
+    ],
+    "line_item_taxes": [
+      {
+        "line_item_id": "quebec-438",
+        "tax_name": "yankee-320",
+        "tax_rate": 986.61,
+        "date_from": 20752,
+        "date_to": 13206,
+        "is_partial_tax_applied": false,
+        "is_non_compliance_tax": true,
+        "taxable_amount": 8885,
+        "tax_amount": 82844,
+        "tax_juris_type": "foxtrot-140",
+        "tax_juris_name": "echo-347",
+        "tax_juris_code": "romeo-621",
+        "tax_amount_in_local_currency": 68306,
+        "local_currency_code": "kilo-538",
+        "prorated_taxable_amount": 761.65
+      },
+      {
+        "line_item_id": "yankee-635",
+        "tax_name": "papa-604",
+        "tax_rate": 947.66,
+        "date_from": 3168,
+        "date_to": 13402,
+        "is_partial_tax_applied": true,
+        "is_non_compliance_tax": false,
+        "taxable_amount": 86905,
+        "tax_amount": 6393,
+        "tax_juris_type": "delta-387",
+        "tax_juris_name": "sierra-258",
+        "tax_juris_code": "lima-947",
+        "tax_amount_in_local_currency": 48741,
+        "local_currency_code": "zulu-779",
+        "prorated_taxable_amount": 770.82
+      }
+    ],
+    "discounts": [],
+    "taxes": [
+      {
+        "name": "mike-879",
+        "amount": 6395,
+        "description": "juliet-502"
+      }
+    ],
+    "linked_refunds": [
+      {
+        "txn_id": "kilo-800",
+        "applied_amount": 88988,
+        "applied_at": 89090,
+        "txn_status": "yankee-225",
+        "txn_date": 67029,
+        "txn_amount": 40845,
+        "refund_reason_code": "kilo-979"
+      },
+      {
+        "txn_id": "golf-574",
+        "applied_amount": 95503,
+        "applied_at": 3885,
+        "txn_status": "india-325",
+        "txn_date": 30658,
+        "txn_amount": 9184,
+        "refund_reason_code": "uniform-925"
+      }
+    ],
+    "linked_tax_withheld_refunds": [
+      {
+        "id": "romeo-560",
+        "amount": 75168,
+        "description": "bravo-281",
+        "date": 19087,
+        "reference_number": "echo-762"
+      }
+    ],
+    "allocations": [],
+    "custom_fields": [
+      {
+        "name": "romeo-114",
+        "value": "alpha-392"
+      },
+      {
+        "name": "juliet-293",
+        "value": "delta-141"
+      }
+    ]
+  },
+  {
+    "id": "oscar-15-pk1",
+    "object": "november-714",
+    "customer_id": "echo-968",
+    "subscription_id": "foxtrot-817",
+    "reference_invoice_id": "sierra-800",
+    "type": "quebec-280",
+    "reason_code": "papa-217",
+    "create_reason_code": "yankee-875",
+    "status": "yankee-327",
+    "vat_number": "xray-612",
+    "vat_number_prefix": "romeo-837",
+    "date": 23898,
+    "refunded_at": 65620,
+    "voided_at": 57723,
+    "generated_at": 47900,
+    "updated_at": 1704070800,
+    "price_type": "whiskey-449",
+    "currency_code": "uniform-220",
+    "base_currency_code": "tango-918",
+    "local_currency_code": "romeo-343",
+    "exchange_rate": 669.72,
+    "total": 68853,
+    "amount_allocated": 12406,
+    "amount_refunded": 40791,
+    "amount_available": 21323,
+    "sub_total": 59738,
+    "round_off_amount": 51061,
+    "fractional_correction": 16493,
+    "total_in_local_currency": 40154,
+    "sub_total_in_local_currency": 27825,
+    "is_vat_moss_registered": false,
+    "is_digital": true,
+    "deleted": true,
+    "customer_notes": "tango-366",
+    "channel": "mike-732",
+    "business_entity_id": "alpha-616",
+    "resource_version": 2243,
+    "billing_address": {
+      "first_name": "delta-150",
+      "last_name": "bravo-747",
+      "email": "victor-446",
+      "company": "charlie-898",
+      "phone": "lima-517",
+      "line1": "kilo-302",
+      "line2": "zulu-382",
+      "line3": "tango-393",
+      "city": "foxtrot-260",
+      "state_code": "kilo-708",
+      "state": "oscar-355",
+      "country": "charlie-799",
+      "zip": "alpha-818",
+      "validation_status": "echo-426",
+      "object": "foxtrot-826"
+    },
+    "shipping_address": {
+      "first_name": "echo-656",
+      "last_name": "india-318",
+      "email": "tango-613",
+      "company": "whiskey-339",
+      "phone": "tango-833",
+      "line1": "india-138",
+      "line2": "zulu-944",
+      "line3": "foxtrot-689",
+      "city": "romeo-715",
+      "state_code": "xray-799",
+      "state": "yankee-720",
+      "country": "alpha-459",
+      "zip": "foxtrot-236",
+      "validation_status": "india-884",
+      "object": "quebec-563"
+    },
+    "line_items": [
+      {
+        "id": "romeo-223",
+        "subscription_id": "echo-363",
+        "date_from": 60982,
+        "date_to": 81782,
+        "unit_amount": 99397,
+        "quantity": 75155,
+        "amount": 55505,
+        "pricing_model": "yankee-848",
+        "is_taxed": false,
+        "tax_amount": 24400,
+        "tax_rate": 945.43,
+        "unit_amount_in_decimal": "mike-374",
+        "quantity_in_decimal": "india-112",
+        "amount_in_decimal": "zulu-489",
+        "discount_amount": 84764,
+        "item_level_discount_amount": 65023,
+        "metered": false,
+        "percentage": "alpha-260",
+        "reference_line_item_id": "yankee-488",
+        "description": "november-976",
+        "entity_description": "charlie-661",
+        "entity_type": "hotel-389",
+        "tax_exempt_reason": "november-598",
+        "entity_id": "delta-451",
+        "customer_id": "tango-778",
+        "object": "bravo-488"
+      },
+      {
+        "id": "papa-305",
+        "subscription_id": "tango-584",
+        "date_from": 75446,
+        "date_to": 75199,
+        "unit_amount": 13721,
+        "quantity": 49695,
+        "amount": 82880,
+        "pricing_model": "foxtrot-814",
+        "is_taxed": false,
+        "tax_amount": 69544,
+        "tax_rate": 728.84,
+        "unit_amount_in_decimal": "tango-800",
+        "quantity_in_decimal": "whiskey-228",
+        "amount_in_decimal": "juliet-214",
+        "discount_amount": 30298,
+        "item_level_discount_amount": 26472,
+        "metered": true,
+        "percentage": "zulu-778",
+        "reference_line_item_id": "india-614",
+        "description": "bravo-714",
+        "entity_description": "bravo-957",
+        "entity_type": "xray-896",
+        "tax_exempt_reason": "bravo-387",
+        "entity_id": "delta-883",
+        "customer_id": "whiskey-728",
+        "object": "golf-279"
+      }
+    ],
+    "line_item_tiers": [
+      {
+        "line_item_id": "foxtrot-711",
+        "starting_unit": 63816,
+        "ending_unit": 32363,
+        "quantity_used": 65043,
+        "unit_amount": 75641,
+        "starting_unit_in_decimal": "alpha-165",
+        "ending_unit_in_decimal": "victor-380",
+        "quantity_used_in_decimal": "echo-115",
+        "unit_amount_in_decimal": "kilo-349",
+        "object": "yankee-168"
+      },
+      {
+        "line_item_id": "november-337",
+        "starting_unit": 43520,
+        "ending_unit": 74394,
+        "quantity_used": 88996,
+        "unit_amount": 22471,
+        "starting_unit_in_decimal": "papa-459",
+        "ending_unit_in_decimal": "charlie-840",
+        "quantity_used_in_decimal": "papa-840",
+        "unit_amount_in_decimal": "sierra-540",
+        "object": "yankee-809"
+      }
+    ],
+    "line_item_discounts": [
+      {
+        "line_item_id": "yankee-806",
+        "discount_type": "victor-524",
+        "entity_id": "xray-960",
+        "discount_amount": 25692
+      },
+      {
+        "line_item_id": "oscar-231",
+        "discount_type": "golf-790",
+        "entity_id": "uniform-344",
+        "discount_amount": 51827
+      }
+    ],
+    "line_item_taxes": [
+      {
+        "line_item_id": "mike-948",
+        "tax_name": "lima-940",
+        "tax_rate": 102.67,
+        "date_from": 12913,
+        "date_to": 17321,
+        "is_partial_tax_applied": true,
+        "is_non_compliance_tax": false,
+        "taxable_amount": 74540,
+        "tax_amount": 29687,
+        "tax_juris_type": "oscar-397",
+        "tax_juris_name": "hotel-847",
+        "tax_juris_code": "yankee-342",
+        "tax_amount_in_local_currency": 32650,
+        "local_currency_code": "hotel-344",
+        "prorated_taxable_amount": 21.59
+      }
+    ],
+    "discounts": [
+      {
+        "amount": 95968,
+        "description": "charlie-290",
+        "entity_type": "xray-388",
+        "entity_id": "oscar-951"
+      },
+      {
+        "amount": 57701,
+        "description": "kilo-425",
+        "entity_type": "juliet-718",
+        "entity_id": "zulu-410"
+      }
+    ],
+    "taxes": [],
+    "linked_refunds": [],
+    "linked_tax_withheld_refunds": [],
+    "allocations": [],
+    "custom_fields": [
+      {
+        "name": "bravo-506",
+        "value": "mike-261"
+      }
+    ]
+  },
+  {
+    "id": "echo-708-pk2",
+    "object": "uniform-190",
+    "customer_id": "hotel-906",
+    "subscription_id": "whiskey-490",
+    "reference_invoice_id": "mike-211",
+    "type": "juliet-603",
+    "reason_code": "echo-508",
+    "create_reason_code": "papa-380",
+    "status": "sierra-130",
+    "vat_number": "kilo-708",
+    "vat_number_prefix": "kilo-341",
+    "date": 77086,
+    "refunded_at": 92775,
+    "voided_at": 32493,
+    "generated_at": 62395,
+    "updated_at": 1704074400,
+    "price_type": "oscar-873",
+    "currency_code": "xray-523",
+    "base_currency_code": "papa-410",
+    "local_currency_code": "bravo-757",
+    "exchange_rate": 878.68,
+    "total": 78336,
+    "amount_allocated": 60989,
+    "amount_refunded": 66814,
+    "amount_available": 17011,
+    "sub_total": 4294,
+    "round_off_amount": 12754,
+    "fractional_correction": 95770,
+    "total_in_local_currency": 11546,
+    "sub_total_in_local_currency": 27681,
+    "is_vat_moss_registered": false,
+    "is_digital": true,
+    "deleted": false,
+    "customer_notes": "tango-640",
+    "channel": "alpha-986",
+    "business_entity_id": "mike-746",
+    "resource_version": 44426,
+    "billing_address": {
+      "first_name": "hotel-279",
+      "last_name": "golf-535",
+      "email": "charlie-115",
+      "company": "foxtrot-270",
+      "phone": "quebec-286",
+      "line1": "papa-826",
+      "line2": "papa-128",
+      "line3": "mike-961",
+      "city": "foxtrot-777",
+      "state_code": "yankee-714",
+      "state": "mike-686",
+      "country": "quebec-484",
+      "zip": "bravo-980",
+      "validation_status": "juliet-972",
+      "object": "november-729"
+    },
+    "shipping_address": {
+      "first_name": "delta-453",
+      "last_name": "alpha-435",
+      "email": "yankee-603",
+      "company": "lima-557",
+      "phone": "lima-165",
+      "line1": "zulu-364",
+      "line2": "romeo-225",
+      "line3": "golf-737",
+      "city": "papa-605",
+      "state_code": "quebec-246",
+      "state": "india-213",
+      "country": "india-411",
+      "zip": "quebec-729",
+      "validation_status": "golf-483",
+      "object": "victor-451"
+    },
+    "line_items": [],
+    "line_item_tiers": [],
+    "line_item_discounts": [
+      {
+        "line_item_id": "victor-733",
+        "discount_type": "alpha-226",
+        "entity_id": "bravo-791",
+        "discount_amount": 8315
+      }
+    ],
+    "line_item_taxes": [],
+    "discounts": [],
+    "taxes": [
+      {
+        "name": "golf-518",
+        "amount": 72130,
+        "description": "alpha-970"
+      },
+      {
+        "name": "whiskey-909",
+        "amount": 83633,
+        "description": "whiskey-710"
+      }
+    ],
+    "linked_refunds": [
+      {
+        "txn_id": "lima-946",
+        "applied_amount": 73339,
+        "applied_at": 6445,
+        "txn_status": "papa-649",
+        "txn_date": 7020,
+        "txn_amount": 1126,
+        "refund_reason_code": "alpha-978"
+      },
+      {
+        "txn_id": "alpha-156",
+        "applied_amount": 17745,
+        "applied_at": 35379,
+        "txn_status": "whiskey-125",
+        "txn_date": 79470,
+        "txn_amount": 39682,
+        "refund_reason_code": "romeo-529"
+      }
+    ],
+    "linked_tax_withheld_refunds": [
+      {
+        "id": "xray-913",
+        "amount": 87028,
+        "description": "november-239",
+        "date": 21850,
+        "reference_number": "bravo-512"
+      },
+      {
+        "id": "mike-127",
+        "amount": 65652,
+        "description": "charlie-524",
+        "date": 27577,
+        "reference_number": "foxtrot-587"
+      }
+    ],
+    "allocations": [],
+    "custom_fields": [
+      {
+        "name": "bravo-277",
+        "value": "kilo-520"
+      }
+    ]
+  },
+  {
+    "id": "whiskey--pk3",
+    "object": "zulu-816",
+    "customer_id": "juliet-335",
+    "subscription_id": "november-684",
+    "reference_invoice_id": "uniform-880",
+    "type": "mike-690",
+    "reason_code": "foxtrot-927",
+    "create_reason_code": "sierra-290",
+    "status": "xray-487",
+    "vat_number": "papa-277",
+    "vat_number_prefix": "bravo-906",
+    "date": 23724,
+    "refunded_at": 62372,
+    "voided_at": 90372,
+    "generated_at": 43359,
+    "updated_at": 1704078000,
+    "price_type": "quebec-589",
+    "currency_code": "charlie-685",
+    "base_currency_code": "kilo-255",
+    "local_currency_code": "delta-816",
+    "exchange_rate": 394.69,
+    "total": 52814,
+    "amount_allocated": 25108,
+    "amount_refunded": 65251,
+    "amount_available": 68118,
+    "sub_total": 51600,
+    "round_off_amount": 6698,
+    "fractional_correction": 91356,
+    "total_in_local_currency": 95718,
+    "sub_total_in_local_currency": 89053,
+    "is_vat_moss_registered": true,
+    "is_digital": false,
+    "deleted": false,
+    "customer_notes": "xray-782",
+    "channel": "hotel-741",
+    "business_entity_id": "hotel-841",
+    "resource_version": 46705,
+    "billing_address": {
+      "first_name": "uniform-764",
+      "last_name": "charlie-355",
+      "email": "mike-340",
+      "company": "charlie-598",
+      "phone": "yankee-898",
+      "line1": "golf-607",
+      "line2": "november-663",
+      "line3": "alpha-480",
+      "city": "lima-228",
+      "state_code": "sierra-535",
+      "state": "mike-202",
+      "country": "juliet-404",
+      "zip": "mike-502",
+      "validation_status": "xray-330",
+      "object": "whiskey-189"
+    },
+    "shipping_address": {
+      "first_name": "sierra-257",
+      "last_name": "lima-978",
+      "email": "india-568",
+      "company": "alpha-721",
+      "phone": "mike-770",
+      "line1": "zulu-497",
+      "line2": "sierra-999",
+      "line3": "yankee-365",
+      "city": "victor-278",
+      "state_code": "kilo-550",
+      "state": "hotel-597",
+      "country": "lima-853",
+      "zip": "quebec-835",
+      "validation_status": "november-230",
+      "object": "uniform-786"
+    },
+    "line_items": [],
+    "line_item_tiers": [
+      {
+        "line_item_id": "juliet-689",
+        "starting_unit": 46595,
+        "ending_unit": 2140,
+        "quantity_used": 68641,
+        "unit_amount": 48113,
+        "starting_unit_in_decimal": "mike-736",
+        "ending_unit_in_decimal": "victor-523",
+        "quantity_used_in_decimal": "victor-553",
+        "unit_amount_in_decimal": "echo-670",
+        "object": "oscar-516"
+      }
+    ],
+    "line_item_discounts": [
+      {
+        "line_item_id": "whiskey-560",
+        "discount_type": "juliet-711",
+        "entity_id": "golf-174",
+        "discount_amount": 20651
+      }
+    ],
+    "line_item_taxes": [
+      {
+        "line_item_id": "zulu-592",
+        "tax_name": "lima-644",
+        "tax_rate": 20.76,
+        "date_from": 70509,
+        "date_to": 87289,
+        "is_partial_tax_applied": true,
+        "is_non_compliance_tax": false,
+        "taxable_amount": 42697,
+        "tax_amount": 85568,
+        "tax_juris_type": "juliet-682",
+        "tax_juris_name": "sierra-667",
+        "tax_juris_code": "alpha-612",
+        "tax_amount_in_local_currency": 36009,
+        "local_currency_code": "victor-911",
+        "prorated_taxable_amount": 181.65
+      }
+    ],
+    "discounts": [
+      {
+        "amount": 27603,
+        "description": "whiskey-210",
+        "entity_type": "lima-561",
+        "entity_id": "yankee-457"
+      },
+      {
+        "amount": 75501,
+        "description": "foxtrot-445",
+        "entity_type": "quebec-381",
+        "entity_id": "uniform-368"
+      }
+    ],
+    "taxes": [
+      {
+        "name": "bravo-792",
+        "amount": 97063,
+        "description": "juliet-884"
+      },
+      {
+        "name": "sierra-817",
+        "amount": 54645,
+        "description": "yankee-294"
+      }
+    ],
+    "linked_refunds": [
+      {
+        "txn_id": "juliet-186",
+        "applied_amount": 73911,
+        "applied_at": 15985,
+        "txn_status": "xray-786",
+        "txn_date": 18747,
+        "txn_amount": 20827,
+        "refund_reason_code": "xray-622"
+      },
+      {
+        "txn_id": "quebec-738",
+        "applied_amount": 97154,
+        "applied_at": 48439,
+        "txn_status": "bravo-344",
+        "txn_date": 97607,
+        "txn_amount": 95896,
+        "refund_reason_code": "uniform-756"
+      }
+    ],
+    "linked_tax_withheld_refunds": [],
+    "allocations": [],
+    "custom_fields": [
+      {
+        "name": "india-935",
+        "value": "romeo-603"
+      }
+    ]
+  },
+  {
+    "id": "sierra-6-pk4",
+    "object": "romeo-441",
+    "customer_id": "oscar-971",
+    "subscription_id": "whiskey-985",
+    "reference_invoice_id": "yankee-786",
+    "type": "zulu-556",
+    "reason_code": "romeo-207",
+    "create_reason_code": "foxtrot-631",
+    "status": "zulu-397",
+    "vat_number": "yankee-119",
+    "vat_number_prefix": "alpha-732",
+    "date": 36715,
+    "refunded_at": 18746,
+    "voided_at": 42581,
+    "generated_at": 98955,
+    "updated_at": 1704081600,
+    "price_type": "romeo-838",
+    "currency_code": "alpha-140",
+    "base_currency_code": "foxtrot-451",
+    "local_currency_code": "whiskey-767",
+    "exchange_rate": 324.79,
+    "total": 58629,
+    "amount_allocated": 93735,
+    "amount_refunded": 50528,
+    "amount_available": 11763,
+    "sub_total": 8863,
+    "round_off_amount": 41150,
+    "fractional_correction": 60705,
+    "total_in_local_currency": 80540,
+    "sub_total_in_local_currency": 89559,
+    "is_vat_moss_registered": true,
+    "is_digital": true,
+    "deleted": true,
+    "customer_notes": "bravo-263",
+    "channel": "delta-959",
+    "business_entity_id": "delta-876",
+    "resource_version": 18547,
+    "billing_address": {
+      "first_name": "uniform-281",
+      "last_name": "hotel-753",
+      "email": "tango-144",
+      "company": "oscar-159",
+      "phone": "whiskey-549",
+      "line1": "yankee-921",
+      "line2": "echo-656",
+      "line3": "zulu-972",
+      "city": "hotel-156",
+      "state_code": "oscar-390",
+      "state": "romeo-523",
+      "country": "juliet-993",
+      "zip": "romeo-808",
+      "validation_status": "echo-688",
+      "object": "mike-509"
+    },
+    "shipping_address": {
+      "first_name": "whiskey-164",
+      "last_name": "papa-731",
+      "email": "sierra-424",
+      "company": "victor-566",
+      "phone": "kilo-660",
+      "line1": "alpha-136",
+      "line2": "tango-138",
+      "line3": "whiskey-409",
+      "city": "uniform-957",
+      "state_code": "hotel-776",
+      "state": "sierra-639",
+      "country": "juliet-352",
+      "zip": "zulu-395",
+      "validation_status": "sierra-569",
+      "object": "india-528"
+    },
+    "line_items": [
+      {
+        "id": "lima-706",
+        "subscription_id": "romeo-345",
+        "date_from": 175,
+        "date_to": 49564,
+        "unit_amount": 52549,
+        "quantity": 66125,
+        "amount": 30287,
+        "pricing_model": "romeo-304",
+        "is_taxed": false,
+        "tax_amount": 62641,
+        "tax_rate": 1.01,
+        "unit_amount_in_decimal": "golf-356",
+        "quantity_in_decimal": "mike-949",
+        "amount_in_decimal": "hotel-624",
+        "discount_amount": 74617,
+        "item_level_discount_amount": 41891,
+        "metered": false,
+        "percentage": "hotel-369",
+        "reference_line_item_id": "alpha-998",
+        "description": "alpha-838",
+        "entity_description": "juliet-282",
+        "entity_type": "quebec-433",
+        "tax_exempt_reason": "india-510",
+        "entity_id": "xray-420",
+        "customer_id": "hotel-583",
+        "object": "papa-483"
+      },
+      {
+        "id": "tango-296",
+        "subscription_id": "foxtrot-128",
+        "date_from": 57377,
+        "date_to": 24256,
+        "unit_amount": 35282,
+        "quantity": 98095,
+        "amount": 17531,
+        "pricing_model": "romeo-788",
+        "is_taxed": true,
+        "tax_amount": 77628,
+        "tax_rate": 583.92,
+        "unit_amount_in_decimal": "zulu-285",
+        "quantity_in_decimal": "golf-272",
+        "amount_in_decimal": "lima-173",
+        "discount_amount": 29013,
+        "item_level_discount_amount": 86498,
+        "metered": false,
+        "percentage": "uniform-658",
+        "reference_line_item_id": "whiskey-698",
+        "description": "oscar-168",
+        "entity_description": "tango-271",
+        "entity_type": "mike-359",
+        "tax_exempt_reason": "romeo-110",
+        "entity_id": "papa-374",
+        "customer_id": "charlie-406",
+        "object": "kilo-618"
+      }
+    ],
+    "line_item_tiers": [],
+    "line_item_discounts": [
+      {
+        "line_item_id": "echo-798",
+        "discount_type": "tango-482",
+        "entity_id": "echo-878",
+        "discount_amount": 72573
+      }
+    ],
+    "line_item_taxes": [],
+    "discounts": [
+      {
+        "amount": 17379,
+        "description": "romeo-984",
+        "entity_type": "foxtrot-596",
+        "entity_id": "victor-735"
+      }
+    ],
+    "taxes": [
+      {
+        "name": "yankee-876",
+        "amount": 31227,
+        "description": "romeo-500"
+      },
+      {
+        "name": "romeo-808",
+        "amount": 29045,
+        "description": "delta-684"
+      }
+    ],
+    "linked_refunds": [
+      {
+        "txn_id": "quebec-515",
+        "applied_amount": 8135,
+        "applied_at": 28949,
+        "txn_status": "kilo-557",
+        "txn_date": 73464,
+        "txn_amount": 23898,
+        "refund_reason_code": "victor-865"
+      }
+    ],
+    "linked_tax_withheld_refunds": [],
+    "allocations": [],
+    "custom_fields": [
+      {
+        "name": "juliet-970",
+        "value": "yankee-147"
+      },
+      {
+        "name": "sierra-811",
+        "value": "kilo-233"
+      }
+    ]
+  }
+]
