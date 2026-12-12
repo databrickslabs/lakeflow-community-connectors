@@ -1,0 +1,64 @@
+# LanceDB Cloud REST API endpoints exercised by the connector.
+#
+# Auth is an ``x-api-key`` header and is ignored by the simulator.
+#
+# Connector flow:
+# * ``list_tables``      → GET  /v1/table/                        (page_token paginated)
+# * ``get_table_schema`` → POST /v1/table/{table_name}/describe/  (Arrow field list + version)
+# * ``read_table``       → POST /v1/table/{table_name}/query/     (Arrow IPC file)
+# * scan completeness   → POST /v1/table/{table_name}/count_rows/ (bare JSON integer)
+#
+# Discovery and describe serve static corpora shaped like the live answers:
+# * GET /v1/table/ → ``tables.json``.  Like the live service, it echoes the
+#   last name as ``page_token`` on the final page; the connector stops on the
+#   short page.
+# * POST .../describe/ → ``describe_<table>.json`` via ``handlers/describe.py``
+#   (HTTP 404 for a table the corpus does not have): real Arrow field types
+#   in the live shapes (int64, string, ``timestamp:us:UTC``, a fixed_size_list
+#   of float × 384 and of double × 4) and a table ``version``, which the connector pins on every
+#   query.
+#
+# The query endpoint uses a custom handler (``handlers/query.py``) because the
+# connector's whole read model lives in the JSON body: ``"vector": {}`` (plain
+# scan), ``k`` (page size), ``filter`` (the ``_rowid > N`` keyset clause, the
+# cdc / append cursor window, and any user ``filter_expression``),
+# ``columns.column_names`` and ``with_row_id``.  The handler applies the
+# filter, orders by ``_rowid``, applies ``k`` and the projection, and answers
+# in Arrow IPC with the describe schema, so the connector's paging, cursor cut
+# and Arrow decoding all run in simulate mode.  The ``version`` field is
+# accepted and ignored (the corpus is a single version).
+#
+# The corpus mirrors the dev project used for record-mode runs, so the live
+# validator compares like with like: ``cdc_demo`` and ``my_table1``-``3`` are
+# copied from it, and ``documents`` / ``embeddings`` were created in it from
+# this corpus.
+#
+# The corpora carry ``_rowid`` explicitly; one ``documents`` row has the
+# second-fragment address ``4294967296`` (1 << 32), and two ``documents`` rows
+# share an ``updated_at`` value so the cdc cut has a tie to keep together.
+# ``synthesize_future_records`` is not set: the static corpus is what makes the
+# incremental modes converge in a test.
+
+endpoints:
+  - path: /v1/table/
+    method: GET
+    corpus: tables
+    response:
+      single_entity: true
+      pagination_style: none
+    params:
+      limit: {role: ignore}
+      page_token: {role: ignore}
+
+  - path: /v1/table/{table_name}/describe/
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.describe:serve_describe
+
+  - path: /v1/table/{table_name}/query/
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_query
+
+  # ---- completeness check after every scan (same filter, same version) ----
+  - path: /v1/table/{table_name}/count_rows/
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_count_rows
