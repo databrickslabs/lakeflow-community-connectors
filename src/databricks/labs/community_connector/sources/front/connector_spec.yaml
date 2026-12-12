@@ -1,0 +1,12 @@
+display_name: Front
+connection:
+  parameters:
+    - name: api_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        Front company API token with the read scopes for conversations, contacts,
+        accounts, teammates, inboxes and tags.
+external_options_allowlist: "start_date,page_limit,max_records_per_batch"
+experimental: true

@@ -1,0 +1,146 @@
+[
+  {
+    "id": "oscar-98-pk0",
+    "name": "papa-887",
+    "description": "golf-377",
+    "avatar_url": "uniform-662",
+    "links": [],
+    "groups": [
+      {
+        "id": "oscar-643",
+        "name": "juliet-346",
+        "is_private": false
+      }
+    ],
+    "lists": [],
+    "handles": [],
+    "custom_fields": "charlie-417",
+    "is_private": true
+  },
+  {
+    "id": "echo-213-pk1",
+    "name": "xray-472",
+    "description": "romeo-152",
+    "avatar_url": "lima-123",
+    "links": [
+      "mike-754",
+      "juliet-768"
+    ],
+    "groups": [
+      {
+        "id": "golf-397",
+        "name": "echo-467",
+        "is_private": false
+      },
+      {
+        "id": "foxtrot-364",
+        "name": "kilo-410",
+        "is_private": true
+      }
+    ],
+    "lists": [],
+    "handles": [
+      {
+        "handle": "golf-300",
+        "source": "tango-233"
+      },
+      {
+        "handle": "kilo-436",
+        "source": "india-833"
+      }
+    ],
+    "custom_fields": "charlie-436",
+    "is_private": false
+  },
+  {
+    "id": "alpha-32-pk2",
+    "name": "tango-829",
+    "description": "delta-666",
+    "avatar_url": "victor-867",
+    "links": [
+      "alpha-301"
+    ],
+    "groups": [
+      {
+        "id": "romeo-620",
+        "name": "bravo-615",
+        "is_private": false
+      },
+      {
+        "id": "delta-435",
+        "name": "charlie-516",
+        "is_private": true
+      }
+    ],
+    "lists": [
+      {
+        "id": "yankee-336",
+        "name": "juliet-264",
+        "is_private": false
+      },
+      {
+        "id": "yankee-195",
+        "name": "zulu-382",
+        "is_private": false
+      }
+    ],
+    "handles": [
+      {
+        "handle": "bravo-516",
+        "source": "foxtrot-367"
+      },
+      {
+        "handle": "charlie-987",
+        "source": "bravo-790"
+      }
+    ],
+    "custom_fields": "bravo-140",
+    "is_private": true
+  },
+  {
+    "id": "quebec-4-pk3",
+    "name": "uniform-765",
+    "description": "xray-826",
+    "avatar_url": "lima-199",
+    "links": [],
+    "groups": [],
+    "lists": [],
+    "handles": [
+      {
+        "handle": "victor-883",
+        "source": "hotel-203"
+      },
+      {
+        "handle": "foxtrot-410",
+        "source": "papa-570"
+      }
+    ],
+    "custom_fields": "juliet-771",
+    "is_private": true
+  },
+  {
+    "id": "whiskey--pk4",
+    "name": "golf-892",
+    "description": "alpha-630",
+    "avatar_url": "oscar-790",
+    "links": [
+      "romeo-603"
+    ],
+    "groups": [],
+    "lists": [
+      {
+        "id": "sierra-633",
+        "name": "xray-800",
+        "is_private": true
+      }
+    ],
+    "handles": [
+      {
+        "handle": "romeo-968",
+        "source": "victor-308"
+      }
+    ],
+    "custom_fields": "bravo-179",
+    "is_private": false
+  }
+]
