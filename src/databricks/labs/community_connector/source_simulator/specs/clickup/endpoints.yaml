@@ -1,0 +1,91 @@
+# ClickUp API v2 endpoints used by the connector.
+# Parent ids in paths are not modelled: every parent returns the whole corpus
+# (the connector de-duplicates on id). Tasks and time entries use a handler for
+# 0-based paging and millisecond filters.
+endpoints:
+  - path: /api/v2/team
+    method: GET
+    corpus: teams
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: teams
+    params:
+  - path: /api/v2/team/{team_id}/space
+    method: GET
+    corpus: spaces
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: spaces
+    params:
+      archived:
+        role: ignore
+  - path: /api/v2/space/{space_id}/folder
+    method: GET
+    corpus: folders
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: folders
+    params:
+      archived:
+        role: ignore
+  - path: /api/v2/space/{space_id}/list
+    method: GET
+    corpus: lists
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: lists
+    params:
+      archived:
+        role: ignore
+  - path: /api/v2/folder/{folder_id}/list
+    method: GET
+    corpus: folder_lists
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: lists
+    params:
+      archived:
+        role: ignore
+  - path: /api/v2/list/{list_id}/task
+    method: GET
+    corpus: tasks
+    handler: databricks.labs.community_connector.source_simulator.specs.clickup.handlers:list_records
+    synthesize_future_records:
+      cursor_field: date_updated
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: tasks
+    params:
+      page:
+        role: ignore
+      include_closed:
+        role: ignore
+      subtasks:
+        role: ignore
+      date_updated_gt:
+        role: ignore
+  - path: /api/v2/team/{team_id}/time_entries
+    method: GET
+    corpus: time_entries
+    handler: databricks.labs.community_connector.source_simulator.specs.clickup.handlers:list_records
+    synthesize_future_records:
+      cursor_field: start
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      start_date:
+        role: ignore
+      end_date:
+        role: ignore
+      assignee:
+        role: ignore
