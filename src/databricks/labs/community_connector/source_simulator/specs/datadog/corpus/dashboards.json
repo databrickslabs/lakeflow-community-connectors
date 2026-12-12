@@ -1,0 +1,57 @@
+[
+  {
+    "id": "oscar-30-pk0",
+    "title": "foxtrot-115",
+    "description": "whiskey-459",
+    "author_handle": "hotel-559",
+    "created_at": "2024-01-13T14:38:38Z",
+    "modified_at": "2024-01-27T05:33:27Z",
+    "url": "juliet-613",
+    "is_read_only": false,
+    "layout_type": "foxtrot-588"
+  },
+  {
+    "id": "alpha-18-pk1",
+    "title": "echo-806",
+    "description": "golf-917",
+    "author_handle": "delta-548",
+    "created_at": "2024-01-22T14:17:42Z",
+    "modified_at": "2024-01-08T08:41:56Z",
+    "url": "lima-105",
+    "is_read_only": false,
+    "layout_type": "sierra-123"
+  },
+  {
+    "id": "yankee-3-pk2",
+    "title": "yankee-150",
+    "description": "xray-736",
+    "author_handle": "romeo-306",
+    "created_at": "2024-01-16T15:46:23Z",
+    "modified_at": "2024-01-08T17:38:52Z",
+    "url": "bravo-605",
+    "is_read_only": false,
+    "layout_type": "whiskey-749"
+  },
+  {
+    "id": "xray-177-pk3",
+    "title": "zulu-836",
+    "description": "tango-905",
+    "author_handle": "echo-283",
+    "created_at": "2024-01-26T12:45:44Z",
+    "modified_at": "2024-01-09T05:29:25Z",
+    "url": "echo-729",
+    "is_read_only": false,
+    "layout_type": "sierra-571"
+  },
+  {
+    "id": "india-25-pk4",
+    "title": "papa-585",
+    "description": "mike-139",
+    "author_handle": "kilo-266",
+    "created_at": "2024-01-12T21:46:12Z",
+    "modified_at": "2024-01-12T12:44:20Z",
+    "url": "oscar-519",
+    "is_read_only": true,
+    "layout_type": "quebec-554"
+  }
+]

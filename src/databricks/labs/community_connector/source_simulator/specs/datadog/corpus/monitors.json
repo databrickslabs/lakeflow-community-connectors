@@ -1,0 +1,210 @@
+[
+  {
+    "id": 1000,
+    "name": "lima-871",
+    "type": "victor-803",
+    "query": "romeo-161",
+    "message": "mike-570",
+    "tags": [],
+    "priority": 17111,
+    "created": "2024-01-19T03:33:00Z",
+    "modified": "2024-01-22T17:20:33Z",
+    "deleted": "2024-01-21T17:21:31Z",
+    "multi": true,
+    "overall_state": "hotel-230",
+    "draft_status": "delta-693",
+    "restricted_roles": [
+      "charlie-336",
+      "charlie-292"
+    ],
+    "creator": {
+      "email": "hotel-831",
+      "handle": "romeo-935",
+      "name": "quebec-527"
+    },
+    "matching_downtimes": [],
+    "assets": [
+      {
+        "category": "kilo-922",
+        "name": "kilo-382",
+        "resource_key": "echo-777",
+        "resource_type": "xray-942",
+        "url": "xray-365"
+      },
+      {
+        "category": "victor-916",
+        "name": "foxtrot-343",
+        "resource_key": "november-884",
+        "resource_type": "quebec-125",
+        "url": "golf-341"
+      }
+    ],
+    "state": "charlie-246",
+    "options": "whiskey-680"
+  },
+  {
+    "id": 1001,
+    "name": "victor-730",
+    "type": "zulu-799",
+    "query": "xray-257",
+    "message": "bravo-935",
+    "tags": [
+      "kilo-789"
+    ],
+    "priority": 42516,
+    "created": "2024-01-19T20:06:43Z",
+    "modified": "2024-01-01T00:28:08Z",
+    "deleted": "2024-01-07T03:41:19Z",
+    "multi": false,
+    "overall_state": "oscar-354",
+    "draft_status": "whiskey-675",
+    "restricted_roles": [],
+    "creator": {
+      "email": "whiskey-397",
+      "handle": "juliet-154",
+      "name": "golf-527"
+    },
+    "matching_downtimes": [
+      {
+        "id": 30241,
+        "scope": [],
+        "start": 66568,
+        "end": 55437
+      }
+    ],
+    "assets": [
+      {
+        "category": "kilo-949",
+        "name": "golf-786",
+        "resource_key": "yankee-280",
+        "resource_type": "xray-536",
+        "url": "november-446"
+      }
+    ],
+    "state": "lima-509",
+    "options": "juliet-542"
+  },
+  {
+    "id": 1002,
+    "name": "kilo-392",
+    "type": "quebec-836",
+    "query": "tango-798",
+    "message": "juliet-374",
+    "tags": [],
+    "priority": 75930,
+    "created": "2024-01-17T06:57:08Z",
+    "modified": "2024-01-25T08:39:05Z",
+    "deleted": "2024-01-09T11:03:19Z",
+    "multi": true,
+    "overall_state": "mike-850",
+    "draft_status": "papa-744",
+    "restricted_roles": [
+      "charlie-102",
+      "delta-669"
+    ],
+    "creator": {
+      "email": "kilo-909",
+      "handle": "golf-602",
+      "name": "charlie-139"
+    },
+    "matching_downtimes": [],
+    "assets": [
+      {
+        "category": "foxtrot-496",
+        "name": "hotel-846",
+        "resource_key": "echo-780",
+        "resource_type": "zulu-516",
+        "url": "india-225"
+      }
+    ],
+    "state": "delta-827",
+    "options": "hotel-753"
+  },
+  {
+    "id": 1003,
+    "name": "india-970",
+    "type": "uniform-462",
+    "query": "echo-419",
+    "message": "india-675",
+    "tags": [
+      "lima-946",
+      "victor-150"
+    ],
+    "priority": 78716,
+    "created": "2024-01-03T09:17:30Z",
+    "modified": "2024-01-17T07:38:08Z",
+    "deleted": "2024-01-23T22:14:13Z",
+    "multi": true,
+    "overall_state": "india-407",
+    "draft_status": "uniform-490",
+    "restricted_roles": [
+      "kilo-219",
+      "delta-854"
+    ],
+    "creator": {
+      "email": "yankee-771",
+      "handle": "sierra-905",
+      "name": "delta-726"
+    },
+    "matching_downtimes": [
+      {
+        "id": 80840,
+        "scope": [
+          "india-702",
+          "papa-392"
+        ],
+        "start": 74160,
+        "end": 49978
+      }
+    ],
+    "assets": [],
+    "state": "lima-798",
+    "options": "papa-164"
+  },
+  {
+    "id": 1004,
+    "name": "sierra-557",
+    "type": "hotel-814",
+    "query": "golf-286",
+    "message": "juliet-364",
+    "tags": [
+      "bravo-381"
+    ],
+    "priority": 13114,
+    "created": "2024-01-28T04:13:14Z",
+    "modified": "2024-01-27T02:32:28Z",
+    "deleted": "2024-01-04T14:45:07Z",
+    "multi": false,
+    "overall_state": "bravo-918",
+    "draft_status": "victor-249",
+    "restricted_roles": [
+      "mike-659"
+    ],
+    "creator": {
+      "email": "papa-626",
+      "handle": "india-370",
+      "name": "papa-309"
+    },
+    "matching_downtimes": [
+      {
+        "id": 64009,
+        "scope": [
+          "india-420"
+        ],
+        "start": 38280,
+        "end": 60381
+      }
+    ],
+    "assets": [
+      {
+        "category": "mike-696",
+        "name": "foxtrot-247",
+        "resource_key": "papa-975",
+        "resource_type": "oscar-148",
+        "url": "papa-530"
+      }
+    ],
+    "state": "india-579",
+    "options": "xray-744"
+  }
+]
