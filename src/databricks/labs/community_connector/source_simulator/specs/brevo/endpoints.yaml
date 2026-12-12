@@ -1,0 +1,78 @@
+# Brevo API v3 endpoints exercised by the connector.
+#
+#   * Pagination is offset/limit on every list endpoint except /senders (single
+#     response). Responses wrap records under a per-endpoint key plus a `count`.
+#   * The connector reads the full result set, so default_sort mirrors Brevo's
+#     creation ordering; `sort` is accepted but ignored.
+#   * The simulator compares filter values as strings, which is correct for the
+#     ISO 8601 UTC timestamps used in the corpus.
+#   * /smtp/statistics/events takes day-granular startDate/endDate.
+
+endpoints:
+  - path: "/v3/contacts"
+    method: GET
+    corpus: contacts
+    response:
+      pagination_style: offset_limit
+      default_sort: "createdAt asc"
+      wrapper: {records_key: contacts, extras: {count: 0}}
+    params:
+      limit:         {role: limit, default: 50, max: 1000}
+      offset:        {role: offset}
+      modifiedSince: {role: filter, field: modifiedAt, op: gt}
+      sort:          {role: ignore}
+    synthesize_future_records:
+      cursor_field: modifiedAt
+      count: 3
+
+  - path: "/v3/contacts/lists"
+    method: GET
+    corpus: lists
+    response:
+      pagination_style: offset_limit
+      wrapper: {records_key: lists, extras: {count: 0}}
+    params:
+      limit:  {role: limit, default: 10, max: 50}
+      offset: {role: offset}
+      sort:   {role: ignore}
+
+  - path: "/v3/emailCampaigns"
+    method: GET
+    corpus: email_campaigns
+    response:
+      pagination_style: offset_limit
+      default_sort: "createdAt asc"
+      wrapper: {records_key: campaigns, extras: {count: 0}}
+    params:
+      limit:              {role: limit, default: 50, max: 100}
+      offset:             {role: offset}
+      sort:               {role: ignore}
+      excludeHtmlContent: {role: ignore}
+    synthesize_future_records:
+      cursor_field: modifiedAt
+      count: 3
+
+  - path: "/v3/senders"
+    method: GET
+    corpus: senders
+    response:
+      pagination_style: none
+      wrapper: {records_key: senders}
+    params: {}
+
+  - path: "/v3/smtp/statistics/events"
+    method: GET
+    corpus: email_events
+    response:
+      pagination_style: offset_limit
+      default_sort: "date asc"
+      wrapper: {records_key: events}
+    params:
+      limit:     {role: limit, default: 2500, max: 5000}
+      offset:    {role: offset}
+      startDate: {role: filter, field: date, op: gte}
+      endDate:   {role: filter, field: date, op: lte}
+      sort:      {role: ignore}
+    synthesize_future_records:
+      cursor_field: date
+      count: 3
