@@ -1,0 +1,53 @@
+# Calendly API v2 endpoints. Pagination uses ``page_token`` / ``pagination.next_page_token``,
+# which no built-in pagination style models, so list endpoints share one custom handler.
+endpoints:
+  - path: /users/me
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.calendly.handlers:current_user
+
+  - path: /scheduled_events
+    method: GET
+    corpus: scheduled_events
+    handler: databricks.labs.community_connector.source_simulator.specs.calendly.handlers:list_collection
+    # Future-dated clones must be excluded by the connector's init-time cap.
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    strict_params: true
+    params:
+      organization: {role: ignore}
+      min_start_time: {role: ignore}
+      sort: {role: ignore}
+      count: {role: ignore}
+      page_token: {role: ignore}
+
+  - path: /scheduled_events/{uuid}/invitees
+    method: GET
+    corpus: event_invitees
+    handler: databricks.labs.community_connector.source_simulator.specs.calendly.handlers:list_collection
+    # Future-dated clones must be excluded by the connector's init-time cap.
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    strict_params: true
+    params:
+      count: {role: ignore}
+      page_token: {role: ignore}
+
+  - path: /event_types
+    method: GET
+    corpus: event_types
+    handler: databricks.labs.community_connector.source_simulator.specs.calendly.handlers:list_collection
+    # Future-dated clones must be excluded by the connector's init-time cap.
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    strict_params: true
+    params:
+      organization: {role: ignore}
+      count: {role: ignore}
+      page_token: {role: ignore}
+
+  - path: /organization_memberships
+    method: GET
+    corpus: organization_memberships
+    handler: databricks.labs.community_connector.source_simulator.specs.calendly.handlers:list_collection
+    strict_params: true
+    params:
+      organization: {role: ignore}
+      count: {role: ignore}
+      page_token: {role: ignore}
