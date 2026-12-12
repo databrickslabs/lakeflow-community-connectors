@@ -1263,21 +1263,32 @@ def register_lakeflow_source(spark):
 
 
     class _Progress:
-        """Tracks whether a change stream read still makes progress."""
+        """Tracks whether a change stream read still moves forward.
 
-        def __init__(self) -> None:
-            self._pbrt: Optional[str] = None
+        Progress is a position beyond the furthest one seen so far (an event's
+        token, or the post-batch resume token of an empty batch). A token that
+        goes back, repeats or is missing is not progress.
+        """
+
+        def __init__(self, start_token: Optional[str]) -> None:
+            self._furthest = start_token
             self._at = time.monotonic()
 
-        def event(self) -> None:
-            self._at = time.monotonic()
+        def _seen(self, token: Optional[str]) -> None:
+            if token is not None and (self._furthest is None or token > self._furthest):
+                self._furthest, self._at = token, time.monotonic()
 
-        def may_wait(self, stream) -> bool:
-            """After an empty batch: True while the stream is alive and not stalled."""
-            pbrt = token_data(stream.resume_token)
-            if pbrt != self._pbrt:
-                self._pbrt, self._at = pbrt, time.monotonic()
-            return stream.alive and time.monotonic() - self._at < NO_PROGRESS_TIMEOUT_SECONDS
+        def event(self, token: str) -> None:
+            self._seen(token)
+
+        def empty_batch(self, stream) -> Optional[str]:
+            """After an empty batch: None to keep polling, else why the read must stop."""
+            if not stream.alive:
+                return "its change stream was closed"
+            self._seen(token_data(stream.resume_token))
+            if time.monotonic() - self._at >= NO_PROGRESS_TIMEOUT_SECONDS:
+                return f"it made no progress for {NO_PROGRESS_TIMEOUT_SECONDS} seconds"
+            return None
 
 
     class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
@@ -1744,24 +1755,24 @@ def register_lakeflow_source(spark):
             ahead: list[str] = []  # tokens of the events after the window, up to the cap
             past_cap = False
             pbrt: Optional[str] = None
-            progress = _Progress()
+            progress = _Progress(token)
             try:
                 with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
                         as stream:
                     while not reached:
                         event = stream.try_next()
                         if event is None:
-                            if not progress.may_wait(stream):
+                            stop = progress.empty_batch(stream)
+                            if stop:
                                 # Returning fewer events than the window holds would make
                                 # a replay return more; fail so that the batch is retried.
                                 raise RuntimeError(
-                                    f"Reading {cfg.namespace} ({flow} flow) made no progress for "
-                                    f"{NO_PROGRESS_TIMEOUT_SECONDS} seconds before the end of its "
-                                    "batch; the batch will be retried."
+                                    f"Reading {cfg.namespace} ({flow} flow) stopped before the end "
+                                    f"of its batch: {stop}. The batch will be retried."
                                 )
                             continue  # the server is still scanning the oplog
-                        progress.event()
                         event_token = token_data(event["_id"])
+                        progress.event(event_token)
                         if event_token > until:  # the end event is gone (cannot happen normally)
                             reached = True
                             past_cap = not self._look_ahead_event(event_token, cap, ahead)
@@ -1782,11 +1793,11 @@ def register_lakeflow_source(spark):
             except decode_errors() as exc:
                 raise self._decode_error(cfg, exc) from exc
 
-            next_until = ahead[-1] if ahead else None
             if last_token is not None:
                 self._idle_advanced[cap_key] = False
-                return iter(rows), self._offset(cfg, "stream", last_token, until=next_until)
-            if next_until is not None:
+                return iter(rows), self._offset(cfg, "stream", last_token,
+                                                until=ahead[-1] if ahead else None)
+            if ahead:
                 # Nothing of this flow in the window, and changes up to the cap follow:
                 # an empty batch that sets the window to them.
                 self._idle_advanced[cap_key] = False
@@ -1794,7 +1805,7 @@ def register_lakeflow_source(spark):
                 # (Not ``lookback``: the start is known to be in the oplog now, and losing
                 # it while a window is planned must fail, not move the start.)
                 extra = {k: v for k, v in start.items() if k in ("start_at", "start_at_inc")}
-                return iter([]), self._offset(cfg, "stream", token, until=next_until, idle=True,
+                return iter([]), self._offset(cfg, "stream", token, until=ahead[-1], idle=True,
                                               **extra)
             return self._empty_poll(cfg, start, cap_key, not past_cap, pbrt)
 
@@ -1829,20 +1840,22 @@ def register_lakeflow_source(spark):
 
             rows: list[dict] = []
             reached_end = False
-            progress = _Progress()
+            stop: Optional[str] = None
+            progress = _Progress(start.get("token"))
             try:
                 with self._collection(cfg).watch(**self._watch_kwargs(cfg, start, flow, events)) \
                         as stream:
                     while True:
                         event = stream.try_next()
                         if event is None:
-                            if progress.may_wait(stream):
+                            stop = progress.empty_batch(stream)
+                            if stop is None:
                                 # An empty batch only means the server is still
                                 # scanning; the events up to `end` exist, keep polling.
                                 continue
                             break
-                        progress.event()
                         token = token_data(event["_id"])
+                        progress.event(token)
                         if token > end["token"]:
                             reached_end = True  # `end` itself matched no event of this flow
                             break
@@ -1861,9 +1874,8 @@ def register_lakeflow_source(spark):
                 # Returning a partial batch would let Spark commit `end` and skip the
                 # rest of it; fail so that the batch is replayed again.
                 raise RuntimeError(
-                    f"Replaying a batch of {cfg.namespace} ({flow} flow) made no progress for "
-                    f"{NO_PROGRESS_TIMEOUT_SECONDS} seconds before its end offset; the batch will be "
-                    "retried."
+                    f"Replaying a batch of {cfg.namespace} ({flow} flow) stopped before its end "
+                    f"offset: {stop}. The batch will be retried."
                 )
             return iter(rows), end
 
