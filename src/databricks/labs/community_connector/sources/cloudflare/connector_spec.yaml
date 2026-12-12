@@ -1,0 +1,23 @@
+# cloudflare Community Connector Spec
+display_name: Cloudflare
+connection:
+  parameters:
+    - name: api_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        Cloudflare API token (Bearer). Needs read access: Account Settings: Read,
+        Zone: Read, DNS: Read and Audit Logs: Read, scoped to the accounts and
+        zones to ingest.
+
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        Base URL of the Cloudflare API. Defaults to
+        https://api.cloudflare.com/client/v4.
+
+external_options_allowlist: "start_date,window_seconds,max_records_per_batch,lookback_seconds"
+
+experimental: true
