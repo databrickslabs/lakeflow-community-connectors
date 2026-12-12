@@ -1,0 +1,13 @@
+display_name: DigitalOcean
+connection:
+  parameters:
+    - name: api_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        DigitalOcean personal access token with read scopes for droplets,
+        block storage, domains, projects and billing.
+external_options_allowlist: ""
+
+experimental: true

@@ -1,0 +1,32 @@
+[
+  {
+    "invoice_uuid": "india-82-pk0",
+    "invoice_id": "foxtrot-999",
+    "invoice_period": "papa-571",
+    "amount": "foxtrot-164"
+  },
+  {
+    "invoice_uuid": "xray-318-pk1",
+    "invoice_id": "romeo-674",
+    "invoice_period": "november-818",
+    "amount": "papa-543"
+  },
+  {
+    "invoice_uuid": "delta-93-pk2",
+    "invoice_id": "juliet-987",
+    "invoice_period": "whiskey-735",
+    "amount": "victor-536"
+  },
+  {
+    "invoice_uuid": "zulu-513-pk3",
+    "invoice_id": "victor-553",
+    "invoice_period": "juliet-372",
+    "amount": "tango-797"
+  },
+  {
+    "invoice_uuid": "xray-966-pk4",
+    "invoice_id": "november-587",
+    "invoice_period": "quebec-553",
+    "amount": "mike-984"
+  }
+]

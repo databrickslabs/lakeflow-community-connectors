@@ -1,0 +1,437 @@
+[
+  {
+    "id": 1000,
+    "name": "sierra-417",
+    "memory": 19821,
+    "vcpus": 37315,
+    "disk": 51257,
+    "locked": false,
+    "status": "alpha-711",
+    "created_at": "2024-01-19T04:07:49Z",
+    "features": [],
+    "backup_ids": [
+      41743
+    ],
+    "snapshot_ids": [
+      37081
+    ],
+    "image": {
+      "id": 20147,
+      "name": "oscar-306",
+      "distribution": "bravo-167",
+      "slug": "romeo-249",
+      "public": false,
+      "regions": [
+        "golf-528"
+      ],
+      "created_at": "2024-01-16T02:13:00Z",
+      "min_disk_size": 14246,
+      "type": "alpha-715",
+      "size_gigabytes": "golf-577",
+      "description": "quebec-200",
+      "tags": [
+        "zulu-142"
+      ],
+      "status": "zulu-673"
+    },
+    "volume_ids": [],
+    "size": {
+      "slug": "november-813",
+      "memory": 69152,
+      "vcpus": 50886,
+      "disk": 69529,
+      "transfer": "quebec-354",
+      "price_monthly": "bravo-274",
+      "price_hourly": "alpha-394",
+      "regions": [],
+      "available": true,
+      "description": "mike-168"
+    },
+    "size_slug": "mike-940",
+    "networks": {
+      "v4": [
+        {
+          "ip_address": "xray-793",
+          "netmask": "oscar-188",
+          "gateway": "echo-408",
+          "type": "oscar-314"
+        }
+      ],
+      "v6": [
+        {
+          "ip_address": "lima-525",
+          "netmask": "uniform-791",
+          "gateway": "delta-350",
+          "type": "delta-395"
+        },
+        {
+          "ip_address": "victor-525",
+          "netmask": "echo-264",
+          "gateway": "oscar-428",
+          "type": "tango-993"
+        }
+      ]
+    },
+    "region": {
+      "slug": "papa-109",
+      "name": "victor-658",
+      "sizes": [
+        "yankee-754"
+      ],
+      "available": false,
+      "features": [
+        "golf-638"
+      ]
+    },
+    "tags": [],
+    "vpc_uuid": "india-204"
+  },
+  {
+    "id": 1001,
+    "name": "whiskey-562",
+    "memory": 63619,
+    "vcpus": 92398,
+    "disk": 70150,
+    "locked": false,
+    "status": "charlie-108",
+    "created_at": "2024-01-27T02:01:05Z",
+    "features": [
+      "hotel-700",
+      "quebec-837"
+    ],
+    "backup_ids": [
+      95169,
+      67989
+    ],
+    "snapshot_ids": [
+      30097,
+      88882
+    ],
+    "image": {
+      "id": 65127,
+      "name": "delta-855",
+      "distribution": "victor-709",
+      "slug": "uniform-938",
+      "public": true,
+      "regions": [
+        "foxtrot-628"
+      ],
+      "created_at": "2024-01-03T06:02:19Z",
+      "min_disk_size": 38978,
+      "type": "romeo-693",
+      "size_gigabytes": "lima-925",
+      "description": "tango-204",
+      "tags": [
+        "yankee-998",
+        "sierra-297"
+      ],
+      "status": "xray-183"
+    },
+    "volume_ids": [
+      "echo-945",
+      "whiskey-992"
+    ],
+    "size": {
+      "slug": "yankee-321",
+      "memory": 33927,
+      "vcpus": 40120,
+      "disk": 47236,
+      "transfer": "yankee-345",
+      "price_monthly": "yankee-711",
+      "price_hourly": "november-745",
+      "regions": [
+        "tango-205"
+      ],
+      "available": true,
+      "description": "lima-260"
+    },
+    "size_slug": "foxtrot-484",
+    "networks": {
+      "v4": [
+        {
+          "ip_address": "oscar-484",
+          "netmask": "papa-264",
+          "gateway": "foxtrot-962",
+          "type": "yankee-713"
+        }
+      ],
+      "v6": []
+    },
+    "region": {
+      "slug": "whiskey-606",
+      "name": "echo-856",
+      "sizes": [],
+      "available": true,
+      "features": []
+    },
+    "tags": [
+      "bravo-180",
+      "delta-760"
+    ],
+    "vpc_uuid": "mike-196"
+  },
+  {
+    "id": 1002,
+    "name": "mike-197",
+    "memory": 40713,
+    "vcpus": 65028,
+    "disk": 65408,
+    "locked": true,
+    "status": "india-944",
+    "created_at": "2024-01-17T05:03:27Z",
+    "features": [
+      "hotel-965",
+      "echo-310"
+    ],
+    "backup_ids": [],
+    "snapshot_ids": [],
+    "image": {
+      "id": 27110,
+      "name": "india-321",
+      "distribution": "november-115",
+      "slug": "victor-551",
+      "public": false,
+      "regions": [],
+      "created_at": "2024-01-14T16:59:10Z",
+      "min_disk_size": 29124,
+      "type": "delta-757",
+      "size_gigabytes": "papa-353",
+      "description": "oscar-234",
+      "tags": [
+        "golf-886"
+      ],
+      "status": "oscar-293"
+    },
+    "volume_ids": [],
+    "size": {
+      "slug": "delta-275",
+      "memory": 47518,
+      "vcpus": 53959,
+      "disk": 53896,
+      "transfer": "foxtrot-734",
+      "price_monthly": "bravo-322",
+      "price_hourly": "echo-865",
+      "regions": [],
+      "available": false,
+      "description": "papa-158"
+    },
+    "size_slug": "echo-299",
+    "networks": {
+      "v4": [],
+      "v6": [
+        {
+          "ip_address": "uniform-793",
+          "netmask": "juliet-180",
+          "gateway": "lima-878",
+          "type": "echo-348"
+        }
+      ]
+    },
+    "region": {
+      "slug": "kilo-809",
+      "name": "yankee-159",
+      "sizes": [],
+      "available": true,
+      "features": [
+        "alpha-732",
+        "juliet-167"
+      ]
+    },
+    "tags": [],
+    "vpc_uuid": "india-575"
+  },
+  {
+    "id": 1003,
+    "name": "xray-971",
+    "memory": 17241,
+    "vcpus": 65042,
+    "disk": 54958,
+    "locked": false,
+    "status": "charlie-686",
+    "created_at": "2024-01-03T17:17:28Z",
+    "features": [
+      "alpha-971",
+      "uniform-309"
+    ],
+    "backup_ids": [
+      47370
+    ],
+    "snapshot_ids": [
+      27359,
+      84973
+    ],
+    "image": {
+      "id": 68985,
+      "name": "hotel-780",
+      "distribution": "hotel-441",
+      "slug": "alpha-873",
+      "public": true,
+      "regions": [],
+      "created_at": "2024-01-19T15:26:52Z",
+      "min_disk_size": 41819,
+      "type": "tango-603",
+      "size_gigabytes": "foxtrot-300",
+      "description": "yankee-403",
+      "tags": [],
+      "status": "zulu-125"
+    },
+    "volume_ids": [
+      "yankee-342",
+      "xray-327"
+    ],
+    "size": {
+      "slug": "hotel-406",
+      "memory": 79989,
+      "vcpus": 72236,
+      "disk": 39637,
+      "transfer": "lima-665",
+      "price_monthly": "bravo-123",
+      "price_hourly": "oscar-967",
+      "regions": [
+        "uniform-478"
+      ],
+      "available": true,
+      "description": "india-178"
+    },
+    "size_slug": "xray-504",
+    "networks": {
+      "v4": [
+        {
+          "ip_address": "golf-833",
+          "netmask": "foxtrot-650",
+          "gateway": "delta-215",
+          "type": "bravo-930"
+        },
+        {
+          "ip_address": "november-790",
+          "netmask": "mike-524",
+          "gateway": "sierra-137",
+          "type": "november-849"
+        }
+      ],
+      "v6": [
+        {
+          "ip_address": "juliet-343",
+          "netmask": "november-392",
+          "gateway": "quebec-544",
+          "type": "sierra-180"
+        }
+      ]
+    },
+    "region": {
+      "slug": "india-745",
+      "name": "papa-642",
+      "sizes": [
+        "kilo-601"
+      ],
+      "available": true,
+      "features": [
+        "romeo-616"
+      ]
+    },
+    "tags": [
+      "bravo-970"
+    ],
+    "vpc_uuid": "quebec-318"
+  },
+  {
+    "id": 1004,
+    "name": "india-383",
+    "memory": 22541,
+    "vcpus": 10379,
+    "disk": 79778,
+    "locked": false,
+    "status": "mike-679",
+    "created_at": "2024-01-24T10:00:52Z",
+    "features": [],
+    "backup_ids": [
+      15912,
+      22573
+    ],
+    "snapshot_ids": [],
+    "image": {
+      "id": 32931,
+      "name": "bravo-442",
+      "distribution": "juliet-204",
+      "slug": "xray-338",
+      "public": true,
+      "regions": [
+        "mike-648"
+      ],
+      "created_at": "2024-01-01T14:02:48Z",
+      "min_disk_size": 87227,
+      "type": "oscar-468",
+      "size_gigabytes": "mike-317",
+      "description": "mike-242",
+      "tags": [],
+      "status": "foxtrot-165"
+    },
+    "volume_ids": [
+      "uniform-263",
+      "oscar-227"
+    ],
+    "size": {
+      "slug": "romeo-475",
+      "memory": 70929,
+      "vcpus": 60505,
+      "disk": 28976,
+      "transfer": "bravo-889",
+      "price_monthly": "juliet-654",
+      "price_hourly": "november-556",
+      "regions": [
+        "sierra-816",
+        "echo-482"
+      ],
+      "available": false,
+      "description": "kilo-503"
+    },
+    "size_slug": "yankee-990",
+    "networks": {
+      "v4": [
+        {
+          "ip_address": "lima-527",
+          "netmask": "charlie-756",
+          "gateway": "whiskey-256",
+          "type": "romeo-301"
+        },
+        {
+          "ip_address": "xray-782",
+          "netmask": "quebec-955",
+          "gateway": "foxtrot-677",
+          "type": "uniform-897"
+        }
+      ],
+      "v6": [
+        {
+          "ip_address": "yankee-996",
+          "netmask": "oscar-237",
+          "gateway": "romeo-721",
+          "type": "sierra-312"
+        },
+        {
+          "ip_address": "sierra-408",
+          "netmask": "whiskey-526",
+          "gateway": "foxtrot-275",
+          "type": "hotel-843"
+        }
+      ]
+    },
+    "region": {
+      "slug": "juliet-981",
+      "name": "hotel-936",
+      "sizes": [
+        "romeo-289",
+        "papa-210"
+      ],
+      "available": true,
+      "features": [
+        "quebec-719"
+      ]
+    },
+    "tags": [
+      "foxtrot-359",
+      "victor-398"
+    ],
+    "vpc_uuid": "november-606"
+  }
+]
