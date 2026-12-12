@@ -1,0 +1,110 @@
+[
+  {
+    "id": "alpha-65-pk0",
+    "name": "lima-131",
+    "color": "juliet-190",
+    "avatar": "echo-533",
+    "members": [
+      {
+        "user": {
+          "id": 904,
+          "username": "charlie-592",
+          "email": "hotel-791",
+          "color": "hotel-548",
+          "initials": "foxtrot-531",
+          "profilePicture": "xray-605",
+          "role": 78813,
+          "last_active": "echo-242",
+          "date_joined": "juliet-787",
+          "date_invited": "lima-753"
+        }
+      },
+      {
+        "user": {
+          "id": 91373,
+          "username": "papa-517",
+          "email": "hotel-110",
+          "color": "quebec-152",
+          "initials": "bravo-787",
+          "profilePicture": "delta-915",
+          "role": 79018,
+          "last_active": "uniform-644",
+          "date_joined": "victor-387",
+          "date_invited": "kilo-111"
+        }
+      }
+    ]
+  },
+  {
+    "id": "tango-64-pk1",
+    "name": "echo-231",
+    "color": "whiskey-957",
+    "avatar": "victor-359",
+    "members": []
+  },
+  {
+    "id": "golf-685-pk2",
+    "name": "india-902",
+    "color": "uniform-544",
+    "avatar": "bravo-548",
+    "members": [
+      {
+        "user": {
+          "id": 10679,
+          "username": "uniform-904",
+          "email": "delta-890",
+          "color": "kilo-972",
+          "initials": "uniform-274",
+          "profilePicture": "india-909",
+          "role": 24110,
+          "last_active": "india-992",
+          "date_joined": "india-139",
+          "date_invited": "romeo-264"
+        }
+      }
+    ]
+  },
+  {
+    "id": "echo-740-pk3",
+    "name": "quebec-970",
+    "color": "whiskey-392",
+    "avatar": "lima-622",
+    "members": [
+      {
+        "user": {
+          "id": 19830,
+          "username": "india-145",
+          "email": "zulu-606",
+          "color": "tango-277",
+          "initials": "papa-497",
+          "profilePicture": "kilo-630",
+          "role": 26351,
+          "last_active": "papa-699",
+          "date_joined": "xray-992",
+          "date_invited": "alpha-964"
+        }
+      },
+      {
+        "user": {
+          "id": 56683,
+          "username": "romeo-444",
+          "email": "mike-591",
+          "color": "uniform-497",
+          "initials": "quebec-255",
+          "profilePicture": "uniform-109",
+          "role": 27962,
+          "last_active": "alpha-972",
+          "date_joined": "whiskey-318",
+          "date_invited": "lima-681"
+        }
+      }
+    ]
+  },
+  {
+    "id": "kilo-808-pk4",
+    "name": "hotel-426",
+    "color": "lima-369",
+    "avatar": "quebec-977",
+    "members": []
+  }
+]

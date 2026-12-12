@@ -1,0 +1,118 @@
+[
+  {
+    "id": "juliet-9-pk0",
+    "name": "papa-713",
+    "orderindex": "romeo-944",
+    "override_statuses": false,
+    "hidden": false,
+    "space": {
+      "id": "xray-363",
+      "name": "yankee-423",
+      "access": false
+    },
+    "task_count": "juliet-631",
+    "archived": true,
+    "permission_level": "echo-116",
+    "statuses": [
+      {
+        "id": "hotel-447",
+        "status": "papa-582",
+        "type": "mike-729",
+        "orderindex": "victor-492",
+        "color": "quebec-352"
+      }
+    ],
+    "space_id": "lima-874"
+  },
+  {
+    "id": "victor-8-pk1",
+    "name": "kilo-246",
+    "orderindex": "tango-227",
+    "override_statuses": true,
+    "hidden": false,
+    "space": {
+      "id": "kilo-783",
+      "name": "mike-685",
+      "access": false
+    },
+    "task_count": "whiskey-577",
+    "archived": false,
+    "permission_level": "juliet-281",
+    "statuses": [],
+    "space_id": "mike-881"
+  },
+  {
+    "id": "india-84-pk2",
+    "name": "tango-817",
+    "orderindex": "golf-740",
+    "override_statuses": false,
+    "hidden": true,
+    "space": {
+      "id": "oscar-195",
+      "name": "alpha-401",
+      "access": true
+    },
+    "task_count": "whiskey-125",
+    "archived": false,
+    "permission_level": "xray-626",
+    "statuses": [
+      {
+        "id": "papa-993",
+        "status": "kilo-394",
+        "type": "delta-996",
+        "orderindex": "lima-492",
+        "color": "romeo-825"
+      },
+      {
+        "id": "juliet-357",
+        "status": "delta-611",
+        "type": "foxtrot-788",
+        "orderindex": "uniform-398",
+        "color": "whiskey-248"
+      }
+    ],
+    "space_id": "november-572"
+  },
+  {
+    "id": "quebec-3-pk3",
+    "name": "victor-109",
+    "orderindex": "sierra-298",
+    "override_statuses": false,
+    "hidden": true,
+    "space": {
+      "id": "foxtrot-149",
+      "name": "echo-988",
+      "access": false
+    },
+    "task_count": "golf-663",
+    "archived": true,
+    "permission_level": "hotel-978",
+    "statuses": [],
+    "space_id": "india-818"
+  },
+  {
+    "id": "papa-577-pk4",
+    "name": "tango-708",
+    "orderindex": "zulu-202",
+    "override_statuses": false,
+    "hidden": false,
+    "space": {
+      "id": "alpha-201",
+      "name": "alpha-884",
+      "access": false
+    },
+    "task_count": "papa-309",
+    "archived": true,
+    "permission_level": "november-865",
+    "statuses": [
+      {
+        "id": "kilo-975",
+        "status": "november-140",
+        "type": "quebec-547",
+        "orderindex": "kilo-994",
+        "color": "papa-172"
+      }
+    ],
+    "space_id": "bravo-148"
+  }
+]

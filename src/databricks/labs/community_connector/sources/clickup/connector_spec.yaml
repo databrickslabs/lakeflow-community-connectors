@@ -1,0 +1,10 @@
+display_name: ClickUp
+connection:
+  parameters:
+    - name: api_token
+      type: string
+      required: true
+      secret: true
+      description: ClickUp personal API token (pk_...), sent in the Authorization header.
+external_options_allowlist: "include_archived,max_records_per_batch,lookback_seconds,window_seconds,start_timestamp"
+experimental: true
