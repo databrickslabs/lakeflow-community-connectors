@@ -741,8 +741,10 @@ def test_a_stalled_scan_fails_the_batch(fake, monkeypatch, replay):
 
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("tokens", [
-    [{"_data": "82AAAA"}, {"_data": "82BBBB"}],   # back and forth
+    [{"_data": "82AAAA"}, {"_data": "82BBBB"}],   # back and forth, before the start
     [None, {"_data": "82000000"}],                # missing, then an old token
+    # forward once, then back and forth inside the window
+    [{"_data": "82FFFFFFFF00000005"}, {"_data": "82FFFFFFFF00000003"}],
 ])
 def test_tokens_that_do_not_move_forward_are_no_progress(fake, monkeypatch, replay, tokens):
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
@@ -786,3 +788,32 @@ def test_a_closed_stream_fails_the_batch_at_once(fake, monkeypatch, replay):
         else:
             list(_connector(uri).read_table("log", start, options)[0])
     assert time.monotonic() - begun < 5
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_scan_past_the_end_completes_the_batch(fake, monkeypatch, replay):
+    # The end event can stop matching the flow: here a batch planned as append
+    # ends with a delete, and is read again as cdc, whose upsert flow does not
+    # read deletes. Once the post-batch resume token is past the end, every event
+    # of the window has been returned: the batch is complete, not waiting.
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    append = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, append)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    coll.delete_one({"_id": 0})                     # the last event of the window
+    rows, start, end = next_batch(lambda o: conn.read_table("log", o, append), offset,
+                                  with_start=True)
+    assert [r["_cdc_operation"] for r in rows] == ["insert"] * 3 + ["delete"]
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 60)
+    cdc = {"start_mode": "latest"}
+    begun = time.monotonic()
+    if replay:
+        again = list(_connector(uri).read_table_range("log", start, end, cdc))
+    else:
+        again = list(_connector(uri).read_table("log", start, cdc)[0])
+    assert time.monotonic() - begun < 10              # no wait for the end event
+    assert [r["_id"] for r in again] == [r["_id"] for r in rows[:3]]
