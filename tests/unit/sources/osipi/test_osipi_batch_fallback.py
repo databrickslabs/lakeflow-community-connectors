@@ -5,7 +5,7 @@ These cover behaviour that the simulator harness does not exercise:
   CSRF defense is enabled,
 - the graceful fallback to per-tag GET requests when a batch call is refused
   (403/405 only; other errors raise), remembered across groups, and
-- the zero-width window guard in ``_read_interpolated``.
+- the zero-width window guard in ``_read_interpolated`` and ``_read_timeseries``.
 """
 
 import logging
@@ -285,3 +285,111 @@ def test_interpolated_inverted_window_holds_offset_without_calling_server(monkey
 
     assert list(records) == []
     assert offset == start_offset
+
+
+@pytest.mark.parametrize("tags", [["W1", "W2"], ["W1"]], ids=["streamset", "per_tag"])
+def test_recorded_zero_width_window_holds_offset_without_calling_server(monkeypatch, tags):
+    """pi_timeseries caught up (start == init_time): empty rows, same offset, no HTTP."""
+    connector = OsipiLakeflowConnect(OPTIONS)
+    monkeypatch.setattr(connector, "_resolve_tag_webids", lambda opts: tags)
+    monkeypatch.setattr(connector._client, "get_json", _should_not_call)
+    monkeypatch.setattr(connector._client, "batch_execute", _should_not_call)
+
+    start = "2026-01-01T00:00:00Z"
+    connector._init_time = parse_ts(start)
+    start_offset = {"offset": start}
+
+    records, offset = connector._read_timeseries(start_offset, {})
+
+    assert list(records) == []
+    assert offset == start_offset
+
+
+def test_recorded_inverted_window_holds_offset_without_calling_server(monkeypatch):
+    """start after end (endTime option earlier than the offset): same treatment."""
+    connector = OsipiLakeflowConnect(OPTIONS)
+    monkeypatch.setattr(connector, "_resolve_tag_webids", lambda opts: ["W1", "W2"])
+    monkeypatch.setattr(connector._client, "get_json", _should_not_call)
+    monkeypatch.setattr(connector._client, "batch_execute", _should_not_call)
+
+    start_offset = {"offset": "2026-06-01T00:00:00Z"}
+
+    records, offset = connector._read_timeseries(
+        start_offset, {"endTime": "2026-01-01T00:00:00Z"}
+    )
+
+    assert list(records) == []
+    assert offset == start_offset
+
+
+def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(monkeypatch):
+    """End to end through LakeflowStreamReader and PySpark's simple-reader wrapper.
+
+    PI's default ``boundaryType=Inside`` returns recorded values that sit exactly on
+    startTime/endTime. The run's end is init_time truncated to whole seconds, so when
+    a tag has a value on that second, the caught-up microbatch (start == end) used to
+    return that value again with an unchanged offset, and Spark failed the flow with
+    SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from pyspark.sql.datasource_internal import _SimpleStreamReaderWrapper
+    from pyspark.sql.streaming.datasource import ReadAllAvailable
+
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+        TABLE_NAME,
+        LakeflowStreamReader,
+    )
+
+    from databricks.labs.community_connector.sources.osipi import osipi_http
+
+    # Run starts at 13:03:00.400; the connector truncates its end to 13:03:00.
+    run_second = datetime(2026, 1, 1, 13, 3, 0, tzinfo=timezone.utc)
+    init_time = run_second + timedelta(milliseconds=400)
+    # Microbatches are planned a moment after the run starts.
+    monkeypatch.setattr(osipi_http, "utcnow", lambda: init_time + timedelta(seconds=2))
+    # W1 records on whole minutes, so one value lands exactly on 13:03:00.000.
+    # W2 records at :30.250, so it never matches a whole-second boundary.
+    values = {
+        "W1": [run_second - timedelta(minutes=m) for m in range(4)],
+        "W2": [run_second - timedelta(seconds=29, milliseconds=750, minutes=m) for m in range(4)],
+    }
+
+    def fake_get_json(path, params=None):
+        """Minimal /streamsets/recorded with PI's inclusive (Inside) boundaries."""
+        assert path == "/piwebapi/streamsets/recorded"
+        pairs = list(params.items()) if isinstance(params, dict) else list(params)
+        webids = [v for k, v in pairs if k == "webId"]
+        start = parse_ts(next(v for k, v in pairs if k == "startTime"))
+        end = parse_ts(next(v for k, v in pairs if k == "endTime"))
+        return {
+            "Items": [
+                {
+                    "WebId": w,
+                    "Items": [
+                        {"Timestamp": t.isoformat().replace("+00:00", "Z"), "Value": 1.0,
+                         "Good": True}
+                        for t in sorted(values[w])
+                        if start <= t <= end
+                    ],
+                }
+                for w in webids
+            ]
+        }
+
+    connector = OsipiLakeflowConnect(OPTIONS)
+    monkeypatch.setattr(connector._client, "get_json", fake_get_json)
+    connector._init_time = init_time
+
+    options = {TABLE_NAME: "pi_timeseries", "tag_webids": "W1,W2", "lookback_minutes": "5"}
+    schema = connector.get_table_schema("pi_timeseries", options)
+    wrapper = _SimpleStreamReaderWrapper(LakeflowStreamReader(options, schema, connector))
+
+    # Microbatch 1: lookback window up to the run's start second.
+    first = wrapper.latestOffset(wrapper.initialOffset(), ReadAllAvailable())
+    assert first == {"offset": "2026-01-01T13:03:00Z"}
+    assert len(list(wrapper.cache[0].iterator)) == 8  # 4 values per tag, inclusive end
+
+    # Microbatch 2: caught up (start == end). Must signal "caught up", not fail.
+    second = wrapper.latestOffset(first, ReadAllAvailable())
+    assert second == first
