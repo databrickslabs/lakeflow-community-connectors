@@ -175,10 +175,12 @@ class ShopifyLakeflowConnect(LakeflowConnect):
           even on a busy store. Records edited after init time are picked
           up by the next trigger with a fresh ``_init_time``.
         - Admission control via ``max_records_per_batch`` table option.
-          When set and reached mid-walk, returns a partial cursor at the
-          last-emitted record's ``updated_at`` so the next microbatch
-          resumes from there. Records are sorted ascending by
-          ``updated_at`` server-side, so the cap point is well-defined.
+          When set and reached mid-walk, keeps draining records that
+          share the last-emitted ``updated_at`` and stops at the first
+          strictly greater value, then returns a partial cursor at that
+          tie so the next microbatch's exclusive ``>`` resume does not
+          skip it. Records are sorted ascending by ``updated_at``
+          server-side, so the cap point is well-defined.
         - Pagination via Link-header cursor (``page_info``) — see utils.
         """
         start_offset = start_offset or {}
@@ -219,6 +221,16 @@ class ShopifyLakeflowConnect(LakeflowConnect):
             # have slipped through if the server ignored updated_at_max.
             if rec_updated and rec_updated > self._init_time:
                 continue
+            # Soft cap: past the limit we only keep draining the boundary
+            # tie group; the first record with a strictly greater cursor
+            # ends it.
+            if (
+                cap_hit
+                and rec_updated
+                and max_seen is not None
+                and rec_updated > max_seen
+            ):
+                break
             rec = dict(raw)
             rec["shop"] = self.shop
             records.append(rec)
@@ -228,7 +240,6 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                 max_seen = rec_updated
             if max_records is not None and len(records) >= max_records:
                 cap_hit = True
-                break
 
         if cap_hit:
             # Resume from the last emitted record on the next call.
@@ -294,8 +305,9 @@ class ShopifyLakeflowConnect(LakeflowConnect):
         ``cursor_field > watermark`` and capped at ``self._init_time``.
 
         Honors ``max_records_per_batch`` for admission control: when
-        reached mid-walk, stops at the next order boundary and returns
-        a partial cursor at the last-emitted record's cursor.
+        reached mid-walk, keeps draining records that share the last
+        emitted cursor and stops at the first strictly greater value,
+        then returns a partial cursor at that tie.
         """
         start_offset = start_offset or {}
         since: str | None = start_offset.get(cursor_field)
@@ -345,6 +357,7 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                     sub_resource, order_id, exc,
                 )
                 continue
+            stop_after_tie = False
             for item in data.get(sub_resource, []):
                 ts = item.get(cursor_field)
                 if since and ts and ts <= since:
@@ -352,13 +365,23 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                 # Defensive: drop records past init_time cap.
                 if ts and ts > self._init_time:
                     continue
+                # Soft cap: drain the boundary tie group, then stop.
+                if (
+                    cap_hit
+                    and ts
+                    and max_seen is not None
+                    and ts > max_seen
+                ):
+                    stop_after_tie = True
+                    break
                 rec = dict(item)
                 rec["shop"] = self.shop
                 all_records.append(rec)
                 if ts and (max_seen is None or ts > max_seen):
                     max_seen = ts
-            if max_records is not None and len(all_records) >= max_records:
-                cap_hit = True
+                if max_records is not None and len(all_records) >= max_records:
+                    cap_hit = True
+            if stop_after_tie:
                 break
 
         if cap_hit:
