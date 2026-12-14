@@ -89,3 +89,12 @@ def test_retry_status_keys_follow_the_retriable_set():
     assert set(module._RETRY_STATUS_KEYS) == {
         str(code) for code in module._RETRIABLE_STATUS_CODES | {403}
     }
+
+
+def test_client_deadline_restores_the_previous_bound(monkeypatch):
+    monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
+    client = module.Cm360Client("token", "123")
+    client._snapshot_deadline = 150.0
+    with client.deadline(30) as bound:
+        assert bound == 130.0 and client._snapshot_deadline == 130.0
+    assert client._snapshot_deadline == 150.0

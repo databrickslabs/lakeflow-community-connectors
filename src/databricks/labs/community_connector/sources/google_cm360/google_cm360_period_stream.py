@@ -42,6 +42,26 @@ def _groups(rows):
 class PeriodReachStreamMixin(SupportsPartitionedStream):
     """Source-only mixin; the Spark offset is the sole durable progress store."""
 
+    # Provided by GoogleCm360LakeflowConnect, which overrides every stub below.
+    _profile_id: str
+
+    @property
+    def _client(self):
+        """The host's Cm360Client; `_period_bounded` sets its deadline."""
+        raise NotImplementedError
+
+    def _period_stream_options(self, table_options):
+        """Return validated ReadOptions for the incremental period table."""
+        raise NotImplementedError
+
+    def _period_stream_discover(self, options, previous=None):
+        """Return (rows, profile_row, country_id): one cutoff's campaign membership."""
+        raise NotImplementedError
+
+    def _period_stream_export(self, campaigns, options, manifest):
+        """Export native reach for one frozen group; return one row per campaign."""
+        raise NotImplementedError
+
     def is_partitioned(self, table_name):
         return table_name == PERIOD_STREAM_TABLE
 
@@ -64,17 +84,10 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         remaining = deadline_epoch - time.time()
         if remaining <= 0:
             raise TimeoutError("CM360 period query execution deadline reached")
-        old_deadline = getattr(self, "_snapshot_deadline", None)
-        old_client_deadline = self._client._snapshot_deadline
-        self._snapshot_deadline = time.monotonic() + remaining
-        self._client._snapshot_deadline = self._snapshot_deadline
-        try:
+        with self._client.deadline(remaining) as deadline:
             yield
-            if time.monotonic() >= self._snapshot_deadline:
+            if time.monotonic() >= deadline:
                 raise TimeoutError("CM360 period query execution deadline reached")
-        finally:
-            self._snapshot_deadline = old_deadline
-            self._client._snapshot_deadline = old_client_deadline
 
     @staticmethod
     def _period_offset(manifest, position):

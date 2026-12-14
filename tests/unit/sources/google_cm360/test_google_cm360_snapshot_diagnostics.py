@@ -95,7 +95,7 @@ def test_snapshot_preserves_authentication_type_and_phase():
 
 def test_cleanup_does_not_replace_authentication_failure(caplog):
     source = module.GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
-    client = Mock()
+    client = Mock(_snapshot_deadline=None)
     source._client_instance = client
     error_type = getattr(module, "Cm360AuthenticationError", module.Cm360ApiError)
     client.run_report.side_effect = error_type("HTTP 401")

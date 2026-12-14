@@ -12,12 +12,14 @@ import logging
 import math
 import re
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import replace as dataclass_replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -325,99 +327,55 @@ def _build_profile_metadata(profile: dict) -> ProfileMetadata:
     )
 
 
-def _build_report_definition(
+@dataclass(frozen=True)
+class DailyReportShape:
+    name_prefix: str
+    report_type: str
+    dimension_names: tuple
+    metric_names: tuple
+    supports_delivery_country: bool = True
+
+
+AD_REPORT_SHAPE = DailyReportShape(
+    "lakeflow-google-cm360", "STANDARD", tuple(DIMENSION_API_NAMES), tuple(METRIC_API_NAMES))
+REACH_REPORT_SHAPE = DailyReportShape(
+    "lakeflow-google-cm360-reach", "REACH",
+    tuple(REACH_DIMENSION_API_NAMES), tuple(REACH_METRIC_API_NAMES))
+PLACEMENT_REPORT_SHAPE = DailyReportShape(
+    "lakeflow-google-cm360-placement", "STANDARD",
+    tuple(PLACEMENT_DIMENSION_API_NAMES), tuple(PLACEMENT_METRIC_API_NAMES),
+    supports_delivery_country=False)
+
+
+def _build_daily_report(
+    shape: DailyReportShape,
     report_date: date,
     advertiser_ids: tuple[str, ...],
     delivery_country_id: str | None = None,
 ) -> dict:
-    """Build the exact one-day STANDARD report used for validation and insertion."""
-
-    report_date_text = report_date.isoformat()
-    criteria = {
-        "dateRange": {
-            "startDate": report_date_text,
-            "endDate": report_date_text,
-        },
-        "dimensions": [{"name": name} for name in DIMENSION_API_NAMES],
-        "metricNames": list(METRIC_API_NAMES),
-    }
-    dimension_filters = [
-        {"dimensionName": "advertiser", "id": advertiser_id} for advertiser_id in advertiser_ids
-    ]
-    if delivery_country_id is not None:
-        dimension_filters.append({"dimensionName": "country", "id": delivery_country_id})
-    if dimension_filters:
-        criteria["dimensionFilters"] = dimension_filters
-    return {
-        "name": f"lakeflow-google-cm360-{report_date_text}",
-        "type": "STANDARD",
-        "format": "CSV",
-        "criteria": criteria,
-    }
-
-
-def _build_reach_report_definition(
-    report_date: date,
-    advertiser_ids: tuple[str, ...],
-    delivery_country_id: str | None = None,
-) -> dict:
-    """Build the exact one-day REACH report used by the reach table."""
-
-    report_date_text = report_date.isoformat()
-    reach_criteria = {
-        "dateRange": {
-            "startDate": report_date_text,
-            "endDate": report_date_text,
-        },
-        "dimensions": [{"name": name} for name in REACH_DIMENSION_API_NAMES],
-        "metricNames": list(REACH_METRIC_API_NAMES),
-    }
-    dimension_filters = [
-        {"dimensionName": "advertiser", "id": advertiser_id} for advertiser_id in advertiser_ids
-    ]
-    if delivery_country_id is not None:
-        dimension_filters.append({"dimensionName": "country", "id": delivery_country_id})
-    if dimension_filters:
-        reach_criteria["dimensionFilters"] = dimension_filters
-    return {
-        "name": f"lakeflow-google-cm360-reach-{report_date_text}",
-        "type": "REACH",
-        "format": "CSV",
-        "reachCriteria": reach_criteria,
-    }
-
-
-def _build_placement_report_definition(
-    report_date: date,
-    advertiser_ids: tuple[str, ...],
-    delivery_country_id: str | None = None,
-) -> dict:
-    """Build the one-day STANDARD placement report; it has no country dimension."""
-
-    if delivery_country_id is not None:
+    """Build the exact one-day report used for validation and insertion."""
+    if delivery_country_id is not None and not shape.supports_delivery_country:
         raise Cm360ConfigurationError(
-            f"{PLACEMENT_REPORT_TABLE_NAME} does not support a delivery-country filter"
-        )
-    report_date_text = report_date.isoformat()
+            f"{PLACEMENT_REPORT_TABLE_NAME} does not support a delivery-country filter")
+    day = report_date.isoformat()
     criteria = {
-        "dateRange": {
-            "startDate": report_date_text,
-            "endDate": report_date_text,
-        },
-        "dimensions": [{"name": name} for name in PLACEMENT_DIMENSION_API_NAMES],
-        "metricNames": list(PLACEMENT_METRIC_API_NAMES),
+        "dateRange": {"startDate": day, "endDate": day},
+        "dimensions": [{"name": name} for name in shape.dimension_names],
+        "metricNames": list(shape.metric_names),
     }
-    dimension_filters = [
-        {"dimensionName": "advertiser", "id": advertiser_id} for advertiser_id in advertiser_ids
-    ]
-    if dimension_filters:
-        criteria["dimensionFilters"] = dimension_filters
-    return {
-        "name": f"lakeflow-google-cm360-placement-{report_date_text}",
-        "type": "STANDARD",
-        "format": "CSV",
-        "criteria": criteria,
-    }
+    filters = [{"dimensionName": "advertiser", "id": item} for item in advertiser_ids]
+    if delivery_country_id is not None:
+        filters.append({"dimensionName": "country", "id": delivery_country_id})
+    if filters:
+        criteria["dimensionFilters"] = filters
+    criteria_key = "reachCriteria" if shape.report_type == "REACH" else "criteria"
+    return {"name": f"{shape.name_prefix}-{day}", "type": shape.report_type,
+            "format": "CSV", criteria_key: criteria}
+
+
+_build_report_definition = partial(_build_daily_report, AD_REPORT_SHAPE)
+_build_reach_report_definition = partial(_build_daily_report, REACH_REPORT_SHAPE)
+_build_placement_report_definition = partial(_build_daily_report, PLACEMENT_REPORT_SHAPE)
 
 
 def _campaign_period(start: str | None, end: str | None, cutoff: date) -> tuple:
@@ -545,6 +503,16 @@ class Cm360Client:
                 "Accept": "application/json",
             }
         )
+
+    @contextmanager
+    def deadline(self, seconds: float):
+        """Bound every request in the block to `seconds` from now, then restore the old bound."""
+        saved = self._snapshot_deadline
+        self._snapshot_deadline = time.monotonic() + seconds
+        try:
+            yield self._snapshot_deadline
+        finally:
+            self._snapshot_deadline = saved
 
     def _request(
         self,
@@ -1199,7 +1167,6 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             raise ValueError("profile_id must contain digits only")
         self._access_token = access_token
         self._created_at = time.time()
-        self._snapshot_deadline: float | None = None
         self._profile_id = profile_id
         self._upper_bounds: dict[str, date] = {}
         self._terminal_offsets: dict[str, dict] = {}
@@ -1214,6 +1181,10 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
         if self._client_instance is None:
             self._client_instance = Cm360Client(self._access_token, self._profile_id)
         return self._client_instance
+
+    @property
+    def _snapshot_deadline(self) -> float | None:
+        return self._client._snapshot_deadline
 
     @staticmethod
     def _resolve_delivery_country_id(response: dict, country_code: str) -> str:
@@ -1418,18 +1389,16 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
     def _delete_period_report(self, report_id: str) -> None:
         """Delete with its own short budget so an expired deadline cannot orphan it."""
         client = self._client
-        saved_deadline = client._snapshot_deadline
-        if saved_deadline is not None:
-            client._snapshot_deadline = time.monotonic() + _CLEANUP_TIMEOUT_SECONDS
-        try:
-            client.delete_report(report_id)
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.warning(
-                "CM360 period temporary report cleanup failed report_id=%s; "
-                "delete the report in CM360 if it remains", report_id,
-            )
-        finally:
-            client._snapshot_deadline = saved_deadline
+        bound = (client.deadline(_CLEANUP_TIMEOUT_SECONDS)
+                 if client._snapshot_deadline is not None else nullcontext())
+        with bound:
+            try:
+                client.delete_report(report_id)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "CM360 period temporary report cleanup failed report_id=%s; "
+                    "delete the report in CM360 if it remains", report_id,
+                )
 
     def _period_campaigns(self, options: ReadOptions) -> list[dict]:
         logger.info("CM360 period metadata step=profile")
@@ -1654,30 +1623,27 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             # The framework reads once and discards offsets. Materialize the whole
             # snapshot before returning; a late failure cannot publish a prefix.
             started = time.monotonic()
-            self._snapshot_deadline = started + _SNAPSHOT_TIMEOUT_SECONDS
-            self._client._snapshot_deadline = self._snapshot_deadline
             phase = "metadata"
             self._period_groups_completed = 0
-            try:
-                logger.info("CM360 snapshot started phase=metadata")
-                campaigns = self._period_campaigns(options)
-                _snapshot_timeout(self._snapshot_deadline)
-                phase = "campaign_reach"
-                logger.info("CM360 snapshot phase=campaign_reach campaigns=%d", len(campaigns))
-                rows = self._period_campaign_rows(campaigns, options)
-                _snapshot_timeout(self._snapshot_deadline)
-                logger.info("CM360 snapshot completed elapsed_seconds=%.3f",
-                            time.monotonic() - started)
-            except (Cm360ApiError, Cm360ReportError) as error:
-                raise type(error)(
-                    f"CM360 period snapshot failed phase={phase} "
-                    f"elapsed_seconds={int(time.monotonic() - started)} "
-                    f"connector_age_seconds={int(time.time() - self._created_at)} "
-                    f"completed_reach_groups={self._period_groups_completed}: {error}"
-                ) from error
-            finally:
-                self._client._snapshot_deadline = None
-                self._snapshot_deadline = None
+            with self._client.deadline(_SNAPSHOT_TIMEOUT_SECONDS):
+                try:
+                    logger.info("CM360 snapshot started phase=metadata")
+                    campaigns = self._period_campaigns(options)
+                    _snapshot_timeout(self._snapshot_deadline)
+                    phase = "campaign_reach"
+                    logger.info(
+                        "CM360 snapshot phase=campaign_reach campaigns=%d", len(campaigns))
+                    rows = self._period_campaign_rows(campaigns, options)
+                    _snapshot_timeout(self._snapshot_deadline)
+                    logger.info("CM360 snapshot completed elapsed_seconds=%.3f",
+                                time.monotonic() - started)
+                except (Cm360ApiError, Cm360ReportError) as error:
+                    raise type(error)(
+                        f"CM360 period snapshot failed phase={phase} "
+                        f"elapsed_seconds={int(time.monotonic() - started)} "
+                        f"connector_age_seconds={int(time.time() - self._created_at)} "
+                        f"completed_reach_groups={self._period_groups_completed}: {error}"
+                    ) from error
             return iter(rows), {}
         if (
             options.delivery_country_codes

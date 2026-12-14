@@ -153,7 +153,7 @@ def test_csv_period_must_match_requested_period(monkeypatch):
     )
 
     source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
-    source._client_instance = Mock()
+    source._client_instance = Mock(_snapshot_deadline=None)
     source._period_profile_metadata = module.ProfileMetadata("7001", "Example", None, None)
     source._client_instance.download_file.return_value = (
         "Report Time Zone,Europe/Paris\nDate Range,01/07/2026 - 30/07/2026\n"
@@ -187,7 +187,7 @@ def test_snapshot_csv_prefix_is_rejected(monkeypatch, fields_name, keep_data):
 
     fields = getattr(schemas, fields_name)
     source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
-    source._client_instance = Mock()
+    source._client_instance = Mock(_snapshot_deadline=None)
     source._period_profile_metadata = module.ProfileMetadata("7001", "Example", None, None)
     headers = ",".join(f.csv_header for f in fields)
     values = {
