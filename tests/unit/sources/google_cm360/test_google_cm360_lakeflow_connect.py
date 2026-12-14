@@ -9,7 +9,10 @@ from decimal import Decimal
 from pyspark.sql.datasource_internal import _SimpleStreamReaderWrapper
 from pyspark.sql.streaming.datasource import ReadAllAvailable
 
-from databricks.labs.community_connector.sparkpds.lakeflow_datasource import LakeflowStreamReader
+from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+    LakeflowPartitionedStreamReader,
+    LakeflowStreamReader,
+)
 from databricks.labs.community_connector.sources.google_cm360 import (
     GoogleCm360LakeflowConnect,
 )
@@ -171,6 +174,42 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         # with identical complete periods.
         assert operations.count("download") == 2
         assert operations.count("delete") == 2
+
+    def test_simulator_drains_incremental_period_reach_through_partitioned_reader(self):
+        state = self._simulator_state()
+        state.clear()
+        table = "reach_report_period_incremental"
+        options = self._period_options()
+        connector = self.connector_class(self.config)
+        schema = connector.get_table_schema(table, options)
+        reader = LakeflowPartitionedStreamReader({"tableName": table, **options}, schema, connector)
+        offset, rows = reader.initialOffset(), []
+        for _ in range(10):
+            end = reader.latestOffset(offset, ReadAllAvailable())
+            if end == offset:
+                break
+            for partition in reader.partitions(offset, end):
+                rows.extend(dict(zip(schema.fieldNames(), row)) for row in reader.read(partition))
+            offset = json.loads(json.dumps(end))
+        else:
+            pytest.fail("reach_report_period_incremental did not terminate")
+
+        by_campaign = {row["campaign_id"]: row for row in rows}
+        assert len(rows) == 6 and len(by_campaign) == 6
+        assert {k: by_campaign[k]["unique_reach_impression_reach"] for k in by_campaign} == {
+            "4001": "1500", "4002": "-", "4003": "", "4004": None, "4005": None, "4006": "0",
+        }
+        assert {k: by_campaign[k]["coverage_status"] for k in by_campaign} == {
+            "4001": "COMPLETE", "4002": "COMPLETE", "4003": "COMPLETE",
+            "4004": "WINDOW_LIMIT", "4005": "UNPROVEN_START", "4006": "COMPLETE",
+        }
+        assert all(row["snapshot_campaign_count"] == 6 for row in rows)
+        operations = [entry["operation"] for entry in state["request_log"]]
+        # One metadata export for discovery, one native REACH export shared by
+        # the four campaigns with identical periods.
+        assert operations.count("download") == 2
+        assert operations.count("delete") == 2
+        assert state["reports"] == {}
 
     def test_simulator_period_snapshot_can_be_empty(self):
         self._simulator_state().clear()
