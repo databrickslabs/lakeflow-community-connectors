@@ -78,31 +78,32 @@ def test_cdc_soft_cap_does_not_skip_tied_updated_at(monkeypatch):
 
 
 def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
-    """Fulfillments sharing ``updated_at`` across orders must not be split
-    at ``max_records_per_batch``; the next strict ``> since`` resume would
-    skip the rest of the group."""
+    """Fulfillments sharing ``updated_at`` in the same order must not be
+    split at ``max_records_per_batch``; the next strict ``> since`` resume
+    would skip the rest of the group."""
     conn = _connector()
     tie = "2024-07-25T14:00:00-07:00"
     later = "2024-07-25T14:00:01-07:00"
-    orders = [{"id": 101}, {"id": 102}, {"id": 103}]
+    orders = [{"id": 101}, {"id": 102}]
     by_order = {
         101: [
             {"id": 1, "order_id": 101, "updated_at": "2024-07-25T13:00:00-07:00"},
             {"id": 2, "order_id": 101, "updated_at": tie},
+            {"id": 3, "order_id": 101, "updated_at": tie},
+            {"id": 4, "order_id": 101, "updated_at": tie},
         ],
         102: [
-            {"id": 3, "order_id": 102, "updated_at": tie},
-            {"id": 4, "order_id": 102, "updated_at": tie},
-        ],
-        103: [
-            {"id": 5, "order_id": 103, "updated_at": later},
+            {"id": 5, "order_id": 102, "updated_at": later},
         ],
     }
 
     monkeypatch.setattr(shopify_mod, "paginate_get", lambda *args, **kwargs: iter(orders))
 
+    fetched: list[int] = []
+
     def _fake_api_get(session, url, params, label):
         order_id = int(url.rstrip(".json").split("/")[-2])
+        fetched.append(order_id)
         return {label: by_order[order_id]}, None
 
     monkeypatch.setattr(shopify_mod, "api_get", _fake_api_get)
@@ -117,7 +118,10 @@ def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
     )
     assert [r["id"] for r in records] == [1, 2, 3, 4]
     assert end_offset == {"updated_at": tie}
+    # Cap landed in order 101; remaining orders are not fetched this batch.
+    assert fetched == [101]
 
+    fetched.clear()
     records2, _end2 = _drain(
         conn._read_per_order_table(
             {"updated_at": tie},
@@ -127,3 +131,49 @@ def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
         )
     )
     assert [r["id"] for r in records2] == [5]
+
+
+def test_per_order_cap_does_not_fetch_later_empty_or_older_orders(monkeypatch):
+    """After the cap, later orders with empty or older sub-resources must
+    not be fetched. Walking them would defeat ``max_records_per_batch``."""
+    conn = _connector()
+    older = "2024-07-25T13:00:00-07:00"
+    tie = "2024-07-25T14:00:00-07:00"
+    later = "2024-07-25T14:00:01-07:00"
+    orders = [{"id": 101}, {"id": 102}, {"id": 103}, {"id": 104}]
+    by_order = {
+        101: [
+            {"id": 1, "order_id": 101, "updated_at": older},
+            {"id": 2, "order_id": 101, "updated_at": tie},
+        ],
+        102: [],
+        103: [
+            {"id": 3, "order_id": 103, "updated_at": older},
+        ],
+        104: [
+            {"id": 4, "order_id": 104, "updated_at": later},
+        ],
+    }
+
+    monkeypatch.setattr(shopify_mod, "paginate_get", lambda *args, **kwargs: iter(orders))
+
+    fetched: list[int] = []
+
+    def _fake_api_get(session, url, params, label):
+        order_id = int(url.rstrip(".json").split("/")[-2])
+        fetched.append(order_id)
+        return {label: by_order[order_id]}, None
+
+    monkeypatch.setattr(shopify_mod, "api_get", _fake_api_get)
+
+    records, end_offset = _drain(
+        conn._read_per_order_table(
+            {},
+            {"max_records_per_batch": "2"},
+            sub_resource="fulfillments",
+            cursor_field="updated_at",
+        )
+    )
+    assert [r["id"] for r in records] == [1, 2]
+    assert end_offset == {"updated_at": tie}
+    assert fetched == [101]

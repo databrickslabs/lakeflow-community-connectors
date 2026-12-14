@@ -222,13 +222,12 @@ class ShopifyLakeflowConnect(LakeflowConnect):
             if rec_updated and rec_updated > self._init_time:
                 continue
             # Soft cap: past the limit we only keep draining the boundary
-            # tie group; the first record with a strictly greater cursor
+            # tie group; a missing timestamp or a strictly greater cursor
             # ends it.
-            if (
-                cap_hit
-                and rec_updated
-                and max_seen is not None
-                and rec_updated > max_seen
+            if cap_hit and (
+                not rec_updated
+                or max_seen is None
+                or rec_updated > max_seen
             ):
                 break
             rec = dict(raw)
@@ -305,9 +304,14 @@ class ShopifyLakeflowConnect(LakeflowConnect):
         ``cursor_field > watermark`` and capped at ``self._init_time``.
 
         Honors ``max_records_per_batch`` for admission control: when
-        reached mid-walk, keeps draining records that share the last
-        emitted cursor and stops at the first strictly greater value,
-        then returns a partial cursor at that tie.
+        reached, finishes draining records in the current order that
+        share the last-emitted cursor, then stops at that order
+        boundary so later orders are not fetched in this microbatch.
+        The child cursor is not monotonic across orders — parents are
+        sorted by order ``updated_at``, not by the child's cursor — so
+        the cap point is not a well-defined child-cursor cut. A later
+        exclusive resume can still skip older children on orders not
+        yet walked; this reader does not try to close that gap.
         """
         start_offset = start_offset or {}
         since: str | None = start_offset.get(cursor_field)
@@ -339,6 +343,8 @@ class ShopifyLakeflowConnect(LakeflowConnect):
             f"{sub_resource}-discovery",
             "orders",
         ):
+            if cap_hit:
+                break
             order_id = order.get("id")
             if not order_id:
                 continue
@@ -357,7 +363,6 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                     sub_resource, order_id, exc,
                 )
                 continue
-            stop_after_tie = False
             for item in data.get(sub_resource, []):
                 ts = item.get(cursor_field)
                 if since and ts and ts <= since:
@@ -365,15 +370,9 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                 # Defensive: drop records past init_time cap.
                 if ts and ts > self._init_time:
                     continue
-                # Soft cap: drain the boundary tie group, then stop.
-                if (
-                    cap_hit
-                    and ts
-                    and max_seen is not None
-                    and ts > max_seen
-                ):
-                    stop_after_tie = True
-                    break
+                # Soft cap: drain remaining ties in this order only.
+                if cap_hit and (not ts or ts != max_seen):
+                    continue
                 rec = dict(item)
                 rec["shop"] = self.shop
                 all_records.append(rec)
@@ -381,8 +380,6 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                     max_seen = ts
                 if max_records is not None and len(all_records) >= max_records:
                     cap_hit = True
-            if stop_after_tie:
-                break
 
         if cap_hit:
             return iter(all_records), {cursor_field: max_seen}
