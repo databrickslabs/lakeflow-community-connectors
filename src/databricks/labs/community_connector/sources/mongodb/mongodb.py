@@ -42,6 +42,7 @@ from databricks.labs.community_connector.sources.mongodb.mongodb_utils import (
     to_utc,
     token_after,
     token_data,
+    tokens_ordered,
 )
 
 if TYPE_CHECKING:
@@ -190,7 +191,11 @@ class _Progress:
         self._at = time.monotonic()
 
     def _seen(self, token: Optional[str]) -> None:
-        if token is not None and (self._furthest is None or token_after(token, self._furthest)):
+        # A token of another version at the same cluster time cannot be ordered
+        # against the furthest one; the stream only returns it after moving on, so
+        # it counts as progress and becomes the new reference.
+        if token is not None and (self._furthest is None or token_after(token, self._furthest)
+                                  or not tokens_ordered(token, self._furthest)):
             self._furthest, self._at = token, time.monotonic()
 
     def event(self, token: str) -> None:
@@ -684,6 +689,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                         continue  # the server is still scanning the oplog
                     event_token = token_data(event["_id"])
                     progress.event(event_token)
+                    self._check_ordered(cfg, flow, event_token, until)
                     if token_after(event_token, until):  # the end event is gone (rare)
                         reached = True
                         past_cap = not self._look_ahead_event(event_token, cap, ahead)
@@ -719,6 +725,23 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             return iter([]), self._offset(cfg, "stream", token, until=ahead[-1], idle=True,
                                           **extra)
         return self._empty_poll(cfg, start, cap_key, not past_cap, pbrt)
+
+    @staticmethod
+    def _check_ordered(cfg: _TableConfig, flow: str, event_token: str, end_token: str) -> None:
+        """Fail when an event cannot be placed before or after the end of its batch.
+
+        That happens only when a MongoDB upgrade changed the resume token version
+        within one cluster time (for example inside a transaction) while a batch
+        was planned: the batch's end cannot be found again, and reading on could
+        return events of the next batch.
+        """
+        if not tokens_ordered(event_token, end_token):
+            raise RuntimeError(
+                f"The change stream of {cfg.namespace} ({flow} flow) returned an event that "
+                "cannot be ordered against the end of its batch: the resume token version "
+                "changed (a MongoDB upgrade) within one cluster time. Run a full refresh of "
+                "this table."
+            )
 
     @staticmethod
     def _window_scanned(stream, until: str, progress: _Progress, cfg: _TableConfig,
@@ -789,6 +812,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                         break
                     token = token_data(event["_id"])
                     progress.event(token)
+                    self._check_ordered(cfg, flow, token, end["token"])
                     if token_after(token, end["token"]):
                         reached_end = True  # `end` itself matched no event of this flow
                         break

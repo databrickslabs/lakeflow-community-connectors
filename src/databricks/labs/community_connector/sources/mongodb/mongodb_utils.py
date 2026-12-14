@@ -185,6 +185,12 @@ def token_after(a: Optional[str], b: Optional[str]) -> bool:
     return a[:18] > b[:18]
 
 
+def tokens_ordered(a: str, b: str) -> bool:
+    """Whether :func:`token_after` can order ``a`` and ``b`` at all: False only for
+    tokens of different versions (or an unknown layout) at the same cluster time."""
+    return a == b or token_after(a, b) or token_after(b, a)
+
+
 def parse_bool(value: Optional[str], default: bool) -> bool:
     if value is None or value == "":
         return default

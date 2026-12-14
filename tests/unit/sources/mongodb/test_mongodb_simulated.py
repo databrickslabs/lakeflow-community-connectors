@@ -839,3 +839,36 @@ def test_a_window_whose_start_cannot_be_ordered_against_its_end_is_read(fake):
     older_start = dict(start, token=until[:18] + "2B02" + "00")  # version 1, same time
     again = list(_connector(uri).read_table("log", older_start, options)[0])
     assert [r["_id"] for r in again] == [r["_id"] for r in rows] == [encode_id(1)]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_an_end_of_another_version_at_the_same_time_fails_clearly(fake, replay):
+    # The batch's end token is of version 1 and the stream now returns version 2
+    # tokens at the same cluster time: where the batch ends cannot be found again,
+    # so the read fails instead of returning events of the next batch.
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    _, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                               with_start=True)
+    old_end = end["token"].replace("2B04", "2B02", 1)  # the same event, as a version 1 token
+    with pytest.raises(RuntimeError, match="cannot be ordered"):
+        if replay:
+            list(_connector(uri).read_table_range("log", start, dict(end, token=old_end),
+                                                  options))
+        else:
+            list(_connector(uri).read_table("log", dict(start, until=old_end), options)[0])
+
+
+def test_a_version_switch_at_the_same_time_counts_as_progress():
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    start_v1 = "826B1E1F47000000052B02" + "2C0100"
+    progress = mongodb._Progress(start_v1)  # pylint: disable=protected-access
+    before = progress._at  # pylint: disable=protected-access
+    time.sleep(0.01)
+    progress.event("826B1E1F47000000052B04" + "2C0100296E5A")  # version 2, same time
+    assert progress._at > before  # pylint: disable=protected-access
