@@ -208,9 +208,9 @@ def test_replay_fails_instead_of_returning_a_partial_batch(fake, monkeypatch):
     rows, end = next_batch(lambda o: conn.read_table("log", o, options), start)
     assert len(rows) == 3
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
-    monkeypatch.setattr(mongodb, "REPLAY_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0)
     bad_end = dict(end, token=end["token"][:-2] + "7F")  # an end the stream never reaches
-    with pytest.raises(RuntimeError, match="did not reach its end offset"):
+    with pytest.raises(RuntimeError, match="made no progress"):
         list(_connector(uri).read_table_range("log", start, bad_end, options))
 
 
@@ -423,7 +423,7 @@ def test_read_between_offsets_keeps_the_flows_apart(fake, monkeypatch):
     # A replay of the delete flow must return only deletes: it is applied with
     # apply_as_deletes, so an upsert row replayed there would delete a current row.
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
-    monkeypatch.setattr(mongodb, "REPLAY_TIMEOUT_SECONDS", 2)  # a wrong flow fails fast
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 2)  # a wrong flow fails fast
     uri, db = fake
     coll = db.create_collection("c")
     coll.insert_many([{"_id": i, "v": 0} for i in range(3)])
@@ -664,3 +664,69 @@ def test_a_planned_window_is_read_to_its_end_after_the_batch_size_shrinks(fake):
     smaller = dict(planned, max_records_per_batch="2")
     replayed, _ = _connector(uri).read_table("log", start, smaller)
     assert list(replayed) == rows
+
+
+def _slow_stream(monkeypatch, empties, advance):
+    """Before every event, `empties` empty batches of 0.05 s each; with `advance`,
+    each empty batch moves the post-batch resume token (a slow oplog scan)."""
+    from tests.unit.sources.mongodb import fake_mongo  # pylint: disable=import-outside-toplevel
+
+    original_try_next = fake_mongo._ChangeStream.try_next  # pylint: disable=protected-access
+    state = {}
+
+    def try_next(self):
+        n = state.get(id(self), 0)
+        if n < empties:
+            state[id(self)] = n + 1
+            time.sleep(0.05)
+            if advance:
+                self.resume_token = {"_data": f"80{id(self):016X}{n:08X}"}  # changes each time
+            return None
+        state[id(self)] = 0
+        return original_try_next(self)
+
+    monkeypatch.setattr(fake_mongo._ChangeStream, "try_next", try_next)  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_slow_scan_that_makes_progress_is_not_cut(fake, monkeypatch, replay):
+    # The time limit counts from the last progress, not from the start of the
+    # batch: a long oplog scan on a busy cluster must not fail the batch.
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    rows, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                                  with_start=True)
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0.3)
+    _slow_stream(monkeypatch, empties=10, advance=True)  # 0.5 s per event, always moving
+    if replay:
+        again = list(_connector(uri).read_table_range("log", start, end, options))
+    else:
+        again = list(_connector(uri).read_table("log", start, options)[0])
+    assert again == rows
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_stalled_scan_fails_the_batch(fake, monkeypatch, replay):
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    _, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                               with_start=True)
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0.3)
+    _slow_stream(monkeypatch, empties=10**6, advance=False)  # empty batches, no progress
+    with pytest.raises(RuntimeError, match="made no progress"):
+        if replay:
+            list(_connector(uri).read_table_range("log", start, end, options))
+        else:
+            list(_connector(uri).read_table("log", start, options)[0])
