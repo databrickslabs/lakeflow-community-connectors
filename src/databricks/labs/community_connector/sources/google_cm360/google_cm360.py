@@ -105,7 +105,9 @@ _RESPONSE_STATUS_KEYS = (
     "504",
     "other",
 )
-_RETRY_STATUS_KEYS = ("429", "500", "502", "503", "504")
+_RETRY_STATUS_KEYS = tuple(str(code) for code in sorted(_RETRIABLE_STATUS_CODES | {403}))
+_IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
+_RATE_LIMIT_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"})
 
 
 def _parse_delivery_country_codes(raw: object | None) -> tuple[str, ...]:
@@ -493,11 +495,11 @@ TABLE_CONTRACTS = {
 }
 
 
-def _retry_delay(response: requests.Response, attempt: int) -> float:
+def _retry_delay(response: requests.Response | None, attempt: int) -> float:
     """Return a Retry-After or exponential delay, always bounded to 30 seconds."""
 
     fallback = min(float(2**attempt), _MAX_RETRY_DELAY_SECONDS)
-    header = response.headers.get("Retry-After")
+    header = response.headers.get("Retry-After") if response is not None else None
     if header is None:
         return fallback
 
@@ -516,6 +518,18 @@ def _retry_delay(response: requests.Response, attempt: int) -> float:
         except (TypeError, ValueError, OverflowError):
             return fallback
     return min(max(delay, 0.0), _MAX_RETRY_DELAY_SECONDS)
+
+
+def _error_reason(response: requests.Response) -> str | None:
+    """Return Google's error.errors[0].reason token, never any other body text."""
+    try:
+        errors = response.json().get("error", {}).get("errors") or []
+        reason = errors[0].get("reason") if isinstance(errors[0], dict) else None
+    except (ValueError, AttributeError, IndexError, TypeError):
+        return None
+    if isinstance(reason, str) and reason.isascii() and reason.isalnum() and len(reason) <= 64:
+        return reason
+    return None
 
 
 class Cm360Client:
@@ -560,11 +574,29 @@ class Cm360Client:
                     json=json_body,
                     timeout=timeout,
                 )
+            except (requests.ConnectionError, requests.Timeout) as error:
+                if telemetry is not None:
+                    telemetry.increment("transport_errors")
+                # A POST may already have reached CM360; repeating it could create a
+                # second report, so only idempotent methods are retried.
+                if method in _IDEMPOTENT_METHODS and attempt < _MAX_HTTP_ATTEMPTS - 1:
+                    logger.warning(
+                        "CM360 transport error method=%s attempt=%d error=%s; retrying",
+                        method, attempt + 1, type(error).__name__,
+                    )
+                    time.sleep(min(_retry_delay(None, attempt),
+                                   _snapshot_timeout(self._snapshot_deadline)))
+                    continue
+                raise Cm360ApiError(
+                    f"{method} CM360 API request failed on attempt {attempt + 1} "
+                    f"({type(error).__name__})"
+                ) from error
             except requests.RequestException as error:
                 if telemetry is not None:
                     telemetry.increment("transport_errors")
                 raise Cm360ApiError(
-                    f"{method} CM360 API request failed on attempt {attempt + 1}"
+                    f"{method} CM360 API request failed on attempt {attempt + 1} "
+                    f"({type(error).__name__})"
                 ) from error
 
             if telemetry is not None:
@@ -584,7 +616,10 @@ class Cm360Client:
 
             if response.status_code in expected_statuses:
                 return response
-            if response.status_code in _RETRIABLE_STATUS_CODES and attempt < _MAX_HTTP_ATTEMPTS - 1:
+            reason = _error_reason(response) if response.status_code == 403 else None
+            retriable = (response.status_code in _RETRIABLE_STATUS_CODES
+                         or reason in _RATE_LIMIT_REASONS)
+            if retriable and attempt < _MAX_HTTP_ATTEMPTS - 1:
                 if telemetry is not None:
                     telemetry.record_retry(response.status_code)
                 time.sleep(min(_retry_delay(response, attempt),
@@ -592,6 +627,13 @@ class Cm360Client:
                 continue
 
             attempt_word = "attempt" if attempt == 0 else "attempts"
+            if response.status_code == 403:
+                hint = ("CM360 kept rate-limiting the request" if reason in _RATE_LIMIT_REASONS
+                        else "check that the authorizing user still has access to profile_id")
+                raise Cm360ApiError(
+                    f"{method} CM360 API returned HTTP 403 reason={reason or 'unknown'} "
+                    f"after {attempt + 1} {attempt_word}; {hint}"
+                )
             raise Cm360ApiError(
                 f"{method} CM360 API returned HTTP {response.status_code} "
                 f"after {attempt + 1} {attempt_word}"
@@ -677,11 +719,6 @@ class Cm360Client:
         )
         return self._json_object(response, "compatible-fields query")
 
-    def validate_compatible_fields(
-        self, report: dict, *, telemetry: RequestTelemetry | None = None
-    ) -> None:
-        self.query_compatible_fields(report, telemetry=telemetry)
-
     def insert_report(self, report: dict, *, telemetry: RequestTelemetry | None = None) -> str:
         response = self._request(
             "POST",
@@ -735,7 +772,7 @@ class Cm360Client:
             params={"alt": "media"},
             telemetry=telemetry,
         )
-        return response.text
+        return response.content.decode("utf-8-sig")
 
     def delete_report(self, report_id: str, *, telemetry: RequestTelemetry | None = None) -> None:
         self._request(
@@ -1214,7 +1251,7 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             return
         profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
         metadata = _build_profile_metadata(profile)
-        self._client.validate_compatible_fields(report, **_telemetry_kwargs(telemetry))
+        self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
         self._profile_metadata_by_table[table_name] = metadata
         self._delivery_country_codes[table_name] = None
         self._delivery_country_ids[table_name] = None
@@ -1270,7 +1307,7 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             options.advertiser_ids,
             delivery_country_id,
         )
-        self._client.validate_compatible_fields(report, **_telemetry_kwargs(telemetry))
+        self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
         self._profile_metadata_by_table[table_name] = metadata
         self._delivery_country_codes[table_name] = country_code
         self._delivery_country_ids[table_name] = delivery_country_id
@@ -1329,9 +1366,9 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
                 cleanup_succeeded = True
             except Exception:  # pylint: disable=broad-exception-caught
                 logger.warning(
-                    "CM360 temporary report cleanup failed for profile_id=%s report_date=%s",
-                    self._profile_id,
-                    report_date,
+                    "CM360 temporary report cleanup failed report_id=%s profile_id=%s "
+                    "report_date=%s; delete the report in CM360 if it remains",
+                    report_id, self._profile_id, report_date,
                 )
         if telemetry is not None and cleanup_succeeded:
             telemetry.increment("daily_reports_completed")
@@ -1339,7 +1376,7 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
 
     def _period_export(self, report: dict, options: ReadOptions, fields: tuple) -> list[dict]:
         logger.info("CM360 period report step=validate")
-        self._client.validate_compatible_fields(report)
+        self._client.query_compatible_fields(report)
         logger.info("CM360 period report step=create")
         report_id = self._client.insert_report(report)
         try:
@@ -1387,7 +1424,10 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
         try:
             client.delete_report(report_id)
         except Exception:  # pylint: disable=broad-exception-caught
-            logger.warning("CM360 period temporary report cleanup failed")
+            logger.warning(
+                "CM360 period temporary report cleanup failed report_id=%s; "
+                "delete the report in CM360 if it remains", report_id,
+            )
         finally:
             client._snapshot_deadline = saved_deadline
 

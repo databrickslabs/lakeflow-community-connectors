@@ -267,7 +267,7 @@ def test_generated_connector_accepts_and_lists_ad_report_daily():
                 "subAccountName": "Example Media",
             }
 
-        def validate_compatible_fields(self, _report):
+        def query_compatible_fields(self, _report):
             return None
 
         def insert_report(self, _report):
@@ -1015,7 +1015,7 @@ def test_compatible_fields_accepts_selected_fields_not_echoed_by_query(monkeypat
     }
     captured = _install_responses(monkeypatch, [_response(200, compatible)])
 
-    _client().validate_compatible_fields(report)
+    _client().query_compatible_fields(report)
 
     assert len(captured) == 1
     assert captured[0][0].url.endswith(
@@ -1588,7 +1588,7 @@ class _FakeCm360Client:
         self.dimension_queries.append((dimension_name, exact_value, start_date, end_date))
         return self.dimension_response
 
-    def validate_compatible_fields(self, _report):
+    def query_compatible_fields(self, _report):
         self.calls.append("compatible")
 
     def insert_report(self, _report):
@@ -2177,11 +2177,13 @@ def test_request_telemetry_counts_terminal_and_transport_failures(monkeypatch):
         raise requests.ConnectionError("transport-secret")
 
     monkeypatch.setattr(requests.Session, "request", fail_request)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
     transport = RequestTelemetry()
     with pytest.raises(Cm360ApiError) as error:
         _client().get_profile(telemetry=transport)
-    assert transport.http_attempts == 1
-    assert transport.transport_errors == 1
+    # A GET is idempotent, so every attempt is used before the error is raised.
+    assert transport.http_attempts == 5
+    assert transport.transport_errors == 5
     assert "transport-secret" not in str(error.value)
 
 

@@ -611,8 +611,9 @@ def register_lakeflow_source(spark):
 
     PERIOD_STREAM_TABLE = "reach_report_period_incremental"
     _MAX_MANIFEST_BYTES = 1024 * 1024
-    _QUERY_GROUPS = 10
-    _QUERY_SECONDS = 1800
+    _QUERY_GROUPS = 10      # groups one query (pipeline update) may plan
+    _QUERY_SECONDS = 1800   # no new group is planned after this long in one query
+    _GROUP_SECONDS = 1800   # each planned group's own export budget, from planning
     _KEYS = ("profile_id", "delivery_country", "advertiser_id", "campaign_id")
     logger = logging.getLogger(__name__)
 
@@ -682,7 +683,22 @@ def register_lakeflow_source(spark):
             return {"version": 1, "manifest": text, "position": position,
                     "manifest_sha256": hashlib.sha256(text.encode()).hexdigest()}
 
-        def _period_state(self, offset, options):
+        def _identity_changes(self, manifest, options):
+            """Names of scope options that differ between a checkpoint and the current options."""
+            stored, current = manifest["identity"], self._period_identity(options)
+            if not isinstance(stored, dict):
+                raise ValueError("CM360 period checkpoint manifest is invalid")
+            return sorted(name for name, value in current.items() if stored.get(name) != value)
+
+        @staticmethod
+        def _scope_changed_error(cutoff, changes):
+            return ValueError(
+                f"CM360 period options changed before cutoff {cutoff} finished: "
+                f"{', '.join(changes)}. Restore the earlier values until the cutoff finishes; "
+                "change them afterwards together with a later sync_end_date"
+            )
+
+        def _period_state(self, offset, options, *, check_identity=True):
             if not isinstance(offset, dict) or set(offset) != {
                 "version", "manifest", "position", "manifest_sha256",
             }:
@@ -698,16 +714,38 @@ def register_lakeflow_source(spark):
             try:
                 manifest = json.loads(text)
                 groups = _groups(manifest["rows"])
-                valid = (manifest["identity"] == self._period_identity(options)
-                         and isinstance(manifest["cutoff"], str)
-                         and bool(manifest["rows"]))
+                changes = self._identity_changes(manifest, options)
+                valid = isinstance(manifest["cutoff"], str) and bool(manifest["rows"])
             except (ValueError, TypeError, KeyError) as error:
                 raise ValueError("CM360 period checkpoint manifest is invalid") from error
             position = offset["position"]
             if (not valid or not isinstance(position, int) or isinstance(position, bool)
                     or not 0 <= position <= len(groups)):
-                raise ValueError("CM360 period checkpoint identity or position is invalid")
+                raise ValueError("CM360 period checkpoint position is invalid")
+            if check_identity and changes:
+                raise self._scope_changed_error(manifest["cutoff"], changes)
             return manifest, groups
+
+        def _plan_next_group(self, start, total):
+            """Plan exactly one more group, unless this query's group cap or budget is spent."""
+            if getattr(self, "_period_planned_start", None) == start:
+                return dict(self._period_planned_end)
+            planned = getattr(self, "_period_groups_planned", 0)
+            reason = ("group_cap" if planned >= _QUERY_GROUPS
+                      else "query_budget" if time.time() >= self._period_budget() else None)
+            if reason is not None:
+                if not getattr(self, "_period_pause_logged", False):
+                    logger.info(
+                        "CM360 incremental planning paused reason=%s position=%d total=%d; "
+                        "the next triggered pipeline update continues",
+                        reason, start["position"], total,
+                    )
+                    self._period_pause_logged = True
+                return start
+            end = {**start, "position": start["position"] + 1}
+            self._period_groups_planned = planned + 1
+            self._period_planned_start, self._period_planned_end = dict(start), dict(end)
+            return end
 
         def latest_offset(self, table_name, table_options, start_offset=None):
             if not self.is_partitioned(table_name):
@@ -723,24 +761,33 @@ def register_lakeflow_source(spark):
             self._period_query_identity = identity
             previous = None
             if start:
-                manifest, groups = self._period_state(start, options)
-                previous = manifest
+                manifest, groups = self._period_state(start, options, check_identity=False)
+                changes = self._identity_changes(manifest, options)
+                if start["position"] < len(groups):
+                    if changes:
+                        raise self._scope_changed_error(manifest["cutoff"], changes)
+                    if manifest["cutoff"] != cutoff:
+                        raise ValueError(
+                            f"CM360 period cutoff {manifest['cutoff']} is unfinished "
+                            f"({start['position']} of {len(groups)} groups); keep "
+                            f"sync_end_date={manifest['cutoff']} until it finishes"
+                        )
+                    return self._plan_next_group(start, len(groups))
                 if manifest["cutoff"] == cutoff:
-                    if getattr(self, "_period_planned_start", None) == start:
-                        return dict(self._period_planned_end)
-                    if not hasattr(self, "_period_query_first"):
-                        self._period_query_first = start["position"]
-                    if (start["position"] >= min(len(groups), self._period_query_first + _QUERY_GROUPS)
-                            or time.time() >= self._period_budget()):
-                        return start
-                    end = {**start, "position": min(
-                        len(groups), self._period_query_first + _QUERY_GROUPS)}
-                    self._period_planned_start, self._period_planned_end = dict(start), dict(end)
-                    return end
-                if start["position"] != len(groups) or manifest["cutoff"] >= cutoff:
+                    if changes:
+                        raise ValueError(
+                            f"CM360 period cutoff {cutoff} already finished with different "
+                            f"{', '.join(changes)}. Set a later sync_end_date to load with "
+                            "the new values"
+                        )
+                    return start
+                if manifest["cutoff"] > cutoff:
                     raise ValueError(
-                        "CM360 period cutoff cannot change before checkpoint completion"
+                        f"CM360 period sync_end_date={cutoff} is earlier than the finished "
+                        f"cutoff {manifest['cutoff']}"
                     )
+                # A changed scope must not reuse the old cohort's refresh decisions.
+                previous = None if changes else manifest
             if not hasattr(self, "_period_discovery"):
                 with self._period_bounded(self._period_budget()):
                     rows, profile, country_id = self._period_stream_discover(options, previous)
@@ -753,7 +800,6 @@ def register_lakeflow_source(spark):
                     "identity": self._period_identity(options), "cutoff": cutoff,
                     "rows": rows, "profile": profile, "country_id": country_id,
                 }, 0)
-                self._period_query_first = 0
             return dict(self._period_discovery)
 
         def get_partitions(self, table_name, table_options, start_offset=None, end_offset=None):
@@ -765,22 +811,29 @@ def register_lakeflow_source(spark):
                 raise ValueError("CM360 period partition cutoff differs from configured cutoff")
             first = 0
             if start_offset:
-                previous, groups = self._period_state(start_offset, options)
-                if start_offset["manifest"] == end_offset["manifest"]:
+                if not isinstance(start_offset, dict):
+                    raise ValueError("CM360 period interval start is invalid")
+                same_cohort = start_offset.get("manifest") == end_offset["manifest"]
+                previous, groups = self._period_state(
+                    start_offset, options, check_identity=same_cohort)
+                if same_cohort:
                     first = start_offset["position"]
                 elif (start_offset["position"] != len(groups)
                       or previous["cutoff"] >= manifest["cutoff"]):
                     raise ValueError("CM360 period interval changed unfinished campaign membership")
             elif start_offset not in (None, {}):
                 raise ValueError("CM360 period interval start is invalid")
-            if first > end_offset["position"]:
+            last = end_offset["position"]
+            if first > last:
                 raise ValueError("CM360 period interval is reversed")
-            if first == end_offset["position"]:
+            if first == last:
                 return []
-            self._period_query_first = min(getattr(self, "_period_query_first", first), first)
-            if end_offset["position"] > self._period_query_first + _QUERY_GROUPS:
-                raise ValueError("CM360 period interval exceeds the query group budget")
-            return [{"offset": end_offset, "first": first, "deadline_epoch": self._period_budget()}]
+            if last - first > _QUERY_GROUPS:
+                raise ValueError(
+                    f"CM360 period interval holds {last - first} groups, more than {_QUERY_GROUPS}")
+            # Each range gets its own budget from now, independent of planning time.
+            return [{"offset": end_offset, "first": first,
+                     "deadline_epoch": time.time() + _GROUP_SECONDS * (last - first)}]
 
         def read_partition(self, table_name, partition, table_options):
             if not self.is_partitioned(table_name):
@@ -1143,7 +1196,9 @@ def register_lakeflow_source(spark):
         "504",
         "other",
     )
-    _RETRY_STATUS_KEYS = ("429", "500", "502", "503", "504")
+    _RETRY_STATUS_KEYS = tuple(str(code) for code in sorted(_RETRIABLE_STATUS_CODES | {403}))
+    _IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
+    _RATE_LIMIT_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"})
 
 
     def _parse_delivery_country_codes(raw: object | None) -> tuple[str, ...]:
@@ -1531,11 +1586,11 @@ def register_lakeflow_source(spark):
     }
 
 
-    def _retry_delay(response: requests.Response, attempt: int) -> float:
+    def _retry_delay(response: requests.Response | None, attempt: int) -> float:
         """Return a Retry-After or exponential delay, always bounded to 30 seconds."""
 
         fallback = min(float(2**attempt), _MAX_RETRY_DELAY_SECONDS)
-        header = response.headers.get("Retry-After")
+        header = response.headers.get("Retry-After") if response is not None else None
         if header is None:
             return fallback
 
@@ -1554,6 +1609,18 @@ def register_lakeflow_source(spark):
             except (TypeError, ValueError, OverflowError):
                 return fallback
         return min(max(delay, 0.0), _MAX_RETRY_DELAY_SECONDS)
+
+
+    def _error_reason(response: requests.Response) -> str | None:
+        """Return Google's error.errors[0].reason token, never any other body text."""
+        try:
+            errors = response.json().get("error", {}).get("errors") or []
+            reason = errors[0].get("reason") if isinstance(errors[0], dict) else None
+        except (ValueError, AttributeError, IndexError, TypeError):
+            return None
+        if isinstance(reason, str) and reason.isascii() and reason.isalnum() and len(reason) <= 64:
+            return reason
+        return None
 
 
     class Cm360Client:
@@ -1598,11 +1665,29 @@ def register_lakeflow_source(spark):
                         json=json_body,
                         timeout=timeout,
                     )
+                except (requests.ConnectionError, requests.Timeout) as error:
+                    if telemetry is not None:
+                        telemetry.increment("transport_errors")
+                    # A POST may already have reached CM360; repeating it could create a
+                    # second report, so only idempotent methods are retried.
+                    if method in _IDEMPOTENT_METHODS and attempt < _MAX_HTTP_ATTEMPTS - 1:
+                        logger.warning(
+                            "CM360 transport error method=%s attempt=%d error=%s; retrying",
+                            method, attempt + 1, type(error).__name__,
+                        )
+                        time.sleep(min(_retry_delay(None, attempt),
+                                       _snapshot_timeout(self._snapshot_deadline)))
+                        continue
+                    raise Cm360ApiError(
+                        f"{method} CM360 API request failed on attempt {attempt + 1} "
+                        f"({type(error).__name__})"
+                    ) from error
                 except requests.RequestException as error:
                     if telemetry is not None:
                         telemetry.increment("transport_errors")
                     raise Cm360ApiError(
-                        f"{method} CM360 API request failed on attempt {attempt + 1}"
+                        f"{method} CM360 API request failed on attempt {attempt + 1} "
+                        f"({type(error).__name__})"
                     ) from error
 
                 if telemetry is not None:
@@ -1622,7 +1707,10 @@ def register_lakeflow_source(spark):
 
                 if response.status_code in expected_statuses:
                     return response
-                if response.status_code in _RETRIABLE_STATUS_CODES and attempt < _MAX_HTTP_ATTEMPTS - 1:
+                reason = _error_reason(response) if response.status_code == 403 else None
+                retriable = (response.status_code in _RETRIABLE_STATUS_CODES
+                             or reason in _RATE_LIMIT_REASONS)
+                if retriable and attempt < _MAX_HTTP_ATTEMPTS - 1:
                     if telemetry is not None:
                         telemetry.record_retry(response.status_code)
                     time.sleep(min(_retry_delay(response, attempt),
@@ -1630,6 +1718,13 @@ def register_lakeflow_source(spark):
                     continue
 
                 attempt_word = "attempt" if attempt == 0 else "attempts"
+                if response.status_code == 403:
+                    hint = ("CM360 kept rate-limiting the request" if reason in _RATE_LIMIT_REASONS
+                            else "check that the authorizing user still has access to profile_id")
+                    raise Cm360ApiError(
+                        f"{method} CM360 API returned HTTP 403 reason={reason or 'unknown'} "
+                        f"after {attempt + 1} {attempt_word}; {hint}"
+                    )
                 raise Cm360ApiError(
                     f"{method} CM360 API returned HTTP {response.status_code} "
                     f"after {attempt + 1} {attempt_word}"
@@ -1715,11 +1810,6 @@ def register_lakeflow_source(spark):
             )
             return self._json_object(response, "compatible-fields query")
 
-        def validate_compatible_fields(
-            self, report: dict, *, telemetry: RequestTelemetry | None = None
-        ) -> None:
-            self.query_compatible_fields(report, telemetry=telemetry)
-
         def insert_report(self, report: dict, *, telemetry: RequestTelemetry | None = None) -> str:
             response = self._request(
                 "POST",
@@ -1773,7 +1863,7 @@ def register_lakeflow_source(spark):
                 params={"alt": "media"},
                 telemetry=telemetry,
             )
-            return response.text
+            return response.content.decode("utf-8-sig")
 
         def delete_report(self, report_id: str, *, telemetry: RequestTelemetry | None = None) -> None:
             self._request(
@@ -1868,6 +1958,20 @@ def register_lakeflow_source(spark):
                 f"(missing: {missing}; unexpected: {unexpected})"
             )
         return header, csv_rows[header_index + 1 :]
+
+
+    def _require_report_time_zone(csv_text: str, expected: ZoneInfo) -> None:
+        """Fail when the CM360 export uses a different time zone than reporting_timezone."""
+        zone = next(
+            (row[1] for row in csv.reader(io.StringIO(csv_text))
+             if len(row) == 2 and row[0] == "Report Time Zone"),
+            None,
+        )
+        if zone != str(expected):
+            raise Cm360ConfigurationError(
+                f"CM360 report time zone is {zone or 'missing'} but reporting_timezone is "
+                f"{expected}; set reporting_timezone to the CM360 account's time zone"
+            )
 
 
     def _parse_report_csv(
@@ -2238,7 +2342,7 @@ def register_lakeflow_source(spark):
                 return
             profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
             metadata = _build_profile_metadata(profile)
-            self._client.validate_compatible_fields(report, **_telemetry_kwargs(telemetry))
+            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
             self._profile_metadata_by_table[table_name] = metadata
             self._delivery_country_codes[table_name] = None
             self._delivery_country_ids[table_name] = None
@@ -2294,7 +2398,7 @@ def register_lakeflow_source(spark):
                 options.advertiser_ids,
                 delivery_country_id,
             )
-            self._client.validate_compatible_fields(report, **_telemetry_kwargs(telemetry))
+            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
             self._profile_metadata_by_table[table_name] = metadata
             self._delivery_country_codes[table_name] = country_code
             self._delivery_country_ids[table_name] = delivery_country_id
@@ -2328,6 +2432,7 @@ def register_lakeflow_source(spark):
                 csv_text = self._client.download_file(
                     report_id, file_id, **_telemetry_kwargs(telemetry)
                 )
+                _require_report_time_zone(csv_text, options.reporting_timezone)
                 rows = _parse_report_csv(
                     csv_text,
                     profile_id=self._profile_id,
@@ -2352,9 +2457,9 @@ def register_lakeflow_source(spark):
                     cleanup_succeeded = True
                 except Exception:  # pylint: disable=broad-exception-caught
                     logger.warning(
-                        "CM360 temporary report cleanup failed for profile_id=%s report_date=%s",
-                        self._profile_id,
-                        report_date,
+                        "CM360 temporary report cleanup failed report_id=%s profile_id=%s "
+                        "report_date=%s; delete the report in CM360 if it remains",
+                        report_id, self._profile_id, report_date,
                     )
             if telemetry is not None and cleanup_succeeded:
                 telemetry.increment("daily_reports_completed")
@@ -2362,7 +2467,7 @@ def register_lakeflow_source(spark):
 
         def _period_export(self, report: dict, options: ReadOptions, fields: tuple) -> list[dict]:
             logger.info("CM360 period report step=validate")
-            self._client.validate_compatible_fields(report)
+            self._client.query_compatible_fields(report)
             logger.info("CM360 period report step=create")
             report_id = self._client.insert_report(report)
             try:
@@ -2375,14 +2480,8 @@ def register_lakeflow_source(spark):
                 logger.info("CM360 period report step=download")
                 text = self._client.download_file(report_id, file_id)
                 logger.info("CM360 period report step=parse")
+                _require_report_time_zone(text, options.reporting_timezone)
                 csv_rows = list(csv.reader(io.StringIO(text)))
-                zone = next(
-                    (r[1] for r in csv_rows if len(r) == 2 and r[0] == "Report Time Zone"), None
-                )
-                if zone != str(options.reporting_timezone):
-                    raise Cm360ConfigurationError(
-                        "CM360 report timezone differs from reporting_timezone"
-                    )
                 native_range = next(
                     (r[1] for r in csv_rows if len(r) == 2 and r[0] == "Date Range"), None
                 )
@@ -2416,7 +2515,10 @@ def register_lakeflow_source(spark):
             try:
                 client.delete_report(report_id)
             except Exception:  # pylint: disable=broad-exception-caught
-                logger.warning("CM360 period temporary report cleanup failed")
+                logger.warning(
+                    "CM360 period temporary report cleanup failed report_id=%s; "
+                    "delete the report in CM360 if it remains", report_id,
+                )
             finally:
                 client._snapshot_deadline = saved_deadline
 

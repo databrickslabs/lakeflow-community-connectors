@@ -1,0 +1,91 @@
+"""Cm360Client retry, error-reason and decoding behaviour, without a simulator."""
+
+import json
+
+import pytest
+import requests
+
+from databricks.labs.community_connector.sources.google_cm360 import google_cm360 as module
+
+
+class FakeSession:
+    def __init__(self, outcomes):
+        self.outcomes, self.calls, self.headers = list(outcomes), [], {}
+
+    def request(self, method, url, **kwargs):
+        del url, kwargs
+        self.calls.append(method)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def fake_response(status, body=None, content_type="application/json"):
+    response = requests.Response()
+    response.status_code = status
+    response.headers["Content-Type"] = content_type
+    response._content = body if isinstance(body, bytes) else json.dumps(body or {}).encode()
+    # requests' HTTP adapter sets this from the headers (ISO-8859-1 for text/* without charset).
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    return response
+
+
+def fake_client(monkeypatch, outcomes):
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    client = module.Cm360Client("token", "123")
+    client._session = FakeSession(outcomes)
+    return client
+
+
+@pytest.mark.parametrize("error", [requests.ConnectionError("reset"), requests.ReadTimeout("slow")])
+def test_get_retries_transport_errors(monkeypatch, error):
+    client = fake_client(monkeypatch, [error, fake_response(200, {"status": "REPORT_AVAILABLE"})])
+    assert client.get_file("1", "2")["status"] == "REPORT_AVAILABLE"
+    assert client._session.calls == ["GET", "GET"]
+
+
+def test_delete_retries_transport_errors(monkeypatch):
+    client = fake_client(monkeypatch, [requests.ConnectionError("reset"), fake_response(204)])
+    client.delete_report("1")
+    assert client._session.calls == ["DELETE", "DELETE"]
+
+
+def test_post_is_not_retried_after_a_transport_error(monkeypatch):
+    client = fake_client(monkeypatch, [requests.ConnectionError("reset")])
+    with pytest.raises(module.Cm360ApiError, match="POST .*attempt 1 .*ConnectionError"):
+        client.insert_report({"name": "x"})
+    assert client._session.calls == ["POST"]
+
+
+def test_rate_limited_403_is_retried(monkeypatch):
+    limited = fake_response(403, {"error": {"errors": [{"reason": "userRateLimitExceeded"}]}})
+    client = fake_client(monkeypatch, [limited, fake_response(200, {"status": "PROCESSING"})])
+    assert client.get_file("1", "2")["status"] == "PROCESSING"
+    assert client._session.calls == ["GET", "GET"]
+
+
+def test_other_403_names_the_reason_and_hints_at_profile_access(monkeypatch):
+    denied = fake_response(403, {"error": {"errors": [{"reason": "insufficientPermissions"}]}})
+    client = fake_client(monkeypatch, [denied])
+    with pytest.raises(module.Cm360ApiError, match="reason=insufficientPermissions.*profile_id"):
+        client.get_file("1", "2")
+    assert client._session.calls == ["GET"]
+
+
+def test_403_without_json_body_reports_unknown_reason(monkeypatch):
+    client = fake_client(monkeypatch, [fake_response(403, b"<html>denied</html>", "text/html")])
+    with pytest.raises(module.Cm360ApiError, match="reason=unknown"):
+        client.get_file("1", "2")
+
+
+def test_download_decodes_utf8_and_strips_bom_without_charset(monkeypatch):
+    body = "﻿Report Name,Café\n".encode("utf-8")
+    client = fake_client(monkeypatch, [fake_response(200, body, "text/csv")])
+    assert client.download_file("1", "2") == "Report Name,Café\n"
+
+
+def test_retry_status_keys_follow_the_retriable_set():
+    assert set(module._RETRY_STATUS_KEYS) == {
+        str(code) for code in module._RETRIABLE_STATUS_CODES | {403}
+    }

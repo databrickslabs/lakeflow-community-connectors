@@ -89,7 +89,7 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         stored, current = manifest["identity"], self._period_identity(options)
         if not isinstance(stored, dict):
             raise ValueError("CM360 period checkpoint manifest is invalid")
-        return sorted(name for name in current if stored.get(name) != current[name])
+        return sorted(name for name, value in current.items() if stored.get(name) != value)
 
     @staticmethod
     def _scope_changed_error(cutoff, changes):

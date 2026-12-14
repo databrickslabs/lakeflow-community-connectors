@@ -1,7 +1,9 @@
 """Repository-harness tests for the Google CM360 connector."""
 
 import json
+import logging
 import os
+from unittest.mock import Mock
 
 import pytest
 from datetime import date
@@ -237,6 +239,18 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
                 "reach_report_period", None, self._period_options()
             )
         assert state["reports"] == {}
+
+    def test_daily_cleanup_failure_logs_the_report_id(self, monkeypatch, caplog):
+        self._simulator_state().clear()
+        connector = self.connector_class(self.config)
+        connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}
+        monkeypatch.setattr(
+            connector._client, "delete_report",
+            Mock(side_effect=google_cm360_module.Cm360ApiError("boom")),
+        )
+        with caplog.at_level(logging.WARNING):
+            connector.read_table("ad_report_daily", None, {"sync_start_date": "2026-08-23"})
+        assert "report_id=" in caplog.text
 
     def test_simulator_period_snapshot_can_be_empty(self):
         self._simulator_state().clear()

@@ -122,7 +122,7 @@ def test_cleanup_is_sent_after_the_deadline_expires(monkeypatch):
     source = module.GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
     client = source._client
     client._snapshot_deadline = 10.0
-    client.validate_compatible_fields = Mock()
+    client.query_compatible_fields = Mock()
     client.insert_report = Mock(return_value="77")
 
     def expire(_report_id):
