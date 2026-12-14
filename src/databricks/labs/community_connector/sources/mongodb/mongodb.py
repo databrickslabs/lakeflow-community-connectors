@@ -195,7 +195,11 @@ class _Progress:
         if token is None:
             return
         if self._furthest is None or token_after(token, self._furthest):
-            self._furthest, self._at, self._unordered = token, time.monotonic(), False
+            # Only a later cluster time allows another unordered step: within one
+            # cluster time, tokens of two versions could otherwise take turns.
+            later_time = self._furthest is None or token[:18] > self._furthest[:18]
+            self._furthest, self._at = token, time.monotonic()
+            self._unordered = self._unordered and not later_time
         elif not tokens_ordered(token, self._furthest) and not self._unordered:
             # A token of another version at the same cluster time cannot be ordered
             # against the furthest one. Once, it counts as progress (the version
