@@ -663,7 +663,10 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         # batch size option may have changed since the batch was planned.
         until = start.get("until")
         token = start.get("token")
-        reached = until is None or (token is not None and not token_after(until, token))
+        # Done only when the start is known to be at or past the end: tokens that
+        # cannot be ordered (other version, same cluster time) leave a window to read.
+        reached = until is None or (token is not None
+                                    and (token == until or token_after(token, until)))
 
         rows: list[dict] = []
         last_token: Optional[str] = None

@@ -820,3 +820,22 @@ def test_a_scan_past_the_end_completes_the_batch(fake, monkeypatch, replay):
         again = list(_connector(uri).read_table("log", start, cdc)[0])
     assert time.monotonic() - begun < 10              # no wait for the end event
     assert [r["_id"] for r in again] == [r["_id"] for r in rows[:3]]
+
+
+def test_a_window_whose_start_cannot_be_ordered_against_its_end_is_read(fake):
+    # After an upgrade, a start token of another version can share the cluster time
+    # of the window's end event. They cannot be ordered, so the window is read,
+    # not taken as done (which would skip its events and plan the same window again).
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_one({"_id": 1})
+    rows, start, _ = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                                with_start=True)
+    until = start["until"]
+    assert until[18:22] == "2B04"
+    older_start = dict(start, token=until[:18] + "2B02" + "00")  # version 1, same time
+    again = list(_connector(uri).read_table("log", older_start, options)[0])
+    assert [r["_id"] for r in again] == [r["_id"] for r in rows] == [encode_id(1)]
