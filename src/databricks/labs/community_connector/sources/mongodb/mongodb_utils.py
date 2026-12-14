@@ -23,6 +23,22 @@ CANONICAL = "canonical"
 # {"$date": "2024-01-01T00:00:00Z"}) and is what we put into the document column.
 RELAXED = "relaxed"
 
+# Offsets are stored in the streaming checkpoint, so their keys are a stored
+# format: renaming or removing a key, or changing what one means, needs a bump
+# of OFFSET_VERSION (old checkpoints are then refused with "run a full refresh").
+#
+# Every offset: ``v`` (OFFSET_VERSION), ``ns`` ("<db>.<collection>"),
+# ``phase`` ("snapshot" or "stream") and ``token`` (resume token, hex, or None).
+# phase "snapshot" (initial load, paged by _id):
+#   ``last_id``  canonical Extended JSON of the last _id read, None before page 1
+#   ``snap_at``  epoch seconds at which the snapshot started (the rows' as-of time)
+# phase "stream" (change events after ``token``):
+#   ``at``                time (epoch seconds) at which ``token`` was last current
+#   ``idle``              True when ``token`` was moved forward on an idle poll
+#   ``start_at``, ``start_at_inc``  cluster time to start from while ``token`` is None
+#   ``lookback``          True for a delete-flow start ``delete_lookback_seconds`` back
+#   ``snapshot_last_id``  last _id of the final snapshot page (to replay that page)
+#   ``snap_at``           as in phase "snapshot", kept from the snapshot
 OFFSET_VERSION = 1
 
 _JSON_OPTIONS: dict = {}
@@ -136,7 +152,8 @@ def parse_bool(value: Optional[str], default: bool) -> bool:
     raise ValueError(f"expected a boolean, got {value!r}")
 
 
-def parse_int(value: Optional[str], default: int, name: str, minimum: int = 1) -> int:
+def parse_int(value: Optional[str], default: int, name: str, minimum: int = 1,
+              maximum: Optional[int] = None) -> int:
     if value is None or value == "":
         return default
     try:
@@ -145,6 +162,8 @@ def parse_int(value: Optional[str], default: int, name: str, minimum: int = 1) -
         raise ValueError(f"option '{name}' must be an integer, got {value!r}") from exc
     if parsed < minimum:
         raise ValueError(f"option '{name}' must be >= {minimum}, got {parsed}")
+    if maximum is not None and parsed > maximum:
+        raise ValueError(f"option '{name}' must be <= {maximum}, got {parsed}")
     return parsed
 
 

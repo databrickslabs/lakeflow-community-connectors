@@ -48,7 +48,9 @@ from pyspark.sql.types import (
     VariantType,
     VariantVal,
 )
+from urllib.parse import parse_qsl, urlsplit
 import base64
+import logging
 import requests
 import tempfile
 import threading
@@ -609,6 +611,10 @@ def register_lakeflow_source(spark):
     # keys that were issued earlier, so the remaining lifetime is often well under
     # an hour; the refresh decision must be based on the reported expiry time.
     DEFAULT_REFRESH_MARGIN_SECONDS = 600
+    # PyMongo waits forever on a socket by default; a half-open connection would then
+    # hang a batch without an error. Must be larger than the longest change stream
+    # wait (mongodb.MAX_AWAIT_MS). Used only when connection_uri does not set it.
+    DEFAULT_SOCKET_TIMEOUT_MS = 120_000
     # Temporary keys from Unity Catalog last at most one hour, and an issued key
     # can be returned again with part of its lifetime used (about 46 minutes left
     # was observed), so a margin above 30 minutes would refresh on every batch.
@@ -763,8 +769,7 @@ def register_lakeflow_source(spark):
         try:
             os.write(fd, content.encode("utf-8"))
         finally:
-            os.close(fd)
-        os.chmod(path, 0o600)
+            os.close(fd)  # mkstemp creates the file with mode 0600
         return path
 
 
@@ -829,10 +834,8 @@ def register_lakeflow_source(spark):
             pem = self.options.get(key)
             if not pem:
                 return None
-            path = self._files.get(key)
-            if not path or not os.path.exists(path):
-                path = _write_private_file(pem, suffix)
-                self._files[key] = path
+            path = _write_private_file(pem, suffix)
+            self._files[key] = path
             return path
 
         def _remove_files(self) -> None:
@@ -842,6 +845,11 @@ def register_lakeflow_source(spark):
                 except FileNotFoundError:
                     pass
             self._files.clear()
+
+        def _uri_sets(self, option: str) -> bool:
+            """Whether ``connection_uri`` sets ``option`` (URI options are case-insensitive)."""
+            query = urlsplit(self.uri).query
+            return any(k.lower() == option.lower() for k, _ in parse_qsl(query))
 
         def credentials_expire_soon(self) -> bool:
             """True when a client built earlier must be replaced (new AWS keys)."""
@@ -863,6 +871,8 @@ def register_lakeflow_source(spark):
                 ) or "strict",
                 "tz_aware": True,
             }
+            if not self._uri_sets("socketTimeoutMS"):
+                kwargs["socketTimeoutMS"] = DEFAULT_SOCKET_TIMEOUT_MS
             kwargs.update(self.client_kwargs)
             ca = self._file_option("tls_ca_pem", ".pem")
             if ca:
@@ -949,6 +959,22 @@ def register_lakeflow_source(spark):
     # {"$date": "2024-01-01T00:00:00Z"}) and is what we put into the document column.
     RELAXED = "relaxed"
 
+    # Offsets are stored in the streaming checkpoint, so their keys are a stored
+    # format: renaming or removing a key, or changing what one means, needs a bump
+    # of OFFSET_VERSION (old checkpoints are then refused with "run a full refresh").
+    #
+    # Every offset: ``v`` (OFFSET_VERSION), ``ns`` ("<db>.<collection>"),
+    # ``phase`` ("snapshot" or "stream") and ``token`` (resume token, hex, or None).
+    # phase "snapshot" (initial load, paged by _id):
+    #   ``last_id``  canonical Extended JSON of the last _id read, None before page 1
+    #   ``snap_at``  epoch seconds at which the snapshot started (the rows' as-of time)
+    # phase "stream" (change events after ``token``):
+    #   ``at``                time (epoch seconds) at which ``token`` was last current
+    #   ``idle``              True when ``token`` was moved forward on an idle poll
+    #   ``start_at``, ``start_at_inc``  cluster time to start from while ``token`` is None
+    #   ``lookback``          True for a delete-flow start ``delete_lookback_seconds`` back
+    #   ``snapshot_last_id``  last _id of the final snapshot page (to replay that page)
+    #   ``snap_at``           as in phase "snapshot", kept from the snapshot
     OFFSET_VERSION = 1
 
     _JSON_OPTIONS: dict = {}
@@ -1062,7 +1088,8 @@ def register_lakeflow_source(spark):
         raise ValueError(f"expected a boolean, got {value!r}")
 
 
-    def parse_int(value: Optional[str], default: int, name: str, minimum: int = 1) -> int:
+    def parse_int(value: Optional[str], default: int, name: str, minimum: int = 1,
+                  maximum: Optional[int] = None) -> int:
         if value is None or value == "":
             return default
         try:
@@ -1071,6 +1098,8 @@ def register_lakeflow_source(spark):
             raise ValueError(f"option '{name}' must be an integer, got {value!r}") from exc
         if parsed < minimum:
             raise ValueError(f"option '{name}' must be >= {minimum}, got {parsed}")
+        if maximum is not None and parsed > maximum:
+            raise ValueError(f"option '{name}' must be <= {maximum}, got {parsed}")
         return parsed
 
 
@@ -1089,6 +1118,8 @@ def register_lakeflow_source(spark):
     if TYPE_CHECKING:
         from bson.timestamp import Timestamp
 
+    LOGGER = logging.getLogger(__name__)
+
     INGESTION_TYPES = ("cdc_with_deletes", "cdc", "append", "snapshot")
     START_MODES = ("snapshot", "latest", "timestamp")
     FULL_DOCUMENT_MODES = ("updateLookup", "whenAvailable", "required")
@@ -1103,6 +1134,8 @@ def register_lakeflow_source(spark):
     DEFAULT_MAX_RECORDS_PER_BATCH = 10_000
     DEFAULT_SNAPSHOT_BATCH_SIZE = 10_000
     DEFAULT_MAX_AWAIT_MS = 1_000
+    # Below the client's default socketTimeoutMS (mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS).
+    MAX_AWAIT_MS = 60_000
     DEFAULT_DELETE_LOOKBACK_SECONDS = 86_400
     DEFAULT_IDLE_ADVANCE_SECONDS = 300
     CLOCK_SKEW_SECONDS = 5
@@ -1148,12 +1181,17 @@ def register_lakeflow_source(spark):
             if not database:
                 # Fall back to "<db>.<collection>" only when no database is configured.
                 # Collection names may contain dots, so the explicit option is preferred.
+                if opts.get("collection"):
+                    raise ValueError(
+                        f"table '{table_name}': set the 'database' table option (or the "
+                        "'database' connection parameter) when 'collection' is set"
+                    )
                 if "." not in table_name:
                     raise ValueError(
                         f"table '{table_name}': set the 'database' table option (or the "
                         "'database' connection parameter), or name the table '<database>.<collection>'"
                     )
-                database, collection = collection.split(".", 1)
+                database, collection = table_name.split(".", 1)
             self.database = database
             self.collection = collection
             self.namespace = f"{database}.{collection}"
@@ -1193,7 +1231,8 @@ def register_lakeflow_source(spark):
                 opts.get("snapshot_batch_size"), DEFAULT_SNAPSHOT_BATCH_SIZE, "snapshot_batch_size"
             )
             self.max_await_ms = parse_int(
-                opts.get("max_await_time_ms"), DEFAULT_MAX_AWAIT_MS, "max_await_time_ms"
+                opts.get("max_await_time_ms"), DEFAULT_MAX_AWAIT_MS, "max_await_time_ms",
+                maximum=MAX_AWAIT_MS
             )
             self.delete_lookback = parse_int(
                 opts.get("delete_lookback_seconds"), DEFAULT_DELETE_LOOKBACK_SECONDS,
@@ -1232,9 +1271,6 @@ def register_lakeflow_source(spark):
             state["_known"] = set()
             state["_idle_advanced"] = {}
             return state
-
-        def __setstate__(self, state):
-            self.__dict__.update(state)
 
         # ------------------------------------------------------------------ client
 
@@ -1383,7 +1419,12 @@ def register_lakeflow_source(spark):
             try:
                 stats = client[cfg.database].command("collStats", cfg.collection)
             except pymongo.errors.OperationFailure:
-                return False  # not allowed to tell; the README states the limitation
+                # Not allowed to tell; the README states the limitation.
+                LOGGER.warning(
+                    "Could not check whether %s is sharded (no read access to config.collections "
+                    "and collStats was refused); reading it as an unsharded collection.",
+                    cfg.namespace)
+                return False
             return bool(stats.get("sharded"))
 
         def _static_config(self, table_name: str, table_options: dict[str, str]) -> _TableConfig:
@@ -1425,34 +1466,42 @@ def register_lakeflow_source(spark):
             cfg = self._config(table_name, table_options)
             if cfg.ingestion_type == "snapshot":
                 return self._read_full_snapshot(cfg), None
-            events = UPSERT_EVENTS + (DELETE_EVENTS if cfg.ingestion_type == "append" else ())
-            return self._read_incremental(cfg, start_offset or {}, "upsert", events)
+            flow, events = self._flow_events(cfg, deletes=False)
+            return self._read_incremental(cfg, start_offset or {}, flow, events)
 
         def read_table_deletes(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             cfg = self._config(table_name, table_options)
-            return self._read_incremental(cfg, start_offset or {}, "delete", DELETE_EVENTS)
+            flow, events = self._flow_events(cfg, deletes=True)
+            return self._read_incremental(cfg, start_offset or {}, flow, events)
 
         def read_table_range(self, table_name: str, start_offset: dict, end_offset: dict,
                              table_options: dict[str, str], deletes: bool = False) -> Iterator[dict]:
             """Re-read exactly the batch ``(start_offset, end_offset]``.
 
-            Used by :class:`MongodbStreamReader` when Spark replays a batch that was
-            planned but not committed (after a restart). The generic reader re-reads
-            from ``start_offset`` without a bound, which in ``append`` mode can write
-            events of the next batch twice.
+            Used by the stream reader of :class:`MongodbDataSource` (``__init__.py``)
+            when Spark replays a batch that was planned but not committed (after a
+            restart). The generic reader re-reads from ``start_offset`` without a
+            bound, which in ``append`` mode can write events of the next batch twice.
+
+            Only the wheel path uses this: ``register(spark, "mongodb")`` loads the
+            merged single-file source, which registers the generic ``LakeflowSource``,
+            so replays there go through the generic reader (see the README, Step 1).
             """
             cfg = self._config(table_name, table_options)
             if cfg.ingestion_type == "snapshot":
                 return self._read_full_snapshot(cfg)
-            flow = "delete" if deletes else "upsert"
-            if deletes:
-                events = DELETE_EVENTS
-            else:
-                events = UPSERT_EVENTS + (DELETE_EVENTS if cfg.ingestion_type == "append" else ())
+            flow, events = self._flow_events(cfg, deletes=deletes)
             records, _ = self._read_incremental(cfg, start_offset or {}, flow, events, end=end_offset)
             return records
+
+        @staticmethod
+        def _flow_events(cfg: _TableConfig, deletes: bool) -> tuple[str, tuple[str, ...]]:
+            """The flow name and the change events it reads (also used by replays)."""
+            if deletes:
+                return "delete", DELETE_EVENTS
+            return "upsert", UPSERT_EVENTS + (DELETE_EVENTS if cfg.ingestion_type == "append" else ())
 
         def _read_incremental(self, cfg: _TableConfig, start: dict, flow: str,
                               events: tuple[str, ...],
@@ -1591,8 +1640,10 @@ def register_lakeflow_source(spark):
             # apply_changes_from_snapshot does not order by _cdc_sequence, and this
             # mode must work without change streams (standalone servers, users
             # without the changeStream privilege), so no resume token is taken.
+            # apply_changes_from_snapshot also compares whole rows, so the rows of an
+            # unchanged document must be equal on every read: no snapshot time.
             token = SNAPSHOT_SEQUENCE
-            snap_at = int(time.time())
+            snap_at = None
             cursor = self._collection(cfg).find({}).sort("_id", 1).batch_size(cfg.snapshot_batch_size)
             try:
                 for doc in cursor:
@@ -1602,8 +1653,10 @@ def register_lakeflow_source(spark):
 
         def _snapshot_row(self, cfg: _TableConfig, doc: dict, token: str,
                           snap_at: Optional[int]) -> dict:
-            # Snapshot rows have no change event; their times are the time the
-            # snapshot started, i.e. the document is as of that time or later.
+            # Snapshot rows have no change event. In the snapshot phase of the
+            # incremental types their times are the time the snapshot started (the
+            # document is as of that time or later); with ingestion_type=snapshot
+            # they are null, so that the rows of unchanged documents stay equal.
             as_of = datetime.fromtimestamp(snap_at, tz=timezone.utc) if snap_at else None
             return {
                 "_id": encode_id(doc["_id"]),
@@ -1801,6 +1854,10 @@ def register_lakeflow_source(spark):
                     f"The oplog of {cfg.namespace} does not reach back even {MIN_LOOKBACK_SECONDS} "
                     f"seconds, so the {flow} flow cannot start without missing changes."
                 )
+            LOGGER.warning(
+                "The %s flow of %s was to start %s seconds back, but the oplog starts later; "
+                "starting at the oldest readable cluster time %s instead.",
+                flow, cfg.namespace, self._now().time - int(start["start_at"]), start_ts)
             return self._offset(cfg, "stream", None, start_at=start_ts.time, start_at_inc=start_ts.inc)
 
         @staticmethod

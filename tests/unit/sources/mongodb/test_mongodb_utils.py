@@ -333,3 +333,19 @@ def test_pem_files_with_lazy_srv_resolution(monkeypatch):
         assert client.topology_description.server_descriptions()  # resolved at construction
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("uri, expected", [
+    ("mongodb://h:27017/?replicaSet=rs0", mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS),
+    ("mongodb+srv://u:p@cluster.example.net/db?retryWrites=true", mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS),
+    ("mongodb://h:27017/?socketTimeoutMS=5000", None),   # set in the URI: left to PyMongo
+    ("mongodb://h:27017/?sockettimeoutms=5000", None),   # URI options are case-insensitive
+])
+def test_default_socket_timeout(uri, expected):
+    kwargs = MongoClientFactory({"connection_uri": uri}).build_kwargs()
+    assert kwargs.get("socketTimeoutMS") == expected
+
+
+def test_socket_timeout_is_above_the_longest_change_stream_wait():
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+    assert mongodb_auth.DEFAULT_SOCKET_TIMEOUT_MS > mongodb.MAX_AWAIT_MS

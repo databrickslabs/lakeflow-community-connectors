@@ -365,3 +365,151 @@ def test_snapshot_ingestion_uses_a_string_document(fake):
         conn.get_table_schema("c", {"ingestion_type": "snapshot", "document_format": "variant"})
     rows = list(conn.read_table("c", {}, {"ingestion_type": "snapshot"})[0])
     assert json.loads(rows[0]["document"])["名前"] == "値🍣"
+
+
+def test_snapshot_ingestion_type_rows_are_stable(fake):
+    # apply_changes_from_snapshot compares whole rows: an unchanged document must
+    # give the same row on every read, or every update rewrites (or, with SCD
+    # type 2, versions) every document.
+    uri, db = fake
+    coll = db.create_collection("snap")
+    coll.insert_many([{"_id": i, "名前": f"顧客{i}🍣"} for i in range(5)])
+    options = {"ingestion_type": "snapshot"}
+    first, offset = _connector(uri).read_table("snap", {}, options)
+    first = list(first)
+    second, _ = _connector(uri).read_table("snap", {}, options)
+    second = list(second)
+    assert offset is None and len(first) == 5 and first == second
+    assert all(r["_cdc_cluster_time"] is None and r["_cdc_wall_time"] is None for r in first)
+    assert {r["_cdc_sequence"] for r in first} == {"0"}
+    coll.update_one({"_id": 2}, {"$set": {"名前": "更新🆕"}})
+    third = list(_connector(uri).read_table("snap", {}, options)[0])
+    changed = [a["_id"] for a, b in zip(first, third) if a != b]
+    assert changed == [encode_id(2)]
+
+
+def _stream_reader(uri, table, extra):
+    from databricks.labs.community_connector.sources.mongodb import MongodbDataSource  # pylint: disable=import-outside-toplevel
+
+    options = {"connection_uri": uri, "database": "db", "tableName": table,
+               "document_format": "string", **extra}
+    source = MongodbDataSource(options)
+    return source.simpleStreamReader(source.schema())
+
+
+def test_read_between_offsets_keeps_the_flows_apart(fake, monkeypatch):
+    # A replay of the delete flow must return only deletes: it is applied with
+    # apply_as_deletes, so an upsert row replayed there would delete a current row.
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+    monkeypatch.setattr(mongodb, "REPLAY_TIMEOUT_SECONDS", 2)  # a wrong flow fails fast
+    uri, db = fake
+    coll = db.create_collection("c")
+    coll.insert_many([{"_id": i, "v": 0} for i in range(3)])
+    base = {"start_mode": "latest"}
+    upsert = _stream_reader(uri, "c", base)
+    delete = _stream_reader(uri, "c", {**base, "isDeleteFlow": "true"})
+    _, up_start = upsert.read({})
+    _, del_start = delete.read({})
+    coll.update_one({"_id": 0}, {"$set": {"v": 1}})
+    coll.delete_one({"_id": 1})
+    coll.insert_one({"_id": 9, "v": 9})
+    up_rows, up_end = upsert.read(up_start)
+    del_rows, del_end = delete.read(del_start)
+    up_rows, del_rows = list(up_rows), list(del_rows)
+    assert sorted(r["_cdc_operation"] for r in up_rows) == ["insert", "update"]
+    assert [r["_cdc_operation"] for r in del_rows] == ["delete"]
+    coll.insert_one({"_id": 10})  # after the batches: a replay must not return it
+    up_replay = list(_stream_reader(uri, "c", base).readBetweenOffsets(up_start, up_end))
+    del_replay = list(_stream_reader(uri, "c", {**base, "isDeleteFlow": "true"})
+                      .readBetweenOffsets(del_start, del_end))
+    assert up_replay == up_rows
+    assert del_replay == del_rows
+
+
+def test_replay_of_a_middle_snapshot_page(fake):
+    uri, db = fake
+    coll = db.create_collection("replay_snap")
+    coll.insert_many([{"_id": i} for i in range(10)])
+    conn = _connector(uri)
+    options = {"max_records_per_batch": "4", "snapshot_batch_size": "4"}
+    _, page1_end = conn.read_table("replay_snap", {}, options)               # _id 0-3
+    records, page2_end = conn.read_table("replay_snap", page1_end, options)  # _id 4-7
+    original = [r["_id"] for r in records]
+    assert original == [encode_id(i) for i in range(4, 8)]
+    coll.insert_one({"_id": 4.5})  # lands inside the original page's _id range
+    replayed = [r["_id"] for r in
+                _connector(uri).read_table_range("replay_snap", page1_end, page2_end, options)]
+    assert set(original) <= set(replayed)
+    assert encode_id(8) not in replayed  # does not run into the next page
+
+
+def test_replay_of_the_final_snapshot_page(fake):
+    uri, db = fake
+    coll = db.create_collection("replay_final")
+    coll.insert_many([{"_id": i} for i in range(10)])
+    conn = _connector(uri)
+    options = {"max_records_per_batch": "4", "snapshot_batch_size": "4"}
+    offset, pages = {}, []
+    while True:
+        records, end = conn.read_table("replay_final", offset, options)
+        pages.append((offset, end, [r["_id"] for r in records]))
+        if end.get("phase") == "stream":
+            break
+        offset = end
+    start, end, original = pages[-1]
+    assert original == [encode_id(8), encode_id(9)]
+    coll.insert_many([{"_id": 7 + i / 10} for i in range(1, 5)])  # before 8 and 9
+    replayed = [r["_id"] for r in
+                _connector(uri).read_table_range("replay_final", start, end, options)]
+    assert encode_id(8) in replayed and encode_id(9) in replayed
+    assert all(r in replayed for r in original)
+
+
+def test_start_mode_timestamp_reads_only_later_changes(fake):
+    uri, db = fake
+    coll = db.create_collection("ts")
+    coll.insert_one({"_id": "前"})
+    second = int(time.time())
+    while int(time.time()) == second:  # the next insert lands in a later second
+        time.sleep(0.05)
+    start_at = int(time.time())
+    coll.insert_one({"_id": "後🍣"})
+    options = {"start_mode": "timestamp", "start_at_operation_time": str(start_at)}
+    rows, offset = drive(_connector(uri), "ts", options)
+    assert [r["_id"] for r in rows] == [encode_id("後🍣")]
+    assert offset["phase"] == "stream" and offset["token"]
+
+
+def test_start_mode_timestamp_needs_a_time(fake):
+    uri, db = fake
+    db.create_collection("ts")
+    with pytest.raises(ValueError, match="start_at_operation_time"):
+        _connector(uri).read_table("ts", {}, {"start_mode": "timestamp"})
+
+
+@pytest.mark.parametrize("table, collection, message", [
+    ("shop.orders_alias", "注文", "when 'collection' is set"),
+    ("alias", "events.v2", "when 'collection' is set"),
+    ("orders", None, "name the table '<database>.<collection>'"),
+])
+def test_database_is_required_with_collection(fake, table, collection, message):
+    uri, _ = fake
+    conn = MongodbLakeflowConnect({"connection_uri": uri})  # no database
+    options = {"collection": collection} if collection else {}
+    with pytest.raises(ValueError, match=message):
+        conn.read_table(table, {}, options)
+
+
+def test_database_from_a_dotted_table_name(fake):
+    uri, db = fake
+    db.create_collection("orders").insert_one({"_id": 1})
+    conn = MongodbLakeflowConnect({"connection_uri": uri})  # no database
+    rows, _ = drive(conn, "db.orders", {})
+    assert [r["_id"] for r in rows] == [encode_id(1)] and rows[0]["_cdc_namespace"] == "db.orders"
+
+
+def test_max_await_time_ms_is_bounded(fake):
+    uri, db = fake
+    db.create_collection("c")
+    with pytest.raises(ValueError, match="max_await_time_ms"):
+        _connector(uri).read_table("c", {}, {"max_await_time_ms": "60001"})

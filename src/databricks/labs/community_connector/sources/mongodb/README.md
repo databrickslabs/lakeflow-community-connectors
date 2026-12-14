@@ -77,9 +77,9 @@ All tables have the same columns:
 | `_id` | string | Primary key. An ObjectId becomes its 24-character hex string; any other type becomes canonical Extended JSON (a string `_id` `"abc"` is stored as `"\"abc\""`), so different BSON types never collide. |
 | `document` | variant | The full document as relaxed Extended JSON. `string` with `document_format=string`, and always with `ingestion_type=snapshot`. |
 | `_cdc_operation` | string | `snapshot`, `insert`, `update`, `replace` or `delete`. |
-| `_cdc_sequence` | string | Cursor field and `sequence_by` column: the change stream resume token (hex), which is ordered across the deployment. Snapshot rows carry the token taken before the snapshot started. |
-| `_cdc_cluster_time` | timestamp | Cluster time of the change. For snapshot rows, the time the snapshot started: the document is as of that time or later. |
-| `_cdc_wall_time` | timestamp | Wall-clock time of the change (MongoDB 6.0+). For snapshot rows, the time the snapshot started. |
+| `_cdc_sequence` | string | Cursor field and `sequence_by` column: the change stream resume token (hex), which is ordered across the deployment. Snapshot rows carry the token taken before the snapshot started; with `ingestion_type=snapshot` it is the constant `"0"`. |
+| `_cdc_cluster_time` | timestamp | Cluster time of the change. For snapshot rows, the time the snapshot started: the document is as of that time or later. Null with `ingestion_type=snapshot`, so that an unchanged document gives the same row on every read. |
+| `_cdc_wall_time` | timestamp | Wall-clock time of the change (MongoDB 6.0+). For snapshot rows, the time the snapshot started. Null with `ingestion_type=snapshot`. |
 | `_cdc_namespace` | string | `<database>.<collection>`. |
 
 ### Ingestion types
@@ -91,7 +91,7 @@ Set with the `ingestion_type` table option.
 | `cdc_with_deletes` (default) | Snapshot, then inserts, updates and replaces as upserts, and deletes as deletes. |
 | `cdc` | Same without deletes: deleted documents stay in the table. |
 | `append` | A change log: every snapshot row and change event, including deletes, is appended. |
-| `snapshot` | Full read on every run. |
+| `snapshot` | Full read on every run, applied with `apply_changes_from_snapshot`. The rows of an unchanged document are equal on every read, so only changed, new and deleted documents change the table. |
 
 How it stays correct:
 
@@ -100,6 +100,7 @@ How it stays correct:
 - The change stream starts from a resume token taken **before** the snapshot began. Changes made during the snapshot are replayed afterwards; because every row carries `_cdc_sequence`, `apply_changes` keeps the newest version whatever order the rows arrive in.
 - Deletes are read by a separate flow. It starts `delete_lookback_seconds` in the past (at most back to the start of the oplog) so that no delete between the snapshot and the start of the delete flow is missed; older deletes have a smaller sequence than the snapshot rows and are ignored.
 - A batch that Spark replays after a restart is re-read between its two offsets when the source is registered with `spark.dataSource.register(MongodbDataSource)` (or `find_data_source("mongodb")`): change events are read again up to the batch's end token, so `append` tables get no duplicates; a replay that cannot reach the end token fails and is retried. Snapshot pages are re-read by their `_id` range, so they show the documents as they are at the replay. See [Limitations](#limitations).
+- Every client gets a socket timeout of 120 seconds (`socketTimeoutMS`) unless `connection_uri` sets one, so a half-open connection fails the batch with an error instead of hanging it. Keep a value from the URI above `max_await_time_ms`.
 - Each trigger reads changes up to the time at which it started (by the connector's clock), so `Trigger.AvailableNow` finishes even when the collection is written constantly; the next trigger continues from there.
 - On a quiet collection the stored resume token is moved forward every `idle_advance_seconds`, so that a later pause is less likely to fall behind the oplog.
 - A dropped or renamed collection, or a resume token that is no longer in the oplog, stops the pipeline with an error that says to run a full refresh.
@@ -109,6 +110,7 @@ How it stays correct:
 - **Single-file deployment (`register(spark, "mongodb")`)**: the generic stream reader replays an uncommitted batch by reading again from its start offset, without the end offset. For `cdc` and `cdc_with_deletes` tables the extra rows are merged away by `apply_changes`. For `append` tables a replay can write some rows twice; remove them downstream by `(_cdc_namespace, _id, _cdc_sequence)`, which is unique per row (change events have unique resume tokens, and all snapshot rows of one collection share one token but differ in `_id`). During the initial snapshot of a collection whose `_id` values are not increasing (for example random strings), a replay can also miss documents of the replayed page when new documents were inserted inside its `_id` range before the restart; run a full refresh if a pipeline failed during the initial snapshot. Registering `MongodbDataSource` avoids both.
 - **Replay of an initial snapshot page**: even with `MongodbDataSource`, a snapshot page replayed after a restart is read again from the collection by its `_id` range, so a document updated or deleted in between appears as it is now (or not at all). For `cdc` tables the change events that follow make the result correct. For `append` tables the change log then lacks the original snapshot row of such a document; run a full refresh of an `append` table if the pipeline failed during its initial snapshot.
 - **Delete flow start**: the delete flow starts `delete_lookback_seconds` before its own first run. Both flows start in the same pipeline update, so the gap is normally seconds. If the very first update failed after the snapshot began and was retried more than `delete_lookback_seconds` later, deletes in between can be missed: run a full refresh in that case.
+- **Long full reads with `auth_mode=aws_service_credential`**: `ingestion_type=snapshot` reads the whole collection with one cursor, using the temporary AWS keys it started with. If they expire before the read ends and the connection must be re-established, the read fails and the next attempt starts again from the first document. Such a read is safe while those keys are valid: at least `aws_refresh_margin_seconds` (default 600 seconds), and at most about one hour. For larger collections use `cdc_with_deletes` or `cdc`, whose snapshot is read in pages that continue from the last `_id`.
 - **Continuous mode latency**: each poll reads the changes up to the time it started; a change made while a poll runs is read by the poll after the next one.
 - **`updateLookup`**: an update row holds the document as it is when the change is read (see Best Practices for post-images).
 - Views, time series collections and `system.*` collections cannot be ingested (no change stream).
@@ -149,7 +151,7 @@ These are set directly under each `table` object in the pipeline spec:
 | `document_format` | `variant` (`string` for `ingestion_type=snapshot`) | `variant` or `string` (JSON text). `ingestion_type=snapshot` needs `string`: the snapshot is applied by comparing whole rows, and VARIANT values cannot be compared. |
 | `max_records_per_batch` | `10000` | Maximum rows per micro-batch. |
 | `snapshot_batch_size` | `10000` | Documents per snapshot page. |
-| `max_await_time_ms` | `1000` | How long one change stream poll waits for new events. |
+| `max_await_time_ms` | `1000` | How long one change stream poll waits for new events, at most `60000`. |
 | `delete_lookback_seconds` | `86400` | How far back the delete flow starts on its first run. When the oplog is shorter, it starts at the oldest point the oplog still holds. |
 | `idle_advance_seconds` | `300` | How often the resume token of a quiet collection is moved forward. `0` disables it. |
 | `assume_unique_id` | `false` | Declare that `_id` is unique across a sharded collection (see [Limitations](#limitations)). Without it, sharded collections are refused. |
@@ -177,6 +179,8 @@ Field names and collection names may contain any Unicode characters; they are pr
 Follow the Lakeflow Community Connector UI, which will guide you through setting up a pipeline using the selected source connector code.
 
 **Managed ingestion pipelines** (the CLI's default `create_pipeline`): checked end to end, with one table per pipeline: `cdc_with_deletes` (snapshot, then updates, deletes, a replace and inserts through the change stream; the table matched MongoDB) and `append` (every change event kept once), against a self-managed MongoDB 8.0 replica set; snapshot reads were also checked against Atlas. One platform issue to know about: currently the `connector_options` of the **last** table in the spec are applied to every table of the pipeline (seen on 2026-11-17: with an `append` table last, every table was created as `APPEND`). Until that is fixed, put tables that need different table options (`collection`, `ingestion_type`, ...) in separate pipelines, or use a workspace pipeline. A pipeline whose tables all use the same table options (or none) is not affected. PyMongo comes with the connector wheel; the connector answers the schema and table metadata without it, because managed ingestion asks for those in processes that do not have the pipeline's dependencies.
+
+**`append` tables**: in your own pipeline code, register the source from the connector wheel with `spark.dataSource.register(MongodbDataSource)` or `find_data_source("mongodb")`. The single-file path, `register(spark, "mongodb")`, which the CLI's generated `ingest.py` uses, uses the generic stream reader, which can write some rows twice when a batch is replayed after a restart; remove them downstream by `(_cdc_namespace, _id, _cdc_sequence)` (see [Limitations](#limitations)).
 
 **Workspace pipelines** (`--use-workspace-pipeline`) apply table options per table:
 
@@ -241,9 +245,9 @@ If a `collection` value or another option contains characters outside the Basic 
 | `temporary-service-credentials ... HTTP 403 ... workspace-access` | Give the service principal the workspace-access entitlement. |
 | `[INVALID_IDENTIFIER] The unquoted identifier source_...` | The `source_table` contains characters that cannot be part of a view name. Use an ASCII `source_table` and set `collection` to the real collection name. |
 | `ServerSelectionTimeoutError` / TLS handshake errors | The compute cannot reach MongoDB. Check the IP access list and the network path. |
-| `No module named 'pymongo'` | A workspace pipeline without `pymongo` in its environment, or an older version of this connector in a managed ingestion pipeline. See Step 1. |
+| `No module named 'pymongo'` | A workspace pipeline without `pymongo` in its environment. See Step 1. |
 | Every table of a managed ingestion pipeline gets the same ingestion type or collection | The platform applies the last table's `connector_options` to all tables. See Step 1. |
-| `<=> does not support ordering on type "VARIANT"` | `ingestion_type=snapshot` with `document_format=variant` on an older version of this connector. Use `document_format=string`. |
+| `ingestion_type=snapshot needs document_format=string` | `ingestion_type=snapshot` with `document_format=variant`: the snapshot is applied by comparing whole rows, and VARIANT values cannot be compared. Use `document_format=string` (the default for this ingestion type). |
 
 ## References
 
