@@ -1156,33 +1156,53 @@ def register_lakeflow_source(spark):
 
 
     ########################################################
-    # src/databricks/labs/community_connector/sources/google_cm360/google_cm360.py
+    # src/databricks/labs/community_connector/sources/google_cm360/google_cm360_client.py
     ########################################################
 
     AD_REPORT_TABLE_NAME = "ad_report_daily"
+
     REACH_REPORT_TABLE_NAME = "reach_report_daily"
+
     PLACEMENT_REPORT_TABLE_NAME = "ad_report_placement_daily"
+
     PERIOD_REACH_TABLE_NAME = "reach_report_period"
+
     NOT_REFRESHED = "NOT_REFRESHED"
+
     _API_BASE_URL = "https://dfareporting.googleapis.com/dfareporting/v5"
+
     _RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
     _MAX_HTTP_ATTEMPTS = 5
+
     _HTTP_TIMEOUT_SECONDS = 30
+
     _MAX_RETRY_DELAY_SECONDS = 30.0
+
     _MAX_FILE_POLLS = 60
+
     _SNAPSHOT_TIMEOUT_SECONDS = 2700
+
     _CLEANUP_TIMEOUT_SECONDS = 30
+
     _CSV_FOOTER_LABELS = {"Grand Total:", "Grand Total", "Report Time:", "Report Time"}
+
     _ISO_DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
     _INTEGER_PATTERN = re.compile(r"[0-9]+")
+
     _DECIMAL_PATTERN = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
+
     _DECIMAL_QUANTUM = Decimal("0.000000001")
+
     logger = logging.getLogger(__name__)
+
     DELIVERY_COUNTRY_NAMES = {
         "US": "United States",
         "DE": "Germany",
         "CH": "Switzerland",
     }
+
     _TABLE_OPTION_NAMES = {
         "sync_start_date",
         "sync_end_date",
@@ -1195,6 +1215,7 @@ def register_lakeflow_source(spark):
         "emit_request_telemetry",
         "refresh_ended_within_days",
     }
+
     _RESPONSE_STATUS_KEYS = (
         "200",
         "202",
@@ -1210,10 +1231,12 @@ def register_lakeflow_source(spark):
         "504",
         "other",
     )
-    _RETRY_STATUS_KEYS = tuple(str(code) for code in sorted(_RETRIABLE_STATUS_CODES | {403}))
-    _IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
-    _RATE_LIMIT_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"})
 
+    _RETRY_STATUS_KEYS = tuple(str(code) for code in sorted(_RETRIABLE_STATUS_CODES | {403}))
+
+    _IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
+
+    _RATE_LIMIT_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"})
 
     def _parse_delivery_country_codes(raw: object | None) -> tuple[str, ...]:
         if raw is None:
@@ -1233,7 +1256,6 @@ def register_lakeflow_source(spark):
             raise ValueError('delivery_country_codes must be one of ["US"], ["DE"], or ["CH"]')
         return (parsed[0],)
 
-
     @dataclass(frozen=True)
     class ReadOptions:
         """Validated table options for one trigger."""
@@ -1249,7 +1271,6 @@ def register_lakeflow_source(spark):
         emit_request_telemetry: bool
         refresh_ended_within_days: int | None = None
 
-
     @dataclass(frozen=True)
     class ReadState:
         """Durable date state for an initial read or one lookback replay."""
@@ -1258,7 +1279,6 @@ def register_lakeflow_source(spark):
         next_date: date
         upper_bound: date
         initial_start: date
-
 
     @dataclass
     class RequestTelemetry:
@@ -1341,7 +1361,6 @@ def register_lakeflow_source(spark):
                 retry_status_counts=dict(retry_counts),
             )
 
-
     @dataclass(frozen=True)
     class ProfileMetadata:
         """Validated profile identity shared by every report row."""
@@ -1359,18 +1378,14 @@ def register_lakeflow_source(spark):
                 "subaccount_name": self.subaccount_name,
             }
 
-
     class Cm360ApiError(RuntimeError):
         """A sanitized CM360 transport or response error."""
-
 
     class Cm360AuthenticationError(Cm360ApiError):
         """The source rejected the managed connection's supplied credential."""
 
-
     class Cm360SnapshotTimeout(Cm360ApiError):
         """The cooperative snapshot execution deadline was reached."""
-
 
     def _snapshot_timeout(deadline: float | None) -> float:
         if deadline is None:
@@ -1380,18 +1395,14 @@ def register_lakeflow_source(spark):
             raise Cm360SnapshotTimeout("CM360 snapshot execution deadline reached")
         return min(_HTTP_TIMEOUT_SECONDS, remaining)
 
-
     class Cm360ConfigurationError(ValueError):
         """The configured CM360 profile cannot satisfy the connector contract."""
-
 
     class Cm360DataError(ValueError):
         """A CM360 report export violates the fixed connector data contract."""
 
-
     class Cm360ReportError(RuntimeError):
         """A CM360 asynchronous report did not become available."""
-
 
     def _required_text(resource: dict, field_name: str, resource_name: str) -> str:
         value = resource.get(field_name)
@@ -1399,13 +1410,11 @@ def register_lakeflow_source(spark):
             raise Cm360ConfigurationError(f"CM360 {resource_name} response is missing {field_name}")
         return value
 
-
     def _required_numeric_id(resource: dict, field_name: str, resource_name: str) -> str:
         value = resource.get(field_name)
         if not isinstance(value, str) or _INTEGER_PATTERN.fullmatch(value) is None:
             raise Cm360ConfigurationError(f"CM360 {resource_name} response has invalid {field_name}")
         return value
-
 
     def _build_profile_metadata(profile: dict) -> ProfileMetadata:
         account_id = _required_numeric_id(profile, "accountId", "profile")
@@ -1428,133 +1437,6 @@ def register_lakeflow_source(spark):
             subaccount_id=subaccount_id,
             subaccount_name=subaccount_name,
         )
-
-
-    @dataclass(frozen=True)
-    class DailyReportShape:
-        name_prefix: str
-        report_type: str
-        dimension_names: tuple
-        metric_names: tuple
-        supports_delivery_country: bool = True
-
-
-    AD_REPORT_SHAPE = DailyReportShape(
-        "lakeflow-google-cm360", "STANDARD", tuple(DIMENSION_API_NAMES), tuple(METRIC_API_NAMES))
-    REACH_REPORT_SHAPE = DailyReportShape(
-        "lakeflow-google-cm360-reach", "REACH",
-        tuple(REACH_DIMENSION_API_NAMES), tuple(REACH_METRIC_API_NAMES))
-    PLACEMENT_REPORT_SHAPE = DailyReportShape(
-        "lakeflow-google-cm360-placement", "STANDARD",
-        tuple(PLACEMENT_DIMENSION_API_NAMES), tuple(PLACEMENT_METRIC_API_NAMES),
-        supports_delivery_country=False)
-
-
-    def _build_daily_report(
-        shape: DailyReportShape,
-        report_date: date,
-        advertiser_ids: tuple[str, ...],
-        delivery_country_id: str | None = None,
-    ) -> dict:
-        """Build the exact one-day report used for validation and insertion."""
-        if delivery_country_id is not None and not shape.supports_delivery_country:
-            raise Cm360ConfigurationError(
-                f"{PLACEMENT_REPORT_TABLE_NAME} does not support a delivery-country filter")
-        day = report_date.isoformat()
-        criteria = {
-            "dateRange": {"startDate": day, "endDate": day},
-            "dimensions": [{"name": name} for name in shape.dimension_names],
-            "metricNames": list(shape.metric_names),
-        }
-        filters = [{"dimensionName": "advertiser", "id": item} for item in advertiser_ids]
-        if delivery_country_id is not None:
-            filters.append({"dimensionName": "country", "id": delivery_country_id})
-        if filters:
-            criteria["dimensionFilters"] = filters
-        criteria_key = "reachCriteria" if shape.report_type == "REACH" else "criteria"
-        return {"name": f"{shape.name_prefix}-{day}", "type": shape.report_type,
-                "format": "CSV", criteria_key: criteria}
-
-
-    _build_report_definition = partial(_build_daily_report, AD_REPORT_SHAPE)
-    _build_reach_report_definition = partial(_build_daily_report, REACH_REPORT_SHAPE)
-    _build_placement_report_definition = partial(_build_daily_report, PLACEMENT_REPORT_SHAPE)
-
-
-    def _campaign_period(start: str | None, end: str | None, cutoff: date) -> tuple:
-        """Use completed duration, never campaign age or a rolling window."""
-        if start is None:
-            return None, None, "UNPROVEN_START"
-        lower = _parse_iso_date(start, "campaign_start_date")
-        scheduled_end = _parse_iso_date(end, "campaign_end_date") if end else None
-        if scheduled_end is not None and scheduled_end < lower:
-            raise Cm360DataError("Campaign period ends before its start")
-        if lower > cutoff:
-            return None, None, "START_AFTER_CUTOFF"
-        upper = min(scheduled_end, cutoff) if scheduled_end is not None else cutoff
-        return lower, upper, "WINDOW_LIMIT" if (upper - lower).days + 1 > 92 else "COMPLETE"
-
-
-    def _build_period_reach_report(start: date, end: date, campaign_id: str, country_id: str) -> dict:
-        return {
-            "name": f"lakeflow-google-cm360-period-{campaign_id}",
-            "type": "REACH",
-            "format": "CSV",
-            "reachCriteria": {
-                "dateRange": {"startDate": start.isoformat(), "endDate": end.isoformat()},
-                "dimensions": [{"name": n} for n in REACH_DIMENSION_API_NAMES if n != "date"],
-                "metricNames": list(REACH_METRIC_API_NAMES),
-                "dimensionFilters": [
-                    {"dimensionName": "campaign", "id": campaign_id},
-                    {"dimensionName": "country", "id": country_id},
-                ],
-            },
-        }
-
-
-    @dataclass(frozen=True)
-    class TableContract:
-        schema: StructType
-        metadata: dict
-        field_specs: tuple
-        report_builder: object
-        supports_delivery_country: bool = True
-
-
-    TABLE_CONTRACTS = {
-        AD_REPORT_TABLE_NAME: TableContract(
-            AD_REPORT_DAILY_SCHEMA,
-            AD_REPORT_DAILY_METADATA,
-            FIELD_SPECS,
-            _build_report_definition,
-        ),
-        REACH_REPORT_TABLE_NAME: TableContract(
-            REACH_REPORT_DAILY_SCHEMA,
-            REACH_REPORT_DAILY_METADATA,
-            REACH_FIELD_SPECS,
-            _build_reach_report_definition,
-        ),
-        PLACEMENT_REPORT_TABLE_NAME: TableContract(
-            AD_REPORT_PLACEMENT_DAILY_SCHEMA,
-            AD_REPORT_PLACEMENT_DAILY_METADATA,
-            PLACEMENT_FIELD_SPECS,
-            _build_placement_report_definition,
-            supports_delivery_country=False,
-        ),
-        PERIOD_REACH_TABLE_NAME: TableContract(
-            REACH_REPORT_PERIOD_SCHEMA,
-            REACH_REPORT_PERIOD_METADATA,
-            PERIOD_REACH_FIELD_SPECS,
-            _build_period_reach_report,
-        ),
-        PERIOD_STREAM_TABLE: TableContract(
-            REACH_REPORT_PERIOD_INCREMENTAL_SCHEMA,
-            REACH_REPORT_PERIOD_INCREMENTAL_METADATA,
-            PERIOD_REACH_FIELD_SPECS,
-            _build_period_reach_report,
-        ),
-    }
-
 
     def _retry_delay(response: requests.Response | None, attempt: int) -> float:
         """Return a Retry-After or exponential delay, always bounded to 30 seconds."""
@@ -1580,7 +1462,6 @@ def register_lakeflow_source(spark):
                 return fallback
         return min(max(delay, 0.0), _MAX_RETRY_DELAY_SECONDS)
 
-
     def _error_reason(response: requests.Response) -> str | None:
         """Return Google's error.errors[0].reason token, never any other body text."""
         try:
@@ -1591,7 +1472,6 @@ def register_lakeflow_source(spark):
         if isinstance(reason, str) and reason.isascii() and reason.isalnum() and len(reason) <= 64:
             return reason
         return None
-
 
     class Cm360Client:
         """Minimal direct REST client for the CM360 Reporting API."""
@@ -1853,7 +1733,6 @@ def register_lakeflow_source(spark):
                 telemetry=telemetry,
             )
 
-
     def _parse_file_timestamp(value: str) -> str:
         if not isinstance(value, str) or _INTEGER_PATTERN.fullmatch(value) is None:
             raise Cm360DataError("File lastModifiedTime is not valid epoch milliseconds")
@@ -1862,7 +1741,6 @@ def register_lakeflow_source(spark):
         except (OverflowError, ValueError) as error:
             raise Cm360DataError("File lastModifiedTime is not valid epoch milliseconds") from error
         return parsed.isoformat()
-
 
     def _parse_csv_value(field, value: str):
         if field.kind == "native_string":
@@ -1902,7 +1780,6 @@ def register_lakeflow_source(spark):
             raise Cm360DataError(f"{field.output_name} must be non-empty")
         return value or None
 
-
     def _report_csv_rows(csv_text: str, field_specs: tuple) -> tuple[list[str], list[list[str]]]:
         """Locate and validate the source header before parsing data rows."""
         csv_rows = list(csv.reader(io.StringIO(csv_text)))
@@ -1939,7 +1816,6 @@ def register_lakeflow_source(spark):
             )
         return header, csv_rows[header_index + 1 :]
 
-
     def _require_report_time_zone(csv_text: str, expected: ZoneInfo) -> None:
         """Fail when the CM360 export uses a different time zone than reporting_timezone."""
         zone = next(
@@ -1952,7 +1828,6 @@ def register_lakeflow_source(spark):
                 f"CM360 report time zone is {zone or 'missing'} but reporting_timezone is "
                 f"{expected}; set reporting_timezone to the CM360 account's time zone"
             )
-
 
     def _parse_report_csv(
         csv_text: str,
@@ -2034,10 +1909,8 @@ def register_lakeflow_source(spark):
             raise Cm360DataError("CM360 CSV is incomplete: missing native footer")
         return output
 
-
     def _telemetry_kwargs(telemetry: RequestTelemetry | None) -> dict:
         return {} if telemetry is None else {"telemetry": telemetry}
-
 
     def _poll_until_available(
         client: Cm360Client,
@@ -2062,7 +1935,6 @@ def register_lakeflow_source(spark):
                                _snapshot_timeout(deadline)))
         raise Cm360ReportError(f"CM360 report file was unavailable after {_MAX_FILE_POLLS} polls")
 
-
     def _parse_iso_date(value: object, name: str) -> date:
         if not isinstance(value, str) or _ISO_DATE_PATTERN.fullmatch(value) is None:
             raise ValueError(f"{name} must be a non-empty ISO date (YYYY-MM-DD)")
@@ -2070,7 +1942,6 @@ def register_lakeflow_source(spark):
             return date.fromisoformat(value)
         except ValueError as error:
             raise ValueError(f"{name} must be an ISO date (YYYY-MM-DD)") from error
-
 
     def _parse_positive_int(options: dict[str, str], name: str, default: int) -> int:
         raw_value = options.get(name, str(default))
@@ -2081,7 +1952,6 @@ def register_lakeflow_source(spark):
         if value <= 0:
             raise ValueError(f"{name} must be a positive integer")
         return value
-
 
     def _parse_optional_days(options: dict[str, str], name: str) -> int | None:
         raw_value = options.get(name)
@@ -2094,13 +1964,11 @@ def register_lakeflow_source(spark):
             raise ValueError(f"{name} must be a whole number of days from 0 to 3650")
         return value
 
-
     def _parse_strict_bool(options: dict[str, str], name: str, default: bool) -> bool:
         raw_value = options.get(name, "true" if default else "false")
         if raw_value not in {"true", "false"}:
             raise ValueError(f"{name} must be a strict boolean: true or false")
         return raw_value == "true"
-
 
     def _parse_read_options(table_options: dict[str, str]) -> ReadOptions:
         """Validate the public string-encoded table options."""
@@ -2148,305 +2016,48 @@ def register_lakeflow_source(spark):
         )
 
 
-    def _subtract_calendar_months(value: date, months: int) -> date:
-        """Subtract calendar months, clamping the day to the target month's end."""
+    ########################################################
+    # src/databricks/labs/community_connector/sources/google_cm360/google_cm360_period.py
+    ########################################################
 
-        if months < 0:
-            raise ValueError("months must be non-negative")
-        zero_based_month = value.year * 12 + value.month - 1 - months
-        target_year, target_month_index = divmod(zero_based_month, 12)
-        target_month = target_month_index + 1
-        target_day = min(value.day, calendar.monthrange(target_year, target_month)[1])
-        return date(target_year, target_month, target_day)
+    logger = logging.getLogger(__name__)
 
 
-    def _initial_start(options: ReadOptions, upper_bound: date) -> date:
-        if options.sync_start_date is not None:
-            return options.sync_start_date
-        return _subtract_calendar_months(upper_bound, options.initial_lookback_months)
+    def _campaign_period(start: str | None, end: str | None, cutoff: date) -> tuple:
+        """Use completed duration, never campaign age or a rolling window."""
+        if start is None:
+            return None, None, "UNPROVEN_START"
+        lower = _parse_iso_date(start, "campaign_start_date")
+        scheduled_end = _parse_iso_date(end, "campaign_end_date") if end else None
+        if scheduled_end is not None and scheduled_end < lower:
+            raise Cm360DataError("Campaign period ends before its start")
+        if lower > cutoff:
+            return None, None, "START_AFTER_CUTOFF"
+        upper = min(scheduled_end, cutoff) if scheduled_end is not None else cutoff
+        return lower, upper, "WINDOW_LIMIT" if (upper - lower).days + 1 > 92 else "COMPLETE"
 
-
-    def _resolve_read_state(
-        start_offset: dict | None, options: ReadOptions, upper_bound: date
-    ) -> ReadState:
-        """Resolve a first load, completed checkpoint, or in-progress checkpoint."""
-
-        effective_upper_bound = options.sync_end_date or upper_bound
-        if effective_upper_bound > upper_bound:
-            raise ValueError("sync_end_date cannot be after the latest complete reporting date")
-        initial_start = _initial_start(options, effective_upper_bound)
-        if options.sync_end_date is not None and effective_upper_bound < initial_start:
-            raise ValueError("sync_end_date cannot be before the effective sync_start_date")
-        if not start_offset:
-            return ReadState(None, initial_start, effective_upper_bound, initial_start)
-
-        keys = set(start_offset)
-        if keys == {"high_watermark"}:
-            high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
-            replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
-            return ReadState(
-                high_watermark=high_watermark,
-                next_date=max(initial_start, replay_start),
-                upper_bound=effective_upper_bound,
-                initial_start=initial_start,
-            )
-
-        expected_keys = {"high_watermark", "next_date", "upper_bound", "initial_start"}
-        if keys != expected_keys:
-            raise ValueError(
-                "offset must be empty, completed with high_watermark, or contain all "
-                "in-progress state fields"
-            )
-
-        raw_high_watermark = start_offset["high_watermark"]
-        high_watermark = (
-            None
-            if raw_high_watermark is None
-            else _parse_iso_date(raw_high_watermark, "offset high_watermark")
-        )
-        stored_upper_bound = _parse_iso_date(start_offset["upper_bound"], "offset upper_bound")
-        if options.sync_end_date is not None and effective_upper_bound < stored_upper_bound:
-            raise ValueError("sync_end_date cannot regress an in-progress upper_bound")
-        return ReadState(
-            high_watermark=high_watermark,
-            next_date=_parse_iso_date(start_offset["next_date"], "offset next_date"),
-            upper_bound=(
-                effective_upper_bound if options.sync_end_date is not None else stored_upper_bound
-            ),
-            initial_start=_parse_iso_date(start_offset["initial_start"], "offset initial_start"),
-        )
-
-
-    def _next_offset(state: ReadState, telemetry: RequestTelemetry | None = None) -> dict[str, object]:
-        """Serialize in-progress read state without changing the high-water mark."""
-
-        offset = {
-            "high_watermark": (
-                state.high_watermark.isoformat() if state.high_watermark is not None else None
-            ),
-            "next_date": state.next_date.isoformat(),
-            "upper_bound": state.upper_bound.isoformat(),
-            "initial_start": state.initial_start.isoformat(),
+    def _build_period_reach_report(start: date, end: date, campaign_id: str, country_id: str) -> dict:
+        return {
+            "name": f"lakeflow-google-cm360-period-{campaign_id}",
+            "type": "REACH",
+            "format": "CSV",
+            "reachCriteria": {
+                "dateRange": {"startDate": start.isoformat(), "endDate": end.isoformat()},
+                "dimensions": [{"name": n} for n in REACH_DIMENSION_API_NAMES if n != "date"],
+                "metricNames": list(REACH_METRIC_API_NAMES),
+                "dimensionFilters": [
+                    {"dimensionName": "campaign", "id": campaign_id},
+                    {"dimensionName": "country", "id": country_id},
+                ],
+            },
         }
-        if telemetry is not None:
-            offset["request_telemetry"] = telemetry.as_dict()
-        return offset
 
 
-    def _completed_offset(
-        state: ReadState, telemetry: RequestTelemetry | None = None
-    ) -> dict[str, object]:
-        high_watermark = max(state.high_watermark or state.upper_bound, state.upper_bound)
-        offset = {"high_watermark": high_watermark.isoformat()}
-        if telemetry is not None:
-            offset["request_telemetry"] = telemetry.as_dict()
-        return offset
+    class PeriodReportMixin:
+        """Period-reach exports shared by the snapshot and the incremental table.
 
-
-    def _read_telemetry(
-        start_offset: dict | None, enabled: bool
-    ) -> tuple[dict | None, RequestTelemetry | None]:
-        if not start_offset or "request_telemetry" not in start_offset:
-            return start_offset, RequestTelemetry() if enabled else None
-        telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
-        state_offset = {key: value for key, value in start_offset.items() if key != "request_telemetry"}
-        if not enabled:
-            raise ValueError("emit_request_telemetry cannot be disabled for an instrumented offset")
-        if "next_date" not in state_offset:
-            telemetry = RequestTelemetry()
-        return state_offset, telemetry
-
-
-    class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
-        """Expose fixed CM360 daily performance and reach contracts."""
-
-        def __init__(self, options: dict[str, str]) -> None:
-            super().__init__(options)
-            access_token = options.get("access_token")
-            profile_id = options.get("profile_id")
-            if not isinstance(access_token, str) or not access_token:
-                raise ValueError("access_token is required")
-            if not isinstance(profile_id, str) or not profile_id.isdigit():
-                raise ValueError("profile_id must contain digits only")
-            self._access_token = access_token
-            self._created_at = time.time()
-            self._profile_id = profile_id
-            self._upper_bounds: dict[str, date] = {}
-            self._terminal_offsets: dict[str, dict] = {}
-            self._preflight_complete_tables: set[str] = set()
-            self._profile_metadata_by_table: dict[str, ProfileMetadata] = {}
-            self._delivery_country_codes: dict[str, str | None] = {}
-            self._delivery_country_ids: dict[str, str | None] = {}
-            self._client_instance: Cm360Client | None = None
-
-        @property
-        def _client(self) -> Cm360Client:
-            if self._client_instance is None:
-                self._client_instance = Cm360Client(self._access_token, self._profile_id)
-            return self._client_instance
-
-        @property
-        def _snapshot_deadline(self) -> float | None:
-            return self._client._snapshot_deadline
-
-        @staticmethod
-        def _resolve_delivery_country_id(response: dict, country_code: str) -> str:
-            def fail(reason: str) -> None:
-                raise Cm360ConfigurationError(
-                    f"CM360 country dimension lookup did not return one exact result (reason={reason})"
-                )
-
-            country_name = DELIVERY_COUNTRY_NAMES[country_code]
-            items = response.get("items")
-            if response.get("nextPageToken") not in (None, ""):
-                fail("paginated")
-            if not isinstance(items, list):
-                fail("items_missing")
-            if len(items) != 1:
-                fail(f"item_count_{len(items)}")
-            if not isinstance(items[0], dict):
-                fail("item_not_object")
-            item = items[0]
-            if item.get("dimensionName") != "country":
-                fail("dimension_name_mismatch")
-            if item.get("value") != country_name:
-                fail("value_mismatch")
-            if item.get("matchType", "EXACT") != "EXACT":
-                fail("match_type_mismatch")
-            return _required_numeric_id(item, "id", "country dimension lookup")
-
-        def _validate_preflight(
-            self,
-            table_name: str,
-            report: dict,
-            telemetry: RequestTelemetry | None = None,
-        ) -> None:
-            if table_name in self._preflight_complete_tables:
-                return
-            profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
-            metadata = _build_profile_metadata(profile)
-            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
-            self._profile_metadata_by_table[table_name] = metadata
-            self._delivery_country_codes[table_name] = None
-            self._delivery_country_ids[table_name] = None
-            self._preflight_complete_tables.add(table_name)
-
-        def _prepare_report(
-            self,
-            table_name: str,
-            report_date: date,
-            options: ReadOptions,
-            upper_bound: date,
-            telemetry: RequestTelemetry | None = None,
-        ) -> dict:
-            report_builder = TABLE_CONTRACTS[table_name].report_builder
-            country_code = options.delivery_country_codes[0] if options.delivery_country_codes else None
-            if country_code is None:
-                report = report_builder(report_date, options.advertiser_ids)
-                if (
-                    table_name in self._preflight_complete_tables
-                    and self._delivery_country_codes[table_name] is not None
-                ):
-                    raise Cm360ConfigurationError(
-                        "delivery_country_codes cannot change within one connector update"
-                    )
-                self._validate_preflight(table_name, report, telemetry)
-                return report
-
-            if table_name in self._preflight_complete_tables:
-                if country_code != self._delivery_country_codes[table_name]:
-                    raise Cm360ConfigurationError(
-                        "delivery_country_codes cannot change within one connector update"
-                    )
-                return report_builder(
-                    report_date,
-                    options.advertiser_ids,
-                    self._delivery_country_ids[table_name],
-                )
-
-            profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
-            metadata = _build_profile_metadata(profile)
-            country_name = DELIVERY_COUNTRY_NAMES[country_code]
-            response = self._client.query_dimension_values(
-                "country",
-                country_name,
-                _initial_start(options, upper_bound),
-                upper_bound,
-                **_telemetry_kwargs(telemetry),
-            )
-            delivery_country_id = self._resolve_delivery_country_id(response, country_code)
-
-            report = report_builder(
-                report_date,
-                options.advertiser_ids,
-                delivery_country_id,
-            )
-            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
-            self._profile_metadata_by_table[table_name] = metadata
-            self._delivery_country_codes[table_name] = country_code
-            self._delivery_country_ids[table_name] = delivery_country_id
-            self._preflight_complete_tables.add(table_name)
-            return report
-
-        def _execute_daily_report(
-            self,
-            table_name: str,
-            report_date: date,
-            options: ReadOptions,
-            telemetry: RequestTelemetry | None,
-            upper_bound: date,
-        ) -> list[dict]:
-            report = self._prepare_report(
-                table_name,
-                report_date,
-                options,
-                upper_bound,
-                telemetry,
-            )
-            profile_metadata = self._profile_metadata_by_table.get(table_name)
-            if profile_metadata is None:
-                raise Cm360ConfigurationError("CM360 profile metadata was not initialized")
-
-            report_id = self._client.insert_report(report, **_telemetry_kwargs(telemetry))
-            cleanup_succeeded = False
-            try:
-                file_id = self._client.run_report(report_id, **_telemetry_kwargs(telemetry))
-                file_resource = _poll_until_available(self._client, report_id, file_id, telemetry)
-                csv_text = self._client.download_file(
-                    report_id, file_id, **_telemetry_kwargs(telemetry)
-                )
-                _require_report_time_zone(csv_text, options.reporting_timezone)
-                rows = _parse_report_csv(
-                    csv_text,
-                    profile_id=self._profile_id,
-                    expected_report_date=report_date,
-                    profile_metadata=profile_metadata,
-                    file_last_modified_at=file_resource.get("lastModifiedTime", ""),
-                    expected_delivery_country=(
-                        DELIVERY_COUNTRY_NAMES[options.delivery_country_codes[0]]
-                        if options.delivery_country_codes
-                        else None
-                    ),
-                    field_specs=TABLE_CONTRACTS[table_name].field_specs,
-                    key_fields=tuple(
-                        key
-                        for key in TABLE_CONTRACTS[table_name].metadata["primary_keys"]
-                        if key not in ("profile_id", "report_date")
-                    ),
-                )
-            finally:
-                try:
-                    self._client.delete_report(report_id, **_telemetry_kwargs(telemetry))
-                    cleanup_succeeded = True
-                except Exception:  # pylint: disable=broad-exception-caught
-                    logger.warning(
-                        "CM360 temporary report cleanup failed report_id=%s profile_id=%s "
-                        "report_date=%s; delete the report in CM360 if it remains",
-                        report_id, self._profile_id, report_date,
-                    )
-            if telemetry is not None and cleanup_succeeded:
-                telemetry.increment("daily_reports_completed")
-            return rows
+        Host: GoogleCm360LakeflowConnect, which provides _client, _profile_id,
+        _snapshot_deadline and _created_at."""
 
         def _period_export(self, report: dict, options: ReadOptions, fields: tuple) -> list[dict]:
             logger.info("CM360 period report step=validate")
@@ -2680,6 +2291,463 @@ def register_lakeflow_source(spark):
             self._period_groups_completed = 0
             return self._period_campaign_rows(campaigns, options)
 
+        def _read_period_snapshot(self, table_options):
+            """Read reach_report_period whole: no partial snapshot is ever returned."""
+            options = _parse_read_options(table_options)
+            if options.refresh_ended_within_days is not None:
+                # Snapshot semantics would replace stored reach with an empty value.
+                raise Cm360ConfigurationError(
+                    "refresh_ended_within_days is supported only by "
+                    f"{PERIOD_STREAM_TABLE}"
+                )
+            options = self._period_options(table_options, PERIOD_REACH_TABLE_NAME)
+            # The framework reads once and discards offsets. Materialize the whole
+            # snapshot before returning; a late failure cannot publish a prefix.
+            started = time.monotonic()
+            phase = "metadata"
+            self._period_groups_completed = 0
+            with self._client.deadline(_SNAPSHOT_TIMEOUT_SECONDS):
+                try:
+                    logger.info("CM360 snapshot started phase=metadata")
+                    campaigns = self._period_campaigns(options)
+                    _snapshot_timeout(self._snapshot_deadline)
+                    phase = "campaign_reach"
+                    logger.info(
+                        "CM360 snapshot phase=campaign_reach campaigns=%d", len(campaigns))
+                    rows = self._period_campaign_rows(campaigns, options)
+                    _snapshot_timeout(self._snapshot_deadline)
+                    logger.info("CM360 snapshot completed elapsed_seconds=%.3f",
+                                time.monotonic() - started)
+                except (Cm360ApiError, Cm360ReportError) as error:
+                    raise type(error)(
+                        f"CM360 period snapshot failed phase={phase} "
+                        f"elapsed_seconds={int(time.monotonic() - started)} "
+                        f"connector_age_seconds={int(time.time() - self._created_at)} "
+                        f"completed_reach_groups={self._period_groups_completed}: {error}"
+                    ) from error
+            return iter(rows), {}
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/google_cm360/google_cm360.py
+    ########################################################
+
+    __all__ = [
+        "Cm360ApiError",
+        "Cm360AuthenticationError",
+        "Cm360Client",
+        "Cm360ConfigurationError",
+        "Cm360DataError",
+        "Cm360ReportError",
+        "Cm360SnapshotTimeout",
+        "GoogleCm360LakeflowConnect",
+        "ProfileMetadata",
+        "ReadState",
+        "RequestTelemetry",
+        "_HTTP_TIMEOUT_SECONDS",
+        "_RETRIABLE_STATUS_CODES",
+        "_RETRY_STATUS_KEYS",
+        "_TABLE_OPTION_NAMES",
+        "_build_period_reach_report",
+        "_build_profile_metadata",
+        "_campaign_period",
+        "_parse_delivery_country_codes",
+        "_parse_read_options",
+        "_parse_report_csv",
+        "_poll_until_available",
+        "_snapshot_timeout",
+    ]
+
+    logger = logging.getLogger(__name__)
+
+
+    @dataclass(frozen=True)
+    class DailyReportShape:
+        name_prefix: str
+        report_type: str
+        dimension_names: tuple
+        metric_names: tuple
+        supports_delivery_country: bool = True
+
+    AD_REPORT_SHAPE = DailyReportShape(
+        "lakeflow-google-cm360", "STANDARD", tuple(DIMENSION_API_NAMES), tuple(METRIC_API_NAMES))
+
+    REACH_REPORT_SHAPE = DailyReportShape(
+        "lakeflow-google-cm360-reach", "REACH",
+        tuple(REACH_DIMENSION_API_NAMES), tuple(REACH_METRIC_API_NAMES))
+
+    PLACEMENT_REPORT_SHAPE = DailyReportShape(
+        "lakeflow-google-cm360-placement", "STANDARD",
+        tuple(PLACEMENT_DIMENSION_API_NAMES), tuple(PLACEMENT_METRIC_API_NAMES),
+        supports_delivery_country=False)
+
+    def _build_daily_report(
+        shape: DailyReportShape,
+        report_date: date,
+        advertiser_ids: tuple[str, ...],
+        delivery_country_id: str | None = None,
+    ) -> dict:
+        """Build the exact one-day report used for validation and insertion."""
+        if delivery_country_id is not None and not shape.supports_delivery_country:
+            raise Cm360ConfigurationError(
+                f"{PLACEMENT_REPORT_TABLE_NAME} does not support a delivery-country filter")
+        day = report_date.isoformat()
+        criteria = {
+            "dateRange": {"startDate": day, "endDate": day},
+            "dimensions": [{"name": name} for name in shape.dimension_names],
+            "metricNames": list(shape.metric_names),
+        }
+        filters = [{"dimensionName": "advertiser", "id": item} for item in advertiser_ids]
+        if delivery_country_id is not None:
+            filters.append({"dimensionName": "country", "id": delivery_country_id})
+        if filters:
+            criteria["dimensionFilters"] = filters
+        criteria_key = "reachCriteria" if shape.report_type == "REACH" else "criteria"
+        return {"name": f"{shape.name_prefix}-{day}", "type": shape.report_type,
+                "format": "CSV", criteria_key: criteria}
+
+    _build_report_definition = partial(_build_daily_report, AD_REPORT_SHAPE)
+
+    _build_reach_report_definition = partial(_build_daily_report, REACH_REPORT_SHAPE)
+
+    _build_placement_report_definition = partial(_build_daily_report, PLACEMENT_REPORT_SHAPE)
+
+    @dataclass(frozen=True)
+    class TableContract:
+        schema: StructType
+        metadata: dict
+        field_specs: tuple
+        report_builder: object
+        supports_delivery_country: bool = True
+
+    TABLE_CONTRACTS = {
+        AD_REPORT_TABLE_NAME: TableContract(
+            AD_REPORT_DAILY_SCHEMA,
+            AD_REPORT_DAILY_METADATA,
+            FIELD_SPECS,
+            _build_report_definition,
+        ),
+        REACH_REPORT_TABLE_NAME: TableContract(
+            REACH_REPORT_DAILY_SCHEMA,
+            REACH_REPORT_DAILY_METADATA,
+            REACH_FIELD_SPECS,
+            _build_reach_report_definition,
+        ),
+        PLACEMENT_REPORT_TABLE_NAME: TableContract(
+            AD_REPORT_PLACEMENT_DAILY_SCHEMA,
+            AD_REPORT_PLACEMENT_DAILY_METADATA,
+            PLACEMENT_FIELD_SPECS,
+            _build_placement_report_definition,
+            supports_delivery_country=False,
+        ),
+        PERIOD_REACH_TABLE_NAME: TableContract(
+            REACH_REPORT_PERIOD_SCHEMA,
+            REACH_REPORT_PERIOD_METADATA,
+            PERIOD_REACH_FIELD_SPECS,
+            _build_period_reach_report,
+        ),
+        PERIOD_STREAM_TABLE: TableContract(
+            REACH_REPORT_PERIOD_INCREMENTAL_SCHEMA,
+            REACH_REPORT_PERIOD_INCREMENTAL_METADATA,
+            PERIOD_REACH_FIELD_SPECS,
+            _build_period_reach_report,
+        ),
+    }
+
+    def _subtract_calendar_months(value: date, months: int) -> date:
+        """Subtract calendar months, clamping the day to the target month's end."""
+
+        if months < 0:
+            raise ValueError("months must be non-negative")
+        zero_based_month = value.year * 12 + value.month - 1 - months
+        target_year, target_month_index = divmod(zero_based_month, 12)
+        target_month = target_month_index + 1
+        target_day = min(value.day, calendar.monthrange(target_year, target_month)[1])
+        return date(target_year, target_month, target_day)
+
+    def _initial_start(options: ReadOptions, upper_bound: date) -> date:
+        if options.sync_start_date is not None:
+            return options.sync_start_date
+        return _subtract_calendar_months(upper_bound, options.initial_lookback_months)
+
+    def _resolve_read_state(
+        start_offset: dict | None, options: ReadOptions, upper_bound: date
+    ) -> ReadState:
+        """Resolve a first load, completed checkpoint, or in-progress checkpoint."""
+
+        effective_upper_bound = options.sync_end_date or upper_bound
+        if effective_upper_bound > upper_bound:
+            raise ValueError("sync_end_date cannot be after the latest complete reporting date")
+        initial_start = _initial_start(options, effective_upper_bound)
+        if options.sync_end_date is not None and effective_upper_bound < initial_start:
+            raise ValueError("sync_end_date cannot be before the effective sync_start_date")
+        if not start_offset:
+            return ReadState(None, initial_start, effective_upper_bound, initial_start)
+
+        keys = set(start_offset)
+        if keys == {"high_watermark"}:
+            high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
+            replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
+            return ReadState(
+                high_watermark=high_watermark,
+                next_date=max(initial_start, replay_start),
+                upper_bound=effective_upper_bound,
+                initial_start=initial_start,
+            )
+
+        expected_keys = {"high_watermark", "next_date", "upper_bound", "initial_start"}
+        if keys != expected_keys:
+            raise ValueError(
+                "offset must be empty, completed with high_watermark, or contain all "
+                "in-progress state fields"
+            )
+
+        raw_high_watermark = start_offset["high_watermark"]
+        high_watermark = (
+            None
+            if raw_high_watermark is None
+            else _parse_iso_date(raw_high_watermark, "offset high_watermark")
+        )
+        stored_upper_bound = _parse_iso_date(start_offset["upper_bound"], "offset upper_bound")
+        if options.sync_end_date is not None and effective_upper_bound < stored_upper_bound:
+            raise ValueError("sync_end_date cannot regress an in-progress upper_bound")
+        return ReadState(
+            high_watermark=high_watermark,
+            next_date=_parse_iso_date(start_offset["next_date"], "offset next_date"),
+            upper_bound=(
+                effective_upper_bound if options.sync_end_date is not None else stored_upper_bound
+            ),
+            initial_start=_parse_iso_date(start_offset["initial_start"], "offset initial_start"),
+        )
+
+    def _next_offset(state: ReadState, telemetry: RequestTelemetry | None = None) -> dict[str, object]:
+        """Serialize in-progress read state without changing the high-water mark."""
+
+        offset = {
+            "high_watermark": (
+                state.high_watermark.isoformat() if state.high_watermark is not None else None
+            ),
+            "next_date": state.next_date.isoformat(),
+            "upper_bound": state.upper_bound.isoformat(),
+            "initial_start": state.initial_start.isoformat(),
+        }
+        if telemetry is not None:
+            offset["request_telemetry"] = telemetry.as_dict()
+        return offset
+
+    def _completed_offset(
+        state: ReadState, telemetry: RequestTelemetry | None = None
+    ) -> dict[str, object]:
+        high_watermark = max(state.high_watermark or state.upper_bound, state.upper_bound)
+        offset = {"high_watermark": high_watermark.isoformat()}
+        if telemetry is not None:
+            offset["request_telemetry"] = telemetry.as_dict()
+        return offset
+
+    def _read_telemetry(
+        start_offset: dict | None, enabled: bool
+    ) -> tuple[dict | None, RequestTelemetry | None]:
+        if not start_offset or "request_telemetry" not in start_offset:
+            return start_offset, RequestTelemetry() if enabled else None
+        telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
+        state_offset = {key: value for key, value in start_offset.items() if key != "request_telemetry"}
+        if not enabled:
+            raise ValueError("emit_request_telemetry cannot be disabled for an instrumented offset")
+        if "next_date" not in state_offset:
+            telemetry = RequestTelemetry()
+        return state_offset, telemetry
+
+    class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, LakeflowConnect):
+        """Expose fixed CM360 daily performance and reach contracts."""
+
+        def __init__(self, options: dict[str, str]) -> None:
+            super().__init__(options)
+            access_token = options.get("access_token")
+            profile_id = options.get("profile_id")
+            if not isinstance(access_token, str) or not access_token:
+                raise ValueError("access_token is required")
+            if not isinstance(profile_id, str) or not profile_id.isdigit():
+                raise ValueError("profile_id must contain digits only")
+            self._access_token = access_token
+            self._created_at = time.time()
+            self._profile_id = profile_id
+            self._upper_bounds: dict[str, date] = {}
+            self._terminal_offsets: dict[str, dict] = {}
+            self._preflight_complete_tables: set[str] = set()
+            self._profile_metadata_by_table: dict[str, ProfileMetadata] = {}
+            self._delivery_country_codes: dict[str, str | None] = {}
+            self._delivery_country_ids: dict[str, str | None] = {}
+            self._client_instance: Cm360Client | None = None
+
+        @property
+        def _client(self) -> Cm360Client:
+            if self._client_instance is None:
+                self._client_instance = Cm360Client(self._access_token, self._profile_id)
+            return self._client_instance
+
+        @property
+        def _snapshot_deadline(self) -> float | None:
+            return self._client._snapshot_deadline
+
+        @staticmethod
+        def _resolve_delivery_country_id(response: dict, country_code: str) -> str:
+            def fail(reason: str) -> None:
+                raise Cm360ConfigurationError(
+                    f"CM360 country dimension lookup did not return one exact result (reason={reason})"
+                )
+
+            country_name = DELIVERY_COUNTRY_NAMES[country_code]
+            items = response.get("items")
+            if response.get("nextPageToken") not in (None, ""):
+                fail("paginated")
+            if not isinstance(items, list):
+                fail("items_missing")
+            if len(items) != 1:
+                fail(f"item_count_{len(items)}")
+            if not isinstance(items[0], dict):
+                fail("item_not_object")
+            item = items[0]
+            if item.get("dimensionName") != "country":
+                fail("dimension_name_mismatch")
+            if item.get("value") != country_name:
+                fail("value_mismatch")
+            if item.get("matchType", "EXACT") != "EXACT":
+                fail("match_type_mismatch")
+            return _required_numeric_id(item, "id", "country dimension lookup")
+
+        def _validate_preflight(
+            self,
+            table_name: str,
+            report: dict,
+            telemetry: RequestTelemetry | None = None,
+        ) -> None:
+            if table_name in self._preflight_complete_tables:
+                return
+            profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
+            metadata = _build_profile_metadata(profile)
+            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
+            self._profile_metadata_by_table[table_name] = metadata
+            self._delivery_country_codes[table_name] = None
+            self._delivery_country_ids[table_name] = None
+            self._preflight_complete_tables.add(table_name)
+
+        def _prepare_report(
+            self,
+            table_name: str,
+            report_date: date,
+            options: ReadOptions,
+            upper_bound: date,
+            telemetry: RequestTelemetry | None = None,
+        ) -> dict:
+            report_builder = TABLE_CONTRACTS[table_name].report_builder
+            country_code = options.delivery_country_codes[0] if options.delivery_country_codes else None
+            if country_code is None:
+                report = report_builder(report_date, options.advertiser_ids)
+                if (
+                    table_name in self._preflight_complete_tables
+                    and self._delivery_country_codes[table_name] is not None
+                ):
+                    raise Cm360ConfigurationError(
+                        "delivery_country_codes cannot change within one connector update"
+                    )
+                self._validate_preflight(table_name, report, telemetry)
+                return report
+
+            if table_name in self._preflight_complete_tables:
+                if country_code != self._delivery_country_codes[table_name]:
+                    raise Cm360ConfigurationError(
+                        "delivery_country_codes cannot change within one connector update"
+                    )
+                return report_builder(
+                    report_date,
+                    options.advertiser_ids,
+                    self._delivery_country_ids[table_name],
+                )
+
+            profile = self._client.get_profile(**_telemetry_kwargs(telemetry))
+            metadata = _build_profile_metadata(profile)
+            country_name = DELIVERY_COUNTRY_NAMES[country_code]
+            response = self._client.query_dimension_values(
+                "country",
+                country_name,
+                _initial_start(options, upper_bound),
+                upper_bound,
+                **_telemetry_kwargs(telemetry),
+            )
+            delivery_country_id = self._resolve_delivery_country_id(response, country_code)
+
+            report = report_builder(
+                report_date,
+                options.advertiser_ids,
+                delivery_country_id,
+            )
+            self._client.query_compatible_fields(report, **_telemetry_kwargs(telemetry))
+            self._profile_metadata_by_table[table_name] = metadata
+            self._delivery_country_codes[table_name] = country_code
+            self._delivery_country_ids[table_name] = delivery_country_id
+            self._preflight_complete_tables.add(table_name)
+            return report
+
+        def _execute_daily_report(
+            self,
+            table_name: str,
+            report_date: date,
+            options: ReadOptions,
+            telemetry: RequestTelemetry | None,
+            upper_bound: date,
+        ) -> list[dict]:
+            report = self._prepare_report(
+                table_name,
+                report_date,
+                options,
+                upper_bound,
+                telemetry,
+            )
+            profile_metadata = self._profile_metadata_by_table.get(table_name)
+            if profile_metadata is None:
+                raise Cm360ConfigurationError("CM360 profile metadata was not initialized")
+
+            report_id = self._client.insert_report(report, **_telemetry_kwargs(telemetry))
+            cleanup_succeeded = False
+            try:
+                file_id = self._client.run_report(report_id, **_telemetry_kwargs(telemetry))
+                file_resource = _poll_until_available(self._client, report_id, file_id, telemetry)
+                csv_text = self._client.download_file(
+                    report_id, file_id, **_telemetry_kwargs(telemetry)
+                )
+                _require_report_time_zone(csv_text, options.reporting_timezone)
+                rows = _parse_report_csv(
+                    csv_text,
+                    profile_id=self._profile_id,
+                    expected_report_date=report_date,
+                    profile_metadata=profile_metadata,
+                    file_last_modified_at=file_resource.get("lastModifiedTime", ""),
+                    expected_delivery_country=(
+                        DELIVERY_COUNTRY_NAMES[options.delivery_country_codes[0]]
+                        if options.delivery_country_codes
+                        else None
+                    ),
+                    field_specs=TABLE_CONTRACTS[table_name].field_specs,
+                    key_fields=tuple(
+                        key
+                        for key in TABLE_CONTRACTS[table_name].metadata["primary_keys"]
+                        if key not in ("profile_id", "report_date")
+                    ),
+                )
+            finally:
+                try:
+                    self._client.delete_report(report_id, **_telemetry_kwargs(telemetry))
+                    cleanup_succeeded = True
+                except Exception:  # pylint: disable=broad-exception-caught
+                    logger.warning(
+                        "CM360 temporary report cleanup failed report_id=%s profile_id=%s "
+                        "report_date=%s; delete the report in CM360 if it remains",
+                        report_id, self._profile_id, report_date,
+                    )
+            if telemetry is not None and cleanup_succeeded:
+                telemetry.increment("daily_reports_completed")
+            return rows
+
         @staticmethod
         def _validate_table(table_name: str) -> None:
             if table_name not in TABLE_CONTRACTS:
@@ -2716,38 +2784,7 @@ def register_lakeflow_source(spark):
             if table_name == PERIOD_STREAM_TABLE:
                 raise Cm360ConfigurationError("Incremental period reach requires partitioned streaming")
             if table_name == PERIOD_REACH_TABLE_NAME:
-                if options.refresh_ended_within_days is not None:
-                    # Snapshot semantics would replace stored reach with an empty value.
-                    raise Cm360ConfigurationError(
-                        "refresh_ended_within_days is supported only by "
-                        f"{PERIOD_STREAM_TABLE}"
-                    )
-                options = self._period_options(table_options, PERIOD_REACH_TABLE_NAME)
-                # The framework reads once and discards offsets. Materialize the whole
-                # snapshot before returning; a late failure cannot publish a prefix.
-                started = time.monotonic()
-                phase = "metadata"
-                self._period_groups_completed = 0
-                with self._client.deadline(_SNAPSHOT_TIMEOUT_SECONDS):
-                    try:
-                        logger.info("CM360 snapshot started phase=metadata")
-                        campaigns = self._period_campaigns(options)
-                        _snapshot_timeout(self._snapshot_deadline)
-                        phase = "campaign_reach"
-                        logger.info(
-                            "CM360 snapshot phase=campaign_reach campaigns=%d", len(campaigns))
-                        rows = self._period_campaign_rows(campaigns, options)
-                        _snapshot_timeout(self._snapshot_deadline)
-                        logger.info("CM360 snapshot completed elapsed_seconds=%.3f",
-                                    time.monotonic() - started)
-                    except (Cm360ApiError, Cm360ReportError) as error:
-                        raise type(error)(
-                            f"CM360 period snapshot failed phase={phase} "
-                            f"elapsed_seconds={int(time.monotonic() - started)} "
-                            f"connector_age_seconds={int(time.time() - self._created_at)} "
-                            f"completed_reach_groups={self._period_groups_completed}: {error}"
-                        ) from error
-                return iter(rows), {}
+                return self._read_period_snapshot(table_options)
             if (
                 options.delivery_country_codes
                 and not TABLE_CONTRACTS[table_name].supports_delivery_country

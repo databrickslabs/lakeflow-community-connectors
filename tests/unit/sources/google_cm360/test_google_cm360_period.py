@@ -8,6 +8,7 @@ import pytest
 
 from databricks.labs.community_connector.sources.google_cm360 import (
     google_cm360 as module,
+    google_cm360_period as period_module,
 )
 from databricks.labs.community_connector.sources.google_cm360.google_cm360 import (
     GoogleCm360LakeflowConnect,
@@ -162,7 +163,7 @@ def test_csv_period_must_match_requested_period(monkeypatch):
         "Example,1,Campaign,2,Switzerland,3\n"
     )
     monkeypatch.setattr(
-        module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
+        period_module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
     )
     options = module._parse_read_options(
         {
@@ -210,7 +211,7 @@ def test_snapshot_csv_prefix_is_rejected(monkeypatch, fields_name, keep_data):
         text += ",".join(values[f.csv_header] for f in fields) + "\n"
     source._client_instance.download_file.return_value = text
     monkeypatch.setattr(
-        module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
+        period_module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
     )
     options = module._parse_read_options(
         {
@@ -248,7 +249,7 @@ def test_period_rejects_incomplete_or_reversed_metadata_bounds(monkeypatch, star
             # It is already October 15 in the report timezone, but still October 14 UTC.
             return datetime(2026, 10, 14, 22, 30, tzinfo=timezone.utc).astimezone(tz)
 
-    monkeypatch.setattr(module, "datetime", SourceClock)
+    monkeypatch.setattr(period_module, "datetime", SourceClock)
     source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
     source._period_campaigns = Mock(return_value=[])
     with pytest.raises(ValueError, match="not a completed day|is after"):
