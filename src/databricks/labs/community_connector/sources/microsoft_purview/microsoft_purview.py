@@ -114,7 +114,7 @@ _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows 
 
 
 def _enabled(value: Any) -> bool:
-    return str(value or "").strip().lower() in ("true", "1", "yes")
+    return str(value or "").strip().lower() == "true"
 
 
 def _json(value: Any) -> str | None:

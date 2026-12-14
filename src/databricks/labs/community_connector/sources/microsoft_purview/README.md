@@ -28,7 +28,7 @@ Provide the following **connection-level** options when configuring the connecto
 | `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. | `72f988bf-...` |
 | `endpoint` | string | no | Unified Catalog data-plane base URL. Defaults to the shared endpoint `https://api.purview-service.microsoft.com`. Override only for sovereign / non-public clouds. | `https://api.purview-service.microsoft.com` |
 | `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. | `100` |
-| `include_data_quality` | string | no | `"true"` enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
+| `include_data_quality` | string | no | `"true"` (any case) enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Any other value, `1` and `yes` included, leaves them off. Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
 
 Every emitted row carries a non-null `purview_tenant_id` column so tables from multiple Purview tenants can be disambiguated downstream.
 

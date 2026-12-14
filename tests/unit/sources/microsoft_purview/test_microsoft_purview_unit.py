@@ -850,9 +850,14 @@ def _read(conn, table, **table_options):
 
 
 class TestDataQualityTables:
-    @pytest.mark.parametrize("options", [{}, {"include_data_quality": "false"}])
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"include_data_quality": "false"}]
+        + [{"include_data_quality": v} for v in ("1", "yes", "on", "")],
+    )
     def test_listed_and_read_only_with_the_connection_option(self, options):
         # {} is a 1.0.x connection after an upgrade: it has no such option.
+        # Only "true" turns the tables on, as the spec and the error say.
         conn = _connector(**options)
         assert conn.list_tables() == ["business_domains", "data_products", "terms"]
         for table in _DQ_TABLES:
@@ -863,6 +868,10 @@ class TestDataQualityTables:
                 conn.read_table(table, {}, {"include_data_quality": "true"})
         assert set(_DQ_TABLES) <= set(_dq().list_tables())
         assert _read(_dq(), "dq_rules")
+
+    @pytest.mark.parametrize("value", ["true", "TRUE", " True "])
+    def test_true_is_case_insensitive_and_trimmed(self, value):
+        assert set(_DQ_TABLES) <= set(_connector(include_data_quality=value).list_tables())
 
     def test_snapshots_keyed_by_domain_product_and_asset(self):
         meta = {t: _connector().read_table_metadata(t, {}) for t in _DQ_TABLES}

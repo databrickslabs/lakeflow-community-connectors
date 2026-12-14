@@ -1219,7 +1219,7 @@ def register_lakeflow_source(spark):
 
 
     def _enabled(value: Any) -> bool:
-        return str(value or "").strip().lower() in ("true", "1", "yes")
+        return str(value or "").strip().lower() == "true"
 
 
     def _json(value: Any) -> str | None:
