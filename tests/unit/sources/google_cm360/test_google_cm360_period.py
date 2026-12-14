@@ -1,10 +1,14 @@
 """Campaign-period snapshots must be complete and must never add reach."""
 
+import re
 from datetime import date
 from unittest.mock import Mock
 
 import pytest
 
+from databricks.labs.community_connector.sources.google_cm360 import (
+    google_cm360 as module,
+)
 from databricks.labs.community_connector.sources.google_cm360.google_cm360 import (
     GoogleCm360LakeflowConnect,
 )
@@ -247,7 +251,7 @@ def test_period_rejects_incomplete_or_reversed_metadata_bounds(monkeypatch, star
     monkeypatch.setattr(module, "datetime", SourceClock)
     source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
     source._period_campaigns = Mock(return_value=[])
-    with pytest.raises(ValueError, match="completed|bounds"):
+    with pytest.raises(ValueError, match="not a completed day|is after"):
         source.read_table(
             "reach_report_period",
             None,
@@ -259,3 +263,25 @@ def test_period_rejects_incomplete_or_reversed_metadata_bounds(monkeypatch, star
             },
         )
     source._period_campaigns.assert_not_called()
+
+
+@pytest.mark.parametrize("table", ["reach_report_period", "reach_report_period_incremental"])
+@pytest.mark.parametrize("change,message", [
+    ({"sync_start_date": None}, "requires sync_start_date"),
+    ({"sync_end_date": None}, "requires sync_end_date"),
+    ({"delivery_country_codes": None}, "requires delivery_country_codes"),
+    ({"sync_start_date": "2026-10-14"},
+     "sync_start_date=2026-10-14 is after sync_end_date=2026-10-13"),
+    ({"sync_end_date": "2999-01-01"},
+     "sync_end_date=2999-01-01 is not a completed day in reporting_timezone=UTC"),
+])
+def test_period_option_errors_name_the_option_and_value(table, change, message):
+    options = {"sync_start_date": "2026-10-01", "sync_end_date": "2026-10-13",
+               "delivery_country_codes": '["US"]', "reporting_timezone": "UTC", **change}
+    options = {key: value for key, value in options.items() if value is not None}
+    source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123"})
+    with pytest.raises(module.Cm360ConfigurationError, match=re.escape(message)):
+        if table == "reach_report_period":
+            source.read_table(table, None, options)
+        else:
+            source.latest_offset(table, options, None)

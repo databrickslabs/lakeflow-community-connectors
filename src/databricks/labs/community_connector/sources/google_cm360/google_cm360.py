@@ -1541,16 +1541,35 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
         return rows
 
     @staticmethod
-    def _period_stream_options(table_options):
+    def _period_options(table_options, table_name):
+        """Validate the options both period tables need, one named check at a time."""
         options = _parse_read_options(table_options)
-        if (options.sync_start_date is None or options.sync_end_date is None
-                or not options.delivery_country_codes
-                or options.sync_start_date > options.sync_end_date
-                or options.sync_end_date >= datetime.now(options.reporting_timezone).date()):
+        if options.sync_start_date is None:
             raise Cm360ConfigurationError(
-                "Incremental period reach requires explicit completed bounds and one country"
-            )
+                f"{table_name} requires sync_start_date (YYYY-MM-DD), "
+                "the campaign discovery anchor")
+        if options.sync_end_date is None:
+            raise Cm360ConfigurationError(
+                f"{table_name} requires sync_end_date (YYYY-MM-DD), "
+                "the last complete reporting day")
+        if not options.delivery_country_codes:
+            raise Cm360ConfigurationError(
+                f'{table_name} requires delivery_country_codes with one of US, DE or CH, '
+                'e.g. ["US"]')
+        if options.sync_start_date > options.sync_end_date:
+            raise Cm360ConfigurationError(
+                f"{table_name}: sync_start_date={options.sync_start_date} is after "
+                f"sync_end_date={options.sync_end_date}")
+        today = datetime.now(options.reporting_timezone).date()
+        if options.sync_end_date >= today:
+            raise Cm360ConfigurationError(
+                f"{table_name}: sync_end_date={options.sync_end_date} is not a completed day in "
+                f"reporting_timezone={options.reporting_timezone}; use "
+                f"{today - timedelta(days=1)} or earlier")
         return options
+
+    def _period_stream_options(self, table_options):
+        return self._period_options(table_options, PERIOD_STREAM_TABLE)
 
     def _period_stream_discover(self, options, previous=None):
         campaigns = self._period_campaigns(options)
@@ -1631,18 +1650,7 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
                     "refresh_ended_within_days is supported only by "
                     f"{PERIOD_STREAM_TABLE}"
                 )
-            if (
-                options.sync_start_date is None
-                or options.sync_end_date is None
-                or not options.delivery_country_codes
-            ):
-                raise Cm360ConfigurationError(
-                    "Period snapshot requires explicit metadata bounds and one delivery country"
-                )
-            if options.sync_start_date > options.sync_end_date:
-                raise ValueError("Period metadata bounds require start before or equal to end")
-            if options.sync_end_date >= datetime.now(options.reporting_timezone).date():
-                raise ValueError("Period snapshot requires a completed reporting date")
+            options = self._period_options(table_options, PERIOD_REACH_TABLE_NAME)
             # The framework reads once and discards offsets. Materialize the whole
             # snapshot before returning; a late failure cannot publish a prefix.
             started = time.monotonic()
