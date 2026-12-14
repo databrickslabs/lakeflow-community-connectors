@@ -2,6 +2,8 @@
 
 import copy
 import json
+import logging
+import time
 from datetime import date, timedelta
 from unittest.mock import Mock
 
@@ -10,6 +12,9 @@ from pyspark.sql.streaming.datasource import ReadAllAvailable
 
 from databricks.labs.community_connector.interface import SupportsPartitionedStream
 from databricks.labs.community_connector.sources.google_cm360 import google_cm360 as module
+from databricks.labs.community_connector.sources.google_cm360 import (
+    google_cm360_period_stream as stream_module,
+)
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
     LakeflowBatchReader,
     LakeflowPartitionedStreamReader,
@@ -68,7 +73,9 @@ def test_actual_bridge_retains_future_members_and_recovers_old_checkpoint(all_fu
     discovered = bridge.latestOffset(state, ReadAllAvailable())
     assert list(bridge.partitions(state, discovered)) == []
     state = json.loads(json.dumps(discovered))
-    final = bridge.latestOffset(state, ReadAllAvailable())
+    # Replay the whole cutoff as one range, as Spark does for an uncommitted batch.
+    total = len(stream_module._groups(json.loads(state["manifest"])["rows"]))
+    final = {**state, "position": total}
     # A fresh reader must recover the frozen membership, including NULL reach rows.
     recovered = source_with([])
     reader = LakeflowPartitionedStreamReader(
@@ -282,20 +289,21 @@ def test_partition_carries_epoch_deadline_without_persisting_query_budget(monkey
     assert executor._snapshot_deadline is None
 
 
-def test_repeated_offset_keeps_announced_end_after_deadline(monkeypatch):
+def test_repeated_offset_keeps_announced_end_after_query_budget(monkeypatch):
     source = source_with(campaigns(2))
     now = [1000.0]
     monkeypatch.setattr(module.time, "time", lambda: now[0])
     setup = source.latest_offset(TABLE, OPTIONS, {})
     end = source.latest_offset(TABLE, OPTIONS, setup)
-    assert end["position"] == 2
+    assert end["position"] == 1
     now[0] = 2801.0
     assert source.latest_offset(TABLE, OPTIONS, setup) == end
+    # The query budget is spent: no new group is planned ...
     assert source.latest_offset(TABLE, OPTIONS, end) == end
+    # ... but the group already announced gets its own budget and still runs.
     part = source.get_partitions(TABLE, OPTIONS, setup, end)[0]
-    with pytest.raises(TimeoutError, match="deadline"):
-        source.read_partition(TABLE, part, OPTIONS)
-    source._period_export.assert_not_called()
+    assert len(list(source.read_partition(TABLE, part, OPTIONS))) == 1
+    source._period_export.assert_called_once()
 
 
 def test_export_returning_after_deadline_cannot_publish_rows(monkeypatch):
@@ -364,34 +372,6 @@ def test_non_dictionary_or_incomplete_checkpoint_is_not_initial_discovery(offset
     source._period_campaigns.assert_not_called()
 
 
-def test_normal_planning_uses_one_atomic_ten_group_interval():
-    source = source_with(campaigns(23))
-    setup = source.latest_offset(TABLE, OPTIONS, {})
-    end = source.latest_offset(TABLE, OPTIONS, setup)
-    assert end["position"] == 10
-    assert source.latest_offset(TABLE, OPTIONS, setup) == end
-    parts = source.get_partitions(TABLE, OPTIONS, setup, end)
-    assert len(parts) == 1
-    assert len(list(source.read_partition(TABLE, parts[0], OPTIONS))) == 10
-    assert source.latest_offset(TABLE, OPTIONS, end) == end
-
-
-def test_recovery_replay_and_new_work_share_the_ten_group_budget():
-    source = source_with(campaigns(23))
-    setup = source.latest_offset(TABLE, OPTIONS, {})
-    committed, pending = {**setup, "position": 3}, {**setup, "position": 7}
-    resumed = source_with([])
-    part = resumed.get_partitions(TABLE, OPTIONS, committed, pending)[0]
-    replayed = list(resumed.read_partition(TABLE, part, OPTIONS))
-    end = resumed.latest_offset(TABLE, OPTIONS, pending)
-    assert end["position"] == 13
-    part = resumed.get_partitions(TABLE, OPTIONS, pending, end)[0]
-    remaining = list(resumed.read_partition(TABLE, part, OPTIONS))
-    assert len(replayed) + len(remaining) == 10
-    assert resumed.latest_offset(TABLE, OPTIONS, end) == end
-    resumed._period_campaigns.assert_not_called()
-
-
 def test_old_one_group_checkpoint_resumes_without_discovery_or_reset():
     source = source_with(campaigns(23))
     setup = source.latest_offset(TABLE, OPTIONS, {})
@@ -400,10 +380,11 @@ def test_old_one_group_checkpoint_resumes_without_discovery_or_reset():
     part = resumed.get_partitions(TABLE, OPTIONS, committed, pending)[0]
     assert len(list(resumed.read_partition(TABLE, part, OPTIONS))) == 1
     end = resumed.latest_offset(TABLE, OPTIONS, pending)
-    assert end["position"] == 20
+    assert end["position"] == 12
     part = resumed.get_partitions(TABLE, OPTIONS, pending, end)[0]
-    assert len(list(resumed.read_partition(TABLE, part, OPTIONS))) == 9
-    assert resumed.latest_offset(TABLE, OPTIONS, end) == end
+    assert len(list(resumed.read_partition(TABLE, part, OPTIONS))) == 1
+    # The resumed reader has planned one group so far, so it keeps going.
+    assert resumed.latest_offset(TABLE, OPTIONS, end)["position"] == 13
 
 
 def test_failed_seventh_group_does_not_publish_any_of_the_interval():
@@ -670,3 +651,130 @@ def test_full_snapshot_table_rejects_the_refresh_window():
     with pytest.raises(module.Cm360ConfigurationError, match="refresh_ended_within_days"):
         source.read_table("reach_report_period", None, options)
     source._period_campaigns.assert_not_called()
+
+
+
+def test_each_micro_batch_plans_exactly_one_group():
+    source = source_with(campaigns(3))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    assert discovered["position"] == 0
+    first = source.latest_offset(TABLE, OPTIONS, discovered)
+    assert first["position"] == 1
+    (part,) = source.get_partitions(TABLE, OPTIONS, discovered, first)
+    assert part["first"] == 0 and part["offset"]["position"] == 1
+
+
+def test_repeated_latest_offset_with_same_start_returns_same_end():
+    source = source_with(campaigns(3))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    first = source.latest_offset(TABLE, OPTIONS, discovered)
+    assert source.latest_offset(TABLE, OPTIONS, discovered) == first
+
+
+def test_query_stops_after_ten_groups_logs_and_next_reader_continues(caplog):
+    rows = campaigns(12)
+    source = source_with(rows)
+    state = source.latest_offset(TABLE, OPTIONS, {})
+    for _ in range(10):
+        state = source.latest_offset(TABLE, OPTIONS, state)
+    with caplog.at_level(logging.INFO):
+        assert source.latest_offset(TABLE, OPTIONS, state) == state
+    assert "reason=group_cap position=10 total=12" in caplog.text
+    assert source_with(rows).latest_offset(TABLE, OPTIONS, state)["position"] == 11
+
+
+def test_query_budget_stops_new_groups(monkeypatch, caplog):
+    clock = [1000.0]
+    monkeypatch.setattr(stream_module.time, "time", lambda: clock[0])
+    source = source_with(campaigns(3))
+    state = source.latest_offset(TABLE, OPTIONS, {})
+    clock[0] = 1000.0 + stream_module._QUERY_SECONDS
+    with caplog.at_level(logging.INFO):
+        assert source.latest_offset(TABLE, OPTIONS, state) == state
+    assert "reason=query_budget position=0 total=3" in caplog.text
+
+
+def test_group_planned_late_in_the_query_gets_its_own_budget(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(stream_module.time, "time", lambda: clock[0])
+    source = source_with(campaigns(2))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    clock[0] = 1000.0 + stream_module._QUERY_SECONDS - 10
+    end = source.latest_offset(TABLE, OPTIONS, discovered)
+    (part,) = source.get_partitions(TABLE, OPTIONS, discovered, end)
+    assert part["deadline_epoch"] == clock[0] + stream_module._GROUP_SECONDS
+
+
+def test_replayed_multi_group_range_reads_and_oversized_range_is_rejected():
+    source = source_with(campaigns(12))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    ten = {**discovered, "position": 10}
+    (part,) = source.get_partitions(TABLE, OPTIONS, discovered, ten)
+    assert part["deadline_epoch"] > time.time() + 9 * stream_module._GROUP_SECONDS
+    assert len(list(source.read_partition(TABLE, part, OPTIONS))) == 10
+    with pytest.raises(ValueError, match="more than 10"):
+        source.get_partitions(TABLE, OPTIONS, discovered, {**discovered, "position": 11})
+
+
+def test_cutoff_change_before_the_cutoff_finished_is_rejected():
+    discovered = source_with(campaigns(2)).latest_offset(TABLE, OPTIONS, {})
+    later = dict(OPTIONS, sync_end_date="2026-10-14")
+    with pytest.raises(ValueError, match="cutoff 2026-10-13 is unfinished"):
+        source_with(campaigns(2)).latest_offset(TABLE, later, discovered)
+
+
+def test_earlier_cutoff_after_a_finished_one_is_rejected():
+    done, _ = drain(source_with(campaigns(2)), OPTIONS)
+    earlier = dict(OPTIONS, sync_end_date="2026-10-12")
+    with pytest.raises(ValueError, match="earlier than the finished cutoff 2026-10-13"):
+        source_with(campaigns(2)).latest_offset(TABLE, earlier, done)
+
+
+def test_partitions_reject_a_new_cohort_that_starts_from_an_unfinished_one():
+    unfinished = source_with(campaigns(2)).latest_offset(TABLE, OPTIONS, {})
+    later = dict(OPTIONS, sync_end_date="2026-10-14")
+    source = source_with(campaigns(2))
+    new_cohort = source.latest_offset(TABLE, later, {})
+    with pytest.raises(ValueError, match="unfinished campaign membership"):
+        source.get_partitions(TABLE, later, unfinished, new_cohort)
+
+
+@pytest.mark.parametrize("change", [
+    {"advertiser_ids": '["8"]'},
+    {"sync_start_date": "2025-02-01"},
+    {"reporting_timezone": "UTC"},
+])
+def test_scope_options_can_change_with_the_next_cutoff(change):
+    done, _ = drain(source_with(campaigns(2)), OPTIONS)
+    next_options = {**OPTIONS, **change, "sync_end_date": "2026-10-14",
+                    "refresh_ended_within_days": "0"}
+    source = source_with(campaigns(2))
+    source._period_stream_discover = Mock(wraps=source._period_stream_discover)
+    new_cohort = source.latest_offset(TABLE, next_options, done)
+    assert new_cohort["position"] == 0
+    assert json.loads(new_cohort["manifest"])["cutoff"] == "2026-10-14"
+    # A changed scope never reuses the old cohort's refresh decisions.
+    assert source._period_stream_discover.call_args.args[1] is None
+
+
+def test_unchanged_scope_with_the_next_cutoff_still_passes_the_previous_cohort():
+    done, _ = drain(source_with(campaigns(2)), OPTIONS)
+    next_options = {**OPTIONS, "sync_end_date": "2026-10-14", "refresh_ended_within_days": "0"}
+    source = source_with(campaigns(2))
+    source._period_stream_discover = Mock(wraps=source._period_stream_discover)
+    source.latest_offset(TABLE, next_options, done)
+    assert source._period_stream_discover.call_args.args[1]["cutoff"] == "2026-10-13"
+
+
+def test_scope_change_on_the_same_finished_cutoff_names_the_option():
+    done, _ = drain(source_with(campaigns(2)), OPTIONS)
+    changed = {**OPTIONS, "advertiser_ids": '["8"]'}
+    with pytest.raises(ValueError, match="already finished with different advertiser_ids"):
+        source_with(campaigns(2)).latest_offset(TABLE, changed, done)
+
+
+def test_scope_change_before_the_cutoff_finished_names_the_option():
+    discovered = source_with(campaigns(3)).latest_offset(TABLE, OPTIONS, {})
+    changed = {**OPTIONS, "advertiser_ids": '["8"]'}
+    with pytest.raises(ValueError, match="changed before cutoff 2026-10-13 finished: advertiser_ids"):
+        source_with(campaigns(3)).latest_offset(TABLE, changed, discovered)

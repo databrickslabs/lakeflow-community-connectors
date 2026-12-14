@@ -12,8 +12,9 @@ from databricks.labs.community_connector.interface import SupportsPartitionedStr
 
 PERIOD_STREAM_TABLE = "reach_report_period_incremental"
 _MAX_MANIFEST_BYTES = 1024 * 1024
-_QUERY_GROUPS = 10
-_QUERY_SECONDS = 1800
+_QUERY_GROUPS = 10      # groups one query (pipeline update) may plan
+_QUERY_SECONDS = 1800   # no new group is planned after this long in one query
+_GROUP_SECONDS = 1800   # each planned group's own export budget, from planning
 _KEYS = ("profile_id", "delivery_country", "advertiser_id", "campaign_id")
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,22 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         return {"version": 1, "manifest": text, "position": position,
                 "manifest_sha256": hashlib.sha256(text.encode()).hexdigest()}
 
-    def _period_state(self, offset, options):
+    def _identity_changes(self, manifest, options):
+        """Names of scope options that differ between a checkpoint and the current options."""
+        stored, current = manifest["identity"], self._period_identity(options)
+        if not isinstance(stored, dict):
+            raise ValueError("CM360 period checkpoint manifest is invalid")
+        return sorted(name for name in current if stored.get(name) != current[name])
+
+    @staticmethod
+    def _scope_changed_error(cutoff, changes):
+        return ValueError(
+            f"CM360 period options changed before cutoff {cutoff} finished: "
+            f"{', '.join(changes)}. Restore the earlier values until the cutoff finishes; "
+            "change them afterwards together with a later sync_end_date"
+        )
+
+    def _period_state(self, offset, options, *, check_identity=True):
         if not isinstance(offset, dict) or set(offset) != {
             "version", "manifest", "position", "manifest_sha256",
         }:
@@ -99,16 +115,38 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         try:
             manifest = json.loads(text)
             groups = _groups(manifest["rows"])
-            valid = (manifest["identity"] == self._period_identity(options)
-                     and isinstance(manifest["cutoff"], str)
-                     and bool(manifest["rows"]))
+            changes = self._identity_changes(manifest, options)
+            valid = isinstance(manifest["cutoff"], str) and bool(manifest["rows"])
         except (ValueError, TypeError, KeyError) as error:
             raise ValueError("CM360 period checkpoint manifest is invalid") from error
         position = offset["position"]
         if (not valid or not isinstance(position, int) or isinstance(position, bool)
                 or not 0 <= position <= len(groups)):
-            raise ValueError("CM360 period checkpoint identity or position is invalid")
+            raise ValueError("CM360 period checkpoint position is invalid")
+        if check_identity and changes:
+            raise self._scope_changed_error(manifest["cutoff"], changes)
         return manifest, groups
+
+    def _plan_next_group(self, start, total):
+        """Plan exactly one more group, unless this query's group cap or budget is spent."""
+        if getattr(self, "_period_planned_start", None) == start:
+            return dict(self._period_planned_end)
+        planned = getattr(self, "_period_groups_planned", 0)
+        reason = ("group_cap" if planned >= _QUERY_GROUPS
+                  else "query_budget" if time.time() >= self._period_budget() else None)
+        if reason is not None:
+            if not getattr(self, "_period_pause_logged", False):
+                logger.info(
+                    "CM360 incremental planning paused reason=%s position=%d total=%d; "
+                    "the next triggered pipeline update continues",
+                    reason, start["position"], total,
+                )
+                self._period_pause_logged = True
+            return start
+        end = {**start, "position": start["position"] + 1}
+        self._period_groups_planned = planned + 1
+        self._period_planned_start, self._period_planned_end = dict(start), dict(end)
+        return end
 
     def latest_offset(self, table_name, table_options, start_offset=None):
         if not self.is_partitioned(table_name):
@@ -124,24 +162,33 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         self._period_query_identity = identity
         previous = None
         if start:
-            manifest, groups = self._period_state(start, options)
-            previous = manifest
+            manifest, groups = self._period_state(start, options, check_identity=False)
+            changes = self._identity_changes(manifest, options)
+            if start["position"] < len(groups):
+                if changes:
+                    raise self._scope_changed_error(manifest["cutoff"], changes)
+                if manifest["cutoff"] != cutoff:
+                    raise ValueError(
+                        f"CM360 period cutoff {manifest['cutoff']} is unfinished "
+                        f"({start['position']} of {len(groups)} groups); keep "
+                        f"sync_end_date={manifest['cutoff']} until it finishes"
+                    )
+                return self._plan_next_group(start, len(groups))
             if manifest["cutoff"] == cutoff:
-                if getattr(self, "_period_planned_start", None) == start:
-                    return dict(self._period_planned_end)
-                if not hasattr(self, "_period_query_first"):
-                    self._period_query_first = start["position"]
-                if (start["position"] >= min(len(groups), self._period_query_first + _QUERY_GROUPS)
-                        or time.time() >= self._period_budget()):
-                    return start
-                end = {**start, "position": min(
-                    len(groups), self._period_query_first + _QUERY_GROUPS)}
-                self._period_planned_start, self._period_planned_end = dict(start), dict(end)
-                return end
-            if start["position"] != len(groups) or manifest["cutoff"] >= cutoff:
+                if changes:
+                    raise ValueError(
+                        f"CM360 period cutoff {cutoff} already finished with different "
+                        f"{', '.join(changes)}. Set a later sync_end_date to load with "
+                        "the new values"
+                    )
+                return start
+            if manifest["cutoff"] > cutoff:
                 raise ValueError(
-                    "CM360 period cutoff cannot change before checkpoint completion"
+                    f"CM360 period sync_end_date={cutoff} is earlier than the finished "
+                    f"cutoff {manifest['cutoff']}"
                 )
+            # A changed scope must not reuse the old cohort's refresh decisions.
+            previous = None if changes else manifest
         if not hasattr(self, "_period_discovery"):
             with self._period_bounded(self._period_budget()):
                 rows, profile, country_id = self._period_stream_discover(options, previous)
@@ -154,7 +201,6 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                 "identity": self._period_identity(options), "cutoff": cutoff,
                 "rows": rows, "profile": profile, "country_id": country_id,
             }, 0)
-            self._period_query_first = 0
         return dict(self._period_discovery)
 
     def get_partitions(self, table_name, table_options, start_offset=None, end_offset=None):
@@ -166,22 +212,29 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
             raise ValueError("CM360 period partition cutoff differs from configured cutoff")
         first = 0
         if start_offset:
-            previous, groups = self._period_state(start_offset, options)
-            if start_offset["manifest"] == end_offset["manifest"]:
+            if not isinstance(start_offset, dict):
+                raise ValueError("CM360 period interval start is invalid")
+            same_cohort = start_offset.get("manifest") == end_offset["manifest"]
+            previous, groups = self._period_state(
+                start_offset, options, check_identity=same_cohort)
+            if same_cohort:
                 first = start_offset["position"]
             elif (start_offset["position"] != len(groups)
                   or previous["cutoff"] >= manifest["cutoff"]):
                 raise ValueError("CM360 period interval changed unfinished campaign membership")
         elif start_offset not in (None, {}):
             raise ValueError("CM360 period interval start is invalid")
-        if first > end_offset["position"]:
+        last = end_offset["position"]
+        if first > last:
             raise ValueError("CM360 period interval is reversed")
-        if first == end_offset["position"]:
+        if first == last:
             return []
-        self._period_query_first = min(getattr(self, "_period_query_first", first), first)
-        if end_offset["position"] > self._period_query_first + _QUERY_GROUPS:
-            raise ValueError("CM360 period interval exceeds the query group budget")
-        return [{"offset": end_offset, "first": first, "deadline_epoch": self._period_budget()}]
+        if last - first > _QUERY_GROUPS:
+            raise ValueError(
+                f"CM360 period interval holds {last - first} groups, more than {_QUERY_GROUPS}")
+        # Each range gets its own budget from now, independent of planning time.
+        return [{"offset": end_offset, "first": first,
+                 "deadline_epoch": time.time() + _GROUP_SECONDS * (last - first)}]
 
     def read_partition(self, table_name, partition, table_options):
         if not self.is_partitioned(table_name):
