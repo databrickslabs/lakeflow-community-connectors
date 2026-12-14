@@ -398,3 +398,31 @@ def test_resume_token_strings_sort_in_stream_order():
     assert hwm_before < first_event              # a high-water mark sorts before its events
     long_event, next_event = tokens[2], tokens[3]
     assert len(long_event) > len(next_event) and long_event < next_event  # time decides first
+
+
+def test_token_after_orders_tokens_of_one_version_as_strings():
+    from databricks.labs.community_connector.sources.mongodb.mongodb_utils import token_after  # pylint: disable=import-outside-toplevel
+
+    tokens = [t for _, t in REAL_TOKENS_IN_STREAM_ORDER]
+    for earlier, later in zip(tokens, tokens[1:]):
+        assert token_after(later, earlier) and not token_after(earlier, later)
+    assert not token_after(tokens[0], tokens[0])
+    assert not token_after(None, tokens[0]) and not token_after(tokens[0], None)
+
+
+def test_token_after_uses_only_the_cluster_time_across_token_versions():
+    # After an upgrade an offset can hold a version 1 token while the stream returns
+    # version 2 tokens. The version is encoded before the token type, so comparing the
+    # strings would put a version 2 high-water mark after a version 1 event at the same
+    # cluster time; then a window could end before its end event was read.
+    from databricks.labs.community_connector.sources.mongodb.mongodb_utils import token_after  # pylint: disable=import-outside-toplevel
+
+    time_t, later_t = "826B1E1F4700000005", "826B1E1F4700000006"
+    event_v1 = time_t + "2B02" + "2C0100296E5A1004"   # version 1, an event at T
+    hwm_v2 = time_t + "2B04" + "29296E1404"            # version 2, a high-water mark at T
+    assert hwm_v2 > event_v1                           # what a string comparison says
+    assert not token_after(hwm_v2, event_v1)           # same cluster time: not after
+    assert not token_after(event_v1, hwm_v2)
+    assert token_after(later_t + "2B04" + "29296E1404", event_v1)   # a later time is after
+    assert token_after("82FFFFFFFF00000000", "82FFFFFFFE00000000")  # unknown layout: time only
+    assert not token_after("82FFFFFFFF00000000AA", "82FFFFFFFF00000000")

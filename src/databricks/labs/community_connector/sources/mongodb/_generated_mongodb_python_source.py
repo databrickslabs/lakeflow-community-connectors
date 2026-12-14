@@ -1082,29 +1082,50 @@ def register_lakeflow_source(spark):
 
 
     def token_data(token: Optional[dict]) -> Optional[str]:
-        """Return the hex ``_data`` of a resume token.
-
-        The connector orders resume tokens by comparing these strings (``token >
-        until``, the furthest token of a read, the trigger cap). That relies on how
-        the server encodes them, which the MongoDB documentation does not state as a
-        contract; the server source does (``src/mongo/db/pipeline/resume_token.h``):
-        ``_data`` is the hex of a KeyString of cluster time, version, txnOpIndex,
-        UUID and documentKey, "encoded such that string comparisons provide the
-        correct ordering of tokens", and a high-water-mark token sorts before an
-        event token at the same cluster time. Tokens differ in length (a
-        high-water mark is short, an event's length depends on its documentKey);
-        the comparison still holds because the hex keeps the KeyString's bytewise
-        order. ``test_resume_token_strings_sort_in_stream_order`` pins this with
-        real tokens of five lengths, and a live test checks it against a server.
-        The same file says that event identifiers of different token versions are
-        unordered, so the tokens compared here always come from one deployment.
-        """
+        """Return the hex ``_data`` of a resume token (ordered with :func:`token_after`)."""
         if not token:
             return None
         data = token.get("_data")
         if not isinstance(data, str):
             raise ValueError(f"unsupported resume token format: {token!r}")
         return data
+
+
+    def _token_version(data: str) -> Optional[str]:
+        """The encoded token version: ``_data`` starts with "82" and the 8-byte cluster time,
+        then the version as a KeyString integer ("2B" and its value)."""
+        if len(data) >= 22 and data.startswith("82") and data[18:20] == "2B":
+            return data[20:22]
+        return None
+
+
+    def token_after(a: Optional[str], b: Optional[str]) -> bool:
+        """Whether resume token ``a`` comes after ``b`` in the change stream.
+
+        The connector orders resume tokens by comparing their hex ``_data`` strings.
+        The MongoDB documentation does not state this as a contract; the server source
+        does (``src/mongo/db/pipeline/resume_token.h``): ``_data`` is the hex of a
+        KeyString "encoded such that string comparisons provide the correct ordering
+        of tokens", ordered by cluster time first, and at one cluster time a
+        high-water-mark token sorts before an event token. Tokens differ in length (a
+        high-water mark is short, an event's length depends on its documentKey); the
+        hex keeps the KeyString's bytewise order, so the comparison still holds.
+        ``test_resume_token_strings_sort_in_stream_order`` pins this with real tokens of
+        five lengths, and a live test checks it against a server.
+
+        The token version is encoded right after the cluster time, before the token
+        type, and the same source treats tokens of different versions as unordered
+        beyond their cluster time. A MongoDB upgrade can change the version while an
+        offset still holds older tokens, so tokens of different versions (or of a
+        layout this does not recognise) are compared by cluster time only: one at the
+        same cluster time is never "after".
+        """
+        if a is None or b is None:
+            return False
+        version_a, version_b = _token_version(a), _token_version(b)
+        if version_a is not None and version_a == version_b:
+            return a > b
+        return a[:18] > b[:18]
 
 
     def parse_bool(value: Optional[str], default: bool) -> bool:
@@ -1291,7 +1312,7 @@ def register_lakeflow_source(spark):
             self._at = time.monotonic()
 
         def _seen(self, token: Optional[str]) -> None:
-            if token is not None and (self._furthest is None or token > self._furthest):
+            if token is not None and (self._furthest is None or token_after(token, self._furthest)):
                 self._furthest, self._at = token, time.monotonic()
 
         def event(self, token: str) -> None:
@@ -1764,7 +1785,7 @@ def register_lakeflow_source(spark):
             # batch size option may have changed since the batch was planned.
             until = start.get("until")
             token = start.get("token")
-            reached = until is None or (token is not None and until <= token)
+            reached = until is None or (token is not None and not token_after(until, token))
 
             rows: list[dict] = []
             last_token: Optional[str] = None
@@ -1782,7 +1803,7 @@ def register_lakeflow_source(spark):
                             continue  # the server is still scanning the oplog
                         event_token = token_data(event["_id"])
                         progress.event(event_token)
-                        if event_token > until:  # the end event is gone (cannot happen normally)
+                        if token_after(event_token, until):  # the end event is gone (rare)
                             reached = True
                             past_cap = not self._look_ahead_event(event_token, cap, ahead)
                             break
@@ -1822,7 +1843,7 @@ def register_lakeflow_source(spark):
         def _window_scanned(stream, until: str, progress: _Progress, cfg: _TableConfig,
                             flow: str) -> bool:
             """After an empty batch inside a window: whether the window is complete."""
-            if (token_data(stream.resume_token) or "") > until:
+            if token_after(token_data(stream.resume_token), until):
                 # Scanned past the end without returning the end event (it no longer
                 # matches this flow): every event of the window has been returned.
                 return True
@@ -1845,7 +1866,8 @@ def register_lakeflow_source(spark):
                 event = stream.try_next()
                 if event is None:
                     pbrt = token_data(stream.resume_token)
-                    if pbrt is None or pbrt >= cap or pbrt == stalled_at or not stream.alive:
+                    if (pbrt is None or pbrt == cap or token_after(pbrt, cap) or pbrt == stalled_at
+                            or not stream.alive):
                         break  # up to the cap, or no progress: the end of the oplog for now
                     stalled_at = pbrt
                     continue
@@ -1855,7 +1877,7 @@ def register_lakeflow_source(spark):
         @staticmethod
         def _look_ahead_event(event_token: str, cap: str, ahead: list[str]) -> bool:
             """Record an event after the window; False when it is newer than the cap."""
-            if event_token > cap:
+            if token_after(event_token, cap):
                 return False
             ahead.append(event_token)
             return True
@@ -1875,7 +1897,7 @@ def register_lakeflow_source(spark):
                     while True:
                         event = stream.try_next()
                         if event is None:
-                            if (token_data(stream.resume_token) or "") > end["token"]:
+                            if token_after(token_data(stream.resume_token), end["token"]):
                                 reached_end = True  # scanned past `end`: every event up to it is read
                                 break
                             stop = progress.empty_batch(stream)
@@ -1886,7 +1908,7 @@ def register_lakeflow_source(spark):
                             break
                         token = token_data(event["_id"])
                         progress.event(token)
-                        if token > end["token"]:
+                        if token_after(token, end["token"]):
                             reached_end = True  # `end` itself matched no event of this flow
                             break
                         self._raise_if_terminal(cfg, event)
@@ -1965,7 +1987,7 @@ def register_lakeflow_source(spark):
             idle_for = now.time - start.get("at", 0)
             advanced_last_poll = self._idle_advanced.get(cap_key, False)
             self._idle_advanced[cap_key] = False
-            if (cfg.idle_advance and not advanced_last_poll and pbrt > start["token"]
+            if (cfg.idle_advance and not advanced_last_poll and token_after(pbrt, start["token"])
                     and idle_for >= cfg.idle_advance):
                 self._idle_advanced[cap_key] = True
                 return iter([]), self._offset(cfg, "stream", pbrt, at=now.time, idle=True)

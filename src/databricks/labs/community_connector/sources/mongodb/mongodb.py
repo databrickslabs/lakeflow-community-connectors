@@ -40,6 +40,7 @@ from databricks.labs.community_connector.sources.mongodb.mongodb_utils import (
     parse_int,
     timestamp_to_datetime,
     to_utc,
+    token_after,
     token_data,
 )
 
@@ -189,7 +190,7 @@ class _Progress:
         self._at = time.monotonic()
 
     def _seen(self, token: Optional[str]) -> None:
-        if token is not None and (self._furthest is None or token > self._furthest):
+        if token is not None and (self._furthest is None or token_after(token, self._furthest)):
             self._furthest, self._at = token, time.monotonic()
 
     def event(self, token: str) -> None:
@@ -662,7 +663,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         # batch size option may have changed since the batch was planned.
         until = start.get("until")
         token = start.get("token")
-        reached = until is None or (token is not None and until <= token)
+        reached = until is None or (token is not None and not token_after(until, token))
 
         rows: list[dict] = []
         last_token: Optional[str] = None
@@ -680,7 +681,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                         continue  # the server is still scanning the oplog
                     event_token = token_data(event["_id"])
                     progress.event(event_token)
-                    if event_token > until:  # the end event is gone (cannot happen normally)
+                    if token_after(event_token, until):  # the end event is gone (rare)
                         reached = True
                         past_cap = not self._look_ahead_event(event_token, cap, ahead)
                         break
@@ -720,7 +721,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
     def _window_scanned(stream, until: str, progress: _Progress, cfg: _TableConfig,
                         flow: str) -> bool:
         """After an empty batch inside a window: whether the window is complete."""
-        if (token_data(stream.resume_token) or "") > until:
+        if token_after(token_data(stream.resume_token), until):
             # Scanned past the end without returning the end event (it no longer
             # matches this flow): every event of the window has been returned.
             return True
@@ -743,7 +744,8 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
             event = stream.try_next()
             if event is None:
                 pbrt = token_data(stream.resume_token)
-                if pbrt is None or pbrt >= cap or pbrt == stalled_at or not stream.alive:
+                if (pbrt is None or pbrt == cap or token_after(pbrt, cap) or pbrt == stalled_at
+                        or not stream.alive):
                     break  # up to the cap, or no progress: the end of the oplog for now
                 stalled_at = pbrt
                 continue
@@ -753,7 +755,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
     @staticmethod
     def _look_ahead_event(event_token: str, cap: str, ahead: list[str]) -> bool:
         """Record an event after the window; False when it is newer than the cap."""
-        if event_token > cap:
+        if token_after(event_token, cap):
             return False
         ahead.append(event_token)
         return True
@@ -773,7 +775,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                 while True:
                     event = stream.try_next()
                     if event is None:
-                        if (token_data(stream.resume_token) or "") > end["token"]:
+                        if token_after(token_data(stream.resume_token), end["token"]):
                             reached_end = True  # scanned past `end`: every event up to it is read
                             break
                         stop = progress.empty_batch(stream)
@@ -784,7 +786,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
                         break
                     token = token_data(event["_id"])
                     progress.event(token)
-                    if token > end["token"]:
+                    if token_after(token, end["token"]):
                         reached_end = True  # `end` itself matched no event of this flow
                         break
                     self._raise_if_terminal(cfg, event)
@@ -863,7 +865,7 @@ class MongodbLakeflowConnect(LakeflowConnect, SupportsNamespaces):
         idle_for = now.time - start.get("at", 0)
         advanced_last_poll = self._idle_advanced.get(cap_key, False)
         self._idle_advanced[cap_key] = False
-        if (cfg.idle_advance and not advanced_last_poll and pbrt > start["token"]
+        if (cfg.idle_advance and not advanced_last_poll and token_after(pbrt, start["token"])
                 and idle_for >= cfg.idle_advance):
             self._idle_advanced[cap_key] = True
             return iter([]), self._offset(cfg, "stream", pbrt, at=now.time, idle=True)

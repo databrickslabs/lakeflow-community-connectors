@@ -101,8 +101,9 @@ class _Server:
         self._inc = itertools.count(1)
 
     def token(self, ts: Timestamp, seq: int, high_water: bool = False) -> str:
-        # Hex, ordered like real resume tokens: time, then increment.
-        return f"82{ts.time:08X}{ts.inc:08X}{seq:08X}{'00' if high_water else '01'}"
+        # Hex, laid out and ordered like real resume tokens: "82", the cluster time
+        # (seconds, increment), the version ("2B04", version 2), then the position.
+        return f"82{ts.time:08X}{ts.inc:08X}2B04{seq:08X}{'00' if high_water else '01'}"
 
     def now(self) -> Timestamp:
         return Timestamp(int(time.time()), next(self._inc))

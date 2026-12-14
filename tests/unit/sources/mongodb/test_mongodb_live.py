@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 
+import pymongo
 import pytest
 from bson import Decimal128, Int64, ObjectId
 from bson.raw_bson import RawBSONDocument
@@ -472,8 +473,10 @@ def test_resume_token_strings_sort_in_stream_order(db):
                 coll.insert_one({"_id": 100}, session=session)
                 coll.insert_one({"_id": 101}, session=session)
             expected = 5
-        except Exception:  # pylint: disable=broad-except  # no transactions on this deployment
-            expected = 3
+        except pymongo.errors.OperationFailure as exc:
+            if exc.code not in (20, 263):  # IllegalOperation / not supported in a transaction
+                raise
+            expected = 3  # no transactions on this deployment
         coll.delete_one({"_id": 1})
         expected += 1
         events = []
@@ -482,6 +485,17 @@ def test_resume_token_strings_sort_in_stream_order(db):
             event = stream.try_next()
             if event:
                 events.append(event["_id"]["_data"])
-    tokens += events + [high_water_mark()]
+    # A high-water mark at the cluster time of the last event would sort before it:
+    # move the cluster time on with a write elsewhere before taking the last one.
+    last_time = events[-1][:18] if events else tokens[0][:18]
+    later = tokens[0]
+    for _ in range(50):
+        coll.database["token_order_tick"].insert_one({}, bypass_document_validation=True)
+        later = high_water_mark()
+        if later[:18] > last_time:
+            break
+        time.sleep(0.1)
+    tokens += events + [later]
+    assert later[:18] > last_time
     assert len(events) == expected and len({len(t) for t in tokens}) >= 3
     assert sorted(tokens) == tokens

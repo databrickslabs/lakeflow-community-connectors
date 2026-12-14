@@ -139,29 +139,50 @@ def to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def token_data(token: Optional[dict]) -> Optional[str]:
-    """Return the hex ``_data`` of a resume token.
-
-    The connector orders resume tokens by comparing these strings (``token >
-    until``, the furthest token of a read, the trigger cap). That relies on how
-    the server encodes them, which the MongoDB documentation does not state as a
-    contract; the server source does (``src/mongo/db/pipeline/resume_token.h``):
-    ``_data`` is the hex of a KeyString of cluster time, version, txnOpIndex,
-    UUID and documentKey, "encoded such that string comparisons provide the
-    correct ordering of tokens", and a high-water-mark token sorts before an
-    event token at the same cluster time. Tokens differ in length (a
-    high-water mark is short, an event's length depends on its documentKey);
-    the comparison still holds because the hex keeps the KeyString's bytewise
-    order. ``test_resume_token_strings_sort_in_stream_order`` pins this with
-    real tokens of five lengths, and a live test checks it against a server.
-    The same file says that event identifiers of different token versions are
-    unordered, so the tokens compared here always come from one deployment.
-    """
+    """Return the hex ``_data`` of a resume token (ordered with :func:`token_after`)."""
     if not token:
         return None
     data = token.get("_data")
     if not isinstance(data, str):
         raise ValueError(f"unsupported resume token format: {token!r}")
     return data
+
+
+def _token_version(data: str) -> Optional[str]:
+    """The encoded token version: ``_data`` starts with "82" and the 8-byte cluster time,
+    then the version as a KeyString integer ("2B" and its value)."""
+    if len(data) >= 22 and data.startswith("82") and data[18:20] == "2B":
+        return data[20:22]
+    return None
+
+
+def token_after(a: Optional[str], b: Optional[str]) -> bool:
+    """Whether resume token ``a`` comes after ``b`` in the change stream.
+
+    The connector orders resume tokens by comparing their hex ``_data`` strings.
+    The MongoDB documentation does not state this as a contract; the server source
+    does (``src/mongo/db/pipeline/resume_token.h``): ``_data`` is the hex of a
+    KeyString "encoded such that string comparisons provide the correct ordering
+    of tokens", ordered by cluster time first, and at one cluster time a
+    high-water-mark token sorts before an event token. Tokens differ in length (a
+    high-water mark is short, an event's length depends on its documentKey); the
+    hex keeps the KeyString's bytewise order, so the comparison still holds.
+    ``test_resume_token_strings_sort_in_stream_order`` pins this with real tokens of
+    five lengths, and a live test checks it against a server.
+
+    The token version is encoded right after the cluster time, before the token
+    type, and the same source treats tokens of different versions as unordered
+    beyond their cluster time. A MongoDB upgrade can change the version while an
+    offset still holds older tokens, so tokens of different versions (or of a
+    layout this does not recognise) are compared by cluster time only: one at the
+    same cluster time is never "after".
+    """
+    if a is None or b is None:
+        return False
+    version_a, version_b = _token_version(a), _token_version(b)
+    if version_a is not None and version_a == version_b:
+        return a > b
+    return a[:18] > b[:18]
 
 
 def parse_bool(value: Optional[str], default: bool) -> bool:

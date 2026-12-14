@@ -683,13 +683,16 @@ def _slow_stream(monkeypatch, empties, advance, tokens=None, alive=True):
             if tokens:
                 self.resume_token = tokens[n % len(tokens)]
             elif advance:
-                # Forward from the stream's position: just after it, a bit further each time.
-                base = (self.resume_token or {}).get("_data") or "82"
-                self.resume_token = {"_data": base[:18] + f"{n:08X}" + "00"}
+                # Forward from the stream's position: just after it (same cluster time
+                # and version, a longer key), a bit further each time.
+                base = state.setdefault(("base", id(self)),
+                                        (self.resume_token or {}).get("_data") or "82")
+                self.resume_token = {"_data": base + f"{n + 1:04X}"}
             if not alive:
                 self.alive = False
             return None
         state[id(self)] = 0
+        state.pop(("base", id(self)), None)
         return original_try_next(self)
 
     monkeypatch.setattr(fake_mongo._ChangeStream, "try_next", try_next)  # pylint: disable=protected-access
