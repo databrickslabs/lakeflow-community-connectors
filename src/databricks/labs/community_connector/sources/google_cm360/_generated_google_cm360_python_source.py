@@ -614,7 +614,7 @@ def register_lakeflow_source(spark):
     _MAX_MANIFEST_BYTES = 1024 * 1024
     _QUERY_GROUPS = 10      # groups one query (pipeline update) may plan
     _QUERY_SECONDS = 1800   # no new group is planned after this long in one query
-    _GROUP_SECONDS = 1800   # each planned group's own export budget, from planning
+    _GROUP_SECONDS = 1800   # each group's own export budget, from get_partitions
     _KEYS = ("profile_id", "delivery_country", "advertiser_id", "campaign_id")
     logger = logging.getLogger(__name__)
 
@@ -870,8 +870,8 @@ def register_lakeflow_source(spark):
                         values = self._period_stream_export(frozen, options, manifest)
                     except Exception as error:
                         context = (
-                            f"CM360 incremental group failed position={position + 1} total={len(groups)} "
-                            f"interval_first={first} interval_last={last} "
+                            f"CM360 incremental group failed position={position + 1} "
+                            f"total={len(groups)} interval_first={first} interval_last={last} "
                             f"elapsed_seconds={time.monotonic() - started:.3f}"
                         )
                         logger.warning("%s", context)

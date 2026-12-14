@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -703,6 +704,21 @@ def test_group_planned_late_in_the_query_gets_its_own_budget(monkeypatch):
     end = source.latest_offset(TABLE, OPTIONS, discovered)
     (part,) = source.get_partitions(TABLE, OPTIONS, discovered, end)
     assert part["deadline_epoch"] == clock[0] + stream_module._GROUP_SECONDS
+
+
+def test_group_budget_starts_at_get_partitions_and_readme_says_so(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(stream_module.time, "time", lambda: clock[0])
+    source = source_with(campaigns(2))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    end = source.latest_offset(TABLE, OPTIONS, discovered)
+    clock[0] += 120  # Spark asks for partitions after planning finished
+    (part,) = source.get_partitions(TABLE, OPTIONS, discovered, end)
+    assert part["deadline_epoch"] == 1120.0 + stream_module._GROUP_SECONDS
+
+    text = (Path(module.__file__).parent / "README.md").read_text(encoding="utf-8")
+    assert "from the moment it is planned" not in text
+    assert "starts when Spark creates the group's read partition" in text
 
 
 def test_replayed_multi_group_range_reads_and_oversized_range_is_rejected():
