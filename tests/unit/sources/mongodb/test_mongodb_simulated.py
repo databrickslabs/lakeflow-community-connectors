@@ -210,7 +210,7 @@ def test_replay_fails_instead_of_returning_a_partial_batch(fake, monkeypatch):
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
     monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0)
     bad_end = dict(end, token=end["token"][:-2] + "7F")  # an end the stream never reaches
-    with pytest.raises(RuntimeError, match="made no progress"):
+    with pytest.raises(RuntimeError, match="made no progress|was closed"):
         list(_connector(uri).read_table_range("log", start, bad_end, options))
 
 
@@ -666,9 +666,10 @@ def test_a_planned_window_is_read_to_its_end_after_the_batch_size_shrinks(fake):
     assert list(replayed) == rows
 
 
-def _slow_stream(monkeypatch, empties, advance):
+def _slow_stream(monkeypatch, empties, advance, tokens=None, alive=True):
     """Before every event, `empties` empty batches of 0.05 s each; with `advance`,
-    each empty batch moves the post-batch resume token (a slow oplog scan)."""
+    each empty batch moves the post-batch resume token forward (a slow oplog scan);
+    with `tokens`, the empty batches cycle through those tokens instead."""
     from tests.unit.sources.mongodb import fake_mongo  # pylint: disable=import-outside-toplevel
 
     original_try_next = fake_mongo._ChangeStream.try_next  # pylint: disable=protected-access
@@ -679,8 +680,14 @@ def _slow_stream(monkeypatch, empties, advance):
         if n < empties:
             state[id(self)] = n + 1
             time.sleep(0.05)
-            if advance:
-                self.resume_token = {"_data": f"80{id(self):016X}{n:08X}"}  # changes each time
+            if tokens:
+                self.resume_token = tokens[n % len(tokens)]
+            elif advance:
+                # Forward from the stream's position: just after it, a bit further each time.
+                base = (self.resume_token or {}).get("_data") or "82"
+                self.resume_token = {"_data": base[:18] + f"{n:08X}" + "00"}
+            if not alive:
+                self.alive = False
             return None
         state[id(self)] = 0
         return original_try_next(self)
@@ -725,8 +732,57 @@ def test_a_stalled_scan_fails_the_batch(fake, monkeypatch, replay):
                                with_start=True)
     monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0.3)
     _slow_stream(monkeypatch, empties=10**6, advance=False)  # empty batches, no progress
+    with pytest.raises(RuntimeError, match="made no progress|was closed"):
+        if replay:
+            list(_connector(uri).read_table_range("log", start, end, options))
+        else:
+            list(_connector(uri).read_table("log", start, options)[0])
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("tokens", [
+    [{"_data": "82AAAA"}, {"_data": "82BBBB"}],   # back and forth
+    [None, {"_data": "82000000"}],                # missing, then an old token
+])
+def test_tokens_that_do_not_move_forward_are_no_progress(fake, monkeypatch, replay, tokens):
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    _, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                               with_start=True)
+    start = dict(start, token="82FFFFFFFF00000000")  # all the tokens above are before it
+    end = dict(end, token="82FFFFFFFF0000000F")
+    start["until"] = end["token"]
+    monkeypatch.setattr(mongodb, "NO_PROGRESS_TIMEOUT_SECONDS", 0.3)
+    _slow_stream(monkeypatch, empties=10**6, advance=False,
+                 tokens=[t and dict(t) for t in tokens])
     with pytest.raises(RuntimeError, match="made no progress"):
         if replay:
             list(_connector(uri).read_table_range("log", start, end, options))
         else:
             list(_connector(uri).read_table("log", start, options)[0])
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_closed_stream_fails_the_batch_at_once(fake, monkeypatch, replay):
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"ingestion_type": "append", "start_mode": "latest"}
+    conn = _connector(uri)
+    _, offset = conn.read_table("log", {}, options)
+    coll.insert_many([{"_id": i} for i in range(3)])
+    _, start, end = next_batch(lambda o: conn.read_table("log", o, options), offset,
+                               with_start=True)
+    _slow_stream(monkeypatch, empties=10**6, advance=False, alive=False)
+    begun = time.monotonic()
+    with pytest.raises(RuntimeError, match="was closed"):
+        if replay:
+            list(_connector(uri).read_table_range("log", start, end, options))
+        else:
+            list(_connector(uri).read_table("log", start, options)[0])
+    assert time.monotonic() - begun < 5
