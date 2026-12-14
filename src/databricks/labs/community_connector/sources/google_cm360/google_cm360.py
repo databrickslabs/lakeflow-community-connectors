@@ -460,7 +460,8 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
             csv_text = self._client.download_file(
                 report_id, file_id, **_telemetry_kwargs(telemetry)
             )
-            _require_report_time_zone(csv_text, options.reporting_timezone)
+            _require_report_time_zone(
+                csv_text, options.reporting_timezone, allow_missing=True)
             rows = _parse_report_csv(
                 csv_text,
                 profile_id=self._profile_id,

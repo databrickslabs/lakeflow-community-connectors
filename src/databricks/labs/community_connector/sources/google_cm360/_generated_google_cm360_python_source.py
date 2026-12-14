@@ -1525,7 +1525,8 @@ def register_lakeflow_source(spark):
                         json=json_body,
                         timeout=timeout,
                     )
-                except (requests.ConnectionError, requests.Timeout) as error:
+                except (requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError) as error:
                     if telemetry is not None:
                         telemetry.increment("transport_errors")
                     # A POST may already have reached CM360; repeating it could create a
@@ -1816,13 +1817,26 @@ def register_lakeflow_source(spark):
             )
         return header, csv_rows[header_index + 1 :]
 
-    def _require_report_time_zone(csv_text: str, expected: ZoneInfo) -> None:
-        """Fail when the CM360 export uses a different time zone than reporting_timezone."""
+    def _require_report_time_zone(
+        csv_text: str, expected: ZoneInfo, *, allow_missing: bool = False
+    ) -> None:
+        """Fail when the CM360 export uses a different time zone than reporting_timezone.
+
+        With allow_missing, an export without the row is logged and accepted; a row
+        that names a different zone always fails.
+        """
         zone = next(
-            (row[1] for row in csv.reader(io.StringIO(csv_text))
-             if len(row) == 2 and row[0] == "Report Time Zone"),
+            (values[0] for row in csv.reader(io.StringIO(csv_text))
+             if row and row[0] == "Report Time Zone"
+             and len(values := [cell for cell in row[1:] if cell]) == 1),
             None,
         )
+        if zone is None and allow_missing:
+            logger.warning(
+                "CM360 export has no Report Time Zone row; cannot confirm reporting_timezone=%s",
+                expected,
+            )
+            return
         if zone != str(expected):
             raise Cm360ConfigurationError(
                 f"CM360 report time zone is {zone or 'missing'} but reporting_timezone is "
@@ -2715,7 +2729,8 @@ def register_lakeflow_source(spark):
                 csv_text = self._client.download_file(
                     report_id, file_id, **_telemetry_kwargs(telemetry)
                 )
-                _require_report_time_zone(csv_text, options.reporting_timezone)
+                _require_report_time_zone(
+                    csv_text, options.reporting_timezone, allow_missing=True)
                 rows = _parse_report_csv(
                     csv_text,
                     profile_id=self._profile_id,

@@ -228,6 +228,27 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
             connector.read_table(table, None, {"sync_start_date": "2026-08-23"})
         assert state["reports"] == {}  # the temporary report was still deleted
 
+    def test_simulator_daily_report_without_time_zone_row_still_loads_and_warns(self, caplog):
+        state = self._simulator_state()
+        state.clear()
+        state["report_time_zone"] = None  # the simulator then omits the row
+        connector = self.connector_class(self.config)
+        connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}
+        with caplog.at_level(logging.WARNING):
+            rows, _ = connector.read_table(
+                "ad_report_daily", None, {"sync_start_date": "2026-08-23"})
+        assert list(rows)
+        assert "Report Time Zone" in caplog.text
+
+    def test_simulator_period_snapshot_without_time_zone_row_fails(self):
+        state = self._simulator_state()
+        state.clear()
+        state["report_time_zone"] = None
+        with pytest.raises(google_cm360_module.Cm360ConfigurationError, match="missing"):
+            self.connector_class(self.config).read_table(
+                "reach_report_period", None, self._period_options()
+            )
+
     def test_simulator_period_snapshot_rejects_other_time_zone(self):
         state = self._simulator_state()
         state.clear()

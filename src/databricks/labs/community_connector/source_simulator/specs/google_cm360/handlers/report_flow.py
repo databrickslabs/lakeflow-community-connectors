@@ -275,7 +275,8 @@ def _render_csv(
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["Report Time Zone", time_zone])
+    if time_zone is not None:
+        writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_CSV_HEADER)
@@ -318,7 +319,8 @@ def _render_placement_csv(
 
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["Report Time Zone", time_zone])
+    if time_zone is not None:
+        writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 Placement {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_PLACEMENT_CSV_HEADER)
@@ -370,7 +372,8 @@ def _render_reach_csv(
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["Report Time Zone", time_zone])
+    if time_zone is not None:
+        writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 Reach {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_REACH_CSV_HEADER)
@@ -399,7 +402,8 @@ def _render_period_csv(corpus, report: dict, time_zone: str = "UTC") -> str:
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["Report Time Zone", time_zone])
+    if time_zone is not None:
+        writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(
         [
             "Date Range",

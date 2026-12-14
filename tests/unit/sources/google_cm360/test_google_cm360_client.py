@@ -1,11 +1,16 @@
 """Cm360Client retry, error-reason and decoding behaviour, without a simulator."""
 
 import json
+import logging
+from zoneinfo import ZoneInfo
 
 import pytest
 import requests
 
 from databricks.labs.community_connector.sources.google_cm360 import google_cm360 as module
+from databricks.labs.community_connector.sources.google_cm360 import (
+    google_cm360_client as client_module,
+)
 
 
 class FakeSession:
@@ -98,3 +103,24 @@ def test_client_deadline_restores_the_previous_bound(monkeypatch):
     with client.deadline(30) as bound:
         assert bound == 130.0 and client._snapshot_deadline == 130.0
     assert client._snapshot_deadline == 150.0
+
+
+def test_get_retries_a_reset_in_the_middle_of_a_download(monkeypatch):
+    reset = requests.exceptions.ChunkedEncodingError("connection reset mid-body")
+    client = fake_client(monkeypatch, [reset, fake_response(200, b"Report Name,x\n", "text/csv")])
+    assert client.download_file("1", "2") == "Report Name,x\n"
+    assert client._session.calls == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("row", ["Report Time Zone,UTC", "Report Time Zone,UTC,,"])
+def test_report_time_zone_row_tolerates_trailing_empty_cells(row):
+    client_module._require_report_time_zone(f"Report Name,x\n{row}\n", ZoneInfo("UTC"))
+
+
+def test_missing_report_time_zone_row_can_be_allowed_with_a_warning(caplog):
+    with caplog.at_level(logging.WARNING):
+        client_module._require_report_time_zone(
+            "Report Name,x\n", ZoneInfo("UTC"), allow_missing=True)
+    assert "Report Time Zone" in caplog.text
+    with pytest.raises(module.Cm360ConfigurationError, match="missing"):
+        client_module._require_report_time_zone("Report Name,x\n", ZoneInfo("UTC"))
