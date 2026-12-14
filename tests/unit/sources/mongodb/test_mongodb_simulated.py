@@ -50,6 +50,22 @@ def drive(connector, table, options, start=None, flow="upsert", max_calls=10_000
     raise AssertionError("read_table never converged")
 
 
+def next_batch(read, offset, max_calls=10, with_start=False):
+    """The next batch that has rows, as Spark polls: (rows, end offset).
+
+    A batch holds the changes up to the end of the window in its start offset,
+    so the first poll after a write can be an empty batch that widens the window.
+    With ``with_start``, also the start offset of that batch: (rows, start, end).
+    """
+    for _ in range(max_calls):
+        records, end = read(offset)
+        rows = list(records)
+        if rows or end == offset:
+            return (rows, offset, end) if with_start else (rows, end)
+        offset = end
+    raise AssertionError("no batch with rows")
+
+
 def apply_changes(upserts, deletes):
     current, seq = {}, {}
     for row in sorted(upserts + deletes, key=lambda r: r["_cdc_sequence"]):
@@ -116,7 +132,7 @@ def test_trigger_cap_and_idle(fake):
     _, offset = conn.read_table("c", {}, options)
     coll.insert_one({"_id": 1})
     # Pretend the trigger started long ago: the new change is past its cap.
-    conn._caps[("db.c", "upsert")] = Timestamp(1, 0)  # pylint: disable=protected-access
+    conn._cap_tokens[("db.c", "upsert")] = offset["token"]  # pylint: disable=protected-access
     rows, offset2 = drive(conn, "c", options, start=offset)
     assert not rows                       # this trigger ends without it
     rows, _ = drive(conn, "c", options, start=offset2)
@@ -157,7 +173,7 @@ def test_no_idle_advance_right_after_a_batch(fake, monkeypatch):
     snap, offset = drive(conn, "c", options)          # the snapshot's last page
     assert len(snap) == 1 and offset["phase"] == "stream" and offset["at"] == clock[0]
     coll.insert_one({"_id": 1})
-    records, offset = conn.read_table("c", offset, options)  # a batch with an event
+    records, offset = next_batch(lambda o: conn.read_table("c", o, options), offset)
     assert [r["_id"] for r in records] == [encode_id(1)] and offset["at"] == clock[0]
     other.insert_one({"x": 1})                         # the oplog moves past the token
     clock[0] += 10                                     # well within idle_advance_seconds
@@ -188,7 +204,8 @@ def test_replay_fails_instead_of_returning_a_partial_batch(fake, monkeypatch):
     conn = _connector(uri)
     _, start = conn.read_table("log", {}, options)
     coll.insert_many([{"_id": i} for i in range(3)])
-    _, end = conn.read_table("log", start, options)
+    rows, end = next_batch(lambda o: conn.read_table("log", o, options), start)
+    assert len(rows) == 3
     from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
     monkeypatch.setattr(mongodb, "REPLAY_TIMEOUT_SECONDS", 0)
     bad_end = dict(end, token=end["token"][:-2] + "7F")  # an end the stream never reaches
@@ -347,8 +364,12 @@ def test_client_is_not_replaced_while_the_change_stream_is_open(fake, monkeypatc
     closes = []
     monkeypatch.setattr(FakeMongoClient, "close", lambda self: closes.append(1))
     monkeypatch.setattr(conn._factory, "credentials_expire_soon", lambda: True)  # pylint: disable=protected-access
-    records, _ = conn.read_table("c", offset, options)
-    rows = list(records)
+    for _ in range(5):
+        closes.clear()
+        records, offset = conn.read_table("c", offset, options)
+        rows = list(records)
+        if rows:
+            break
     assert [json.loads(r["document"])["v"] for r in rows] == [1, 1, 1]
     assert len(closes) == 1  # replaced once, when the batch opened its stream
 
@@ -413,9 +434,8 @@ def test_read_between_offsets_keeps_the_flows_apart(fake, monkeypatch):
     coll.update_one({"_id": 0}, {"$set": {"v": 1}})
     coll.delete_one({"_id": 1})
     coll.insert_one({"_id": 9, "v": 9})
-    up_rows, up_end = upsert.read(up_start)
-    del_rows, del_end = delete.read(del_start)
-    up_rows, del_rows = list(up_rows), list(del_rows)
+    up_rows, up_start, up_end = next_batch(upsert.read, up_start, with_start=True)
+    del_rows, del_start, del_end = next_batch(delete.read, del_start, with_start=True)
     assert sorted(r["_cdc_operation"] for r in up_rows) == ["insert", "update"]
     assert [r["_cdc_operation"] for r in del_rows] == ["delete"]
     coll.insert_one({"_id": 10})  # after the batches: a replay must not return it
@@ -513,3 +533,48 @@ def test_max_await_time_ms_is_bounded(fake):
     db.create_collection("c")
     with pytest.raises(ValueError, match="max_await_time_ms"):
         _connector(uri).read_table("c", {}, {"max_await_time_ms": "60001"})
+
+
+@pytest.mark.parametrize("ingestion_type, delete_flow", [
+    ("append", False), ("cdc_with_deletes", False), ("cdc_with_deletes", True)])
+def test_generic_reader_replays_the_same_rows(fake, ingestion_type, delete_flow):
+    # The single-file path (register(spark, "mongodb")) uses the framework's
+    # LakeflowStreamReader, whose readBetweenOffsets reads again from the start
+    # offset without the end. The rows must still be those of the original batch:
+    # for append tables, any other row is a duplicate.
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        LakeflowStreamReader,
+    )
+
+    uri, db = fake
+    coll = db.create_collection("log")
+    options = {"connection_uri": uri, "database": "db", "tableName": "log",
+               "ingestion_type": ingestion_type, "start_mode": "latest",
+               "max_records_per_batch": "4", "document_format": "string",
+               **({"isDeleteFlow": "true"} if delete_flow else {})}
+
+    def reader():  # a new reader per trigger, as after a restart
+        conn = MongodbLakeflowConnect(options)
+        return LakeflowStreamReader(options, conn.get_table_schema("log", options), conn)
+
+    first = reader()
+    _, offset = first.read({})
+    coll.insert_many([{"_id": i, "v": "前"} for i in range(6)])
+    for i in (0, 1, 2):
+        coll.delete_one({"_id": i})
+    batches = []
+    for _ in range(10):
+        records, end = first.read(offset)
+        rows = list(records)
+        if end == offset:
+            break
+        batches.append((offset, end, rows))
+        offset = end
+    assert sum(len(rows) for _, _, rows in batches) == (3 if delete_flow else
+                                                         6 if ingestion_type == "cdc_with_deletes"
+                                                         else 9)
+    coll.insert_many([{"_id": 10 + i, "v": "後🍣"} for i in range(3)])  # after the batches
+    for i in (3, 10):
+        coll.delete_one({"_id": i})
+    for start, end, rows in batches:
+        assert list(reader().readBetweenOffsets(start, end)) == rows

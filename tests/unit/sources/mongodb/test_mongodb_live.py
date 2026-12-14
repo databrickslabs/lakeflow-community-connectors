@@ -316,12 +316,55 @@ def test_replay_returns_exactly_the_original_batch(db):
     options = {"ingestion_type": "append", "start_mode": "latest", "max_records_per_batch": "3"}
     _, start = conn.read_table("replay", {}, options)
     coll.insert_many([{"_id": i} for i in range(5)])
-    records, end = conn.read_table("replay", start, options)
-    original = list(records)
+    for _ in range(5):  # the first poll after a write can widen the window only
+        records, end = conn.read_table("replay", start, options)
+        original = list(records)
+        if original:
+            break
+        start = end
     assert len(original) == 3
     coll.insert_many([{"_id": i} for i in range(5, 10)])  # the stream moves on
     replayed = list(_connector(db.name).read_table_range("replay", start, end, options))
     assert replayed == original
+
+
+@pytest.mark.parametrize("ingestion_type, delete_flow", [
+    ("append", False), ("cdc_with_deletes", True)])
+def test_generic_reader_replays_the_same_rows(db, ingestion_type, delete_flow):
+    """The single-file path replays with the framework's reader: read(start) again."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        LakeflowStreamReader,
+    )
+
+    coll = db.create_collection("generic_" + ingestion_type)
+    options = {"connection_uri": URI, "database": db.name, "tableName": coll.name,
+               "ingestion_type": ingestion_type, "start_mode": "latest",
+               "max_records_per_batch": "4", "document_format": "string",
+               **({"isDeleteFlow": "true"} if delete_flow else {})}
+
+    def reader():  # a new reader per trigger, as after a restart
+        conn = MongodbLakeflowConnect(options)
+        return LakeflowStreamReader(options, conn.get_table_schema(coll.name, options), conn)
+
+    first = reader()
+    _, offset = first.read({})
+    coll.insert_many([{"_id": i, "v": "前"} for i in range(6)])
+    coll.delete_many({"_id": {"$in": [0, 1, 2]}})
+    batches = []
+    for _ in range(10):
+        records, end = first.read(offset)
+        rows = list(records)
+        if end == offset:
+            break
+        if rows:
+            batches.append((offset, end, rows))
+        offset = end
+    # The last batch is not full: a replay that read on would add the changes below.
+    assert sum(len(r) for _, _, r in batches) == (3 if delete_flow else 9)
+    coll.insert_many([{"_id": 10 + i, "v": "後🍣"} for i in range(3)])
+    coll.delete_many({"_id": {"$in": [3, 10]}})
+    for start, end, rows in batches:
+        assert list(reader().readBetweenOffsets(start, end)) == rows
 
 
 def test_replay_of_snapshot_page(db):

@@ -33,8 +33,12 @@ RELAXED = "relaxed"
 #   ``last_id``  canonical Extended JSON of the last _id read, None before page 1
 #   ``snap_at``  epoch seconds at which the snapshot started (the rows' as-of time)
 # phase "stream" (change events after ``token``):
+#   ``until``             resume token that ends the batch read from this offset: it
+#                         holds the events in (token, until], at most
+#                         max_records_per_batch, so reading from the same offset
+#                         again returns the same events
 #   ``at``                time (epoch seconds) at which ``token`` was last current
-#   ``idle``              True when ``token`` was moved forward on an idle poll
+#   ``idle``              True when the batch that ended at this offset had no events
 #   ``start_at``, ``start_at_inc``  cluster time to start from while ``token`` is None
 #   ``lookback``          True for a delete-flow start ``delete_lookback_seconds`` back
 #   ``snapshot_last_id``  last _id of the final snapshot page (to replay that page)

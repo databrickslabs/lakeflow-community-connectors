@@ -285,11 +285,15 @@ class TestDeleteLookback:
             def __exit__(self, *a):
                 return False
 
+            resume_token = {"_data": "82FFFFFFFF"}
+
             def try_next(self):
                 return None
 
         class _Coll:
             def watch(self, start_at_operation_time=None, **_):
+                if start_at_operation_time is None:
+                    return _Stream()  # the token for "now" (the end of the first batch)
                 if start_at_operation_time < oplog_start:
                     raise pymongo.errors.OperationFailure("lost", code=286)
                 return _Stream()
