@@ -1762,14 +1762,7 @@ def register_lakeflow_source(spark):
                     while not reached:
                         event = stream.try_next()
                         if event is None:
-                            stop = progress.empty_batch(stream)
-                            if stop:
-                                # Returning fewer events than the window holds would make
-                                # a replay return more; fail so that the batch is retried.
-                                raise RuntimeError(
-                                    f"Reading {cfg.namespace} ({flow} flow) stopped before the end "
-                                    f"of its batch: {stop}. The batch will be retried."
-                                )
+                            reached = self._window_scanned(stream, until, progress, cfg, flow)
                             continue  # the server is still scanning the oplog
                         event_token = token_data(event["_id"])
                         progress.event(event_token)
@@ -1808,6 +1801,24 @@ def register_lakeflow_source(spark):
                 return iter([]), self._offset(cfg, "stream", token, until=ahead[-1], idle=True,
                                               **extra)
             return self._empty_poll(cfg, start, cap_key, not past_cap, pbrt)
+
+        @staticmethod
+        def _window_scanned(stream, until: str, progress: _Progress, cfg: _TableConfig,
+                            flow: str) -> bool:
+            """After an empty batch inside a window: whether the window is complete."""
+            if (token_data(stream.resume_token) or "") > until:
+                # Scanned past the end without returning the end event (it no longer
+                # matches this flow): every event of the window has been returned.
+                return True
+            stop = progress.empty_batch(stream)
+            if stop:
+                # Returning fewer events than the window holds would make a replay
+                # return more; fail so that the batch is retried.
+                raise RuntimeError(
+                    f"Reading {cfg.namespace} ({flow} flow) stopped before the end of its batch: "
+                    f"{stop}. The batch will be retried."
+                )
+            return False
 
         def _look_ahead(self, stream, cfg: _TableConfig, cap: str, ahead: list[str],
                         past_cap: bool) -> tuple[bool, Optional[str]]:
@@ -1848,6 +1859,9 @@ def register_lakeflow_source(spark):
                     while True:
                         event = stream.try_next()
                         if event is None:
+                            if (token_data(stream.resume_token) or "") > end["token"]:
+                                reached_end = True  # scanned past `end`: every event up to it is read
+                                break
                             stop = progress.empty_batch(stream)
                             if stop is None:
                                 # An empty batch only means the server is still
