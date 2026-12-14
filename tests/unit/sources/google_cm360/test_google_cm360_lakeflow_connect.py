@@ -252,6 +252,21 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
             connector.read_table("ad_report_daily", None, {"sync_start_date": "2026-08-23"})
         assert "report_id=" in caplog.text
 
+    def test_daily_read_never_returns_a_day_after_the_upper_bound(self):
+        self._simulator_state().clear()
+        connector = self.connector_class(self.config)
+        connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}
+        offset, dates = None, set()
+        for _ in range(10):
+            rows, end = connector.read_table(
+                "ad_report_daily", offset, {"sync_start_date": "2026-08-20"})
+            dates.update(str(row["report_date"]) for row in rows)
+            if end == offset:
+                break
+            offset = end
+        assert max(dates) == "2026-08-23"
+        assert "2026-08-24" not in dates
+
     def test_simulator_period_snapshot_can_be_empty(self):
         self._simulator_state().clear()
         rows, offset = self.connector_class(self.config).read_table(

@@ -88,5 +88,20 @@
     "qualified_video_views": 410,
     "video_views_50_percent": 330,
     "video_views_100_percent": 270
+  },
+  {
+    "report_date": "2026-08-24",
+    "delivery_country": "United States",
+    "advertiser_id": "3001",
+    "advertiser_name": "Example North America",
+    "campaign_id": "1001",
+    "campaign_name": "Summer Launch",
+    "impressions": 700,
+    "clicks": 17,
+    "media_cost": "80.00",
+    "video_starts": 530,
+    "qualified_video_views": 420,
+    "video_views_50_percent": 340,
+    "video_views_100_percent": 280
   }
 ]
