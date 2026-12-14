@@ -383,6 +383,10 @@ def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(mon
 
     options = {TABLE_NAME: "pi_timeseries", "tag_webids": "W1,W2", "lookback_minutes": "5"}
     schema = connector.get_table_schema("pi_timeseries", options)
+    # _SimpleStreamReaderWrapper and its `cache` are PySpark internals (checked with
+    # pyspark 4.2.0.dev4 and 4.3.0). They are the code path that raises
+    # SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE, so a future PySpark release may
+    # need this test updated.
     wrapper = _SimpleStreamReaderWrapper(LakeflowStreamReader(options, schema, connector))
 
     # Microbatch 1: lookback window up to the run's start second.
