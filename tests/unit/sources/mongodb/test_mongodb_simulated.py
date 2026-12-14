@@ -872,3 +872,20 @@ def test_a_version_switch_at_the_same_time_counts_as_progress():
     time.sleep(0.01)
     progress.event("826B1E1F47000000052B04" + "2C0100296E5A")  # version 2, same time
     assert progress._at > before  # pylint: disable=protected-access
+
+
+def test_alternating_unordered_tokens_do_not_keep_resetting_the_clock():
+    from databricks.labs.community_connector.sources.mongodb import mongodb  # pylint: disable=import-outside-toplevel
+
+    v1 = "826B1E1F47000000052B02" + "2C0100"
+    v2 = "826B1E1F47000000052B04" + "2C0100296E5A"
+    progress = mongodb._Progress(v1)  # pylint: disable=protected-access
+    progress.event(v2)                   # the version switch: progress once
+    switched = progress._at  # pylint: disable=protected-access
+    for token in (v1, v2, v1, v2):       # then back and forth: no progress
+        time.sleep(0.01)
+        progress.event(token)
+    assert progress._at == switched  # pylint: disable=protected-access
+    time.sleep(0.01)
+    progress.event("826B1E1F47000000062B04" + "2C0100")   # a later cluster time: progress
+    assert progress._at > switched  # pylint: disable=protected-access

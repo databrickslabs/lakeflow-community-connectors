@@ -189,14 +189,19 @@ class _Progress:
     def __init__(self, start_token: Optional[str]) -> None:
         self._furthest = start_token
         self._at = time.monotonic()
+        self._unordered = False  # whether the last progress was an unordered token
 
     def _seen(self, token: Optional[str]) -> None:
-        # A token of another version at the same cluster time cannot be ordered
-        # against the furthest one; the stream only returns it after moving on, so
-        # it counts as progress and becomes the new reference.
-        if token is not None and (self._furthest is None or token_after(token, self._furthest)
-                                  or not tokens_ordered(token, self._furthest)):
-            self._furthest, self._at = token, time.monotonic()
+        if token is None:
+            return
+        if self._furthest is None or token_after(token, self._furthest):
+            self._furthest, self._at, self._unordered = token, time.monotonic(), False
+        elif not tokens_ordered(token, self._furthest) and not self._unordered:
+            # A token of another version at the same cluster time cannot be ordered
+            # against the furthest one. Once, it counts as progress (the version
+            # switch) and becomes the new reference; two such tokens that alternate
+            # do not keep resetting the clock.
+            self._furthest, self._at, self._unordered = token, time.monotonic(), True
 
     def event(self, token: str) -> None:
         self._seen(token)
