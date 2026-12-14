@@ -97,7 +97,7 @@ All paths below are relative to the v5 API base.
 | Run | `POST /userprofiles/{profileId}/reports/{reportId}/run` | Obtain file ID. |
 | Poll | `GET /userprofiles/{profileId}/reports/{reportId}/files/{fileId}` | Require `REPORT_AVAILABLE`; fail on `FAILED` / `CANCELLED`; bounded polling. |
 | Download | Same File path with `alt=media` | Download CSV through the authenticated REST client. |
-| Cleanup | `DELETE /userprofiles/{profileId}/reports/{reportId}` | Attempt in `finally`; daily cleanup is best effort, period cleanup failure fails the snapshot. |
+| Cleanup | `DELETE /userprofiles/{profileId}/reports/{reportId}` | Attempt in `finally`; best effort for daily and period reports alike: a failed delete logs a warning with the `report_id` and does not fail the read. |
 
 STANDARD uses `criteria`; REACH uses `reachCriteria`. The single-day report
 has equal `dateRange.startDate` and `endDate`, `format: CSV`, fixed dimensions
