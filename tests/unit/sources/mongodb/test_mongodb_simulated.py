@@ -191,8 +191,9 @@ def test_replay_between_offsets(fake):
     conn = _connector(uri)
     _, start = conn.read_table("log", {}, options)
     coll.insert_many([{"_id": i} for i in range(6)])
-    records, end = conn.read_table("log", start, options)
-    original = list(records)
+    original, start, end = next_batch(lambda o: conn.read_table("log", o, options), start,
+                                      with_start=True)
+    assert len(original) == 3 and not end.get("idle")
     coll.insert_many([{"_id": i} for i in range(6, 9)])
     assert list(_connector(uri).read_table_range("log", start, end, options)) == original
 
@@ -220,8 +221,8 @@ def test_replay_with_history_lost_raises(fake, monkeypatch):
     uri, db = fake
     db.create_collection("c")
     conn = _connector(uri)
-    start = {"v": 1, "ns": "db.c", "phase": "stream", "token": None, "start_at": 1, "lookback": True}
-    end = {"v": 1, "ns": "db.c", "phase": "stream", "token": "82FFFFFFFF", "at": 0}
+    start = {"v": 2, "ns": "db.c", "phase": "stream", "token": None, "start_at": 1, "lookback": True}
+    end = {"v": 2, "ns": "db.c", "phase": "stream", "token": "82FFFFFFFF", "at": 0}
 
     def lost(*_a, **_k):
         raise pymongo.errors.OperationFailure("history lost", code=286)
@@ -610,3 +611,39 @@ def test_empty_batches_inside_the_window_do_not_end_it(fake, monkeypatch):
     monkeypatch.setattr(fake_mongo._ChangeStream, "try_next", paused_try_next)  # pylint: disable=protected-access
     paused, _ = _connector(uri).read_table("log", start, options)
     assert [r["_id"] for r in paused] == [r["_id"] for r in rows]
+
+
+def test_offsets_of_the_previous_format_are_refused(fake):
+    # Version 1 stream offsets had no window: their batches cannot be replayed
+    # exactly, so they ask for a full refresh instead of reading on.
+    uri, db = fake
+    db.create_collection("c")
+    old = {"v": 1, "ns": "db.c", "phase": "stream", "token": "82FFFFFFFF", "at": 0}
+    with pytest.raises(ValueError, match="full refresh"):
+        _connector(uri).read_table("c", old, {})
+
+
+def test_a_planned_delete_window_fails_when_its_history_is_lost(fake, monkeypatch):
+    # The look-back start of the delete flow may move to the oldest readable time
+    # only before its first window is planned; afterwards losing the history fails.
+    import pymongo.errors  # pylint: disable=import-outside-toplevel
+    from tests.unit.sources.mongodb import fake_mongo  # pylint: disable=import-outside-toplevel
+
+    uri, db = fake
+    db.create_collection("c")
+    planned = {"v": 2, "ns": "db.c", "phase": "stream", "token": None, "start_at": 1,
+               "until": "82FFFFFFFF", "at": 0}
+
+    original_watch = fake_mongo.FakeCollection.watch
+
+    def lost(self, *a, start_at_operation_time=None, **k):
+        if start_at_operation_time is not None:
+            raise pymongo.errors.OperationFailure("history lost", code=286)
+        return original_watch(self, *a, **k)  # the token for the trigger cap
+
+    monkeypatch.setattr(fake_mongo.FakeCollection, "watch", lost)
+    with pytest.raises(RuntimeError, match="no longer in the oplog"):
+        _connector(uri).read_table_deletes("c", planned, {})
+    with_lookback = dict(planned, lookback=True)  # also with the look-back flag
+    with pytest.raises(RuntimeError, match="no longer in the oplog"):
+        _connector(uri).read_table_deletes("c", with_lookback, {})
