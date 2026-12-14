@@ -5,7 +5,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 ## 1.1.0 — 2026-12-11 - MINOR
 
 ### Changes
-- Three opt-in data quality tables, enabled with the connection option `include_data_quality`: `dq_assets`, `dq_rules` and `dq_rule_results` (latest run per asset, with its `jobId`). `dq_rules` keeps each rule's `typeProperties`, `filters` and `threshold` as JSON, and the whole rule in `rule_json`. They read the Purview Data Quality API (`2026-01-12-preview`) per business domain and its subdomains, through the data products (where portal-made rules are stored) and the domain's assets outside any data product.
+- Three opt-in data quality tables, enabled with the connection option `include_data_quality`: `dq_assets`, `dq_rules` and `dq_rule_results` (latest run per asset, with its `jobId`). `dq_rules` keeps each rule's `typeProperties`, `filters` and `threshold` as JSON, and the whole rule in `rule_json`. `dq_assets` keeps a data product's asset that the catalog no longer has, with a null `fqn`. They read the Purview Data Quality API (`2026-01-12-preview`) per business domain and its subdomains, through the data products (where portal-made rules are stored) and the domain's assets outside any data product.
 - `business_domains`, `data_products` and `terms` now follow a `nextLink` after an empty page instead of stopping there, fail on a `nextLink` they already followed, and fail on a page without a records list instead of reading it as empty.
 
 ### Compatibility

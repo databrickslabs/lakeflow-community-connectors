@@ -1534,14 +1534,16 @@ def register_lakeflow_source(spark):
             return ordered
 
         def _catalog_fqn(self, asset_id: str) -> str | None:
+            """The catalog asset's ``fqn``; None on a 404, where a stale data product
+            relationship points at a data asset deleted from the catalog."""
             url = f"{self.endpoint}{_CATALOG_BASE}/dataAssets/{quote(asset_id, safe='')}"
             params = {
                 "api-version": API_VERSION,
                 "includeExtendedProperties": "false",
                 "includeLineage": "false",
             }
-            source = api_get(self._session, url, params, "data_asset").get("source") or {}
-            return source.get("fqn")
+            body = api_get(self._session, url, params, "data_asset", missing_ok=True)
+            return ((body or {}).get("source") or {}).get("fqn")
 
         # ------------------------------------------------------------------ #
         # Incremental engine

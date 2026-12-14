@@ -1010,6 +1010,18 @@ class TestDataQualityTables:
             f"https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/{_CAT}"
         ]
 
+    def test_deleted_catalog_asset_has_a_null_fqn_and_the_others_land(self):
+        # A stale relationship can point at a data asset deleted from the catalog.
+        def data_asset(url, params):
+            if url.endswith("/cat-gone"):
+                return _Resp(status=404, text="not found")
+            return _Resp(json_body={"id": _CAT, "source": {"fqn": _FQN}})
+
+        relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-gone"}]}
+        conn = _dq(_routes(**{"relationships$": _ok(relationships), "dataAssets/": data_asset}))
+        rows = {r["assetId"]: r["fqn"] for r in _read(conn, "dq_assets")}
+        assert rows == {_CAT: _FQN, "cat-gone": None}
+
     def test_domain_path_reads_rules_of_assets_outside_products(self):
         routes = _routes(
             **{
