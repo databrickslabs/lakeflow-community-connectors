@@ -286,6 +286,7 @@ def test_generated_connector_accepts_and_lists_ad_report_daily():
             return "\n".join(
                 [
                     "Report Name,Lakeflow CM360",
+                    "Report Time Zone,UTC",
                     "Report Fields",
                     (
                         "Country,Advertiser ID,Advertiser,Campaign ID,Campaign,"
@@ -1136,7 +1137,7 @@ def _report_csv(
     include_footer: bool = True,
     header: str = CSV_HEADER,
 ) -> str:
-    lines = ["Report Name,Lakeflow CM360", "Generated,2026-08-24"]
+    lines = ["Report Name,Lakeflow CM360", "Report Time Zone,UTC", "Generated,2026-08-24"]
     if include_marker:
         lines.append("Report Fields")
     lines.append(header)
@@ -1965,7 +1966,7 @@ def test_poll_exhaustion_is_bounded(monkeypatch):
 
 
 def test_parser_failure_still_deletes_temporary_report(monkeypatch):
-    fake_client = _FakeCm360Client("invalid csv")
+    fake_client = _FakeCm360Client("Report Time Zone,UTC\ninvalid csv")
     connector = _connector()
     connector._client_instance = fake_client
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
@@ -1983,7 +1984,9 @@ def test_parser_failure_still_deletes_temporary_report(monkeypatch):
 
 
 def test_cleanup_error_does_not_mask_parser_failure(monkeypatch, caplog):
-    fake_client = _FakeCm360Client("invalid csv", delete_error=Cm360ApiError("cleanup-secret"))
+    fake_client = _FakeCm360Client(
+        "Report Time Zone,UTC\ninvalid csv", delete_error=Cm360ApiError("cleanup-secret")
+    )
     connector = _connector()
     connector._client_instance = fake_client
     monkeypatch.setattr("time.sleep", lambda _seconds: None)

@@ -832,6 +832,20 @@ def _report_csv_rows(csv_text: str, field_specs: tuple) -> tuple[list[str], list
     return header, csv_rows[header_index + 1 :]
 
 
+def _require_report_time_zone(csv_text: str, expected: ZoneInfo) -> None:
+    """Fail when the CM360 export uses a different time zone than reporting_timezone."""
+    zone = next(
+        (row[1] for row in csv.reader(io.StringIO(csv_text))
+         if len(row) == 2 and row[0] == "Report Time Zone"),
+        None,
+    )
+    if zone != str(expected):
+        raise Cm360ConfigurationError(
+            f"CM360 report time zone is {zone or 'missing'} but reporting_timezone is "
+            f"{expected}; set reporting_timezone to the CM360 account's time zone"
+        )
+
+
 def _parse_report_csv(
     csv_text: str,
     *,
@@ -1290,6 +1304,7 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             csv_text = self._client.download_file(
                 report_id, file_id, **_telemetry_kwargs(telemetry)
             )
+            _require_report_time_zone(csv_text, options.reporting_timezone)
             rows = _parse_report_csv(
                 csv_text,
                 profile_id=self._profile_id,
@@ -1337,14 +1352,8 @@ class GoogleCm360LakeflowConnect(PeriodReachStreamMixin, LakeflowConnect):
             logger.info("CM360 period report step=download")
             text = self._client.download_file(report_id, file_id)
             logger.info("CM360 period report step=parse")
+            _require_report_time_zone(text, options.reporting_timezone)
             csv_rows = list(csv.reader(io.StringIO(text)))
-            zone = next(
-                (r[1] for r in csv_rows if len(r) == 2 and r[0] == "Report Time Zone"), None
-            )
-            if zone != str(options.reporting_timezone):
-                raise Cm360ConfigurationError(
-                    "CM360 report timezone differs from reporting_timezone"
-                )
             native_range = next(
                 (r[1] for r in csv_rows if len(r) == 2 and r[0] == "Date Range"), None
             )

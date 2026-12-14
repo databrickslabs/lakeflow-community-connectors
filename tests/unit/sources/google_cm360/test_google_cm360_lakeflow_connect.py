@@ -211,6 +211,33 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         assert operations.count("delete") == 2
         assert state["reports"] == {}
 
+    @pytest.mark.parametrize(
+        "table", ["ad_report_daily", "reach_report_daily", "ad_report_placement_daily"]
+    )
+    def test_simulator_daily_report_rejects_other_time_zone(self, table):
+        state = self._simulator_state()
+        state.clear()
+        state["report_time_zone"] = "America/New_York"
+        connector = self.connector_class(self.config)
+        connector._upper_bounds = {table: date(2026, 8, 23)}
+        with pytest.raises(
+            google_cm360_module.Cm360ConfigurationError, match="America/New_York.*UTC"
+        ):
+            connector.read_table(table, None, {"sync_start_date": "2026-08-23"})
+        assert state["reports"] == {}  # the temporary report was still deleted
+
+    def test_simulator_period_snapshot_rejects_other_time_zone(self):
+        state = self._simulator_state()
+        state.clear()
+        state["report_time_zone"] = "Europe/Paris"
+        with pytest.raises(
+            google_cm360_module.Cm360ConfigurationError, match="Europe/Paris.*UTC"
+        ):
+            self.connector_class(self.config).read_table(
+                "reach_report_period", None, self._period_options()
+            )
+        assert state["reports"] == {}
+
     def test_simulator_period_snapshot_can_be_empty(self):
         self._simulator_state().clear()
         rows, offset = self.connector_class(self.config).read_table(

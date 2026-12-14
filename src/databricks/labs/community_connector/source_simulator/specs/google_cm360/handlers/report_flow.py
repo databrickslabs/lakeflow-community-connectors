@@ -259,7 +259,11 @@ def _report_id_from_file_path(path: str) -> str:
 
 
 def _render_csv(
-    corpus, report_date: str, delivery_country: str | None, advertiser_ids: list[str]
+    corpus,
+    report_date: str,
+    delivery_country: str | None,
+    advertiser_ids: list[str],
+    time_zone: str = "UTC",
 ) -> str:
     records = corpus.get("ad_report_daily") or []
     matching = [
@@ -271,6 +275,7 @@ def _render_csv(
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_CSV_HEADER)
@@ -285,7 +290,9 @@ def _split_decimal(value: Decimal) -> tuple[Decimal, Decimal]:
     return first, value - first
 
 
-def _render_placement_csv(corpus, report_date: str, advertiser_ids: list[str]) -> str:
+def _render_placement_csv(
+    corpus, report_date: str, advertiser_ids: list[str], time_zone: str = "UTC"
+) -> str:
     """Aggregate campaign rows across countries and split each campaign into two placements.
 
     Placement sums therefore equal the campaign sums across countries.
@@ -311,6 +318,7 @@ def _render_placement_csv(corpus, report_date: str, advertiser_ids: list[str]) -
 
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 Placement {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_PLACEMENT_CSV_HEADER)
@@ -349,7 +357,10 @@ def _render_placement_csv(corpus, report_date: str, advertiser_ids: list[str]) -
 
 
 def _render_reach_csv(
-    report_date: str, delivery_country: str | None, advertiser_ids: list[str]
+    report_date: str,
+    delivery_country: str | None,
+    advertiser_ids: list[str],
+    time_zone: str = "UTC",
 ) -> str:
     country = delivery_country or "United States"
     rows = [
@@ -359,6 +370,7 @@ def _render_reach_csv(
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(["Report Name", f"Lakeflow CM360 Reach {report_date}"])
     writer.writerow(["Report Fields"])
     writer.writerow(_REACH_CSV_HEADER)
@@ -367,7 +379,7 @@ def _render_reach_csv(
     return buffer.getvalue()
 
 
-def _render_period_csv(corpus, report: dict) -> str:
+def _render_period_csv(corpus, report: dict, time_zone: str = "UTC") -> str:
     """Serve independently specified native period reach, never a daily sum."""
     metadata = report["period_kind"] == "metadata"
     keys = _PERIOD_METADATA_KEYS if metadata else _PERIOD_REACH_KEYS
@@ -387,7 +399,7 @@ def _render_period_csv(corpus, report: dict) -> str:
     ]
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["Report Time Zone", "UTC"])
+    writer.writerow(["Report Time Zone", time_zone])
     writer.writerow(
         [
             "Date Range",
@@ -451,8 +463,9 @@ def _file_response(prep: PreparedRequest, corpus, state: dict, path: str, query:
     report = state["reports"][report_id]
     if query.get("alt") == ["media"]:
         _log(state, "download", prep)
+        time_zone = state.get("report_time_zone", "UTC")
         if report["period_kind"]:
-            csv_text = _render_period_csv(corpus, report)
+            csv_text = _render_period_csv(corpus, report, time_zone)
             if (
                 state.get("truncate_campaign_id") in report["campaign_ids"]
                 and report["period_kind"] == "reach"
@@ -460,13 +473,19 @@ def _file_response(prep: PreparedRequest, corpus, state: dict, path: str, query:
                 csv_text = csv_text.split("Grand Total:", 1)[0]
         elif report["type"] == "REACH":
             csv_text = _render_reach_csv(
-                report["date"], report["delivery_country"], report["advertiser_ids"]
+                report["date"], report["delivery_country"], report["advertiser_ids"], time_zone
             )
         elif report["placement"]:
-            csv_text = _render_placement_csv(corpus, report["date"], report["advertiser_ids"])
+            csv_text = _render_placement_csv(
+                corpus, report["date"], report["advertiser_ids"], time_zone
+            )
         else:
             csv_text = _render_csv(
-                corpus, report["date"], report["delivery_country"], report["advertiser_ids"]
+                corpus,
+                report["date"],
+                report["delivery_country"],
+                report["advertiser_ids"],
+                time_zone,
             )
         return _response(
             prep,
