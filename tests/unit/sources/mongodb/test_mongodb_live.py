@@ -450,3 +450,38 @@ def test_snapshot_mode_needs_no_change_stream(db, monkeypatch):
     records, offset = conn.read_table("snap_only", None, {"ingestion_type": "snapshot"})
     assert offset is None
     assert len(list(records)) == 3
+
+
+def test_resume_token_strings_sort_in_stream_order(db):
+    """String order of `_data` equals stream order, for tokens of different lengths."""
+    coll = db.create_collection("token_order")
+    client = coll.database.client
+
+    def high_water_mark():
+        with coll.watch(pipeline=[{"$match": {"_lakeflow_never": True}}], max_await_time_ms=1) as s:
+            s.try_next()
+            return s.resume_token["_data"]
+
+    tokens = [high_water_mark()]
+    with coll.watch(resume_after={"_data": tokens[0]}) as stream:
+        coll.insert_one({"_id": 1})
+        coll.insert_one({"_id": "長い_id_" * 40})
+        coll.insert_one({"_id": {"複合": 1, "n": 2}})
+        try:
+            with client.start_session() as session, session.start_transaction():
+                coll.insert_one({"_id": 100}, session=session)
+                coll.insert_one({"_id": 101}, session=session)
+            expected = 5
+        except Exception:  # pylint: disable=broad-except  # no transactions on this deployment
+            expected = 3
+        coll.delete_one({"_id": 1})
+        expected += 1
+        events = []
+        deadline = time.monotonic() + 30
+        while len(events) < expected and time.monotonic() < deadline:
+            event = stream.try_next()
+            if event:
+                events.append(event["_id"]["_data"])
+    tokens += events + [high_water_mark()]
+    assert len(events) == expected and len({len(t) for t in tokens}) >= 3
+    assert sorted(tokens) == tokens

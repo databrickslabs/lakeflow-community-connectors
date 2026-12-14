@@ -139,7 +139,23 @@ def to_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def token_data(token: Optional[dict]) -> Optional[str]:
-    """Return the hex ``_data`` of a resume token (comparable as a string)."""
+    """Return the hex ``_data`` of a resume token.
+
+    The connector orders resume tokens by comparing these strings (``token >
+    until``, the furthest token of a read, the trigger cap). That relies on how
+    the server encodes them, which the MongoDB documentation does not state as a
+    contract; the server source does (``src/mongo/db/pipeline/resume_token.h``):
+    ``_data`` is the hex of a KeyString of cluster time, version, txnOpIndex,
+    UUID and documentKey, "encoded such that string comparisons provide the
+    correct ordering of tokens", and a high-water-mark token sorts before an
+    event token at the same cluster time. Tokens differ in length (a
+    high-water mark is short, an event's length depends on its documentKey);
+    the comparison still holds because the hex keeps the KeyString's bytewise
+    order. ``test_resume_token_strings_sort_in_stream_order`` pins this with
+    real tokens of five lengths, and a live test checks it against a server.
+    The same file says that event identifiers of different token versions are
+    unordered, so the tokens compared here always come from one deployment.
+    """
     if not token:
         return None
     data = token.get("_data")
