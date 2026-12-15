@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/",
+      "count": 17,
+      "param_shapes": [
+        [
+          "issued-at-earliest",
+          "issued-at-latest",
+          "limit",
+          "timezone"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/metadata/curves/",
+      "count": 222,
+      "param_shapes": [
+        [
+          "only-subscribed",
+          "page",
+          "page-size"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/ohlc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/",
+      "count": 10,
+      "param_shapes": [
+        [
+          "begin",
+          "end",
+          "front",
+          "period"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/periods/DE-TransnetBW%20Solar%20Photovoltaic%20Installed%20MW%20Capacity/",
+      "count": 10,
+      "param_shapes": [
+        [
+          "begin",
+          "end",
+          "timezone"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/srmc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/timeseries/",
+      "count": 2,
+      "param_shapes": [
+        [
+          "begin",
+          "end",
+          "front",
+          "period"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/timeseries/AL%3EXK%20Exchange%20Day-Ahead%20Capacity%20MW%20H%20Actual/",
+      "count": 2,
+      "param_shapes": [
+        [
+          "begin",
+          "end",
+          "timezone"
+        ]
+      ]
+    }
+  ]
+}
