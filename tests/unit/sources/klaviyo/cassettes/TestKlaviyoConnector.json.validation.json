@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-09T21:54:00.526210Z",
+  "endpoints": [
+    {
+      "method": "GET",
+      "spec_path": "/api/campaigns/",
+      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-09T21%3A53%3A42Z%29",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/events/",
+      "sample_url": "https://a.klaviyo.com/api/events/?page%5Bsize%5D=5&sort=datetime&filter=greater-or-equal%28datetime%2C2026-01-01T00%3A00%3A00Z%29%2Cless-than%28datetime%2C2026-01-15T00%3A00%3A00Z%29",
+      "status": "validated",
+      "calls": 50,
+      "matched": 50,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/flows/",
+      "sample_url": "https://a.klaviyo.com/api/flows/?page%5Bsize%5D=50&sort=updated",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/lists/",
+      "sample_url": "https://a.klaviyo.com/api/lists/?page%5Bsize%5D=10&sort=updated",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/metrics/",
+      "sample_url": "https://a.klaviyo.com/api/metrics/",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/profiles/",
+      "sample_url": "https://a.klaviyo.com/api/profiles/?page%5Bsize%5D=100&sort=updated",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/segments/",
+      "sample_url": "https://a.klaviyo.com/api/segments/?page%5Bsize%5D=10&sort=updated",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/api/templates/",
+      "sample_url": "https://a.klaviyo.com/api/templates/?page%5Bsize%5D=10&sort=updated",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 8,
+    "endpoints_validated": 8,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}
