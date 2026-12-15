@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/nfts/contracts/by-address",
+      "count": 12,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/balances/by-address",
+      "count": 123,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/by-address",
+      "count": 123,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/data/v1/{api_key}/transfers/by-address",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-address",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-symbol",
+      "count": 3,
+      "param_shapes": [
+        [
+          "symbols"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/historical",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getContractMetadata",
+      "count": 3,
+      "param_shapes": [
+        [
+          "contractAddress"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getFloorPrice",
+      "count": 3,
+      "param_shapes": [
+        [
+          "contractAddress"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTMetadata",
+      "count": 3,
+      "param_shapes": [
+        [
+          "contractAddress",
+          "tokenId"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTsForOwner",
+      "count": 6,
+      "param_shapes": [
+        [
+          "owner",
+          "pageSize",
+          "withMetadata"
+        ],
+        [
+          "owner",
+          "pageKey",
+          "pageSize",
+          "withMetadata"
+        ]
+      ]
+    }
+  ]
+}
