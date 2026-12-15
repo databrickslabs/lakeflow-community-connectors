@@ -12,6 +12,7 @@ from typing import (
     Any,
     Callable,
     Iterator,
+    NamedTuple,
     Optional,
     Sequence,
 )
@@ -245,9 +246,15 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/libs/resumable.py
     ########################################################
 
-    _RESUMABLE_WATERMARK = "watermark"
-    _RESUMABLE_RESUME_TOKEN = "resume_token"
-    _RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
+    RESUMABLE_WATERMARK = "watermark"
+    RESUMABLE_RESUME_TOKEN = "resume_token"
+    RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
+
+
+    class _ResumableKeys(NamedTuple):
+        watermark: str
+        resume_token: str
+        snapshot_ts: str
 
     _RESUMABLE_LOG = logging.getLogger(__name__)
 
@@ -267,13 +274,15 @@ def register_lakeflow_source(spark):
         max_pages: Optional[int] = None,
         lookback: Any = None,
         label: str = "resumable_cdc_read",
+        offset_keys: Optional[dict[str, str]] = None,
     ) -> tuple[Iterator[dict], dict]:
         """Run one resumable incremental batch over a keyset/continuation source.
 
         Args:
             start_offset: The checkpointed offset from the previous call (``None``/
                 empty on the first ever call). Uses the ``watermark`` /
-                ``resume_token`` / ``snapshot_ts`` keys.
+                ``resume_token`` / ``snapshot_ts`` keys, or their ``offset_keys``
+                names.
             snapshot_ts: Upper bound for a *fresh* pass — the connector's init-time
                 timestamp, so a Trigger.AvailableNow microbatch only drains data
                 that existed when the connector started and therefore terminates.
@@ -295,8 +304,13 @@ def register_lakeflow_source(spark):
             lookback: Re-read window below the committed watermark, in the cursor's
                 units (``watermark - lookback`` must be valid, e.g. ms for int
                 epoch-ms cursors), or ``None`` for no re-read. See the module
-                docstring for why it exists.
+                docstring for why it exists. Raises ``ValueError`` when the
+                watermark can't be lowered by it (e.g. an ISO-8601 string cursor).
             label: Name used in log lines (e.g. the table name).
+            offset_keys: Optional map from a generic key (``RESUMABLE_WATERMARK``,
+                ``RESUMABLE_RESUME_TOKEN``, ``RESUMABLE_SNAPSHOT_TS``) to the name a
+                connector already saves it under, used for both the read and the
+                returned offset. Unmapped keys keep their generic names.
 
         Returns:
             ``(records, end_offset)``. On a completed pass the offset carries only
@@ -304,10 +318,11 @@ def register_lakeflow_source(spark):
             the ``resume_token`` and frozen ``snapshot_ts``. When already caught up,
             ``end_offset`` echoes the committed watermark so the trigger converges.
         """
+        keys = _resolve_offset_keys(offset_keys)
         start_offset = start_offset or {}
-        watermark = start_offset.get(_RESUMABLE_WATERMARK)
-        resume_token = start_offset.get(_RESUMABLE_RESUME_TOKEN) or ""
-        pass_ts = start_offset.get(_RESUMABLE_SNAPSHOT_TS)
+        watermark = start_offset.get(keys.watermark)
+        resume_token = start_offset.get(keys.resume_token) or ""
+        pass_ts = start_offset.get(keys.snapshot_ts)
 
         # Fresh pass whenever no pass is in flight (no resume token, or no frozen
         # snapshot bound to resume under). Freeze the bound at the pass start.
@@ -318,12 +333,9 @@ def register_lakeflow_source(spark):
         # Already caught up: the floor reached the snapshot bound and no pass is in
         # flight — nothing new can be emitted, so converge (echo the watermark).
         if not resume_token and watermark is not None and watermark >= pass_ts:
-            return iter([]), {_RESUMABLE_WATERMARK: watermark}
+            return iter([]), {keys.watermark: watermark}
 
-        # Read filter floor: the committed watermark, lowered by ``lookback``.
-        floor = watermark
-        if watermark is not None and lookback:
-            floor = watermark - lookback
+        floor = _read_floor(watermark, lookback, label)
 
         records: list[dict[str, Any]] = []
         next_resume: Optional[str] = None
@@ -348,9 +360,10 @@ def register_lakeflow_source(spark):
             # (None, or "" passed through from an API's last page) means this was
             # the last page, so the pass has actually completed. Treating "" as a
             # resume point would restart the pass from page 1 on every trigger.
-            records_cap = max_records is not None and len(records) >= max_records
-            pages_cap = max_pages is not None and pages_read >= max_pages
-            if (records_cap or pages_cap) and next_token:
+            if next_token and (
+                (max_records is not None and len(records) >= max_records)
+                or (max_pages is not None and pages_read >= max_pages)
+            ):
                 next_resume = next_token
                 pass_complete = False
                 break
@@ -363,7 +376,7 @@ def register_lakeflow_source(spark):
                 "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
                 "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
             )
-            return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
+            return iter(records), {keys.watermark: new_watermark}
 
         # Mid-pass: hold the watermark, persist the resume point + frozen bound.
         _RESUMABLE_LOG.info(
@@ -371,10 +384,44 @@ def register_lakeflow_source(spark):
             "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
         )
         return iter(records), {
-            _RESUMABLE_WATERMARK: watermark,
-            _RESUMABLE_RESUME_TOKEN: next_resume,
-            _RESUMABLE_SNAPSHOT_TS: pass_ts,
+            keys.watermark: watermark,
+            keys.resume_token: next_resume,
+            keys.snapshot_ts: pass_ts,
         }
+
+
+    def _resolve_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableKeys:
+        """The offset key names to read and write, after ``offset_keys`` renames."""
+        names = {
+            RESUMABLE_WATERMARK: RESUMABLE_WATERMARK,
+            RESUMABLE_RESUME_TOKEN: RESUMABLE_RESUME_TOKEN,
+            RESUMABLE_SNAPSHOT_TS: RESUMABLE_SNAPSHOT_TS,
+        }
+        unknown = sorted(set(offset_keys or {}) - set(names))
+        if unknown:
+            raise ValueError(
+                f"offset_keys has unknown keys {unknown}; expected some of {sorted(names)}"
+            )
+        names.update(offset_keys or {})
+        if len(set(names.values())) != len(names):
+            raise ValueError(f"offset_keys maps two keys to the same name: {names}")
+        return _ResumableKeys(
+            names[RESUMABLE_WATERMARK], names[RESUMABLE_RESUME_TOKEN], names[RESUMABLE_SNAPSHOT_TS]
+        )
+
+
+    def _read_floor(watermark: Any, lookback: Any, label: str) -> Any:
+        """The read filter floor: the committed watermark, lowered by ``lookback``."""
+        if watermark is None or not lookback:
+            return watermark
+        try:
+            return watermark - lookback
+        except TypeError as exc:
+            raise ValueError(
+                f"{label}: lookback {lookback!r} can't lower the {type(watermark).__name__} "
+                f"watermark {watermark!r}. lookback needs a cursor that supports subtraction "
+                "(e.g. int epoch ms); leave it unset for other cursor types."
+            ) from exc
 
 
     def _open_pages(
@@ -1086,10 +1133,20 @@ def register_lakeflow_source(spark):
 
     # Resumable ``assets`` scan limits. /assets has no server-side modified-since
     # filter, so every pass pages the whole collection: cap the pages scanned per
-    # batch so one batch finishes well inside a ~5-minute access token, and re-read
-    # a short window below the watermark to tolerate clock skew and indexing lag.
+    # batch so one batch finishes well inside a ~5-minute access token.
+    # ``lookback_seconds`` (re-read a window below the watermark, for clock skew and
+    # indexing lag) is opt-in: on by default it would re-emit rows on every pass,
+    # which an append-only target stores again.
     DEFAULT_MAX_PAGES_PER_BATCH = 50
-    DEFAULT_LOOKBACK_SECONDS = 600
+    DEFAULT_LOOKBACK_SECONDS = 0
+
+    # Collibra saved its ``assets`` checkpoint under these names before the shared
+    # helper existed; mapping them keeps those checkpoints resuming.
+    _ASSETS_OFFSET_KEYS = {
+        RESUMABLE_WATERMARK: "cursor",
+        RESUMABLE_RESUME_TOKEN: "page_token",
+        RESUMABLE_SNAPSHOT_TS: "pass_ts",
+    }
 
 
     def _split_ids(value: str, option: str) -> list[str]:
@@ -1491,21 +1548,20 @@ def register_lakeflow_source(spark):
             A run killed mid-pass (e.g. m2m token expiry) resumes from the persisted
             ``page_token`` instead of restarting.
             """
-            start_offset = start_offset or {}
-            # Adapt Collibra's persisted offset -> the helper's generic schema,
-            # coercing the epoch-ms cursor and frozen snapshot bound to int.
-            generic_start: dict[str, Any] = {}
-            committed = self._as_cursor(start_offset.get("cursor"))
+            # Coerce the saved epoch-ms cursor and frozen snapshot bound to int
+            # (older offsets may hold numeric strings); the keys stay Collibra's.
+            start: dict[str, Any] = {}
+            committed = self._as_cursor((start_offset or {}).get("cursor"))
             if committed is not None:
-                generic_start[_RESUMABLE_WATERMARK] = committed
-            if start_offset.get("page_token"):
-                generic_start[_RESUMABLE_RESUME_TOKEN] = start_offset["page_token"]
-            if start_offset.get("pass_ts") is not None:
-                generic_start[_RESUMABLE_SNAPSHOT_TS] = int(start_offset["pass_ts"])
+                start["cursor"] = committed
+            if (start_offset or {}).get("page_token"):
+                start["page_token"] = start_offset["page_token"]
+            if (start_offset or {}).get("pass_ts") is not None:
+                start["pass_ts"] = int(start_offset["pass_ts"])
 
             url = f"{self.base_url}/assets"
             records, end_offset = resumable_cdc_read(
-                start_offset=generic_start,
+                start_offset=start,
                 snapshot_ts=self._init_ts,
                 paginate=lambda token: cursor_paginate_pages(
                     self._session, url, base_params, "assets", start_cursor=token
@@ -1513,33 +1569,21 @@ def register_lakeflow_source(spark):
                 cursor_of=lambda raw: self._as_cursor(raw.get("lastModifiedOn")),
                 shape=self._shape_asset,
                 max_records=self._parse_max_records(table_options),
-                max_pages=self._parse_positive(
+                max_pages=self._parse_limit(
                     table_options, "max_pages_per_batch", DEFAULT_MAX_PAGES_PER_BATCH
                 ),
                 lookback=1000 * (
-                    self._parse_positive(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
+                    self._parse_limit(table_options, "lookback_seconds", DEFAULT_LOOKBACK_SECONDS)
                     or 0
                 ),
                 label="assets",
+                offset_keys=_ASSETS_OFFSET_KEYS,
             )
-            return records, self._to_collibra_offset(end_offset)
-
-        @staticmethod
-        def _to_collibra_offset(end_offset: dict) -> dict:
-            """Translate the generic resumable offset back to Collibra's keys.
-
-            Mid-pass (``resume_token`` present) → ``{cursor, page_token, pass_ts}``,
-            with ``cursor`` defaulting to ``0`` when no floor has been committed yet.
-            Pass-complete / caught-up → ``{cursor}``.
-            """
-            if _RESUMABLE_RESUME_TOKEN in end_offset:
-                watermark = end_offset.get(_RESUMABLE_WATERMARK)
-                return {
-                    "cursor": watermark if watermark is not None else 0,
-                    "page_token": end_offset[_RESUMABLE_RESUME_TOKEN],
-                    "pass_ts": end_offset[_RESUMABLE_SNAPSHOT_TS],
-                }
-            return {"cursor": end_offset[_RESUMABLE_WATERMARK]}
+            # Mid-pass with no committed floor yet, Collibra has always saved
+            # ``cursor: 0`` rather than null.
+            if "page_token" in end_offset and end_offset.get("cursor") is None:
+                end_offset["cursor"] = 0
+            return records, end_offset
 
         # ------------------------------------------------------------------ #
         # Record shaping
@@ -1612,30 +1656,35 @@ def register_lakeflow_source(spark):
                     f"supported: {SUPPORTED_TABLES}"
                 )
 
-        @staticmethod
-        def _parse_max_records(table_options: dict[str, str]) -> int | None:
+        @classmethod
+        def _parse_max_records(cls, table_options: dict[str, str]) -> int | None:
             """Parse ``max_records_per_batch`` (defaults to a bounded batch)."""
-            raw = table_options.get("max_records_per_batch")
-            if raw is None:
-                return DEFAULT_MAX_RECORDS_PER_BATCH
-            try:
-                value = int(raw)
-            except (TypeError, ValueError):
-                return DEFAULT_MAX_RECORDS_PER_BATCH
-            return value if value > 0 else None
+            return cls._parse_limit(
+                table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
+            )
 
         @staticmethod
-        def _parse_positive(table_options: dict[str, str], key: str, default: int) -> int | None:
-            """Parse a non-negative integer option: missing or invalid -> ``default``,
-            ``0`` or negative -> ``None`` (no limit / no lookback)."""
+        def _parse_limit(table_options: dict[str, str], key: str, default: int) -> int | None:
+            """Parse a limit option. Missing: ``default``. ``0``: ``None`` (turned
+            off). A positive integer: that value. Anything else (negative or not a
+            number) logs a warning and uses ``default``, so a typo can't silently
+            lift a limit."""
             raw = table_options.get(key)
             if raw is None:
                 return default
             try:
-                value = int(raw)
+                value = int(str(raw).strip())
             except (TypeError, ValueError):
-                return default
-            return value if value > 0 else None
+                value = -1
+            if value > 0:
+                return value
+            if value == 0:
+                return None
+            _LOG.warning(
+                "Ignoring %s=%r: expected 0 (off) or a positive integer; using the default %s",
+                key, raw, default,
+            )
+            return default if default > 0 else None
 
         @staticmethod
         def _as_cursor(value: Any) -> int | None:

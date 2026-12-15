@@ -44,8 +44,12 @@ source's. Neither holds exactly in practice (clock skew, indexing lag), so
 merge on the primary key deduplicates the re-read rows. ``lookback`` lowers only
 the read filter, never the saved watermark, so the offset still advances.
 
-Offset schema (generic keys; a pre-existing connector may translate to its own
-persisted keys — see the Collibra ``assets`` reader):
+Offset schema. These keys are the saved checkpoint format and are stable:
+changing them would stop existing checkpoints from resuming. They are exported
+as ``RESUMABLE_WATERMARK``, ``RESUMABLE_RESUME_TOKEN`` and
+``RESUMABLE_SNAPSHOT_TS``. A connector that already saves the same state under
+other names passes ``offset_keys`` to map them (see the Collibra ``assets``
+reader):
 
   * ``watermark``    — committed modified-since floor (advances on completion)
   * ``resume_token`` — opaque page token to resume an in-progress pass
@@ -54,17 +58,27 @@ persisted keys — see the Collibra ``assets`` reader):
 Cursor values are compared with the standard ordering operators, so any
 consistently ordered, JSON-serialisable type works (int epoch ms, ISO-8601 UTC
 strings, ...). ``cursor_of`` and ``snapshot_ts`` must yield the same type.
+``lookback`` additionally needs ``watermark - lookback`` to be valid, so it
+works with numeric cursors (e.g. int epoch ms) but not with ISO-8601 strings;
+a non-subtractable cursor with ``lookback`` set raises ``ValueError``.
 """
 
 import logging
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
-# Offset keys. Prefixed so that, once the merge script inlines this module into
-# a connector's single-file source, a connector name like ``WATERMARK`` can't
+# Offset keys: the stable, saved checkpoint format (see the module docstring).
+# Prefixed so that, once the merge script inlines this module into a
+# connector's single-file source, a connector name like ``WATERMARK`` can't
 # change the helper's keys.
-_RESUMABLE_WATERMARK = "watermark"
-_RESUMABLE_RESUME_TOKEN = "resume_token"
-_RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
+RESUMABLE_WATERMARK = "watermark"
+RESUMABLE_RESUME_TOKEN = "resume_token"
+RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
+
+
+class _ResumableKeys(NamedTuple):
+    watermark: str
+    resume_token: str
+    snapshot_ts: str
 
 _RESUMABLE_LOG = logging.getLogger(__name__)
 
@@ -84,13 +98,15 @@ def resumable_cdc_read(
     max_pages: Optional[int] = None,
     lookback: Any = None,
     label: str = "resumable_cdc_read",
+    offset_keys: Optional[dict[str, str]] = None,
 ) -> tuple[Iterator[dict], dict]:
     """Run one resumable incremental batch over a keyset/continuation source.
 
     Args:
         start_offset: The checkpointed offset from the previous call (``None``/
             empty on the first ever call). Uses the ``watermark`` /
-            ``resume_token`` / ``snapshot_ts`` keys.
+            ``resume_token`` / ``snapshot_ts`` keys, or their ``offset_keys``
+            names.
         snapshot_ts: Upper bound for a *fresh* pass — the connector's init-time
             timestamp, so a Trigger.AvailableNow microbatch only drains data
             that existed when the connector started and therefore terminates.
@@ -112,8 +128,13 @@ def resumable_cdc_read(
         lookback: Re-read window below the committed watermark, in the cursor's
             units (``watermark - lookback`` must be valid, e.g. ms for int
             epoch-ms cursors), or ``None`` for no re-read. See the module
-            docstring for why it exists.
+            docstring for why it exists. Raises ``ValueError`` when the
+            watermark can't be lowered by it (e.g. an ISO-8601 string cursor).
         label: Name used in log lines (e.g. the table name).
+        offset_keys: Optional map from a generic key (``RESUMABLE_WATERMARK``,
+            ``RESUMABLE_RESUME_TOKEN``, ``RESUMABLE_SNAPSHOT_TS``) to the name a
+            connector already saves it under, used for both the read and the
+            returned offset. Unmapped keys keep their generic names.
 
     Returns:
         ``(records, end_offset)``. On a completed pass the offset carries only
@@ -121,10 +142,11 @@ def resumable_cdc_read(
         the ``resume_token`` and frozen ``snapshot_ts``. When already caught up,
         ``end_offset`` echoes the committed watermark so the trigger converges.
     """
+    keys = _resolve_offset_keys(offset_keys)
     start_offset = start_offset or {}
-    watermark = start_offset.get(_RESUMABLE_WATERMARK)
-    resume_token = start_offset.get(_RESUMABLE_RESUME_TOKEN) or ""
-    pass_ts = start_offset.get(_RESUMABLE_SNAPSHOT_TS)
+    watermark = start_offset.get(keys.watermark)
+    resume_token = start_offset.get(keys.resume_token) or ""
+    pass_ts = start_offset.get(keys.snapshot_ts)
 
     # Fresh pass whenever no pass is in flight (no resume token, or no frozen
     # snapshot bound to resume under). Freeze the bound at the pass start.
@@ -135,12 +157,9 @@ def resumable_cdc_read(
     # Already caught up: the floor reached the snapshot bound and no pass is in
     # flight — nothing new can be emitted, so converge (echo the watermark).
     if not resume_token and watermark is not None and watermark >= pass_ts:
-        return iter([]), {_RESUMABLE_WATERMARK: watermark}
+        return iter([]), {keys.watermark: watermark}
 
-    # Read filter floor: the committed watermark, lowered by ``lookback``.
-    floor = watermark
-    if watermark is not None and lookback:
-        floor = watermark - lookback
+    floor = _read_floor(watermark, lookback, label)
 
     records: list[dict[str, Any]] = []
     next_resume: Optional[str] = None
@@ -165,9 +184,10 @@ def resumable_cdc_read(
         # (None, or "" passed through from an API's last page) means this was
         # the last page, so the pass has actually completed. Treating "" as a
         # resume point would restart the pass from page 1 on every trigger.
-        records_cap = max_records is not None and len(records) >= max_records
-        pages_cap = max_pages is not None and pages_read >= max_pages
-        if (records_cap or pages_cap) and next_token:
+        if next_token and (
+            (max_records is not None and len(records) >= max_records)
+            or (max_pages is not None and pages_read >= max_pages)
+        ):
             next_resume = next_token
             pass_complete = False
             break
@@ -180,7 +200,7 @@ def resumable_cdc_read(
             "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
             "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
         )
-        return iter(records), {_RESUMABLE_WATERMARK: new_watermark}
+        return iter(records), {keys.watermark: new_watermark}
 
     # Mid-pass: hold the watermark, persist the resume point + frozen bound.
     _RESUMABLE_LOG.info(
@@ -188,10 +208,44 @@ def resumable_cdc_read(
         "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
     )
     return iter(records), {
-        _RESUMABLE_WATERMARK: watermark,
-        _RESUMABLE_RESUME_TOKEN: next_resume,
-        _RESUMABLE_SNAPSHOT_TS: pass_ts,
+        keys.watermark: watermark,
+        keys.resume_token: next_resume,
+        keys.snapshot_ts: pass_ts,
     }
+
+
+def _resolve_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableKeys:
+    """The offset key names to read and write, after ``offset_keys`` renames."""
+    names = {
+        RESUMABLE_WATERMARK: RESUMABLE_WATERMARK,
+        RESUMABLE_RESUME_TOKEN: RESUMABLE_RESUME_TOKEN,
+        RESUMABLE_SNAPSHOT_TS: RESUMABLE_SNAPSHOT_TS,
+    }
+    unknown = sorted(set(offset_keys or {}) - set(names))
+    if unknown:
+        raise ValueError(
+            f"offset_keys has unknown keys {unknown}; expected some of {sorted(names)}"
+        )
+    names.update(offset_keys or {})
+    if len(set(names.values())) != len(names):
+        raise ValueError(f"offset_keys maps two keys to the same name: {names}")
+    return _ResumableKeys(
+        names[RESUMABLE_WATERMARK], names[RESUMABLE_RESUME_TOKEN], names[RESUMABLE_SNAPSHOT_TS]
+    )
+
+
+def _read_floor(watermark: Any, lookback: Any, label: str) -> Any:
+    """The read filter floor: the committed watermark, lowered by ``lookback``."""
+    if watermark is None or not lookback:
+        return watermark
+    try:
+        return watermark - lookback
+    except TypeError as exc:
+        raise ValueError(
+            f"{label}: lookback {lookback!r} can't lower the {type(watermark).__name__} "
+            f"watermark {watermark!r}. lookback needs a cursor that supports subtraction "
+            "(e.g. int epoch ms); leave it unset for other cursor types."
+        ) from exc
 
 
 def _open_pages(

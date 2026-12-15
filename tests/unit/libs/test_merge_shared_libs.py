@@ -26,7 +26,7 @@ def test_collibra_merge_inlines_the_resumable_helper(tmp_path):
 
     compile(source, str(out), "exec")  # the merged file is valid Python
     assert "def resumable_cdc_read(" in source
-    assert '_RESUMABLE_WATERMARK = "watermark"' in source
+    assert 'RESUMABLE_WATERMARK = "watermark"' in source
     # The package import is stripped: SDP can't load it.
     assert f"from {PKG}.resumable import" not in source
 
@@ -50,8 +50,29 @@ def test_source_without_shared_libs_inlines_nothing():
     f"import {PKG}.resumable\n",
 ])
 def test_other_import_forms_stop_the_merge(content):
-    with pytest.raises(SystemExit, match="unsupported import of shared lib 'resumable'"):
-        merge.get_referenced_shared_libs([content])
+    with pytest.raises(merge.SharedLibImportError,
+                       match=r"x\.py:1: unsupported import of shared lib 'resumable'"):
+        merge.get_referenced_shared_libs([("x.py", content)])
+
+
+def test_bad_import_error_names_the_source_file_and_line(tmp_path, monkeypatch):
+    """merge_files adds the source to the error, and it's an Exception, so
+    `merge all` (which catches Exception) reports which source failed."""
+    real_read = merge.read_file_content
+
+    def read(path):
+        content = real_read(path)
+        if str(path).endswith("sources/collibra/collibra.py"):
+            content = f"import json\nfrom {PKG} import resumable\n" + content
+        return content
+
+    monkeypatch.setattr(merge, "read_file_content", read)
+    with pytest.raises(merge.SharedLibImportError) as err:
+        merge.merge_files("collibra", output_path=tmp_path / "merged.py")
+    assert isinstance(err.value, Exception)
+    assert str(err.value).startswith(
+        "collibra: src/databricks/labs/community_connector/sources/collibra/collibra.py:2:"
+    )
 
 
 def test_source_without_the_helper_does_not_inline_it(tmp_path):
@@ -63,26 +84,23 @@ def test_source_without_the_helper_does_not_inline_it(tmp_path):
 
 
 def test_framework_file_importing_a_shared_lib_stops_the_merge():
-    with pytest.raises(SystemExit, match="libs/utils.py imports the shared lib"):
+    with pytest.raises(merge.SharedLibImportError,
+                       match="libs/utils.py:1 imports the shared lib 'resumable'"):
         merge._check_no_nested_shared_lib_imports(
             {"libs/utils.py": f"from {PKG}.resumable import resumable_cdc_read\n"}, {}
         )
 
 
 def test_shared_lib_importing_another_stops_the_merge():
-    with pytest.raises(SystemExit, match="libs/other.py imports the shared lib"):
+    with pytest.raises(merge.SharedLibImportError,
+                       match="libs/other.py:2 imports the shared lib 'resumable'"):
         merge._check_no_nested_shared_lib_imports(
-            {}, {"libs/other.py": f"from {PKG}.resumable import resumable_cdc_read\n"}
+            {}, {"libs/other.py": f"import json\nfrom {PKG}.resumable import resumable_cdc_read\n"}
         )
 
 
 def test_current_framework_and_libs_pass_the_nested_import_check():
     root = _SCRIPT.parents[2] / "src" / "databricks" / "labs" / "community_connector"
-    framework = {
-        rel: (root / rel).read_text()
-        for rel in ("libs/utils.py", "interface/lakeflow_connect.py",
-                    "interface/supports_partition.py", "interface/supports_namespaces.py",
-                    "sparkpds/lakeflow_datasource.py")
-    }
+    framework = {rel: (root / rel).read_text() for rel in merge.ALWAYS_INLINED_FRAMEWORK_FILES}
     libs = {f"libs/{n}.py": (root / "libs" / f"{n}.py").read_text() for n in merge.OPTIONAL_SHARED_LIBS}
     merge._check_no_nested_shared_lib_imports(framework, libs)

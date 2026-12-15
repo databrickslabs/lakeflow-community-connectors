@@ -47,6 +47,7 @@ When a connector stops mid-way (due to `max_records_per_batch` or page limits), 
 **When the API does not support ascending sort**, use one of:
 - **Sliding time-window (Strategy A below):** Query with both `since` and `until` so sort order within the window doesn't matter — the cursor advances to the window end regardless. In this mode `max_records_per_batch` is best-effort since the entire window must be drained.
 - **Full read per batch:** Read all available data in a single batch and use the current time as the `since` filter for the next call. This avoids the sort-order problem entirely but only works for smaller datasets where fetching everything is practical.
+- **Shared resumable helper (`libs/resumable.py`):** when the API pages by a stable key (an id or a durable keyset token) but the cursor is a different field (e.g. sorted by `ID`, filtered on `lastModified`), call `resumable_cdc_read` instead of checkpointing a max cursor. It resumes a pass from the saved page token, advances the watermark only after a full pass, and caps a batch by records (`max_records`) and by pages scanned (`max_pages`). Import it as `from databricks.labs.community_connector.libs.resumable import resumable_cdc_read` (the only form the merge can inline). See the Collibra `assets` reader for a full example.
 
 ### Query-Scoping Strategies
 

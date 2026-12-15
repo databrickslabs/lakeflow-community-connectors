@@ -31,7 +31,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 # Get the project root directory
 SCRIPT_DIR = Path(__file__).parent
@@ -45,11 +45,63 @@ EXCLUDE_CONFIG_PATH = SCRIPT_DIR / "merge_exclude_config.json"
 # src/databricks/labs/community_connector/libs/<name>.py.
 OPTIONAL_SHARED_LIBS = ("resumable",)
 
+# Framework files inlined into every merged source, relative to
+# src/databricks/labs/community_connector/. None of them may import an optional
+# shared lib (see _check_no_nested_shared_lib_imports).
+ALWAYS_INLINED_FRAMEWORK_FILES = (
+    "libs/utils.py",
+    "interface/lakeflow_connect.py",
+    "interface/supports_partition.py",
+    "interface/supports_namespaces.py",
+    "sparkpds/lakeflow_datasource.py",
+)
+
 
 _LIBS_PACKAGE = "databricks.labs.community_connector.libs"
 
 
-def get_referenced_shared_libs(file_contents: List[str]) -> List[str]:
+def _relative(path: Path) -> str:
+    """``path`` relative to the project root when it's under it, for messages."""
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+class SharedLibImportError(Exception):
+    """A shared-lib import the merge can't inline. The message names the file
+    and line, and merge_files adds the source."""
+
+
+def _labelled(files: Sequence[Union[str, Tuple[str, str]]]) -> List[Tuple[str, str]]:
+    """Accept plain contents or ``(label, content)`` pairs; label plain ones."""
+    return [f if isinstance(f, tuple) else ("<string>", f) for f in files]
+
+
+def _shared_lib_imports(files):
+    """Yield ``(lib, label, lineno, found)`` for each import of an optional
+    shared lib; ``found`` is None for the supported form, else the offending
+    statement."""
+    for label, content in _labelled(files):
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for lib in OPTIONAL_SHARED_LIBS:
+                    if node.module == f"{_LIBS_PACKAGE}.{lib}":
+                        yield lib, label, node.lineno, None
+                    elif node.module == _LIBS_PACKAGE and any(
+                        alias.name == lib for alias in node.names
+                    ):
+                        yield lib, label, node.lineno, f"from {_LIBS_PACKAGE} import {lib}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for lib in OPTIONAL_SHARED_LIBS:
+                        if alias.name == f"{_LIBS_PACKAGE}.{lib}":
+                            yield lib, label, node.lineno, f"import {alias.name}"
+
+
+def get_referenced_shared_libs(
+    files: Sequence[Union[str, Tuple[str, str]]],
+) -> List[str]:
     """Return the OPTIONAL_SHARED_LIBS that a source's files import.
 
     Imports are found with ``ast``, so formatting can't hide one. The only
@@ -60,25 +112,19 @@ def get_referenced_shared_libs(file_contents: List[str]) -> List[str]:
     ...libs.<name>``) would leave a package import SDP can't load, so the merge
     stops with an error naming the supported form.
 
-    No shared lib imports another today, so a single pass is enough. The result
-    keeps OPTIONAL_SHARED_LIBS order.
+    ``files`` holds file contents, or ``(label, content)`` pairs so an error
+    can name the file. No shared lib imports another today, so a single pass
+    is enough. The result keeps OPTIONAL_SHARED_LIBS order.
     """
     referenced = set()
-    for content in file_contents:
-        for node in ast.walk(ast.parse(content)):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                for lib in OPTIONAL_SHARED_LIBS:
-                    if node.module == f"{_LIBS_PACKAGE}.{lib}":
-                        referenced.add(lib)
-                    elif node.module == _LIBS_PACKAGE and any(
-                        alias.name == lib for alias in node.names
-                    ):
-                        _unsupported_shared_lib_import(lib, f"from {_LIBS_PACKAGE} import {lib}")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    for lib in OPTIONAL_SHARED_LIBS:
-                        if alias.name == f"{_LIBS_PACKAGE}.{lib}":
-                            _unsupported_shared_lib_import(lib, f"import {alias.name}")
+    for lib, label, lineno, found in _shared_lib_imports(files):
+        if found is not None:
+            raise SharedLibImportError(
+                f"{label}:{lineno}: unsupported import of shared lib '{lib}': `{found}`.\n"
+                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` so the merge can "
+                "inline it; other forms leave a package import that SDP cannot load."
+            )
+        referenced.add(lib)
     return [lib for lib in OPTIONAL_SHARED_LIBS if lib in referenced]
 
 
@@ -93,22 +139,14 @@ def _check_no_nested_shared_lib_imports(
     framework file or lib that imported one would leave its names undefined
     in some merged sources, so fail here instead of at SDP runtime.
     """
-    for label, content in {**framework_files, **shared_libs}.items():
-        nested = get_referenced_shared_libs([content])
-        if nested:
-            raise SystemExit(
-                f"Error: {label} imports the shared lib(s) {nested}. Shared libs may "
-                "only be imported by connector sources; nested shared-lib imports "
-                "aren't supported by the merge yet."
-            )
-
-
-def _unsupported_shared_lib_import(lib: str, found: str) -> None:
-    raise SystemExit(
-        f"Error: unsupported import of shared lib '{lib}': `{found}`.\n"
-        f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` so the merge can "
-        "inline it; other forms leave a package import that SDP cannot load."
-    )
+    for lib, label, lineno, _ in _shared_lib_imports(
+        list({**framework_files, **shared_libs}.items())
+    ):
+        raise SharedLibImportError(
+            f"{label}:{lineno} imports the shared lib '{lib}'. Shared libs may only "
+            "be imported by connector sources; nested shared-lib imports aren't "
+            "supported by the merge yet."
+        )
 
 
 def load_exclude_config() -> Dict:
@@ -725,28 +763,28 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
         for lib_file in lib_files:
             lib_contents.append((lib_file, read_file_content(lib_file)))
 
-        # Detect and read optional shared libs (libs/<name>.py) imported by the
-        # source or its library files. Only imported ones are inlined.
-        shared_lib_names = get_referenced_shared_libs(
-            [source_content] + [content for _, content in lib_contents]
-        )
-        shared_lib_contents = [
-            (name, read_file_content(src_base / "libs" / f"{name}.py"))
-            for name in shared_lib_names
-        ]
-        _check_no_nested_shared_lib_imports(
-            {
-                "libs/utils.py": utils_content,
-                "interface/lakeflow_connect.py": interface_content,
-                "interface/supports_partition.py": partition_content,
-                "interface/supports_namespaces.py": namespaces_content,
-                "sparkpds/lakeflow_datasource.py": lakeflow_source_content,
-            },
-            {
-                f"libs/{name}.py": read_file_content(src_base / "libs" / f"{name}.py")
-                for name in OPTIONAL_SHARED_LIBS
-            },
-        )
+        # Detect optional shared libs (libs/<name>.py) imported by the source or
+        # its library files. Only imported ones are inlined; each is read once.
+        all_shared_libs = {
+            name: read_file_content(src_base / "libs" / f"{name}.py")
+            for name in OPTIONAL_SHARED_LIBS
+        }
+        try:
+            shared_lib_names = get_referenced_shared_libs(
+                [(_relative(source_path), source_content)]
+                + [(_relative(Path(f)), c) for f, c in lib_contents]
+            )
+            framework_contents = dict(zip(ALWAYS_INLINED_FRAMEWORK_FILES, (
+                utils_content, interface_content, partition_content,
+                namespaces_content, lakeflow_source_content,
+            )))
+            _check_no_nested_shared_lib_imports(
+                framework_contents,
+                {f"libs/{name}.py": content for name, content in all_shared_libs.items()},
+            )
+        except SharedLibImportError as e:
+            raise SharedLibImportError(f"{source_name}: {e}") from None
+        shared_lib_contents = [(name, all_shared_libs[name]) for name in shared_lib_names]
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

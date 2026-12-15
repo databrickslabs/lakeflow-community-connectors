@@ -13,6 +13,8 @@ These exercise the pure offset logic with a fake keyset paginator — no network
 import sys
 from pathlib import Path
 
+import pytest
+
 from databricks.labs.community_connector.sources.collibra import collibra as collibra_mod
 from databricks.labs.community_connector.sources.collibra.collibra import (
     CollibraLakeflowConnect,
@@ -254,9 +256,9 @@ def test_resumed_pass_holds_the_committed_cursor_floor(monkeypatch):
 
 
 def test_lookback_rereads_the_window_below_the_cursor(monkeypatch):
-    """Default 10-minute lookback: a record stamped just below the committed
-    cursor (e.g. it wasn't visible yet last pass) is re-read; older ones aren't.
-    The saved cursor still moves to the snapshot bound."""
+    """A 10-minute lookback: a record stamped just below the committed cursor
+    (e.g. it wasn't visible yet last pass) is re-read; older ones aren't. The
+    saved cursor still moves to the snapshot bound."""
     committed = 10_000_000
     assets = [
         _asset("a00", committed - 700_000),  # 11.7 min below: outside the window
@@ -266,9 +268,68 @@ def test_lookback_rereads_the_window_below_the_cursor(monkeypatch):
     monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=10))
     conn = _connector()
 
-    ids, off = _drain(_read(conn, {"cursor": committed}, {}))
+    ids, off = _drain(_read(conn, {"cursor": committed}, {"lookback_seconds": "600"}))
     assert ids == ["a01", "a02"]
     assert off == {"cursor": _FAR_FUTURE}
+
+
+def test_no_lookback_by_default(monkeypatch):
+    """Lookback is opt-in: by default the floor is the committed cursor, as on
+    0.1.x, so an upgraded pipeline gets the same rows."""
+    committed = 10_000_000
+    assets = [_asset("a01", committed - 60_000), _asset("a02", committed + 5)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=10))
+
+    ids, off = _drain(_read(_connector(), {"cursor": committed}, {}))
+    assert ids == ["a02"]
+    assert off == {"cursor": _FAR_FUTURE}
+
+
+def test_default_page_cap_is_50_pages(monkeypatch):
+    """With no options, a pass over 51 pages stops after the 50th page and
+    saves it as the resume point."""
+    assets = [_asset(f"a{i:03d}", 50) for i in range(102)]   # 51 pages of 2
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+
+    ids, off = _drain(_read(_connector(), {"cursor": 100}, {}))
+    assert ids == []
+    assert off == {"cursor": 100, "page_token": "a099", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(_connector(), off, {}))
+    assert off2 == {"cursor": _FAR_FUTURE}
+    assert fake.calls == ["", "a099"]
+
+
+def test_mid_pass_offset_with_no_floor_saves_cursor_zero(monkeypatch):
+    """The checkpoint format is unchanged: mid-pass with no committed floor
+    saves ``cursor: 0``, as before the shared helper."""
+    assets = [_asset(f"a{i:02d}", 50) for i in range(4)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=2))
+
+    _, off = _drain(_read(_connector(), None, {"max_pages_per_batch": "1"}))
+    assert off == {"cursor": 0, "page_token": "a01", "pass_ts": _FAR_FUTURE}
+
+
+@pytest.mark.parametrize("raw", ["abc", "-1", "2.5", ""])
+def test_invalid_limit_warns_and_keeps_the_default(raw, caplog):
+    with caplog.at_level("WARNING"):
+        value = CollibraLakeflowConnect._parse_limit({"max_pages_per_batch": raw},
+                                                     "max_pages_per_batch", 50)
+    assert value == 50
+    assert f"Ignoring max_pages_per_batch={raw!r}" in caplog.text
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 50), ("0", None), ("7", 7), (" 7 ", 7)])
+def test_limit_parsing(raw, expected):
+    opts = {} if raw is None else {"max_pages_per_batch": raw}
+    assert CollibraLakeflowConnect._parse_limit(opts, "max_pages_per_batch", 50) == expected
+
+
+def test_negative_max_records_keeps_the_default_cap(caplog):
+    with caplog.at_level("WARNING"):
+        assert CollibraLakeflowConnect._parse_max_records({"max_records_per_batch": "-1"}) == 5000
+    assert "Ignoring max_records_per_batch='-1'" in caplog.text
 
 
 def test_page_cap_saves_a_resume_point_even_when_nothing_matches(monkeypatch):

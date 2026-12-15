@@ -7,10 +7,12 @@ incremental window. Cursors are compared with plain ordering, so the helper is
 type-agnostic — covered here with both int and ISO-string cursors.
 """
 
+import pytest
+
 from databricks.labs.community_connector.libs.resumable import (
-    _RESUMABLE_RESUME_TOKEN as RESUME_TOKEN,
-    _RESUMABLE_SNAPSHOT_TS as SNAPSHOT_TS,
-    _RESUMABLE_WATERMARK as WATERMARK,
+    RESUMABLE_RESUME_TOKEN as RESUME_TOKEN,
+    RESUMABLE_SNAPSHOT_TS as SNAPSHOT_TS,
+    RESUMABLE_WATERMARK as WATERMARK,
     resumable_cdc_read,
 )
 
@@ -296,9 +298,54 @@ def test_lookback_applies_on_a_resumed_pass_too():
     pages = [([_rec("a", 150)], "t1"), ([_rec("late", 95), _rec("b", 160)], None)]
     paginate = _paginator(pages)
     _, off1 = _run_with(paginate, {WATERMARK: 100}, 200, max_records=1, lookback=10)
+    # The saved watermark is the committed one, not the lowered read floor.
+    assert off1 == {WATERMARK: 100, RESUME_TOKEN: "t1", SNAPSHOT_TS: 200}
     ids2, off2 = _run_with(paginate, off1, 999, max_records=1, lookback=10)
     assert ids2 == ["late", "b"]
     assert off2 == {WATERMARK: 200}
+
+
+def test_lookback_with_a_non_subtractable_cursor_raises_value_error():
+    pages = [([_rec("a", "2026-01-02T00:00:00Z")], None)]
+    start = {WATERMARK: "2026-01-01T00:00:00Z"}
+    with pytest.raises(ValueError, match=r"lookback 600 can't lower the str watermark"):
+        _run_with(_paginator(pages), start, "2026-01-03T00:00:00Z", max_records=None,
+                  lookback=600)
+
+
+def test_iso_cursor_without_lookback_still_works_on_a_second_pass():
+    pages = [([_rec("a", "2026-01-02T00:00:00Z")], None)]
+    start = {WATERMARK: "2026-01-01T00:00:00Z"}
+    ids, off = _run_with(_paginator(pages), start, "2026-01-03T00:00:00Z", max_records=None)
+    assert ids == ["a"]
+    assert off == {WATERMARK: "2026-01-03T00:00:00Z"}
+
+
+def test_offset_keys_rename_the_saved_and_read_keys():
+    keys = {WATERMARK: "cursor", RESUME_TOKEN: "page_token", SNAPSHOT_TS: "pass_ts"}
+    pages = [([_rec("a", 150)], "t1"), ([_rec("b", 160)], None)]
+    paginate = _paginator(pages)
+    ids1, off1 = _run_with(paginate, {"cursor": 100}, 200, max_records=1, offset_keys=keys)
+    assert (ids1, off1) == (["a"], {"cursor": 100, "page_token": "t1", "pass_ts": 200})
+    ids2, off2 = _run_with(paginate, off1, 999, max_records=1, offset_keys=keys)
+    assert (ids2, off2) == (["b"], {"cursor": 200})
+    assert paginate.calls == ["", "t1"]
+
+
+def test_offset_keys_map_only_some_keys():
+    pages = [([_rec("a", 150)], "t1"), ([_rec("b", 160)], None)]
+    _, off = _run_with(_paginator(pages), None, 200, max_records=1,
+                       offset_keys={WATERMARK: "cursor"})
+    assert off == {"cursor": None, RESUME_TOKEN: "t1", SNAPSHOT_TS: 200}
+
+
+@pytest.mark.parametrize("keys, match", [
+    ({"cursor": "x"}, "unknown keys"),
+    ({WATERMARK: "same", RESUME_TOKEN: "same"}, "same name"),
+])
+def test_bad_offset_keys_are_rejected(keys, match):
+    with pytest.raises(ValueError, match=match):
+        _run_with(_paginator([([], None)]), None, 200, max_records=None, offset_keys=keys)
 
 
 def test_failing_resume_token_logs_a_warning(caplog):
