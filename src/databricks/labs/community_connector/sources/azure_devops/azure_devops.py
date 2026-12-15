@@ -883,9 +883,11 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
 
         With the ``ids`` table option, only those items are fetched (no
         WIQL discovery), and rows come back only when one of them changes.
-        The bulk GET returns an item whatever project is in its URL, so when
-        ``ids`` spans several projects each item is kept only under its own
-        ``System.TeamProject`` and emitted once.
+        The bulk GET returns an item whatever project is in its URL, so
+        without a ``project`` option (every project is read) each item is
+        kept only under its own ``System.TeamProject`` and emitted once. With
+        ``project`` set, a single project is read and nothing is filtered:
+        ``project`` may be an ID, while ``System.TeamProject`` is the name.
         The offset also records the sorted ``ids`` list, so changing the
         list (or switching between ``ids`` and WIQL) forces one batch with
         the current state of the selected items.
@@ -898,6 +900,8 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         )
         ids_key = ",".join(id_list) if id_list else None
         projects = self._resolve_projects(table_options)
+        # Only an all-projects read can return an item under the wrong project.
+        match_project = not self._resolve_project(table_options)
 
         start_offset = start_offset or {}
         watermarks: dict[str, str] = dict(start_offset.get("watermarks", {}))
@@ -914,8 +918,15 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                 continue
 
             records, max_changed = self._fetch_workitems_by_ids(
-                project, ids_to_fetch
+                project, ids_to_fetch, match_project=match_project
             )
+            if records and max_changed is None:
+                _LOG.warning(
+                    "workitems: none of the %d items read for project %s has a "
+                    "parseable System.ChangedDate, so its watermark can't move and "
+                    "the batch is skipped",
+                    len(records), project,
+                )
             for rec in records:
                 if str(rec.get("id")) not in seen_ids:
                     seen_ids.add(str(rec.get("id")))
@@ -966,12 +977,13 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         return [str(r["id"]) for r in refs if r.get("id")]
 
     def _fetch_workitems_by_ids(
-        self, project: str, ids: list[str]
+        self, project: str, ids: list[str], *, match_project: bool = False
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Fetch work items by ID in batches of 200 (ADO bulk GET limit).
 
-        Items whose ``System.TeamProject`` names another project are dropped:
-        the bulk GET ignores the project in its URL.
+        With ``match_project``, items whose ``System.TeamProject`` names
+        another project are dropped: the bulk GET ignores the project in its
+        URL. ``project`` must then be a name, as when every project is listed.
         """
         records: list[dict[str, Any]] = []
         max_changed: str | None = None
@@ -995,7 +1007,11 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                 item_project = (
                     fields.get("System.TeamProject") if isinstance(fields, dict) else None
                 )
-                if item_project and item_project.casefold() != project.casefold():
+                if (
+                    match_project
+                    and item_project
+                    and item_project.casefold() != project.casefold()
+                ):
                     continue
                 rec["organization"] = self.organization
                 rec["project_name"] = project

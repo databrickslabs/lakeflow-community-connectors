@@ -274,6 +274,7 @@ def test_workitems_ids_across_projects_emit_each_item_once(conn):
         ],
     }
     conn._session.get.return_value = _response(json_body=body)
+    conn.project = None  # no project option: every project is read
 
     with patch.object(conn, "_resolve_projects", return_value=["projA", "projB"]):
         records, offset = conn._read_workitems({}, {"ids": "1,2"})
@@ -284,6 +285,54 @@ def test_workitems_ids_across_projects_emit_each_item_once(conn):
     assert offset["watermarks"] == {
         "projA": "2024-01-01T10:00:00Z", "projB": "2024-02-01T10:00:00Z",
     }
+
+
+def test_workitems_ids_with_a_project_id_keeps_the_items(conn):
+    """``project`` can be an ID, but ``System.TeamProject`` holds the name.
+    With ``project`` set only one project is read, so nothing is filtered."""
+    project_id = "6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c"
+    conn.project = project_id
+    conn._session.get.return_value = _response(json_body={
+        "count": 2,
+        "value": [
+            {"id": 2, "rev": 1, "fields": {"System.TeamProject": "Fabrikam",
+                                           "System.ChangedDate": "2024-01-01T10:00:00Z"}},
+            {"id": 10, "rev": 1, "fields": {"System.TeamProject": "Fabrikam",
+                                            "System.ChangedDate": "2024-01-03T10:00:00Z"}},
+        ],
+    })
+
+    records, offset = conn._read_workitems({}, {"ids": "2,10"})
+
+    assert sorted(r["id"] for r in records) == [2, 10]
+    assert offset["watermarks"] == {project_id: "2024-01-03T10:00:00Z"}
+
+
+def test_workitems_ids_across_projects_dedupe_items_without_a_team_project(conn):
+    """Items without ``System.TeamProject`` pass the project filter, so only
+    the id check keeps each one from landing once per project."""
+    conn.project = None
+    conn._session.get.return_value = _response(
+        json_body=_items((1, "2024-01-01T10:00:00Z"), (2, "2024-01-02T10:00:00Z"))
+    )
+
+    with patch.object(conn, "_resolve_projects", return_value=["projA", "projB"]):
+        records, _ = conn._read_workitems({}, {"ids": "1,2"})
+
+    assert sorted(r["id"] for r in records) == [1, 2]
+
+
+def test_workitems_unparseable_changed_date_warns(conn, caplog):
+    conn._session.get.return_value = _response(json_body=_items((1, "not-a-date")))
+
+    with caplog.at_level("WARNING"):
+        records, offset = conn._read_workitems(
+            {"watermarks": {}, "ids": "1"}, {"project": "proj1", "ids": "1"}
+        )
+
+    assert list(records) == []
+    assert offset == {"watermarks": {}, "ids": "1"}
+    assert "none of the 1 items read for project proj1 has a parseable" in caplog.text
 
 
 def test_workitems_switch_from_ids_to_wiql_forces_one_batch(conn):
@@ -350,6 +399,26 @@ def test_workitem_revisions_watermark_taken_from_next_link(conn):
 
     assert len(list(records)) == 1
     assert offset == {"watermarks": {"proj1": "3;2;1"}}
+
+
+def test_workitem_revisions_top_level_token_wins_over_next_link(conn):
+    """When both are present, the top-level ``continuationToken`` is the token
+    saved; the one inside ``nextLink`` is only a fallback."""
+    conn._session.get.return_value = _response(
+        json_body={
+            "values": [{"id": 1, "rev": 1, "fields": {}}],
+            "isLastBatch": True,
+            "continuationToken": "9;9;9",
+            "nextLink": (
+                "https://dev.azure.com/testorg/proj1/_apis/wit/reporting/"
+                "workItemRevisions?continuationToken=3;2;1&api-version=7.1"
+            ),
+        }
+    )
+
+    _, offset = conn._read_workitem_revisions({}, {"project": "proj1"})
+
+    assert offset == {"watermarks": {"proj1": "9;9;9"}}
 
 
 def test_workitem_revisions_next_run_passes_watermark_and_converges(conn):
