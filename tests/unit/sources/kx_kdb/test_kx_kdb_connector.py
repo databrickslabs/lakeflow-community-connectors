@@ -1,5 +1,7 @@
 """Tests for the KX KDB Lakeflow connector class."""
 
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -170,6 +172,26 @@ def test_incomplete_newest_date_is_not_admitted(monkeypatch, tmp_path):
     assert connector.latest_offset("trades", {}) == {"date_partition": "2024.01.02"}
     start = {"date_partition": "2024.01.02"}
     assert connector.latest_offset("trades", {}, start) == start
+
+
+def test_a_newest_date_idle_for_a_day_is_logged_as_a_warning(monkeypatch, tmp_path, caplog):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch, **{"2024_01_03": _incomplete()})
+    column = tmp_path / "2024.01.03" / "TRADES" / "sym"
+    column.write_bytes(b"stub")
+
+    with caplog.at_level("INFO"):
+        connector.latest_offset("trades", {})
+    assert "waiting for date 2024.01.03" in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    two_days_ago = time.time() - 2 * 24 * 3600
+    os.utime(column, (two_days_ago, two_days_ago))
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        connector.latest_offset("trades", {})
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "2024.01.03 is still incomplete" in warnings[0]
 
 
 def test_newest_date_is_admitted_once_it_is_complete(monkeypatch, tmp_path):

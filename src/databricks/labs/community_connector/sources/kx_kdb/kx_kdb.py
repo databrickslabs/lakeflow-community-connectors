@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 from pathlib import Path
@@ -20,7 +21,9 @@ from databricks.labs.community_connector.sources.kx_kdb.filesystem import (
     discover_tables,
     latest_table_partition,
     normalize_partition_date,
+    partition_last_modified,
     resolve_table_directory_name,
+    scan_partition_table,
     table_partition_exists,
 )
 from databricks.labs.community_connector.sources.kx_kdb.runtime import (
@@ -45,19 +48,21 @@ DEFAULT_MAX_ROWS_PER_TASK = 1_000_000
 # Each date probe is a few FUSE round trips; threads overlap them.
 _PROBE_THREADS = 16
 _MISSING_COLUMN_POLICIES = ("fail", "null")
+# An incomplete newest date whose files have not changed for this long is
+# logged as a warning: its writer has probably stopped.
+_STALE_DATE_SECONDS = 24 * 60 * 60
 
 
 class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     """Read immutable KDB HDB date partitions through the Lakeflow connector APIs.
 
-    On managed ingestion, pipeline table configuration is merged into
-    ``options`` and can fill connection keys that the connection leaves unset;
-    the connector cannot tell where a key came from. Keys set on the connection
-    take precedence, and the two required paths are always set there. KDB-X
-    setup therefore reads only files inside the Unity Catalog Volume of
+    Connection and table options arrive merged in ``options``, so the connector
+    cannot tell where a key came from. On managed ingestion, table options pass
+    only through the connection's ``externalOptionsAllowList`` (the keys in
+    ``external_options_allowlist``), which lists no bootstrap key. KDB-X setup
+    also reads only files inside the Unity Catalog Volume of
     ``license_volume_path`` and rejects unsupported bootstrap keys (see
-    ``build_runtime_config``). Table options are the keys in
-    ``external_options_allowlist``.
+    ``build_runtime_config``).
     """
 
     def __init__(self, options: dict[str, str]) -> None:
@@ -68,8 +73,8 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # serialized connector object to executors.
         self.runtime_config = build_runtime_config(self.options)
         self.discovery_sample_dates = self._int_option("discovery_sample_dates", 0)
-        self._schema_cache: dict[tuple[str, str], StructType] = {}
-        self._column_cache: dict[tuple[str, str], list[dict]] = {}
+        self._schema_cache: dict[str, StructType] = {}
+        self._column_cache: dict[str, list[dict]] = {}
         self._table_dir_cache: dict[str, str] = {}
         self._shape_cache: dict[tuple[str, str], PartitionShape] = {}
         self._unread_columns_logged: set[str] = set()
@@ -79,7 +84,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
         self._validate_table_options(table_options)
-        cache_key = (table_name.lower(), self._ingestion_mode(table_options))
+        cache_key = table_name.lower()
         if cache_key not in self._schema_cache:
             self._schema_cache[cache_key] = columns_to_spark_schema(
                 self._column_defs(table_name, table_options)
@@ -254,12 +259,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             shape = shapes[partition]
             if not shape.complete:
                 if partition == newest or shape.recent:
-                    logger.info(
-                        "KX KDB table=%s is waiting for date %s to finish writing: %s",
-                        table_name,
-                        partition,
-                        shape.reason,
-                    )
+                    self._log_waiting_date(table_name, partition, shape)
                     break
                 if capped and admitted:
                     logger.warning(
@@ -312,6 +312,32 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 tasks,
             )
         return admitted
+
+    def _log_waiting_date(self, table_name: str, partition: str, shape: PartitionShape) -> None:
+        """Log a date the batch waits for, as a warning once its files are a day old."""
+        idle_seconds = 0.0
+        if not shape.recent:
+            entries = scan_partition_table(
+                self.hdb_root_path, partition, self._actual_table_name(table_name)
+            )
+            if entries:
+                idle_seconds = time.time() - partition_last_modified(entries)
+        if idle_seconds >= _STALE_DATE_SECONDS:
+            logger.warning(
+                "KX KDB table=%s date %s is still incomplete and its files have not "
+                "changed for %.0f hours; nothing after it is admitted: %s",
+                table_name,
+                partition,
+                idle_seconds / 3600,
+                shape.reason,
+            )
+            return
+        logger.info(
+            "KX KDB table=%s is waiting for date %s to finish writing: %s",
+            table_name,
+            partition,
+            shape.reason,
+        )
 
     def _warn_unread_columns(
         self,
@@ -521,7 +547,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         )
 
     def _column_defs(self, table_name: str, table_options: dict[str, str]) -> list[dict]:
-        cache_key = (table_name.lower(), self._ingestion_mode(table_options))
+        cache_key = table_name.lower()
         if cache_key in self._column_cache:
             return self._column_cache[cache_key]
 

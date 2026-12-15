@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from datetime import time as time_of_day
 from decimal import Decimal
 from typing import Callable, Iterator, List
@@ -87,8 +87,8 @@ def _to_text(value):
 def _to_int(value):
     if is_null(value):
         return None
-    if isinstance(value, float):
-        return int(value) if math.isfinite(value) and value.is_integer() else None
+    if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+        raise ValueError(f"Cannot convert {value!r} to an integer without losing data.")
     return int(value)
 
 
@@ -98,7 +98,7 @@ def _to_float(value):
     try:
         result = float(value)
     except (TypeError, ValueError):
-        return None
+        raise ValueError(f"Cannot convert {value!r} to a float.") from None
     return None if math.isnan(result) else result
 
 
@@ -113,20 +113,27 @@ def _to_bool(value):
 
 
 def _to_timestamp(value):
+    """Return ``value`` as a UTC datetime; q timestamps carry no time zone and are read as UTC."""
     if is_null(value):
         return None
     if isinstance(value, datetime):
         # A pandas Timestamp keeps nanoseconds; Spark timestamps hold microseconds.
         floor = getattr(value, "floor", None)
-        return floor("us").to_pydatetime() if callable(floor) else value
+        return _as_utc(floor("us").to_pydatetime() if callable(floor) else value)
     if isinstance(value, date):
-        return datetime.combine(value, time_of_day())
+        return datetime.combine(value, time_of_day(), tzinfo=timezone.utc)
     if isinstance(value, str):
         try:
-            return datetime.fromisoformat(value)
+            return _as_utc(datetime.fromisoformat(value))
         except ValueError:
-            return None
+            raise ValueError(f"Cannot convert {value!r} to a timestamp.") from None
     raise TypeError(f"Cannot convert {type(value).__name__} value to a timestamp.")
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def to_python(value, *, raw: bool = False):

@@ -140,9 +140,9 @@ def test_discovery_snapshot_is_shared_across_functions(monkeypatch, tmp_path):
         calls["dates"] += 1
         return original_dates(root_path)
 
-    def tracked_table(root_path, date_partitions, table_name):
+    def tracked_table(root_path, date_partitions, table_name, known=None):
         calls["table"] += 1
-        return original_table(root_path, date_partitions, table_name)
+        return original_table(root_path, date_partitions, table_name, known=known)
 
     monkeypatch.setattr(filesystem, "_scan_date_partitions", tracked_dates)
     monkeypatch.setattr(filesystem, "_find_table_boundaries", tracked_table)
@@ -196,6 +196,26 @@ def test_expired_table_entry_is_rebuilt_from_a_fresh_root_listing(monkeypatch, t
 
     assert discover_table_partitions(str(hdb_root), "trades")[-1] == "2024.01.04"
     assert len(scans) == 2
+
+
+def test_a_refresh_lists_only_dates_after_the_cached_newest_date(monkeypatch, tmp_path):
+    hdb_root = _build_hdb(tmp_path)
+    assert discover_table_partitions(str(hdb_root), "trades")[-1] == "2024.01.03"
+    (hdb_root / "2024.01.04" / "TRADES").mkdir(parents=True)
+    (hdb_root / "2024.01.05" / "QUOTES").mkdir(parents=True)
+    listed = []
+    original_children = filesystem._scan_child_directories
+    monkeypatch.setattr(
+        filesystem,
+        "_scan_child_directories",
+        lambda path: listed.append(path.rsplit("/", 1)[-1]) or original_children(path),
+    )
+    monkeypatch.setattr(filesystem, "_DISCOVERY_CACHE_TTL_SECONDS", -1)
+
+    partitions = discover_table_partitions(str(hdb_root), "trades")
+
+    assert partitions[0] == "2024.01.01" and partitions[-1] == "2024.01.04"
+    assert listed == ["2024.01.05", "2024.01.04"]
 
 
 def test_latest_table_partition_ignores_later_dates_without_the_table(tmp_path):

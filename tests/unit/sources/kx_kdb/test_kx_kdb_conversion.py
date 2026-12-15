@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -75,7 +75,7 @@ def test_iter_records_coerces_types_and_nulls():
 
     assert records[0] == {
         "size": 10,
-        "ts": datetime(2024, 1, 1, 9, 30, 0, 123456),
+        "ts": datetime(2024, 1, 1, 9, 30, 0, 123456, tzinfo=timezone.utc),
         "flag": True,
         "price": None,
     }
@@ -87,22 +87,49 @@ def test_iter_records_coerces_types_and_nulls():
     [
         ("LongType", 2**63 - 1, 2**63 - 1),
         ("LongType", 3.0, 3),
-        ("LongType", 3.5, None),
-        ("LongType", float("inf"), None),
+        ("LongType", float("nan"), None),
         ("DoubleType", float("inf"), float("inf")),
-        ("DoubleType", "not a number", None),
+        ("DoubleType", "2.5", 2.5),
         ("BooleanType", 0, False),
         ("BooleanType", "yes", True),
         ("StringType", b"caf\xc3\xa9", "caf\u00e9"),
         ("StringType", ["a", float("nan")], "['a', nan]"),
-        ("TimestampType", date(2024, 1, 31), datetime(2024, 1, 31)),
-        ("TimestampType", "2024-01-31T09:30:00", datetime(2024, 1, 31, 9, 30)),
-        ("TimestampType", "2024.01.31D09:30", None),
+        ("TimestampType", date(2024, 1, 31), datetime(2024, 1, 31, tzinfo=timezone.utc)),
+        (
+            "TimestampType",
+            "2024-01-31T09:30:00",
+            datetime(2024, 1, 31, 9, 30, tzinfo=timezone.utc),
+        ),
         ("UnknownType", float("nan"), None),
     ],
 )
 def test_each_column_type_has_one_coercer(spark_type, value, expected):
     assert column_coercer(spark_type)(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("spark_type", "value", "message"),
+    [
+        ("LongType", 3.5, "integer without losing data"),
+        ("LongType", float("inf"), "integer without losing data"),
+        ("DoubleType", "not a number", "to a float"),
+        ("TimestampType", "2024.01.31D09:30", "to a timestamp"),
+    ],
+)
+def test_values_a_column_type_cannot_hold_raise_instead_of_becoming_null(
+    spark_type, value, message
+):
+    with pytest.raises(ValueError, match=message):
+        column_coercer(spark_type)(value)
+
+
+def test_timestamps_are_utc_and_keep_their_instant():
+    naive = datetime(2024, 1, 1, 9, 30)
+    paris = datetime.fromisoformat("2024-01-01T10:30:00+01:00")
+
+    assert column_coercer("TimestampType")(naive) == naive.replace(tzinfo=timezone.utc)
+    converted = column_coercer("TimestampType")(paris)
+    assert converted.tzinfo is timezone.utc and converted == paris
 
 
 def test_a_timestamp_column_rejects_values_it_cannot_represent():
@@ -117,12 +144,23 @@ def test_containers_are_never_null():
     assert not is_null({"a": None})
 
 
+@pytest.mark.parametrize("type_name", ["NaTType", "NAType"])
+def test_pandas_missing_values_are_null_without_importing_pandas(type_name):
+    missing = type(type_name, (), {})()
+
+    assert is_null(missing)
+    assert column_coercer("TimestampType")(missing) is None
+    assert column_coercer("LongType")(missing) is None
+
+
 def test_pandas_missing_values_and_timestamps_convert_without_pandas_imports():
     pd = pytest.importorskip("pandas")
 
     assert is_null(pd.NaT) and is_null(pd.NA)
     nanos = pd.Timestamp("2024-01-01 09:30:00.123456789")
-    assert column_coercer("TimestampType")(nanos) == datetime(2024, 1, 1, 9, 30, 0, 123456)
+    assert column_coercer("TimestampType")(nanos) == datetime(
+        2024, 1, 1, 9, 30, 0, 123456, tzinfo=timezone.utc
+    )
 
 
 class _PyKxLike:

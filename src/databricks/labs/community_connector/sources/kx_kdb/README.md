@@ -106,9 +106,7 @@ because the bundle's installer runs on every node. Without a bundle, `QLIC` poin
 When a bundle is configured, the first Python worker on each node:
 
 1. copies the bundle from the Volume to an owner-only directory on local disk,
-2. checks that the bundle still has the size and modification time the driver
-   saw when the pipeline update started, and that the copy matches
-   `kdbx_offline_bundle_sha256`,
+2. checks that the copy matches `kdbx_offline_bundle_sha256`,
 3. runs `install_kdb.sh --offline -y` from the bundle with the license.
 
 Other Python workers on the node wait for the install and reuse it. A bundle
@@ -148,11 +146,14 @@ directory, such a process fails with an error that names the wheels to stage.
 
 ## Security boundaries
 
-- On managed ingestion, pipeline table configuration can supply options that
-  the connection leaves unset; the connector cannot tell where a key came
-  from. Set every bootstrap option you use on the connection. A pipeline can
-  only point bootstrap options at files in the Volume of `license_volume_path`,
-  which the connection owner controls. Bootstrap files need
+- Bootstrap options (`license_volume_path`, `kdbx_license_file_path`,
+  `kdbx_license_kind`, `kdbx_offline_bundle_path` and
+  `kdbx_offline_bundle_sha256`) come from the connection. In a managed
+  pipeline, table options reach the connector only through the connection's
+  `externalOptionsAllowList`, which lists none of them, so a pipeline cannot
+  set or change them. The connector receives connection and table options
+  together and cannot tell where a key came from, so it also limits bootstrap
+  files to the Volume of `license_volume_path`. Bootstrap files need
   `license_volume_path` inside a Unity Catalog Volume
   (`/Volumes/<catalog>/<schema>/<volume>/...`); for any other path,
   `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
@@ -215,7 +216,11 @@ directory, such a process fails with an error that names the wheels to stage.
 | `min_partition_age_minutes` | `0` | Minimum time since a date's last file change before it is admitted |
 | `missing_columns` | `fail` | `fail` stops at an older date whose `.d` lists a column without a file; `null` reads such columns as nulls and logs a warning. The newest date always needs every column |
 
-Example table selection:
+Table options pass to the connector only if they are in the connection's
+`externalOptionsAllowList` (see `connector_spec.yaml`). In a managed ingestion
+pipeline, put them under `connector_options.community_connector_options.options`;
+`table_configuration` only takes ingestion controls there, and other keys in it
+are not passed to the connector:
 
 ```json
 {
@@ -225,10 +230,14 @@ Example table selection:
       "table": {
         "source_table": "trades",
         "destination_table": "trades_raw",
-        "table_configuration": {
-          "start_date": "2024.01.01",
-          "end_date": "2024.12.31",
-          "max_dates_per_batch": "60"
+        "connector_options": {
+          "community_connector_options": {
+            "options": {
+              "start_date": "2024.01.01",
+              "end_date": "2024.12.31",
+              "max_dates_per_batch": "60"
+            }
+          }
         }
       }
     },
@@ -236,15 +245,22 @@ Example table selection:
       "table": {
         "source_table": "quotes",
         "destination_table": "quotes_raw",
-        "table_configuration": {
-          "max_rows_per_task": "5000000",
-          "min_partition_age_minutes": "30"
+        "connector_options": {
+          "community_connector_options": {
+            "options": {
+              "max_rows_per_task": "5000000",
+              "min_partition_age_minutes": "30"
+            }
+          }
         }
       }
     }
   ]
 }
 ```
+
+In an `ingest.py` pipeline built from the generated source, put the same keys
+in each table's `table_configuration`.
 
 ## Read model
 
@@ -292,7 +308,13 @@ Example table selection:
   committing empty symbols. If `sym` is still being copied, a later attempt
   succeeds; if the HDB's `sym` is short for good, the stream stops at that date
   until `sym` is repaired (for example, copied again from the source HDB) or
-  `start_date` is moved past the affected dates.
+  `start_date` is moved past the affected dates. There is no option to skip
+  such dates in the middle of the history: read around them with
+  `start_date` and `end_date`, or repair `sym`.
+- Managed ingestion infers the schema in a worker without the pipeline
+  environment, which is why the PyKX wheels must be staged in the license
+  Volume; see
+  [issue #361](https://github.com/databrickslabs/lakeflow-community-connectors/issues/361).
 - An older date whose `.d` lists a column without a file (q cannot select
   that partition either) stops ingestion until the partition is repaired, for
   example with dbmaint's `addcol`, or `missing_columns` is set to `null`.

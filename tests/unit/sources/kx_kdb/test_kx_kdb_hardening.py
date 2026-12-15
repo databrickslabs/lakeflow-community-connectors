@@ -10,7 +10,7 @@ import pickle
 import stat
 import subprocess
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -105,6 +105,8 @@ class _RangeKx:
             return [self.row_count] * len(args[0])
         if query == sym_reader._SYMBOL_INDEX_RANGE_Q:
             return [10, [0] * len(args[1])]
+        if query == sym_reader._MAPPED_TYPES_Q:
+            return [20, 9][: len(args[0])]
         if query == sym_reader._READ_ROWS_Q:
             _mapped, offset, size = args
             self.range_requests.append((offset, size))
@@ -215,7 +217,7 @@ def test_process_local_state_serializes_empty_for_executors(tmp_path):
 def test_executor_reloads_sym_domain_after_cache_is_shipped(monkeypatch, tmp_path):
     _make_partition(tmp_path, "2024.01.01", "TRADES")
     (tmp_path / "sym").write_bytes(b"stub")
-    sym_reader._ensure_sym_domain(_RangeKx(row_count=0), str(tmp_path))
+    sym_reader.ensure_sym_domain(_RangeKx(row_count=0), str(tmp_path))
     shipped = pickle.loads(pickle.dumps(sym_reader._LOADED_SYM_DOMAIN))
     monkeypatch.setattr(sym_reader, "_LOADED_SYM_DOMAIN", shipped)
     executor_kx = _RangeKx(row_count=1)
@@ -229,10 +231,10 @@ def test_sym_domain_reloads_when_the_sym_file_changes(tmp_path):
     (tmp_path / "sym").write_bytes(b"stub")
     fake_kx = _RangeKx(row_count=0)
 
-    sym_reader._ensure_sym_domain(fake_kx, str(tmp_path))
-    sym_reader._ensure_sym_domain(fake_kx, str(tmp_path))
+    sym_reader.ensure_sym_domain(fake_kx, str(tmp_path))
+    sym_reader.ensure_sym_domain(fake_kx, str(tmp_path))
     (tmp_path / "sym").write_bytes(b"stub-appended")
-    sym_reader._ensure_sym_domain(fake_kx, str(tmp_path))
+    sym_reader.ensure_sym_domain(fake_kx, str(tmp_path))
 
     assert fake_kx.queries.count(sym_reader._LOAD_SYM_DOMAIN_Q) == 2
 
@@ -274,7 +276,7 @@ class _TypedVector:
 
 
 def test_q_timestamps_and_datetimes_convert_exactly_over_the_whole_q_range():
-    epoch = datetime(2000, 1, 1)
+    epoch = datetime(2000, 1, 1, tzinfo=timezone.utc)
     nanos = [0, -(2**63), 2**63 - 1, -(2**63) + 1, 280 * 365 * 86_400 * 10**9, 1_999]
     # PyKX's own conversion wraps values after 2262; the raw offsets must be used.
     timestamps = sym_reader._vector_to_values(_TypedVector(12, nanos, converted=["wrapped"] * 6))
@@ -283,12 +285,12 @@ def test_q_timestamps_and_datetimes_convert_exactly_over_the_whole_q_range():
         epoch + timedelta(microseconds=value // 1000) for value in nanos[2:]
     ]
     assert (timestamps[2].year, timestamps[3].year, timestamps[4].year) == (2292, 1707, 2279)
-    assert timestamps[5] == datetime(2000, 1, 1, 0, 0, 0, 1)
+    assert timestamps[5] == datetime(2000, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
 
     days = [0.5, float("nan"), float("inf"), -float("inf"), 1.25]
     datetimes = sym_reader._vector_to_values(_TypedVector(15, days, converted=["wrapped"] * 5))
 
-    assert datetimes == [datetime(2000, 1, 1, 12), None, None, None, datetime(2000, 1, 2, 6)]
+    assert datetimes == [epoch.replace(hour=12), None, None, None, epoch.replace(day=2, hour=6)]
 
 
 def test_every_q_type_reaches_spark_with_its_schema_type():
@@ -336,7 +338,7 @@ def test_every_q_type_reaches_spark_with_its_schema_type():
         "lots": 7,
         "size": 2**53 + 1,
         "price": 1.5,
-        "ts": datetime(2024, 1, 1, 9, 30, 0, 123456),
+        "ts": datetime(2024, 1, 1, 9, 30, 0, 123456, tzinfo=timezone.utc),
         "side": "B",
         "note": "caf\u00e9",
         "day": "2024.01.31",
@@ -375,6 +377,16 @@ def test_spec_declares_no_removed_bootstrap_option():
     names = {parameter["name"] for parameter in spec["connection"]["parameters"]}
 
     assert names.isdisjoint(UNSUPPORTED_BOOTSTRAP_OPTIONS)
+
+
+def test_table_options_cannot_carry_connection_or_bootstrap_keys():
+    spec = yaml.safe_load(_SPEC_PATH.read_text(encoding="utf-8"))
+    connection_keys = {parameter["name"] for parameter in spec["connection"]["parameters"]}
+    allowed = set(spec["external_options_allowlist"].split(","))
+
+    assert allowed.isdisjoint(connection_keys)
+    assert allowed.isdisjoint(UNSUPPORTED_BOOTSTRAP_OPTIONS)
+    assert not {key for key in allowed if key.startswith(("kdbx_", "license_", "pykx"))}
 
 
 # ---------------------------------------------------------------------------

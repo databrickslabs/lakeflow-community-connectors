@@ -90,12 +90,10 @@ def _make_bundle(path: Path, *, with_installer: bool = True) -> Path:
 
 def _offline_config(tmp_path, **overrides) -> PyKxRuntimeConfig:
     bundle = _make_bundle(_volume_root(tmp_path) / "kdbx" / DEFAULT_OFFLINE_BUNDLE_NAME)
-    info = bundle.stat()
     values = {
         "license_directory": str(_volume(tmp_path)),
         "license_b64": _LICENSE_B64,
         "offline_bundle_path": str(bundle),
-        "offline_bundle_identity": (info.st_size, info.st_mtime_ns),
     }
     values.update(overrides)
     values.setdefault("offline_bundle_sha256", _digest(values["offline_bundle_path"]))
@@ -197,7 +195,7 @@ def test_explicit_bundle_pins_its_identity_and_reads_the_license_directory(tmp_p
 
     assert config.uses_offline_bundle is True
     assert config.offline_bundle_path == str(bundle)
-    assert config.offline_bundle_identity == (bundle.stat().st_size, bundle.stat().st_mtime_ns)
+    assert config.offline_bundle_sha256 == _digest(bundle)
     assert config.license_b64 == _LICENSE_B64
     assert config.license_file_name == "kc.lic"
 
@@ -550,8 +548,11 @@ def test_staged_pykx_wheels_install_once_per_node_without_an_index(monkeypatch, 
     assert all(" --hash=sha256:" in line for line in call["requirements"])
     env = call["env"]
     assert env["PIP_CONFIG_FILE"] == os.devnull
-    assert not {"PIP_INDEX_URL", "PIP_FIND_LINKS", "PYTHONPATH", "PYTHONHOME"} & set(env)
-    assert "KDB_LICENSE_B64" not in env and _LICENSE_B64 not in env.values()
+    # The same allow-list as install_kdb.sh, so nothing else reaches pip.
+    assert set(env) <= runtime_mod._INSTALLER_ENV_ALLOWLIST | {"HOME", "TERM", "PIP_CONFIG_FILE"}
+    assert env["HOME"] == str(home)
+    assert _LICENSE_B64 not in env.values()
+    assert "--no-cache-dir" in args
     assert call["stdin"] is subprocess.DEVNULL
     target = str(home / "pykx_pkgs")
     assert sys.path[-1] == target
@@ -668,7 +669,7 @@ def test_runtime_home_is_shared_per_configuration_and_owner_only(tmp_path):
         PyKxRuntimeConfig(**{**config.__dict__, "license_b64": "b3RoZXI="})
     )
     other_bundle = runtime_mod._runtime_home(
-        PyKxRuntimeConfig(**{**config.__dict__, "offline_bundle_identity": (1, 2)})
+        PyKxRuntimeConfig(**{**config.__dict__, "offline_bundle_sha256": "0" * 64})
     )
 
     assert first == again
@@ -890,9 +891,7 @@ def test_offline_install_requires_the_installer_in_the_bundle(tmp_path):
     bundle = _make_bundle(
         _volume_root(tmp_path) / "kdbx" / "no-installer.zip", with_installer=False
     )
-    config = _offline_config(
-        tmp_path, offline_bundle_path=str(bundle), offline_bundle_identity=None
-    )
+    config = _offline_config(tmp_path, offline_bundle_path=str(bundle))
 
     with pytest.raises(RuntimeError, match="install_kdb.sh"):
         runtime_mod._install_kdbx_offline(config, runtime_mod._runtime_home(config))
@@ -902,7 +901,7 @@ def test_offline_install_rejects_an_invalid_zip(tmp_path):
     bogus = _volume_root(tmp_path) / "kdbx" / "bogus.zip"
     bogus.parent.mkdir(parents=True)
     bogus.write_text("not a zip")
-    config = _offline_config(tmp_path, offline_bundle_path=str(bogus), offline_bundle_identity=None)
+    config = _offline_config(tmp_path, offline_bundle_path=str(bogus))
 
     with pytest.raises(RuntimeError, match="not a valid zip"):
         runtime_mod._install_kdbx_offline(config, runtime_mod._runtime_home(config))
@@ -915,28 +914,20 @@ def test_missing_bundle_cannot_be_localized(monkeypatch, tmp_path):
     config = _offline_config(
         tmp_path,
         offline_bundle_path=str(_volume_root(tmp_path) / "missing.zip"),
-        offline_bundle_identity=None,
     )
 
     with pytest.raises(RuntimeError, match="could not be localized"):
         runtime_mod._localize_offline_bundle(config, tmp_path)
 
 
-def test_bundle_changed_since_the_driver_pinned_it_is_rejected(tmp_path):
+def test_a_bundle_replaced_after_its_digest_was_pinned_is_rejected(tmp_path):
     config = _offline_config(tmp_path)
     Path(config.offline_bundle_path).write_bytes(b"replaced bundle")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
 
-    with pytest.raises(RuntimeError, match="changed after this pipeline update started"):
-        runtime_mod._localize_offline_bundle(config, tmp_path)
-
-
-def test_bundle_copy_with_the_wrong_size_is_rejected(monkeypatch, tmp_path):
-    config = _offline_config(tmp_path)
-    monkeypatch.setattr(runtime_mod, "_check_source_identity", lambda *_: None)
-    Path(config.offline_bundle_path).write_bytes(b"x")
-
-    with pytest.raises(RuntimeError, match="bytes"):
-        runtime_mod._localize_offline_bundle(config, tmp_path)
+    with pytest.raises(RuntimeError, match="does not match kdbx_offline_bundle_sha256"):
+        runtime_mod._localize_offline_bundle(config, workdir)
 
 
 def test_bundle_sha256_is_verified(tmp_path):

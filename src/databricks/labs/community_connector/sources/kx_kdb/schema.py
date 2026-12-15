@@ -14,7 +14,7 @@ from databricks.labs.community_connector.sources.kx_kdb.runtime import (
     PyKxRuntimeConfig,
     prepare_pykx,
 )
-from databricks.labs.community_connector.sources.kx_kdb.sym_reader import _ensure_sym_domain
+from databricks.labs.community_connector.sources.kx_kdb.sym_reader import ensure_sym_domain
 
 # Reads one splayed partition directly. Loading the whole HDB would also run
 # any q scripts stored in the HDB root.
@@ -101,7 +101,7 @@ def infer_schema_from_partition(
         raise RuntimeError(f"Could not infer schema for {kdb_table_name}: {table_path} is missing")
     kx = prepare_pykx(runtime_config)
     try:
-        _ensure_sym_domain(kx, hdb_root_path)
+        ensure_sym_domain(kx, hdb_root_path)
         meta = kx.q(_SPLAYED_META_Q, f"{table_path}/")
     except Exception as exc:
         raise RuntimeError(
@@ -183,7 +183,9 @@ def columns_to_spark_schema(columns: List[dict]):
     }
 
     fields = []
-    for column in _unique_column_defs(columns):
+    # The columns come from infer_schema_from_partition, which already checked
+    # that their names are unique.
+    for column in columns:
         fields.append(
             StructField(
                 column["name"],

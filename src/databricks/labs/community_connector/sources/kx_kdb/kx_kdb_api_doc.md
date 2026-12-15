@@ -39,8 +39,10 @@ layout can be discovered and ingested.
 ## Discovery and schemas
 
 `list_tables()` scans date directories and returns the union of their table
-children. `discovery_sample_dates` can limit the number of dates inspected
-during discovery.
+children, in lower case; with the layout above it returns `quotes` and
+`trades`. `discovery_sample_dates` can limit the number of dates inspected
+during discovery. A table's first date is found once; later refreshes list
+only the dates after its newest known date.
 
 `get_table_schema()` reads `meta` of the first selected splayed partition
 with PyKX. The HDB root is never loaded as a q database. KDB types are mapped
@@ -49,7 +51,10 @@ does not already contain one. q column names are case-sensitive and Spark's
 are not, so two columns that differ only by case (`Price`, `price`) fail
 schema inference with an error naming both. Column names must be single path
 components. Columns that appear only in later dates are not read; the driver
-logs a warning that names them once per table.
+logs a warning that names them once per table. Each task also compares the q
+type of every column it reads with the schema and fails, naming the column
+and both types, when a date stores a column with another type; values are
+never coerced into a type they do not fit.
 
 Common mappings include:
 
@@ -61,13 +66,15 @@ Common mappings include:
 | real | `FloatType` |
 | float | `DoubleType` |
 | char, string, symbol | `StringType` |
-| timestamp/datetime | `TimestampType` (microsecond precision, exact over q's whole range) |
+| timestamp/datetime | `TimestampType` in UTC (microsecond precision, exact over q's whole range) |
 | timespan | `LongType` (nanoseconds) |
 | date/month/minute/second/time | `StringType` in q format, such as `2024.01.31` or `09:30:00.123` |
 
 Null integer, float, timestamp, and temporal values become Spark nulls. q
-integer infinities (`0W`) keep their integer value. Timestamps and datetimes
-are computed from their raw offsets from 2000.01.01, because PyKX's own
+integer infinities (`0W`) keep their integer value. q timestamps carry no time
+zone; the connector reads them as UTC and sends time-zone-aware values, so the
+stored instant does not depend on the Spark session time zone. Timestamps and
+datetimes are computed from their raw offsets from 2000.01.01, because PyKX's own
 conversion wraps values after 2262; `0Wp` and `-0Wp` arrive as q's extreme
 dates (2292 and 1707), and datetime infinities become nulls. The null symbol is
 ingested as an empty string; null chars and null GUIDs keep their q values
@@ -125,8 +132,15 @@ column's length differs from the planned row count.
 Admission stops at `max_dates_per_batch` dates or when the next date would
 exceed `max_tasks_per_batch` tasks. The first date is always admitted, so a
 single date with more tasks than the cap is read in a batch of its own and a
-warning is logged. Batch reads (no offsets) apply the same completeness rules
-without the caps.
+warning is logged. These per-date and per-task caps, with `max_rows_per_task`,
+bound each micro-batch instead of `max_records_per_batch`, and there is no
+init-time cap: dates are immutable, and the newest date is held while it is
+incomplete. If the newest date stays incomplete and its files have not
+changed for a day, each batch logs a warning instead of an info message.
+
+A batch read (no offsets, for example a full read outside a stream) applies
+the same completeness rules but no caps: it reads every complete date at
+once.
 
 ## Partition model
 
@@ -185,10 +199,12 @@ nested-column companion files), and `sym`.
 | `kdbx_license_kind` | No | `k4` or `kc`; selects `--k4b64lic`/`k4.lic` or `--b64lic`/`kc.lic`; defaults to the license file name, otherwise `kc` |
 | `discovery_sample_dates` | No | Date count used for table discovery; `0` scans all |
 
-On managed ingestion, pipeline table configuration can supply connection keys
-that the connection leaves unset, and the connector cannot tell where a key
-came from. The bootstrap options above can therefore only select files inside
-the Volume of `license_volume_path`, which is always set on the connection.
+In a managed pipeline, table options reach the connector only through the
+connection's `externalOptionsAllowList`, which lists no connection or
+bootstrap option, so the bootstrap options above always come from the
+connection. The connector receives connection and table options together and
+cannot tell where a key came from, so the bootstrap options can also only
+select files inside the Volume of `license_volume_path`.
 When `license_volume_path` is not inside a Unity Catalog Volume,
 `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
 bundle is looked for. These options are rejected: `kdbx_install_mode`,
@@ -211,10 +227,11 @@ under the same lock as KDB-X. It copies the staged wheels whose SHA-256 is one
 of the digests that PyPI publishes for the Linux wheels of those releases to
 an owner-only local directory, and installs only those copies with
 `python -I -m pip install --no-index --no-deps --only-binary=:all:
---require-hashes` and a requirements file that pins the same digests; pip runs
-with `PIP_CONFIG_FILE` set to `/dev/null` and without other `PIP_*`
-variables, `PYTHONPATH`, `PYTHONHOME`, KDB license variables, or the license
-value. The install directory is appended once to `sys.path`, so the image's
+--require-hashes --no-cache-dir` and a requirements file that pins the same
+digests. pip gets the same environment allow-list as `install_kdb.sh` (path,
+locale, temporary directory, proxy and certificate variables, with `HOME` set
+to the install directory) and `PIP_CONFIG_FILE=/dev/null`, so no other
+variable, pip setting or license value reaches it. The install directory is appended once to `sys.path`, so the image's
 packages keep precedence, and to `PYTHONPATH`, because PyKX imports itself in
 a child process while it initializes embedded q. Without the `pykx`
 directory, the process fails with an error naming the wheels to stage. KDB-X
@@ -222,11 +239,10 @@ either:
 
 - is already in the pipeline environment, and `QLIC` points
   at `license_volume_path`; or
-- comes from a KDB-X offline bundle staged in the license Volume. The driver records
-  the bundle's size and modification time. On each node, the first Python
-  process takes a file lock in an owner-only directory under the temporary
-  directory, copies the bundle to local disk, checks it against the recorded
-  size and modification time and `kdbx_offline_bundle_sha256`, and runs
+- comes from a KDB-X offline bundle staged in the license Volume. On each
+  node, the first Python process takes a file lock in an owner-only directory
+  under the temporary directory, copies the bundle to local disk, checks the
+  copy against `kdbx_offline_bundle_sha256`, and runs
   `install_kdb.sh --offline -y`. Later processes on the node reuse the
   install. A directory that is not owner-only, or is a symbolic link, is not
   reused; a private directory is used instead.

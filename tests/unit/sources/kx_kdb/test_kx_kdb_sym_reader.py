@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -30,17 +31,32 @@ def _reset_sym_domain():
     sym_reader._LOADED_SYM_DOMAIN.clear()
 
 
+# q type of each fake column file: an enumerated sym, a time and a float.
+_COLUMN_TYPES = {"sym": 20, "time": 19, "price": 9}
+
+
 class _FakeKx:
-    """Fake q session over in-memory columns of one partition."""
+    """Fake q session over in-memory columns of one partition.
+
+    ``sym_indexes`` holds the per-row enumeration index of symbol columns, so
+    each symbol-index query returns the maximum of its own chunk.
+    """
 
     def __init__(
-        self, columns: dict[str, list], dot_d=None, fail_on=(), sym_count=100, highest=None
+        self,
+        columns: dict[str, list],
+        dot_d=None,
+        fail_on=(),
+        sym_count=100,
+        sym_indexes=None,
+        types=None,
     ):
         self.columns = columns
         self.dot_d = list(columns) if dot_d is None else dot_d
         self.fail_on = set(fail_on)
         self.sym_count = sym_count
-        self.highest = highest or {}
+        self.sym_indexes = sym_indexes or {}
+        self.types = {**_COLUMN_TYPES, **(types or {})}
         self.mapped_names: list[str] = []
         self.calls: list[tuple[str, tuple]] = []
 
@@ -59,8 +75,14 @@ class _FakeKx:
             self.mapped_names = [path.rsplit("/", 1)[-1] for path in args[0]]
             return [self.columns[name] for name in self.mapped_names]
         if query == sym_reader._SYMBOL_INDEX_RANGE_Q:
-            _mapped, pick, _offset, _size = args
-            return [self.sym_count, [self.highest.get(self.mapped_names[p], 0) for p in pick]]
+            _mapped, pick, offset, size = args
+            highest = []
+            for position in pick:
+                indexes = self.sym_indexes.get(self.mapped_names[position], [0] * 1000)
+                highest.append(max(indexes[offset : offset + size], default=-1))
+            return [self.sym_count, highest]
+        if query == sym_reader._MAPPED_TYPES_Q:
+            return [self.types[name] for name in self.mapped_names]
         if query == sym_reader._MAPPED_COUNTS_Q:
             return [len(column) for column in args[0]]
         if query == sym_reader._READ_ROWS_Q:
@@ -535,17 +557,28 @@ def test_invalid_row_ranges_are_rejected(tmp_path, offset, count, total):
 
 def test_row_range_fails_when_a_symbol_index_is_past_the_loaded_sym(monkeypatch, tmp_path):
     _partition(tmp_path)
-    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, highest={"sym": 2}))
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, sym_indexes={"sym": [0, 2, 1]}))
 
     with pytest.raises(RuntimeError, match=r"'sym' has symbol index 2, but the HDB sym file has 2"):
         _rows(tmp_path)
     assert not any(query == sym_reader._READ_ROWS_Q for query, _ in fake_kx.calls)
 
 
+def test_an_out_of_range_index_in_the_first_chunk_is_not_lost(monkeypatch, tmp_path):
+    # Only the first one-row chunk is out of range: keeping just the last chunk's
+    # maximum, or no maximum at all, would let these rows through.
+    _partition(tmp_path)
+    monkeypatch.setattr(sym_reader, "_ROW_CHUNK_SIZE", 1)
+    _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, sym_indexes={"sym": [5, 0, 1]}))
+
+    with pytest.raises(RuntimeError, match=r"'sym' has symbol index 5"):
+        _rows(tmp_path)
+
+
 def test_symbol_indexes_are_checked_in_read_chunks_before_any_row(monkeypatch, tmp_path):
     _partition(tmp_path)
     monkeypatch.setattr(sym_reader, "_ROW_CHUNK_SIZE", 1)
-    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, highest={"sym": 1}))
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), sym_count=2, sym_indexes={"sym": [0, 1, 1]}))
 
     assert len(_rows(tmp_path, row_offset=1, row_count=2)) == 2
 
@@ -555,6 +588,35 @@ def test_symbol_indexes_are_checked_in_read_chunks_before_any_row(monkeypatch, t
     first_read = next(i for i, (query, _) in enumerate(queries) if query == sym_reader._READ_ROWS_Q)
     last_check = max(i for i, (q, _) in enumerate(queries) if q == sym_reader._SYMBOL_INDEX_RANGE_Q)
     assert last_check < first_read
+
+
+def test_a_column_whose_q_type_differs_from_the_schema_fails_the_task(monkeypatch, tmp_path):
+    _partition(tmp_path)
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), types={"price": 7}))
+
+    with pytest.raises(
+        RuntimeError, match=r"'price' has q type 'j', but the inferred schema has 'f'"
+    ):
+        _rows(tmp_path)
+    assert not any(query == sym_reader._READ_ROWS_Q for query, _ in fake_kx.calls)
+
+
+@pytest.mark.parametrize(
+    ("type_char", "q_type", "matches"),
+    [
+        ("s", 20, True),
+        ("s", 11, True),
+        ("s", 10, False),
+        ("j", 7, True),
+        ("j", 9, False),
+        ("C", 0, True),
+        ("C", 87, True),
+        ("C", 10, False),
+        (" ", 0, True),
+    ],
+)
+def test_q_types_match_their_meta_characters(type_char, q_type, matches):
+    assert sym_reader._q_type_matches(type_char, q_type) is matches
 
 
 def test_null_symbols_become_empty_strings(monkeypatch, tmp_path):
@@ -611,6 +673,37 @@ def test_column_values_unwrap_pykx_atom_wrappers():
     )
 
     assert values == {"sym": ["AAPL"], "type": ["T"]}
+
+
+class _TypedQVector:
+    def __init__(self, q_type, values):
+        self.t = q_type
+        self._values = values
+
+    def py(self, raw=False):
+        return self._values
+
+
+@pytest.mark.parametrize(
+    ("q_type", "values", "expected"),
+    [
+        (1, [True, False], [True, False]),
+        (9, [1.5, float("inf")], [1.5, float("inf")]),
+        (11, ["AAPL", ""], ["AAPL", ""]),
+        (20, ["AAPL", "MSFT"], ["AAPL", "MSFT"]),
+        (
+            2,
+            [uuid.UUID(int=1), uuid.UUID(int=0)],
+            ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000000"],
+        ),
+    ],
+)
+def test_simple_columns_convert_once_per_column(monkeypatch, q_type, values, expected):
+    monkeypatch.setattr(
+        sym_reader, "_plain_python_value", lambda _: pytest.fail("converted value by value")
+    )
+
+    assert sym_reader._vector_to_values(_TypedQVector(q_type, values)) == expected
 
 
 def test_column_values_stringify_unconverted_foreign_wrappers():

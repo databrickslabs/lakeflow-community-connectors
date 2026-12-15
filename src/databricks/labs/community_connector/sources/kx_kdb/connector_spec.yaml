@@ -17,9 +17,13 @@ connection:
       description: >
         Directory that holds the KX license (kc.lic or k4.lic), for example
         /Volumes/<catalog>/<schema>/<volume>/keys/. Every other bootstrap file
-        must be in the same Unity Catalog Volume. Without an offline bundle,
-        `QLIC` points at this directory and PyKX and KDB-X must already be in
-        the pipeline environment. On Databricks, customers must provide a
+        must be in the same Unity Catalog Volume. A Python process that cannot
+        import PyKX (such as the managed-ingestion schema worker) installs the
+        pykx, toml and dill wheels from a `pykx` directory inside this
+        directory or next to it, for example
+        /Volumes/<catalog>/<schema>/<volume>/pykx/. Without an offline bundle,
+        `QLIC` points at this directory and KDB-X must already be in the
+        pipeline environment. On Databricks, customers must provide a
         commercial KX license whose terms permit third-party-cloud use.
 
     - name: kdbx_license_file_path

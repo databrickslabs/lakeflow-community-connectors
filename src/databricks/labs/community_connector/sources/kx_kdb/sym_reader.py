@@ -9,7 +9,7 @@ import os
 import stat
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from datetime import time as time_of_day
 from decimal import Decimal
 from typing import Iterable, Iterator, List
@@ -44,6 +44,7 @@ _READ_DOT_D_Q = "{[p] get hsym p}"
 _COLUMN_COUNTS_Q = "{[paths] {count get hsym x} each paths}"
 _MAP_COLUMNS_Q = "{[paths] {get hsym x} each paths}"
 _MAPPED_COUNTS_Q = "{[columns] count each columns}"
+_MAPPED_TYPES_Q = "{[columns] type each columns}"
 # q lambdas do not capture outer locals, so ``idx`` is projected explicitly.
 # Timespans (16h) become nanosecond longs because Python timedelta drops
 # sub-microsecond precision. Month, date, minute, second, and time columns
@@ -53,6 +54,29 @@ _READ_ROWS_Q = (
     "$[16h=type v; `long$v; (type v) in 13 14 17 18 19h; "
     "{$[null x; (::); string x]} each v; v]}[idx] each columns}"
 )
+# q type number of a column vector for each ``meta`` type character. Symbol
+# columns are stored enumerated (20h-76h); nested columns are general lists
+# (0h) or mapped nested lists (77h and above).
+_Q_TYPE_NUMBERS = {
+    "b": 1,
+    "g": 2,
+    "x": 4,
+    "h": 5,
+    "i": 6,
+    "j": 7,
+    "e": 8,
+    "f": 9,
+    "c": 10,
+    "s": 11,
+    "p": 12,
+    "m": 13,
+    "d": 14,
+    "z": 15,
+    "n": 16,
+    "u": 17,
+    "v": 18,
+    "t": 19,
+}
 # ``sym`` count and, for each picked enumerated column, its largest index in
 # the row range (-1 for a column that is not enumerated).
 _SYMBOL_INDEX_RANGE_Q = (
@@ -135,7 +159,7 @@ def _sym_file_signature(sym_file: str) -> tuple[int, int]:
     return info.st_size, info.st_mtime_ns
 
 
-def _ensure_sym_domain(kx, hdb_root_path: str) -> str:
+def ensure_sym_domain(kx, hdb_root_path: str) -> str:
     """Load the root ``sym`` domain so enumerated columns decode to symbols."""
     sym_file = _sym_file_path(hdb_root_path)
     signature = _sym_file_signature(sym_file)
@@ -206,7 +230,7 @@ def read_partition_shape(
         return shape
 
     kx = prepare_pykx(runtime_config)
-    _ensure_sym_domain(kx, hdb_root_path)
+    ensure_sym_domain(kx, hdb_root_path)
     try:
         columns = _text_list(kx.q(_READ_DOT_D_Q, hdb_child_path(partition_path, ".d")))
     except Exception as exc:
@@ -461,7 +485,7 @@ def read_kdb_row_range(
         )
 
     kx = prepare_pykx(runtime_config)
-    _ensure_sym_domain(kx, hdb_root_path)
+    ensure_sym_domain(kx, hdb_root_path)
     # Map every column once; each chunk then indexes the mapped vectors instead
     # of opening the files again over FUSE.
     columns = kx.q(
@@ -477,6 +501,7 @@ def read_kdb_row_range(
                 f"Table partition {partition_path} has column lengths {counts} but was "
                 f"planned with {total_rows} rows; it changed after the batch was planned."
             )
+        _check_column_types(kx, partition_path, columns, physical_columns, column_defs)
         symbol_columns = [
             column["name"]
             for column in column_defs
@@ -508,6 +533,47 @@ def read_kdb_row_range(
         # Unmaps the column files before the next task in this worker.
         del columns
         gc.collect()
+
+
+def _check_column_types(
+    kx, partition_path: str, columns, physical_columns: list[str], column_defs: List[dict]
+) -> None:
+    """Fail when a column's q type differs from the type in the inferred schema.
+
+    The schema comes from one date; a later date that stores a column with
+    another type would otherwise be coerced, and values could change or become
+    nulls without an error.
+    """
+    expected = {column["name"]: str(column.get("q_type") or "") for column in column_defs}
+    actual = _int_list(kx.q(_MAPPED_TYPES_Q, columns))
+    for name, q_type in zip(physical_columns, actual):
+        want = expected.get(name, "")
+        if want and not _q_type_matches(want, q_type):
+            raise RuntimeError(
+                f"Table partition {partition_path} column {name!r} has q type "
+                f"{_q_type_name(q_type)}, but the inferred schema has {want!r}. A column "
+                "must keep its type across dates; rewrite the partition with the schema "
+                "type, or set start_date after this date to skip it."
+            )
+
+
+def _q_type_matches(type_char: str, q_type: int) -> bool:
+    if type_char == "s":
+        return q_type == 11 or 20 <= q_type <= 76
+    number = _Q_TYPE_NUMBERS.get(type_char)
+    if number is not None:
+        return q_type == number
+    # Uppercase and blank meta characters describe nested columns.
+    return q_type == 0 or q_type >= 77
+
+
+def _q_type_name(q_type: int) -> str:
+    if 20 <= q_type <= 76:
+        return "'s' (enumerated)"
+    if q_type == 0 or q_type >= 77:
+        return f"{q_type}h (nested list)"
+    names = {number: char for char, number in _Q_TYPE_NUMBERS.items()}
+    return f"{names[q_type]!r}" if q_type in names else f"{q_type}h"
 
 
 def _check_symbol_indexes(
@@ -581,7 +647,8 @@ def _column_values(
 
 
 _Q_INTEGER_NULLS = {5: -(2**15), 6: -(2**31), 7: -(2**63)}
-_Q_EPOCH = datetime(2000, 1, 1)
+# q temporal values count from 2000.01.01 and carry no time zone; they are read as UTC.
+_Q_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
 def _raw_integer_values(vector):
@@ -629,22 +696,42 @@ def _raw_temporal_values(vector):
 
 
 def _vector_to_values(vector):
+    """Convert one q column vector to a list of plain Python values, once per column."""
     raw_integers = _raw_integer_values(vector)
     if raw_integers is not None:
         return raw_integers
     raw_temporals = _raw_temporal_values(vector)
     if raw_temporals is not None:
         return raw_temporals
-    vector = to_python(vector)
-    if isinstance(vector, (bytes, bytearray)):
+    q_type = getattr(vector, "t", None)
+    values = to_python(vector)
+    if isinstance(values, (bytes, bytearray)):
         # A q char vector (type c) converts to one bytes object; each byte is a row.
-        return list(bytes(vector).decode("latin-1"))
-    if isinstance(vector, str):
-        return [vector]
+        return list(bytes(values).decode("latin-1"))
+    if isinstance(values, str):
+        return [values]
+    convert = _simple_column_converter(q_type)
+    if convert is not None and isinstance(values, list):
+        return convert(values)
+    # General lists (nested values or q-formatted strings) need each element.
     try:
-        return [_plain_python_value(value) for value in list(vector)]
+        return [_plain_python_value(value) for value in list(values)]
     except TypeError:
-        return [_plain_python_value(vector)]
+        return [_plain_python_value(values)]
+
+
+def _simple_column_converter(q_type):
+    """Return the list conversion for a q vector type whose ``.py()`` is already plain."""
+    if q_type in (1, 8, 9, 11) or (q_type is not None and 20 <= q_type <= 76):
+        # Booleans, reals, floats, symbols and enumerated symbols.
+        return list
+    if q_type == 2:
+        return _guid_texts
+    return None
+
+
+def _guid_texts(values: list) -> list:
+    return [None if value is None else str(value) for value in values]
 
 
 def _plain_python_value(value):

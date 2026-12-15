@@ -112,6 +112,7 @@ class _DiscoveryCache(ProcessLocal):
                 root.root_path,
                 root.date_partitions,
                 normalized_table,
+                known=cached,
             )
             partitions = _candidate_table_partitions(
                 root.date_partitions,
@@ -309,24 +310,35 @@ def _find_table_boundaries(
     root_path: str,
     date_partitions: tuple[str, ...],
     table_name: str,
+    known: _TableDiscovery | None = None,
 ) -> tuple[str, str, str]:
-    actual_name = ""
-    first_partition = ""
-    for date_partition in date_partitions:
-        for child_name in _scan_child_directories(hdb_child_path(root_path, date_partition)):
-            if child_name.lower() == table_name:
-                actual_name = child_name
-                first_partition = date_partition
+    """Return the table's directory name and its first and newest dates.
+
+    With ``known`` (an earlier discovery of the same table), dates up to its
+    newest date are not listed again: HDB dates are immutable, so only later
+    dates can add a newer partition.
+    """
+    if known is not None:
+        actual_name, first_partition = known.actual_name, known.first_partition
+        floor = known.latest_partition
+    else:
+        actual_name = ""
+        first_partition = ""
+        for date_partition in date_partitions:
+            for child_name in _scan_child_directories(hdb_child_path(root_path, date_partition)):
+                if child_name.lower() == table_name:
+                    actual_name = child_name
+                    first_partition = date_partition
+                    break
+            if actual_name:
                 break
-        if actual_name:
-            break
+        if not actual_name:
+            raise ValueError(f"Table {table_name!r} was not found under the HDB root")
+        floor = first_partition
 
-    if not actual_name:
-        raise ValueError(f"Table {table_name!r} was not found under the HDB root")
-
-    latest_partition = first_partition
+    latest_partition = floor
     for date_partition in reversed(date_partitions):
-        if date_partition < first_partition:
+        if date_partition <= floor:
             break
         if _table_directory_exists(root_path, date_partition, actual_name):
             latest_partition = date_partition

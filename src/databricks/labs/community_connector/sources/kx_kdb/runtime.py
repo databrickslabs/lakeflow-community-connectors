@@ -85,7 +85,6 @@ _SUBPROCESS_TIMEOUT_SECONDS = 1200
 # Longer than one install, so a waiting process fails only if the installing
 # process is stuck outside its own subprocess timeout.
 _NODE_LOCK_TIMEOUT_SECONDS = _SUBPROCESS_TIMEOUT_SECONDS + 300
-_LICENSE_ENV_VARS = frozenset({"KDB_LICENSE_B64", "KDB_K4LICENSE_B64"})
 _LICENSE_FILE_NAMES = ("kc.lic", "k4.lic", "kx.lic")
 _LICENSE_KIND_FILE_NAMES = {"kc": "kc.lic", "k4": "k4.lic"}
 # install_kdb.sh writes kc.lic for --b64lic and k4.lic for --k4b64lic.
@@ -122,8 +121,8 @@ _INSTALLER_ENV_ALLOWLIST = frozenset(
 class PyKxRuntimeConfig:
     """Runtime configuration required to initialize PyKX safely.
 
-    ``offline_bundle_identity`` is the bundle's ``(size, mtime_ns)`` seen on
-    the driver, so every worker installs the same file. ``pykx_wheel_directory``
+    Every node installs the bundle only if its copy matches
+    ``offline_bundle_sha256``, so all nodes install the same file. ``pykx_wheel_directory``
     holds the PyKX wheels for processes that cannot import PyKX.
     """
 
@@ -131,7 +130,6 @@ class PyKxRuntimeConfig:
     license_b64: str | None = dataclasses.field(default=None, repr=False)
     license_file_name: str = "kc.lic"
     offline_bundle_path: str | None = None
-    offline_bundle_identity: tuple[int, int] | None = None
     offline_bundle_sha256: str | None = None
     pykx_wheel_directory: str | None = None
 
@@ -215,7 +213,6 @@ def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
         license_b64=license_b64 or None,
         license_file_name=_license_file_name(license_kind, detected_license_name),
         offline_bundle_path=bundle_path or None,
-        offline_bundle_identity=_file_identity(bundle_path) if bundle_path else None,
         offline_bundle_sha256=expected_sha256,
         pykx_wheel_directory=_probe_pykx_wheel_directory(license_directory),
     )
@@ -224,9 +221,9 @@ def build_runtime_config(options: dict[str, str]) -> PyKxRuntimeConfig:
 def _within_license_volume(path: str, license_directory: str, option: str) -> str:
     """Require a bootstrap file to sit in the license directory's UC Volume.
 
-    Pipeline table options can supply keys that the connection leaves unset,
-    so bootstrap files are limited to the Volume the connection owner chose
-    for ``license_volume_path``.
+    The connector cannot tell connection keys from table keys, so bootstrap
+    files are limited to the Volume the connection owner chose for
+    ``license_volume_path``.
     """
     if not path:
         return path
@@ -320,14 +317,6 @@ def _sha256_option(options: dict[str, str]) -> str | None:
     return value
 
 
-def _file_identity(path: str) -> tuple[int, int] | None:
-    try:
-        info = os.stat(_fuse_path(path))
-    except OSError:
-        return None
-    return info.st_size, info.st_mtime_ns
-
-
 def _probe_offline_bundle(license_directory: str) -> str:
     """Look for a staged KDB-X bundle next to the license directory.
 
@@ -394,7 +383,6 @@ def _runtime_key(config: PyKxRuntimeConfig) -> str:
         config.license_b64 or "",
         config.license_file_name,
         config.offline_bundle_path or "",
-        repr(config.offline_bundle_identity),
         config.offline_bundle_sha256 or "",
         config.pykx_wheel_directory or "",
         repr(PYKX_WHEEL_REQUIREMENTS) if config.pykx_wheel_directory else "",
@@ -568,6 +556,7 @@ def _run_pip_wheel_install(
         "--only-binary=:all:",
         "--require-hashes",
         "--ignore-installed",
+        "--no-cache-dir",
         "--find-links",
         str(wheels),
         "--target",
@@ -575,16 +564,9 @@ def _run_pip_wheel_install(
         "-r",
         str(requirements),
     ]
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in _LICENSE_ENV_VARS
-        and value not in config.secrets
-        and not key.startswith("PIP_")
-        and key not in {"PYTHONPATH", "PYTHONHOME"}
-    }
-    # No pip configuration file can add an index or other wheel locations.
-    env["PIP_CONFIG_FILE"] = os.devnull
+    # Same allow-list as install_kdb.sh; no pip configuration file can add an
+    # index or other wheel locations.
+    env = {**_installer_env(home), "PIP_CONFIG_FILE": os.devnull}
     label = f"PyKX wheel install from {config.pykx_wheel_directory!r}"
     result = _run_subprocess(
         command, config=config, label=label, timeout=_SUBPROCESS_TIMEOUT_SECONDS, env=env
@@ -837,7 +819,6 @@ def _localize_offline_bundle(config: PyKxRuntimeConfig, target_dir: Path) -> Pat
     if not source:
         raise RuntimeError("Offline KDB-X install bundle path is empty.")
     source_path = Path(_fuse_path(source))
-    _check_source_identity(config, source_path)
     local_path = target_dir / source_path.name
 
     errors = []
@@ -865,30 +846,7 @@ def _localize_offline_bundle(config: PyKxRuntimeConfig, target_dir: Path) -> Pat
     return local_path
 
 
-def _check_source_identity(config: PyKxRuntimeConfig, source_path: Path) -> None:
-    expected = config.offline_bundle_identity
-    if expected is None:
-        return
-    try:
-        info = os.stat(source_path)
-    except OSError:
-        return
-    if (info.st_size, info.st_mtime_ns) != tuple(expected):
-        raise RuntimeError(
-            f"Offline KDB-X bundle {config.offline_bundle_path!r} changed after this "
-            "pipeline update started; restart the update so every worker installs "
-            "the same bundle."
-        )
-
-
 def _verify_local_bundle(config: PyKxRuntimeConfig, local_path: Path) -> None:
-    expected = config.offline_bundle_identity
-    size = local_path.stat().st_size
-    if expected is not None and size != expected[0]:
-        raise RuntimeError(
-            f"Offline KDB-X bundle copy has {size} bytes, but the bundle had "
-            f"{expected[0]} bytes when the pipeline update started."
-        )
     if not config.offline_bundle_sha256:
         raise RuntimeError(
             f"Offline KDB-X bundle {config.offline_bundle_path!r} has no pinned "
