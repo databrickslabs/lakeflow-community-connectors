@@ -199,12 +199,15 @@ nested-column companion files), and `sym`.
 | `kdbx_license_kind` | No | `k4` or `kc`; selects `--k4b64lic`/`k4.lic` or `--b64lic`/`kc.lic`; defaults to the license file name, otherwise `kc` |
 | `discovery_sample_dates` | No | Date count used for table discovery; `0` scans all |
 
-In a managed pipeline, table options reach the connector only through the
-connection's `externalOptionsAllowList`, which lists no connection or
-bootstrap option, so the bootstrap options above always come from the
-connection. The connector receives connection and table options together and
-cannot tell where a key came from, so the bootstrap options can also only
-select files inside the Volume of `license_volume_path`.
+The parameters above belong on the connection. On a test managed pipeline, a
+table option could not replace a value set on the connection, but it could
+fill a parameter that the connection left unset, even though the connection's
+`externalOptionsAllowList` did not list it. `read_table_metadata` rejects
+these names, and the unsupported options below, when it receives table
+options alone, as in `ingest.py` pipelines; the managed pipeline did not pass
+table options to that call. Every other call receives connection and table
+options merged and cannot tell where a key came from, so the bootstrap
+options can only select files inside the Volume of `license_volume_path`.
 When `license_volume_path` is not inside a Unity Catalog Volume,
 `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
 bundle is looked for. These options are rejected: `kdbx_install_mode`,

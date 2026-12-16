@@ -29,6 +29,7 @@ from pyspark.sql.types import (
 
 from databricks.labs.community_connector.libs.utils import parse_value
 from databricks.labs.community_connector.sources.kx_kdb import conversion, filesystem, sym_reader
+from databricks.labs.community_connector.sources.kx_kdb import kx_kdb as kx_kdb_mod
 from databricks.labs.community_connector.sources.kx_kdb import runtime as runtime_mod
 from databricks.labs.community_connector.sources.kx_kdb.kx_kdb import KxKdbLakeflowConnect
 from databricks.labs.community_connector.sources.kx_kdb.runtime import (
@@ -407,6 +408,33 @@ def _merged_options(tmp_path, **table_options):
         "kdbx_offline_bundle_sha256": _digest(keys / "l64-bundle.zip"),
         **table_options,
     }
+
+
+def _spec_connection_keys() -> list[str]:
+    spec = yaml.safe_load(_SPEC_PATH.read_text(encoding="utf-8"))
+    return sorted(parameter["name"] for parameter in spec["connection"]["parameters"])
+
+
+def test_the_connector_knows_every_connection_parameter_of_the_spec():
+    assert sorted(kx_kdb_mod._CONNECTION_OPTIONS) == _spec_connection_keys()
+
+
+@pytest.mark.parametrize("option", _spec_connection_keys() + list(UNSUPPORTED_BOOTSTRAP_OPTIONS))
+def test_table_options_naming_a_connection_option_fail_table_setup(tmp_path, option):
+    connector = KxKdbLakeflowConnect(_merged_options(tmp_path))
+
+    with pytest.raises(ValueError, match=rf"connection options \['{option}'\]"):
+        connector.read_table_metadata("trades", {"end_date": "2024.01.01", option: "x"})
+
+
+def test_table_options_without_connection_options_pass_table_setup(tmp_path):
+    connector = KxKdbLakeflowConnect(_merged_options(tmp_path))
+
+    metadata = connector.read_table_metadata(
+        "trades", {"start_date": "2024.01.01", "end_date": "2024.01.01", "missing_columns": "null"}
+    )
+
+    assert metadata["ingestion_type"] == "append"
 
 
 @pytest.mark.parametrize("option", UNSUPPORTED_BOOTSTRAP_OPTIONS)

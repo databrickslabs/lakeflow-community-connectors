@@ -146,14 +146,18 @@ directory, such a process fails with an error that names the wheels to stage.
 
 ## Security boundaries
 
-- Bootstrap options (`license_volume_path`, `kdbx_license_file_path`,
+- Connection options (`hdb_root_path`, `discovery_sample_dates` and the
+  bootstrap options `license_volume_path`, `kdbx_license_file_path`,
   `kdbx_license_kind`, `kdbx_offline_bundle_path` and
-  `kdbx_offline_bundle_sha256`) come from the connection. In a managed
-  pipeline, table options reach the connector only through the connection's
-  `externalOptionsAllowList`, which lists none of them, so a pipeline cannot
-  set or change them. The connector receives connection and table options
-  together and cannot tell where a key came from, so it also limits bootstrap
-  files to the Volume of `license_volume_path`. Bootstrap files need
+  `kdbx_offline_bundle_sha256`) belong on the connection. On a test managed
+  pipeline, a table option could not replace a value set on the connection,
+  but it could fill an option that the connection left unset, even though the
+  connection's `externalOptionsAllowList` did not list it. To keep a table
+  from filling a bootstrap option, set it on the connection. In pipelines
+  that pass table options to the metadata call (`ingest.py`), a table option
+  with one of these names fails the update. Reads receive connection and
+  table options together, so bootstrap files are also limited to the Volume
+  of `license_volume_path`. Bootstrap files need
   `license_volume_path` inside a Unity Catalog Volume
   (`/Volumes/<catalog>/<schema>/<volume>/...`); for any other path,
   `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no
@@ -216,9 +220,10 @@ directory, such a process fails with an error that names the wheels to stage.
 | `min_partition_age_minutes` | `0` | Minimum time since a date's last file change before it is admitted |
 | `missing_columns` | `fail` | `fail` stops at an older date whose `.d` lists a column without a file; `null` reads such columns as nulls and logs a warning. The newest date always needs every column |
 
-Table options pass to the connector only if they are in the connection's
-`externalOptionsAllowList` (see `connector_spec.yaml`). In a managed ingestion
-pipeline, put them under `connector_options.community_connector_options.options`;
+The connection's `externalOptionsAllowList` lists these options (see
+`connector_spec.yaml`); a test managed pipeline did not enforce that list
+(see Security boundaries). In a managed ingestion pipeline, put table options
+under `connector_options.community_connector_options.options`;
 `table_configuration` only takes ingestion controls there, and other keys in it
 are not passed to the connector:
 

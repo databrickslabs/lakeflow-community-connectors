@@ -3097,16 +3097,32 @@ def register_lakeflow_source(spark):
     # An incomplete newest date whose files have not changed for this long is
     # logged as a warning: its writer has probably stopped.
     _STALE_DATE_SECONDS = 24 * 60 * 60
+    # The connection parameters in connector_spec.yaml. A managed pipeline lets a
+    # table option fill one that the connection leaves unset, and merged options
+    # cannot show where a key came from. read_table_metadata rejects them where it
+    # gets the table options alone (ingest.py pipelines).
+    _CONNECTION_OPTIONS = (
+        "hdb_root_path",
+        "license_volume_path",
+        KDBX_LICENSE_FILE_PATH_OPTION,
+        KDBX_LICENSE_KIND_OPTION,
+        KDBX_OFFLINE_BUNDLE_PATH_OPTION,
+        KDBX_OFFLINE_BUNDLE_SHA256_OPTION,
+        "discovery_sample_dates",
+    )
 
 
     class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """Read immutable KDB HDB date partitions through the Lakeflow connector APIs.
 
-        Connection and table options arrive merged in ``options``, so the connector
-        cannot tell where a key came from. On managed ingestion, table options pass
-        only through the connection's ``externalOptionsAllowList`` (the keys in
-        ``external_options_allowlist``), which lists no bootstrap key. KDB-X setup
-        also reads only files inside the Unity Catalog Volume of
+        Connection and table options arrive merged in ``options`` and in every
+        read call, so those calls cannot tell where a key came from. On managed
+        ingestion a value set on the connection wins over a table option of the
+        same name, but a table option can fill a connection option that the
+        connection leaves unset. ``read_table_metadata`` rejects connection and
+        bootstrap keys when it receives table options alone, as in ``ingest.py``
+        pipelines. KDB-X setup also reads only files inside the Unity Catalog
+        Volume of
         ``license_volume_path`` and rejects unsupported bootstrap keys (see
         ``build_runtime_config``).
         """
@@ -3138,6 +3154,14 @@ def register_lakeflow_source(spark):
             return self._schema_cache[cache_key]
 
         def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
+            connection_keys = sorted(
+                set(table_options).intersection((*_CONNECTION_OPTIONS, *UNSUPPORTED_BOOTSTRAP_OPTIONS))
+            )
+            if connection_keys:
+                raise ValueError(
+                    f"Table {table_name!r} sets connection options {connection_keys} in its "
+                    "table options. Set them on the Unity Catalog connection instead."
+                )
             self._actual_table_name(table_name)
             self._validate_table_options(table_options)
             return {"primary_keys": None, "cursor_field": None, "ingestion_type": "append"}
