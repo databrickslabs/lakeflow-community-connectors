@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakeflow-community-connectors-google-sheets-docs"
-version = "0.1.0"
+version = "0.1.1"
 description = "Google Sheets & Docs connector for Lakeflow Community Connectors"
 requires-python = ">=3.10"
 dependencies = [

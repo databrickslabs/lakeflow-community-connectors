@@ -95,6 +95,11 @@ def _decode_dict_option(option_name: str, value: str | None) -> dict:
     return decoded
 
 
+def _is_delete_flow(options: dict[str, str]) -> bool:
+    """Whether the read asks for a table's deleted records (``cdc_with_deletes``)."""
+    return options.get(IS_DELETE_FLOW) == "true"
+
+
 # PySpark's DataSource API requires camelCase method names and inherits
 # semantics from the parent class, so per-method docstrings are redundant.
 # pylint: disable=invalid-name,missing-function-docstring
@@ -120,7 +125,7 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         return {}
 
     def read(self, start: dict) -> (Iterator[tuple], dict):
-        is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
+        is_delete_flow = _is_delete_flow(self.options)
         # Strip delete flow options before passing to connector
         table_options = {
             k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
@@ -163,6 +168,16 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
         schema: StructType,
         lakeflow_connect: LakeflowConnect,
     ):
+        # The partitioned protocol has no delete-reading method, so this reader
+        # can only return upserted records. A delete stream applies every record
+        # it reads as a delete, so reading upserts here would delete them.
+        if _is_delete_flow(options):
+            raise ValueError(
+                f"LakeflowPartitionedStreamReader cannot read the delete flow "
+                f"('{IS_DELETE_FLOW}=true') of table '{options.get(TABLE_NAME)}'. "
+                f"Deleted records are read through read_table_deletes() on the "
+                f"simple stream reader."
+            )
         self.options = options
         self.schema = schema
         self.lakeflow_connect = lakeflow_connect
@@ -392,13 +407,23 @@ class LakeflowSource(DataSource):
         return self.lakeflow_connect.get_table_schema(table, self.options)
 
     def reader(self, schema: StructType):
+        # Deleted records are only read by the streaming delete flow. A batch
+        # read would return upserted records under a delete-flow request.
+        if _is_delete_flow(self.options):
+            raise ValueError(
+                f"'{IS_DELETE_FLOW}=true' is only supported on streaming reads "
+                f"(table '{self.options.get(TABLE_NAME)}')."
+            )
         return LakeflowBatchReader(self.options, schema, self.lakeflow_connect)
 
     def streamReader(self, schema: StructType):
         # Use the partitioned DataSourceStreamReader when the connector
         # implements SupportsPartitionedStream and the table opts in.
         # Otherwise, delegate to super() which raises PySparkNotImplementedError,
-        # causing Spark to fall back to simpleStreamReader().
+        # causing Spark to fall back to simpleStreamReader(). The delete flow
+        # always takes the simple reader: only it calls read_table_deletes().
+        if _is_delete_flow(self.options):
+            return super().streamReader(schema)
         if isinstance(self.lakeflow_connect, SupportsPartitionedStream):
             table = self.options[TABLE_NAME]
             if self.lakeflow_connect.is_partitioned(table):
