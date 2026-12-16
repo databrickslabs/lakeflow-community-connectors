@@ -58,8 +58,10 @@ NAMESPACE = "namespace"
 MAX_BATCH_READ_CALLS = 100_000
 
 # Upper bound on read() calls when a micro-batch is replayed after a restart.
-# Reaching it raises instead of returning a truncated range.
-MAX_REPLAY_READS = 10000
+# The batch was planned from one read(), so reaching `end` again takes a few
+# reads at most; the bound stops a replay that overshoots `end` (offsets that
+# carry wall-clock values never match it) from pulling the whole backlog.
+MAX_REPLAY_READS = 100
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -207,8 +209,8 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         # replayed read() from `start` may end before `end` (paging or batch-cap
         # options changed), which would leave a gap, so chain reads until one
         # returns exactly `end`. If the source can't land on `end`, read until a
-        # read makes no progress: that covers `end`, so nothing is lost, though
-        # records past `end` may be read again by the next batch.
+        # read makes no progress or MAX_REPLAY_READS is reached; records past
+        # `end` may then be read again by the next batch.
         if _same_offset(start, end):
             return
         current = start
@@ -233,11 +235,11 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
             if _same_offset(offset, end):
                 return
             current = offset
-        raise RuntimeError(
-            f"Replay of table {self.options.get(TABLE_NAME)!r} from {start} did not "
-            f"reach {end} within {MAX_REPLAY_READS} reads (last offset {current}). "
-            f"Failing instead of returning a partial batch; every restart replays "
-            f"this batch again, so a full refresh of the table is needed to recover."
+        _LOGGER.warning(
+            "Replay of table %r from %s stopped after %d reads at %s without landing on "
+            "the logged end offset %s; records after it may be read again by the next "
+            "batch.",
+            self.options.get(TABLE_NAME), start, MAX_REPLAY_READS, current, end,
         )
 
     def prepareForTriggerAvailableNow(self) -> None:

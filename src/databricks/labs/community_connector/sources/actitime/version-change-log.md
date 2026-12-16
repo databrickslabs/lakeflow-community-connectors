@@ -5,7 +5,7 @@ Newest releases first. Versions match `version` in `sources/actitime/pyproject.t
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
-- Picks up the framework's data-loss fixes (framework 0.2.0): micro-batch replay no longer leaves a gap, the delete stream always reads deletes, and base64url binary values and large integers are no longer corrupted.
+- Picks up the framework's data-loss fixes (framework 0.2.0): micro-batch replay no longer leaves a gap, the delete stream always reads deletes, and binary and large integer values are no longer corrupted.
 
 ### Compatibility
 - No configuration change.

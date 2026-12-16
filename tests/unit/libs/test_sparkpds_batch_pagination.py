@@ -185,3 +185,29 @@ def test_same_offset_compares_json_not_python_equality():
     assert same({"k": (1, 2)}, {"k": [1, 2]})
     assert same({"a": 1, "b": 2}, {"b": 2, "a": 1})
     assert same(None, None)
+
+
+def test_ingestion_agent_read_table_returns_every_page_of_an_opted_in_table():
+    from databricks.labs.community_connector.sparkpds.ingestion_agent_datasource import (  # pylint: disable=import-outside-toplevel
+        ReadTableOp,
+    )
+
+    connector = _ScriptedConnector(
+        [
+            (None, ([1, 2], {"page": 2})),
+            ({"page": 2}, ([3], None)),
+        ]
+    )
+    records = ReadTableOp().produce(connector, table_name="t", table_options={})
+    assert [r["id"] for r in records] == [1, 2, 3]
+
+
+def test_ingestion_agent_read_table_reads_a_default_table_once():
+    from databricks.labs.community_connector.sparkpds.ingestion_agent_datasource import (  # pylint: disable=import-outside-toplevel
+        ReadTableOp,
+    )
+
+    connector = _DefaultConnector([(None, ([1, 2], {"page": 2}))])
+    records = ReadTableOp().produce(connector, table_name="t", table_options={})
+    assert [r["id"] for r in records] == [1, 2]
+    assert connector.calls == [None]

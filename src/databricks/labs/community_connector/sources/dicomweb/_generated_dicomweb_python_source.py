@@ -55,7 +55,6 @@ from pyspark.sql.types import (
 )
 from urllib.error import HTTPError
 import base64
-import binascii
 import logging
 import math
 import urllib.error
@@ -204,41 +203,24 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    _BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]+={0,2}")
-
-
     def _decode_base64(value: str) -> Optional[bytes]:
-        """Strictly decode standard base64, then base64url; ``None`` if neither applies.
+        """Strictly decode standard base64; ``None`` if the string is not base64.
 
-        Lenient decoding silently drops characters outside the alphabet (base64url ``-``
-        and ``_``, for example), returning the wrong bytes. Only ASCII whitespace, as in
-        line-wrapped base64, is ignored. A string valid in both alphabets decodes as
-        standard base64.
+        Lenient decoding silently drops characters outside the alphabet, so text and
+        base64url values came back as the wrong bytes. Only line breaks, as in
+        line-wrapped base64, are ignored. base64url is not decoded: it can't be told
+        apart from text such as ``user_123``, so a connector that knows a field is
+        base64url decodes it itself.
         """
-        compact = "".join(value.split())
+        compact = value.replace("\r", "").replace("\n", "")
         try:
             return base64.b64decode(compact, validate=True)
         except ValueError:  # binascii.Error, or non-ASCII input
-            pass
-        # Text such as "hello-world" also uses only base64url characters. Decode as
-        # base64url only a string containing "-" or "_" whose length is a multiple of 4
-        # and that round-trips; anything else is left for hex and UTF-8.
-        if (
-            ("-" in compact or "_" in compact)
-            and len(compact) % 4 == 0
-            and _BASE64URL_PATTERN.fullmatch(compact)
-        ):
-            try:
-                decoded = base64.urlsafe_b64decode(compact)
-            except binascii.Error:
-                return None
-            if base64.urlsafe_b64encode(decoded).decode("ascii") == compact:
-                return decoded
-        return None
+            return None
 
 
     def _decode_string_to_bytes(value: str) -> bytes:
-        """Decode a string as base64 (standard, then base64url), then hex, then UTF-8."""
+        """Decode a string as base64, then hex, then UTF-8."""
         decoded = _decode_base64(value)
         if decoded is not None:
             return decoded
@@ -2264,8 +2246,10 @@ def register_lakeflow_source(spark):
     MAX_BATCH_READ_CALLS = 100_000
 
     # Upper bound on read() calls when a micro-batch is replayed after a restart.
-    # Reaching it raises instead of returning a truncated range.
-    MAX_REPLAY_READS = 10000
+    # The batch was planned from one read(), so reaching `end` again takes a few
+    # reads at most; the bound stops a replay that overshoots `end` (offsets that
+    # carry wall-clock values never match it) from pulling the whole backlog.
+    MAX_REPLAY_READS = 100
 
     _LOGGER = logging.getLogger(__name__)
 
@@ -2413,8 +2397,8 @@ def register_lakeflow_source(spark):
             # replayed read() from `start` may end before `end` (paging or batch-cap
             # options changed), which would leave a gap, so chain reads until one
             # returns exactly `end`. If the source can't land on `end`, read until a
-            # read makes no progress: that covers `end`, so nothing is lost, though
-            # records past `end` may be read again by the next batch.
+            # read makes no progress or MAX_REPLAY_READS is reached; records past
+            # `end` may then be read again by the next batch.
             if _same_offset(start, end):
                 return
             current = start
@@ -2439,11 +2423,11 @@ def register_lakeflow_source(spark):
                 if _same_offset(offset, end):
                     return
                 current = offset
-            raise RuntimeError(
-                f"Replay of table {self.options.get(TABLE_NAME)!r} from {start} did not "
-                f"reach {end} within {MAX_REPLAY_READS} reads (last offset {current}). "
-                f"Failing instead of returning a partial batch; every restart replays "
-                f"this batch again, so a full refresh of the table is needed to recover."
+            _LOGGER.warning(
+                "Replay of table %r from %s stopped after %d reads at %s without landing on "
+                "the logged end offset %s; records after it may be read again by the next "
+                "batch.",
+                self.options.get(TABLE_NAME), start, MAX_REPLAY_READS, current, end,
             )
 
         def prepareForTriggerAvailableNow(self) -> None:

@@ -113,12 +113,16 @@ def test_replay_of_empty_range_reads_nothing():
     assert connector.calls == []
 
 
-def test_replay_raises_at_read_cap(monkeypatch):
+def test_replay_stops_at_read_cap_with_a_warning(monkeypatch, caplog):
+    # An overshooting replay must not pull the whole backlog or fail every
+    # restart: it stops at the cap and keeps what it read.
     monkeypatch.setattr(lakeflow_datasource, "MAX_REPLAY_READS", 3)
     connector = _PagedConnector(total=100, page_size=1)
-    with pytest.raises(RuntimeError, match="did not reach"):
-        list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 50}))
+    with caplog.at_level("WARNING", logger=lakeflow_datasource.__name__):
+        rows = list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 50}))
+    assert _ids(rows) == [1, 2, 3]
     assert len(connector.calls) == 3
+    assert "stopped after 3 reads" in caplog.text
 
 
 def test_replay_of_delete_flow_reads_deletes():

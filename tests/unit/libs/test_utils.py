@@ -331,22 +331,32 @@ class TestBinaryType:
         result = parse_value("48656c6c6f", BinaryType())
         assert result == b"Hello"
 
-    def test_base64url_string_decoding(self):
-        # Lenient base64 decoding would drop "-" and "_" and return b"\x01\x02\x03".
+    def test_base64url_string_is_kept_as_text(self):
+        # Lenient base64 decoding dropped "-" and "_" and returned b"\x01\x02\x03".
+        # base64url can't be told apart from text, so it is kept as its text.
         raw = bytes([0xFB, 0xFF, 0xBF, 0x01, 0x02, 0x03])
         encoded = base64.urlsafe_b64encode(raw).decode()
         assert encoded == "-_-_AQID"
-        assert parse_value(encoded, BinaryType()) == raw
+        assert parse_value(encoded, BinaryType()) == b"-_-_AQID"
 
-    def test_padded_base64url_string_decoding(self):
-        raw = bytes([0xFB, 0xFF, 0x01, 0x02])
-        encoded = base64.urlsafe_b64encode(raw).decode()
-        assert encoded.endswith("=") and ("-" in encoded or "_" in encoded)
-        assert parse_value(encoded, BinaryType()) == raw
-
-    @pytest.mark.parametrize("text", ["hello-world", "my_file", "snake_case_name", "a-b"])
-    def test_text_with_hyphen_or_underscore_stays_text(self, text):
-        # These use only base64url characters but are not base64url values.
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "hello-world",
+            "my_file",
+            "snake_case_name",
+            "a-b",
+            "user_123",
+            "my-files",
+            "abc-def_ghij",
+            "test data",
+            "test\u00a0data",
+            "abcd\u3000efgh",
+        ],
+    )
+    def test_text_stays_text(self, text):
+        # Each would decode as base64 or base64url if "-"/"_" were accepted or
+        # spaces were stripped.
         assert parse_value(text, BinaryType()) == text.encode("utf-8")
 
     def test_line_wrapped_base64_decoding(self):

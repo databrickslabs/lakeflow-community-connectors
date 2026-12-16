@@ -2,8 +2,6 @@
 
 import base64
 import math
-import binascii
-import re
 from decimal import Decimal, InvalidOperation
 from datetime import datetime
 from typing import Any, Optional
@@ -163,41 +161,24 @@ def _parse_timestamp(value: Any) -> datetime:
     raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-_BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]+={0,2}")
-
-
 def _decode_base64(value: str) -> Optional[bytes]:
-    """Strictly decode standard base64, then base64url; ``None`` if neither applies.
+    """Strictly decode standard base64; ``None`` if the string is not base64.
 
-    Lenient decoding silently drops characters outside the alphabet (base64url ``-``
-    and ``_``, for example), returning the wrong bytes. Only ASCII whitespace, as in
-    line-wrapped base64, is ignored. A string valid in both alphabets decodes as
-    standard base64.
+    Lenient decoding silently drops characters outside the alphabet, so text and
+    base64url values came back as the wrong bytes. Only line breaks, as in
+    line-wrapped base64, are ignored. base64url is not decoded: it can't be told
+    apart from text such as ``user_123``, so a connector that knows a field is
+    base64url decodes it itself.
     """
-    compact = "".join(value.split())
+    compact = value.replace("\r", "").replace("\n", "")
     try:
         return base64.b64decode(compact, validate=True)
     except ValueError:  # binascii.Error, or non-ASCII input
-        pass
-    # Text such as "hello-world" also uses only base64url characters. Decode as
-    # base64url only a string containing "-" or "_" whose length is a multiple of 4
-    # and that round-trips; anything else is left for hex and UTF-8.
-    if (
-        ("-" in compact or "_" in compact)
-        and len(compact) % 4 == 0
-        and _BASE64URL_PATTERN.fullmatch(compact)
-    ):
-        try:
-            decoded = base64.urlsafe_b64decode(compact)
-        except binascii.Error:
-            return None
-        if base64.urlsafe_b64encode(decoded).decode("ascii") == compact:
-            return decoded
-    return None
+        return None
 
 
 def _decode_string_to_bytes(value: str) -> bytes:
-    """Decode a string as base64 (standard, then base64url), then hex, then UTF-8."""
+    """Decode a string as base64, then hex, then UTF-8."""
     decoded = _decode_base64(value)
     if decoded is not None:
         return decoded
