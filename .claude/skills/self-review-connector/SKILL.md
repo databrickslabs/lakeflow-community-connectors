@@ -17,6 +17,9 @@ markdown report at
 - Top 3–5 prioritized recommendations.
 - Per-section findings with `path:line` citations so the developer
   can navigate to each spot in seconds.
+- The **connector overview** at the top (see
+  `tools/scripts/README.md`). The report is posted to the PR, so every
+  connector PR carries the overview.
 
 The skill **does not modify connector code or run agents**. Output is
 the input to a fix loop, not part of one.
@@ -76,9 +79,23 @@ Cite a path on every finding except where genuinely none exists
 (e.g. "no record-mode run on file"). Citations are what make the
 report actionable.
 
+### Connector overview (before the checks)
+
+Generate the overview from the connector itself and paste it, unedited,
+into the report under its own heading (see the layout below):
+
+```bash
+python tools/scripts/connector_overview.py {{source_name}}
+```
+
+What it shows and how it is built: `tools/scripts/README.md`. The
+overview is not scored. If the script fails, put its one-line error
+under the heading instead and fix the cause: a connector whose tables
+cannot be listed in simulate mode also fails B9/B10.
+
 ---
 
-### Section A — Connector implementation (13 checks)
+### Section A — Connector implementation (14 checks)
 
 Source under audit:
 `src/databricks/labs/community_connector/sources/{{source_name}}/{{source_name}}.py`
@@ -93,11 +110,12 @@ Source under audit:
 | A6 | MAJOR | Admission control: every incremental table reads `max_records_per_batch` from `table_options`. Append-only tables use server-side limit (Strategy B), not client-side truncation | `grep -nE "max_records_per_batch" ...` cross-checked with ingestion type per table |
 | A7 | MAJOR | All `requests.get/post/put/delete/patch` and `Session.*` calls have `timeout=` | `grep -nE "(requests\\.\\|self\\.session\\.)(get\\|post\\|put\\|delete\\|patch)\\(" ...` then visual check |
 | A8 | MINOR | Schemas use `LongType` not `IntegerType`; `StructType` not `MapType` | `grep -nE "IntegerType\\|MapType" ...` |
-| A9 | MINOR | `get_table_schema` does not flatten nested fields | spot-check schemas for `StructType` returns |
+| A9 | MINOR | `get_table_schema` does not flatten nested fields (a top-level copy of a nested cursor or key, required by A14, is the one allowed exception) | spot-check schemas for `StructType` returns |
 | A10 | MAJOR | Imports clean — no imports outside `sources/{{source_name}}/`, `interface/`, `libs/`, `requests`, `pyspark`, std-lib | `grep -nE "^(from\\|import) " ...` |
 | A11 | MAJOR | Pylint clean on connector source — same gate as `.github/workflows/pylint.yml` and the `tools/scripts/precommit_pylint.sh` PreToolUse hook | see "Running pylint" below |
 | A12 | MAJOR | Connector does **not** implement the experimental ingestion-agent surface (still in design). | `grep -nE "SupportsIngestionAgent\|AgentOperation\|agent_operations\(\)" src/.../sources/{{source_name}}/` — must be empty |
 | A13 | BLOCKER | Source package exposes a `<Source>DataSource(LakeflowSource)` subclass binding the connector via `_lakeflow_connect_cls`, so it can register via `spark.dataSource.register` / `find_data_source`. Leaves `_format_name` at its default. | `grep -nE "class \\w+DataSource\\(LakeflowSource\\)" src/.../sources/{{source_name}}/__init__.py` and verify `_lakeflow_connect_cls\\s*=` is set |
+| A14 | BLOCKER | Every `cursor_field` and every `primary_keys` entry returned by `read_table_metadata` is a **top-level** column of that table's schema (no dotted path like `attributes.updated_at`). Managed ingestion only resolves top-level columns for these: a nested cursor fails pipeline analysis with `SEQUENCE_BY_COLUMN_NOT_FOUND`, and a nested key is quoted as one literal column name that doesn't exist. *Fix: add a top-level copy of the nested value to `get_table_schema()` and every record.* | for each table, `m = read_table_metadata(t, {})`; require every name in `m.get('primary_keys', [])` and `m.get('cursor_field')` (if set) to be in `get_table_schema(t, {}).fieldNames()` (run via simulator). Also `grep -nE '"(cursor_field|primary_keys)":[^\n]*"[^"]+\.[^"]+"' src/.../sources/{{source_name}}/{{source_name}}.py` |
 
 #### Running pylint (A11)
 
@@ -187,7 +205,7 @@ that weren't hit (`coverage.endpoints_in_spec − coverage.endpoints_hit`).
 
 ---
 
-### Section C — Artifacts (13 checks)
+### Section C — Artifacts (14 checks)
 
 | # | Severity | Artifact | Path | Validation |
 |---|---|---|---|---|
@@ -204,6 +222,7 @@ that weren't hit (`coverage.endpoints_in_spec − coverage.endpoints_hit`).
 | C11 | BLOCKER | Prebuilt wheel in sync | `wheelhouse/{{source_name}}/` | `python tools/scripts/build_wheelhouse.py {{source_name}} --check` exits 0: exactly one wheel, named `lakeflow_community_connectors_{{source_name}}-<version>-py3-none-any.whl` with `<version>` from `pyproject.toml`, built from the current source, and its declared `lakeflow-community-connectors` range includes the framework version. Fail with the remediation the script prints. |
 | C12 | BLOCKER | Version bumped | `src/.../sources/{{source_name}}/pyproject.toml` | `python tools/scripts/build_wheelhouse.py {{source_name}} --check --base origin/master` reports no "bump `version`" error: if the wheel's contents changed since `master`, the version must differ from `master`'s. A connector not on `master` yet passes. |
 | C13 | MAJOR | Bump size matches the change | `git diff origin/master -- src/.../sources/{{source_name}}/` | skip if the version didn't change. Otherwise apply the Versioning rules in `CONTRIBUTING.md`: `warn` if the diff changes a primary key, cursor field, `ingestion_type`, column type, nested struct shape or offset format, makes an optional parameter or table option required, or removes/renames a table, column, connection parameter, table option or auth method, but the bump isn't MAJOR; or adds a table/option/auth method with only a PATCH bump. Cite the line that drives the expected bump. |
+| C14 | BLOCKER | Change log | `src/.../sources/{{source_name}}/version-change-log.md` | `python tools/scripts/build_wheelhouse.py {{source_name}} --check` reports no change-log error: the file exists, every `## ` heading is `## <version> — <YYYY-MM-DD> - <MAJOR\|MINOR\|PATCH\|INITIAL>`, the newest entry is for the `pyproject.toml` version, and versions decrease down the file. If the version changed since `master`, also check the new entry's type matches the bump and, for MAJOR, that Upgrade instructions say what users must do. |
 
 ---
 
@@ -259,6 +278,9 @@ with this layout:
 **Overall: 87 / 100 — ALMOST**
 
 Run at: 2026-05-06T15:32:00Z
+
+<output of `python tools/scripts/connector_overview.py {{source_name}}`:
+a "## Connector overview" heading, a Mermaid diagram and a table>
 
 ## Top recommendations
 

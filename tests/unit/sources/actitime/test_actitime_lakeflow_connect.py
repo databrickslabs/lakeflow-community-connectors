@@ -1,10 +1,14 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from unittest.mock import patch
 
+from databricks.labs.community_connector.source_simulator import MODE_SIMULATE
 from databricks.labs.community_connector.sources.actitime.actitime import (
     ActitimeLakeflowConnect,
 )
-from tests.unit.sources.test_suite import LakeflowConnectTests
+from tests.unit.sources.test_suite import (
+    LakeflowConnectTests,
+    _resolve_env_mode_for_simulator,
+)
 
 
 class TestActitimeConnector(LakeflowConnectTests):
@@ -42,6 +46,20 @@ class TestActitimeConnector(LakeflowConnectTests):
     # (395 days of range / 7-day window). Bump the cap so the suite's
     # convergence assertion still has headroom for a few outliers.
     read_termination_max_iterations = 100
+
+    # The simulator corpus holds fixed dates (through 2026-09-04) while the
+    # connector's first-run window is relative to ``_init_date``. In
+    # simulate mode, pin the init-time clock just past the corpus so the
+    # suite doesn't start failing as wall-clock time moves past the data.
+    _PINNED_INIT_DATE = date(2026, 9, 10)
+
+    @classmethod
+    def setup_class(cls):
+        super().setup_class()
+        if _resolve_env_mode_for_simulator(cls.simulator_source) != MODE_SIMULATE:
+            return  # live runs record against the real clock
+        cls.connector._init_date = cls._PINNED_INIT_DATE
+        cls.connector._init_ts_iso = cls._PINNED_INIT_DATE.isoformat()
 
     # ------------------------------------------------------------------
     # Issue #178 — per-user fan-out on /timetrack and /leavetime

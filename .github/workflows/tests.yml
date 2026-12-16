@@ -111,8 +111,9 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED_FILES"
 
-          # Check libs
-          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/libs/|tests/unit/libs/)'; then
+          # Check libs (also covers tools/scripts/connector_overview.py, whose tests read the
+          # zendesk and dicomweb connectors through the shared test harness and simulator)
+          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/|source_simulator/|interface/|sources/(zendesk|dicomweb)/)|tests/unit/(libs/|tools/|sources/(test_suite\.py|zendesk/|dicomweb/))|tools/scripts/connector_overview\.py)'; then
             echo "libs=true" >> $GITHUB_OUTPUT
           else
             echo "libs=false" >> $GITHUB_OUTPUT
@@ -252,6 +253,9 @@ jobs:
       - name: Run libs tests
         run: |
           pytest tests/unit/libs/ -v
+      - name: Run tools tests
+        run: |
+          pytest tests/unit/tools/ -v
 
   # Test pipeline
   test-pipeline:
