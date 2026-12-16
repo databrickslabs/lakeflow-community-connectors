@@ -41,6 +41,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import logging
 import requests
 
 
@@ -329,6 +330,11 @@ def register_lakeflow_source(spark):
             For tables that cannot be incrementally read, return None as the offset to
             read the entire table in one batch. Non-checkpointable synthetic offsets can
             be used to split the data into multiple batches.
+
+            Batch (snapshot) reads follow the same protocol from start_offset None and
+            stop when the returned offset is None, {} or equal to start_offset. Return
+            {} or None only once the whole table has been returned: a snapshot apply
+            deletes every row the read did not return.
 
             Args:
                 table_name: The name of the table to read.
@@ -1515,6 +1521,12 @@ def register_lakeflow_source(spark):
     NAMESPACE_PREFIX = "namespacePrefix"
     NAMESPACE = "namespace"
 
+    # Upper bound on read_table calls in one batch read. Generous enough for any
+    # real table; it only stops a connector that never stops returning offsets.
+    MAX_BATCH_READ_CALLS = 100_000
+
+    _LOGGER = logging.getLogger(__name__)
+
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
         """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -1538,6 +1550,42 @@ def register_lakeflow_source(spark):
                 f"got: {decoded!r}"
             )
         return decoded
+
+
+    def _same_offset(a: dict | None, b: dict | None) -> bool:
+        """Compare offsets the way PySpark's stream wrapper does: as JSON."""
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+    def _read_all_pages(
+        lakeflow_connect: LakeflowConnect,
+        table_name: str,
+        table_options: dict[str, str],
+        max_calls: int = MAX_BATCH_READ_CALLS,
+    ) -> Iterator[dict]:
+        """Yield every record of ``table_name`` by following read_table's offsets.
+
+        A batch read must see the whole table: a snapshot apply deletes every row
+        the read does not return. read_table may split a table across calls with
+        offsets, so keep calling it, passing the previous end offset, until it
+        returns ``None``, ``{}`` or its start offset. Records from a call that
+        returns its start offset are dropped, as the streaming path drops them
+        (an unchanged offset means no new data). Records are yielded lazily.
+        """
+        start = None
+        for _ in range(max_calls):
+            records, end = lakeflow_connect.read_table(table_name, start, table_options)
+            if start is not None and _same_offset(end, start):
+                return
+            yield from records
+            if end is None or end == {}:
+                return
+            start = end
+        raise RuntimeError(
+            f"read_table for table '{table_name}' returned a new offset on each of "
+            f"{max_calls} calls without finishing; refusing to return a partial "
+            f"batch read. Last offset: {start!r}"
+        )
 
 
     def _decode_dict_option(option_name: str, value: str | None) -> dict:
@@ -1693,7 +1741,15 @@ def register_lakeflow_source(spark):
                         self.table_name, self.options
                     )
                     return [InputPartition(json.dumps(p)) for p in partition_descs]
-                except Exception:
+                except Exception as e:
+                    # Fall back to the paginated read_table path, which reads the
+                    # whole table; log so a broken get_partitions is not invisible.
+                    _LOGGER.warning(
+                        "get_partitions failed for table '%s'; falling back to "
+                        "read_table pagination: %r",
+                        self.table_name,
+                        e,
+                    )
                     self._supports_partition = False
             return [InputPartition(None)]
 
@@ -1710,7 +1766,7 @@ def register_lakeflow_source(spark):
                     self.table_name, partition_desc, self.options
                 )
             else:
-                records, _ = self.lakeflow_connect.read_table(self.table_name, None, self.options)
+                records = _read_all_pages(self.lakeflow_connect, self.table_name, self.options)
             return map(lambda x: parse_value(x, self.schema), records)
 
         def _read_table_metadata(self):

@@ -96,6 +96,11 @@ class LakeflowConnect(ABC):
         read the entire table in one batch. Non-checkpointable synthetic offsets can
         be used to split the data into multiple batches.
 
+        Batch (snapshot) reads follow the same protocol from start_offset None and
+        stop when the returned offset is None, {} or equal to start_offset. Return
+        {} or None only once the whole table has been returned: a snapshot apply
+        deletes every row the read did not return.
+
         Args:
             table_name: The name of the table to read.
             start_offset: The offset to start reading from. None only on the
