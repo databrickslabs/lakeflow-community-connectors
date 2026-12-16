@@ -20,7 +20,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 - Downgrading is safe for every connector in this repository. For a partitioned connector with a `cdc_with_deletes` table, it brings back the wrong deletes.
 
 ### References
-- PR: TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/384
 
 ## 0.1.0 — 2026-11-03 - INITIAL
 
