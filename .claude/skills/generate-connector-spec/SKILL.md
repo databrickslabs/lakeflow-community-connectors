@@ -125,6 +125,7 @@ For each parameter, document:
 - `type`: The data type (string, integer, boolean, etc.)
 - `required`: Whether the parameter is required (true/false within its context)
 - `description`: A brief description of the parameter's purpose
+- `secret: true`: on every credential (API keys, tokens, passwords, client secrets, private keys), as the existing specs do (e.g. `sources/actitime/connector_spec.yaml`).
 
 For `auth_methods`, also include:
 - `name`: A short identifier for the auth method (e.g., `api_token`, `oauth`, `service_account`)
@@ -133,7 +134,8 @@ For `auth_methods`, also include:
 **Important**: Do NOT include table-specific options in the connection parameters.
 
 ### External Options Allowlist
-- Review all `read_table`, `get_table_schema`, and `read_table_metadata` methods to identify table-specific options accessed from `table_options`.
+- Review all `read_table`, `get_table_schema`, and `read_table_metadata` methods to identify table-specific options accessed from `table_options`. Follow `table_options` into every helper, module and partition reader it is passed to: options read in a utils module or a per-table reader are the ones most often left out. Run `grep -rnE "(table_)?options(\.get\(|\[)" src/databricks/labs/community_connector/sources/{{source_name}}/` and account for every key.
+- Include `max_records_per_batch` and any window, page-size or start-date option.
 - Compile all unique option names into a comma-separated string.
 - Common table-specific options include:
   - Resource identifiers (e.g., `owner`, `repo`, `account_id`)
