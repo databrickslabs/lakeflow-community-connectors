@@ -18,7 +18,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - Downgrading to 1.0.1 is safe for data already ingested, but brings back the replay gap.
 
 ### References
-- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/383
 
 ## 1.0.0 — 2026-11-04 - MAJOR
 

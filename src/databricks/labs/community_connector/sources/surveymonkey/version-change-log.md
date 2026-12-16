@@ -18,7 +18,7 @@ Newest releases first. Versions match `version` in `sources/surveymonkey/pyproje
 - Downgrading to 0.1.0 is safe for data already ingested, but brings back the replay gap.
 
 ### References
-- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/383
 
 ## 0.1.0 — 2026-11-03 - INITIAL
 
