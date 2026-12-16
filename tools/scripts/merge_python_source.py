@@ -9,6 +9,8 @@ This script combines:
 2. src/databricks/labs/community_connector/interface/lakeflow_connect.py (LakeflowConnect base class)
 2b. src/databricks/labs/community_connector/interface/supports_partition.py (partition support mixins)
 2c. src/databricks/labs/community_connector/interface/supports_namespaces.py (namespace support mixin)
+2d. shared libraries under src/databricks/labs/community_connector/libs/ that the source imports
+    (see SHARED_LIBRARIES)
 3. src/databricks/labs/community_connector/sources/{source_name}/*.py (source library files, in dependency order)
 4. src/databricks/labs/community_connector/sources/{source_name}/{source_name}.py (main source connector implementation)
 5. src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py (PySpark data source registration)
@@ -36,6 +38,17 @@ from typing import Dict, List, Optional
 SCRIPT_DIR = Path(__file__).parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
 EXCLUDE_CONFIG_PATH = SCRIPT_DIR / "merge_exclude_config.json"
+
+# Shared libraries a source may import, keyed by module prefix, with their files
+# (relative to the community_connector package) in dependency order. Spark pickles
+# the merged source to its Python workers, which do not have this package
+# installed, so an imported library must be inlined like the source's own files.
+SHARED_LIBRARIES = {
+    "databricks.labs.community_connector.libs.simulated_source": [
+        "libs/simulated_source/store.py",
+        "libs/simulated_source/api.py",
+    ],
+}
 
 
 def load_exclude_config() -> Dict:
@@ -182,6 +195,17 @@ def get_source_lib_files(source_name: str) -> List[Path]:
 
     # Order files by import dependencies using topological sort
     return order_by_dependencies(lib_files, source_name)
+
+
+def get_shared_library_files(contents: List[str]) -> List[Path]:
+    """Return the SHARED_LIBRARIES files imported by any of the given file contents."""
+    package_dir = PROJECT_ROOT / "src" / "databricks" / "labs" / "community_connector"
+    files = []
+    for module_prefix, rel_paths in SHARED_LIBRARIES.items():
+        pattern = re.compile(rf"^\s*(from|import)\s+{re.escape(module_prefix)}\b", re.MULTILINE)
+        if any(pattern.search(content) for content in contents):
+            files.extend(package_dir / rel_path for rel_path in rel_paths)
+    return files
 
 
 def order_by_dependencies(files: List[Path], source_name: str) -> List[Path]:
@@ -440,6 +464,7 @@ def deduplicate_imports(
         "from databricks.labs.community_connector.sparkpds.lakeflow_datasource import",
         "from databricks.labs.community_connector.sources.",
         "from databricks.labs.community_connector.interface",
+        *(f"from {module_prefix}" for module_prefix in SHARED_LIBRARIES),
     ]
 
     # Track 'from X import Y' style imports to merge them
@@ -646,6 +671,13 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
         lib_contents = []
         for lib_file in lib_files:
             lib_contents.append((lib_file, read_file_content(lib_file)))
+
+        # Shared libraries go first: the source's own files may import them.
+        shared_files = get_shared_library_files(
+            [source_content] + [content for _, content in lib_contents]
+        )
+        lib_files = shared_files + lib_files
+        lib_contents = [(f, read_file_content(f)) for f in shared_files] + lib_contents
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -888,15 +920,10 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
         "from databricks.labs.community_connector.",
         "import databricks.labs.community_connector.",
     ]
-    allowed_import_patterns = [
-        "from databricks.labs.community_connector.libs.simulated_source.",
-    ]
     leaked = []
     for line_num, line in enumerate(merged_lines, 1):
         stripped = line.strip()
         if any(stripped.startswith(p) for p in leaked_import_patterns):
-            if any(stripped.startswith(a) for a in allowed_import_patterns):
-                continue
             leaked.append((line_num, stripped))
     if leaked:
         error_lines = "\n".join(f"  line {num}: {text}" for num, text in leaked)

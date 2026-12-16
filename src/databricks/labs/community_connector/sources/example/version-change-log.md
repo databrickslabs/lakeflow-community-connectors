@@ -2,6 +2,23 @@
 
 Newest releases first. Versions match `version` in `sources/example/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.1.2 — 2026-12-16 - PATCH
+
+### Changes
+- The merged source file (`_generated_example_python_source.py`) is self-contained again: it inlines the simulated source library instead of importing it from `databricks.labs.community_connector`. On a cluster without that package installed, Spark failed to create the data source on its Python workers with `ModuleNotFoundError: No module named 'databricks.labs'`.
+
+### Compatibility
+- No configuration change.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Safe. Downgrading brings back the worker import error when the framework package is not installed.
+
+### References
+- PR: __PR__
+
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes

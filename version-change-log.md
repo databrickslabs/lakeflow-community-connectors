@@ -2,6 +2,23 @@
 
 Newest releases first. Versions match `version` in the root `pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.2.1 — 2026-12-16 - PATCH
+
+### Changes
+- The simulated source's `get_api` / `reset_api` singleton lives in a holder object instead of a module `global` and a module-level lock. The merged source file inlines this library inside a function that Spark pickles to its Python workers; there a `global` statement does not see the function's variable, and a lock cannot be pickled. Behavior in a normal import is unchanged.
+
+### Compatibility
+- No API change. `get_api` and `reset_api` keep their signatures and behavior.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Safe.
+
+### References
+- PR: __PR__
+
 ## 0.2.0 — 2026-12-16 - MINOR
 
 ### Changes
