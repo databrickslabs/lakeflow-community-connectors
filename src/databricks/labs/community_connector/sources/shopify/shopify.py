@@ -304,9 +304,9 @@ class ShopifyLakeflowConnect(LakeflowConnect):
         ``cursor_field > watermark`` and capped at ``self._init_time``.
 
         Honors ``max_records_per_batch`` for admission control: when
-        reached, finishes draining records in the current order that
-        share the last-emitted cursor, then stops at that order
-        boundary so later orders are not fetched in this microbatch.
+        reached, finishes reading the current order in full, then
+        stops before the next order so later orders are not fetched
+        in this microbatch.
         The child cursor is not monotonic across orders — parents are
         sorted by order ``updated_at``, not by the child's cursor — so
         the cap point is not a well-defined child-cursor cut. A later
@@ -369,9 +369,6 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                     continue
                 # Defensive: drop records past init_time cap.
                 if ts and ts > self._init_time:
-                    continue
-                # Soft cap: drain remaining ties in this order only.
-                if cap_hit and (not ts or ts != max_seen):
                     continue
                 rec = dict(item)
                 rec["shop"] = self.shop
