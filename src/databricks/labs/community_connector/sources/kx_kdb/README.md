@@ -25,7 +25,9 @@ supported.
 ## Prerequisites
 
 - A Unity Catalog Volume containing the HDB.
-- `READ VOLUME` for the Lakeflow pipeline identity.
+- `READ VOLUME` for the Lakeflow pipeline identity. Grant write access on the
+  license Volume only to the connection owner (see
+  [Security boundaries](#security-boundaries)).
 - PyKX (`pykx==4.0.0b5`). The connector package declares it, so installing
   the connector installs it in the pipeline environment. Managed ingestion
   infers the schema in an analysis worker that runs the connector without the
@@ -157,7 +159,10 @@ directory, such a process fails with an error that names the wheels to stage.
   that pass table options to the metadata call (`ingest.py`), a table option
   with one of these names fails the update. Reads receive connection and
   table options together, so bootstrap files are also limited to the Volume
-  of `license_volume_path`. Bootstrap files need
+  of `license_volume_path`. When the connection leaves them unset, table
+  options can still select another bundle (with its digest) or license in
+  that Volume, so grant write access on it only to the connection owner.
+  Bootstrap files need
   `license_volume_path` inside a Unity Catalog Volume
   (`/Volumes/<catalog>/<schema>/<volume>/...`); for any other path,
   `kdbx_offline_bundle_path` and `kdbx_license_file_path` are rejected and no

@@ -20,13 +20,16 @@ locally through PyKX.
 │   │   ├── .d
 │   │   ├── sym
 │   │   ├── time
-│   │   └── price
+│   │   ├── price
+│   │   └── size
 │   └── QUOTES/
 │       ├── .d
 │       ├── sym
 │       ├── time
 │       ├── bid
-│       └── ask
+│       ├── ask
+│       ├── bsize
+│       └── asize
 ```
 
 `sym` is the root KDB symbol enumeration. Date directories must use the
