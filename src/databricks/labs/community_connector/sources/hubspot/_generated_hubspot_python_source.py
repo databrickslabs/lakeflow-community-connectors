@@ -48,6 +48,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import logging
 import requests
 
 
@@ -1364,6 +1365,18 @@ def register_lakeflow_source(spark):
     NAMESPACE_PREFIX = "namespacePrefix"
     NAMESPACE = "namespace"
 
+    # Upper bound on read() calls when a micro-batch is replayed after a restart.
+    # Reaching it raises instead of returning a truncated range.
+    MAX_REPLAY_READS = 10000
+
+    _LOGGER = logging.getLogger(__name__)
+
+
+    def _offset_key(offset) -> str:
+        # Offsets round-trip through Spark's offset log as JSON, so compare their
+        # serialized form; sort keys so key order doesn't matter.
+        return json.dumps(offset, sort_keys=True)
+
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
         """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -1450,12 +1463,34 @@ def register_lakeflow_source(spark):
             return rows, offset
 
         def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
-            # TODO: This does not ensure the records returned are identical across repeated calls.
-            # For append-only tables, the data source must guarantee that reading from the same
-            # start offset will always yield the same set of records.
-            # For tables ingested as incremental CDC, it is only necessary that no new changes
-            # are missed in the returned records.
-            return self.read(start)[0]
+            # Spark calls this to replay a micro-batch whose offsets were logged but
+            # not committed before a restart. One read() from `start` can now end
+            # before `end` (smaller pages, a different batch cap), and the next batch
+            # starts at `end`, so the records in between would be lost. Chain reads
+            # until a read returns exactly `end`. If the source can't land on `end`,
+            # read until it makes no progress: that covers `end`, so nothing is lost,
+            # though records past `end` may be read again by the next batch.
+            end_key = _offset_key(end)
+            current = start
+            for _ in range(MAX_REPLAY_READS):
+                records, offset = self.read(current)
+                if _offset_key(offset) == _offset_key(current):
+                    # No progress: the live path drops these records too.
+                    _LOGGER.warning(
+                        "Replay of table %r from %s stopped at %s before reaching %s; "
+                        "records after %s may be read again by the next batch.",
+                        self.options.get(TABLE_NAME), start, current, end, end,
+                    )
+                    return
+                yield from records
+                if _offset_key(offset) == end_key:
+                    return
+                current = offset
+            raise RuntimeError(
+                f"Replay of table {self.options.get(TABLE_NAME)!r} from {start} did not "
+                f"reach {end} within {MAX_REPLAY_READS} reads (last offset {current}). "
+                f"Failing instead of returning a partial batch."
+            )
 
         def prepareForTriggerAvailableNow(self) -> None:
             # No need to do anything special here. Everything is handled in the __init__ method.
