@@ -6,7 +6,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### Changes
 - Compare `systemData.lastModifiedAt` cursors as parsed timestamps with 100-ns precision, not as strings. Purview writes `Z` with 7 fractional digits, which compares wrongly as a string against other ISO-8601 spellings, and Python 3.10's `datetime.fromisoformat` rejects 7 digits.
-- A batch in which no record has a parseable cursor is dropped with a warning, instead of being returned against an unchanged offset (which aborts the pipeline with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`).
+- A batch in which no record has a parseable cursor now fails the read with an error that names the table and an example value, instead of Spark's `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`. It means Purview changed its timestamp format, so the run stops rather than drop the rows.
 - README: note Microsoft's announcement that Purview Data Governance support ends Nov 12, 2027; correct where table options go for managed and `ingest.py` pipelines.
 
 ### Compatibility

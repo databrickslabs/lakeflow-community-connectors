@@ -240,7 +240,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         url = f"{self.endpoint}{_CATALOG_BASE}/dataProducts"
         record_iter = skip_top_paginate(self._session, url, params, "data_products")
         return self._incremental_from_iter(
-            record_iter, start_offset, transform=self._shape_data_product
+            record_iter, start_offset, transform=self._shape_data_product, label="data_products"
         )
 
     def _read_terms(
@@ -265,7 +265,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         url = f"{self.endpoint}{_CATALOG_BASE}/terms"
         record_iter = skip_top_paginate(self._session, url, params, "terms")
         return self._incremental_from_iter(
-            record_iter, start_offset, transform=self._shape_term
+            record_iter, start_offset, transform=self._shape_term, label="terms"
         )
 
     # ------------------------------------------------------------------ #
@@ -277,6 +277,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         record_iter: Iterator[dict[str, Any]],
         start_offset: dict,
         transform,
+        label: str = "records",
     ) -> tuple[Iterator[dict], dict]:
         """Apply the client-side incremental cursor over a record iterator.
 
@@ -325,6 +326,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         records: list[dict[str, Any]] = []
         max_seen = since
         max_seen_dt = since_dt
+        unparsed: list[Any] = []  # cursors of emitted records that didn't parse
         for raw in record_iter:
             cursor = self._record_cursor(raw)
             cursor_dt = self._parse_ts(cursor)
@@ -345,6 +347,8 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 continue
 
             records.append(transform(raw))
+            if cursor_dt is None:
+                unparsed.append(cursor)
             if cursor_dt is not None and (max_seen_dt is None or cursor_dt > max_seen_dt):
                 max_seen, max_seen_dt = cursor, cursor_dt
 
@@ -353,14 +357,15 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             # framework sees end_offset == start_offset and terminates. The
             # batch must be empty too: a non-empty batch that doesn't advance
             # the offset aborts the pipeline (SimpleDataSourceStreamReader
-            # contract). That can only happen if no emitted record had a
-            # parseable cursor, which a lastModifiedAt-CDC source shouldn't
-            # produce, so it is logged rather than dropped silently.
+            # contract). That only happens when no emitted record had a
+            # parseable cursor, i.e. Purview changed its timestamp format, so
+            # fail with a clear error instead of dropping the rows.
             if records:
-                _LOG.warning(
-                    "Dropping %d record(s) with no parseable "
-                    "systemData.lastModifiedAt; the offset cannot advance",
-                    len(records),
+                raise RuntimeError(
+                    f"Microsoft Purview {label}: {len(records)} record(s) have no "
+                    f"parseable systemData.lastModifiedAt (e.g. {unparsed[0]!r}), so the "
+                    "offset can't advance. Purview may have changed its timestamp "
+                    "format; please report this on the lakeflow-community-connectors repo."
                 )
             return iter([]), start_offset
 

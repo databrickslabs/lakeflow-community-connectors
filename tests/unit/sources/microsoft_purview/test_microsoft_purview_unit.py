@@ -487,6 +487,25 @@ class TestIncrementalEngine:
         assert [r["id"] for r in records] == ["before_cap"]
         assert end_offset == {"cursor": "2026-09-22T20:32:33Z"}
 
+    def test_saved_cursor_below_init_time_is_not_treated_as_caught_up(self):
+        """The early return when caught up compares the saved cursor with init
+        time. As strings, '...:33Z' > '...:33.500000+00:00', so a string compare
+        would return early and miss a record from between the two. Parsed,
+        the saved cursor is earlier, so the record at '...:33.2Z' is emitted."""
+        conn = _connector()
+        conn._init_ts = "2026-09-22T20:32:33.500000+00:00"
+        since = "2026-09-22T20:32:33Z"
+        assert since > conn._init_ts  # the string-compare trap
+        records, end_offset = _drain(
+            conn._incremental_from_iter(
+                iter([_rec("between", "2026-09-22T20:32:33.2Z")]),
+                {"cursor": since},
+                transform=lambda r: r,
+            )
+        )
+        assert [r["id"] for r in records] == ["between"]
+        assert end_offset == {"cursor": "2026-09-22T20:32:33.2Z"}
+
     def test_boundary_with_z_spelling_is_skipped(self):
         """A resumed run must skip the boundary record even when the saved
         cursor and the record use Purview's own 'Z' spelling."""
@@ -501,21 +520,30 @@ class TestIncrementalEngine:
         assert [r["id"] for r in records] == ["new"]
         assert end_offset == {"cursor": "2026-09-22T20:32:33.4438882Z"}
 
-    def test_batch_without_parseable_cursor_is_empty_and_logged(self, caplog):
+    def test_batch_without_parseable_cursor_fails_the_read(self):
         """A non-empty batch must advance the offset. If no record has a usable
-        cursor the offset can't move, so the batch is dropped (with a warning)
-        rather than returned against an unchanged offset, which would abort the
-        pipeline with SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE."""
+        cursor the offset can't move; rather than drop the rows (never
+        ingested) or return them against an unchanged offset (Spark's obscure
+        SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE), the read fails with an
+        error that names the table and an example value."""
         conn = _connector()
         start = {"cursor": "2026-05-01T00:00:00Z"}
         arrival = [_rec("nocursor", None), _rec("garbage", "not-a-timestamp")]
-        with caplog.at_level("WARNING", logger=mp.__name__):
-            records, end_offset = _drain(
-                conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
-            )
+        with pytest.raises(RuntimeError, match=r"Microsoft Purview terms: 2 record\(s\) have no "
+                                               r"parseable systemData.lastModifiedAt \(e.g. None\)"):
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
+                                        label="terms")
+
+    def test_old_records_without_progress_still_converge(self):
+        """No new records is not an error: the offset is echoed and the read converges."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("old", "2026-04-01T00:00:00Z")]
+        records, end_offset = _drain(
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
+        )
         assert records == []
         assert end_offset == start
-        assert "Dropping 2 record(s)" in caplog.text
 
 
 class TestParseTs:
