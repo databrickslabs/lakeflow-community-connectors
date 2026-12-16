@@ -8,8 +8,13 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from typing import Any, Iterator, Sequence
+from decimal import Decimal, InvalidOperation
+from typing import (
+    Any,
+    Iterator,
+    Optional,
+    Sequence,
+)
 import json
 import os
 import re
@@ -47,6 +52,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import binascii
 import logging
 import requests
 
@@ -103,12 +109,37 @@ def register_lakeflow_source(spark):
         return str(value)
 
 
+    # Larger exponents would make int() build a huge number before Spark rejects it as
+    # out of range for IntegerType/LongType.
+    _MAX_INTEGER_EXPONENT = 1000
+
+
     def _parse_integer(value: Any) -> int:
-        """Convert value to integer."""
-        if isinstance(value, str) and value.strip():
-            return int(float(value)) if "." in value else int(value)
-        if isinstance(value, (int, float)):
+        """Convert value to integer, rejecting values with a fractional part.
+
+        Strings are parsed with Decimal rather than float so large integral values such as
+        ``"9007199254740993.0"`` keep every digit. A non-integral value raises instead of
+        being truncated, since truncation silently changes the value (and can merge
+        distinct primary keys).
+        """
+        if isinstance(value, bool):
             return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            try:
+                number = Decimal(value.strip())
+            except InvalidOperation as e:
+                raise ValueError(f"Cannot convert {value} to integer") from e
+            if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
+                raise ValueError(f"Cannot convert {value} to integer")
+            if number != number.to_integral_value():
+                raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
+            return int(number)
         raise ValueError(f"Cannot convert {value} to integer")
 
 
@@ -166,15 +197,41 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    def _decode_string_to_bytes(value: str) -> bytes:
-        """Try to decode a string as base64, then hex, then UTF-8."""
+    _BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+
+
+    def _decode_base64(value: str) -> Optional[bytes]:
+        """Strictly decode standard base64, then base64url; ``None`` if neither applies.
+
+        Lenient decoding silently drops characters outside the alphabet (base64url ``-``
+        and ``_``, for example), returning the wrong bytes. Only ASCII whitespace, as in
+        line-wrapped base64, is ignored. A string valid in both alphabets decodes as
+        standard base64, as before.
+        """
+        compact = "".join(value.split())
         try:
-            return base64.b64decode(value)
-        except Exception:
+            return base64.b64decode(compact, validate=True)
+        except ValueError:  # binascii.Error, or non-ASCII input
             pass
+        # Unpadded strings and strings without "-" or "_" keep their previous meaning
+        # (UTF-8 text unless they are hex), so only clearly base64url values decode here.
+        if ("-" in compact or "_" in compact) and _BASE64URL_PATTERN.fullmatch(compact):
+            unpadded = compact.rstrip("=")
+            try:
+                return base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
+            except binascii.Error:
+                pass
+        return None
+
+
+    def _decode_string_to_bytes(value: str) -> bytes:
+        """Decode a string as base64 (standard, then base64url), then hex, then UTF-8."""
+        decoded = _decode_base64(value)
+        if decoded is not None:
+            return decoded
         try:
             return bytes.fromhex(value)
-        except Exception:
+        except ValueError:
             pass
         return value.encode("utf-8")
 
