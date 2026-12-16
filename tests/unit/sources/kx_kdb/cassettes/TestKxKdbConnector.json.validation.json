@@ -1,18 +1,18 @@
 {
   "version": 1,
-  "generated_at": "2026-12-11T14:38:19Z",
+  "generated_at": "2026-12-16T02:40:08Z",
   "endpoints": [],
   "summary": {
     "status": "clean",
     "source_kind": "filesystem",
-    "validation_mode": "record_contract_plus_licensed_managed_e2e_with_q_reconciliation",
+    "validation_mode": "record_contract_plus_licensed_managed_e2e_with_q_reconciliation_and_real_q_tests",
     "endpoints_total": 0,
     "endpoints_validated": 0,
     "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0,
-    "record_mode_tests_passed": 312,
+    "record_mode_tests_passed": 352,
     "record_mode_tests_skipped": 5,
-    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit fe21bb5)",
+    "connector_wheel": "wheelhouse/kx_kdb/lakeflow_community_connectors_kx_kdb-0.1.0-py3-none-any.whl (commit 48b7cbe)",
     "framework_wheel": "wheelhouse/_framework/lakeflow_community_connectors-0.1.0-py3-none-any.whl",
     "runtime": "serverless managed ingestion, DBR 19.16 (PREVIEW channel), Python 3.12, ARM64, KDB-X 5.0 from an offline bundle pinned by kdbx_offline_bundle_sha256",
     "pipeline_dependencies": "framework and connector wheels only",
@@ -23,11 +23,19 @@
     "q_null_mismatches": 0,
     "managed_incremental_new_date": "COMPLETED: one batch with the next date; the table still equals q",
     "managed_incremental_without_new_dates": "COMPLETED: no batch",
+    "table_option_not_in_allowlist_and_unset_on_connection": "reached the connector (kdbx_license_kind; the update failed on its invalid value)",
+    "table_option_set_on_connection": "ignored: a missing hdb_root_path in table options did not replace the connection value; the update COMPLETED",
     "sym_index_guard_managed": "FAILED as expected on the first date with an out-of-range sym index; no rows committed for it",
     "sym_index_guard_q_fixture": "pass",
     "conversion_old_vs_new_mismatches": 0,
     "header_probe_vs_q_mismatches": 0,
-    "q_timestamp_extremes": "exact: 0Wp, -0Wp and dates after 2262 keep q's value; z (datetime) columns convert"
+    "q_timestamp_extremes": "exact: 0Wp, -0Wp and dates after 2262 keep q's value; z (datetime) columns convert",
+    "ci_environment_tests": "349 passed, 8 skipped (Python 3.10, requirements/sources.txt: no pandas, numpy or pykx)",
+    "managed_runs_by_commit": "full refresh, incremental and no-op incremental on 60c8d1d; option precedence, sym guard, reset and checks on 48b7cbe, which only adds the table-option check in read_table_metadata and doc changes",
+    "utc_timestamps_vs_q": "min and max time per sampled date equal q's raw values read as UTC; 0 mismatches",
+    "column_type_check": "pass: a date whose column has another q type than the schema fails its task (real q and fake tests)",
+    "real_q_tests": "5 passed on a licensed serverless job (KDB-X 5.0)",
+    "pylint_repo_wide": "10.00/10 with the workflow flags"
   },
   "notes": [
     "KX KDB HDB is a filesystem source and makes no HTTP requests.",
@@ -39,6 +47,9 @@
     "On live q, PyKX's own conversion turns 0Wp and timestamps after 2262 into dates in the 1600s and 1700s, and cannot convert z columns; the connector now computes both types from their raw offsets from 2000.01.01, and the old and new paths still agree on sampled dates of the test HDB.",
     "On a partition written by q (.Q.dpft), the sym index check passed with the full sym file and failed with a sym file truncated below the largest index.",
     "Header probes of older dates matched q's partition checks on sampled dates (KDB-X 5.0 writes zero in vector header bytes 8-15).",
-    "install_kdb.sh --offline -y rejects a run without --b64lic/--k4b64lic, so the license stays on the installer command line."
+    "install_kdb.sh --offline -y rejects a run without --b64lic/--k4b64lic, so the license stays on the installer command line.",
+    "Timestamps are timezone-aware UTC. With the Spark session time zone set to UTC, min and max of time on sampled dates of the managed table equal q's raw values from 2000.01.01 read as UTC.",
+    "Table options: on the test managed pipeline, an option in connector_options.community_connector_options.options reached the connector although the connection's externalOptionsAllowList did not list it, when the connection left that option unset. An option already set on the connection kept the connection value. The managed pipeline did not pass these table options to read_table_metadata, so the connector's check there covers ingest.py pipelines; on managed pipelines the license Volume bound limits what a table option can select.",
+    "Real-q tests write partitions with q (.Q.dpft) and check the partition shape, the schema from q meta, an exact row range, the sym index check, and a column rewritten with another type."
   ]
 }
