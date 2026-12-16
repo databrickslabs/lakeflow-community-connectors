@@ -289,9 +289,12 @@ in each table's `table_configuration`.
    `{date_partition, row_offset, row_count, total_rows}` descriptors of at
    most `max_rows_per_task` rows.
 4. Each executor loads the root `sym` domain, checks that every schema column
-   exists and has `total_rows` rows, and reads only its rows, in slices of at
-   most 10,000 rows. Records are emitted as Python dictionaries, and null
-   symbols are ingested as empty strings. A task whose symbol columns hold an
+   exists, has `total_rows` rows and has the q type of the schema, and reads
+   only its rows, in slices of at most 10,000 rows. A column stored with
+   another type fails the task with an error that names the column and both
+   types; values are never coerced to null. Records are emitted as Python
+   dictionaries, q timestamps (`p` and `z`) are timezone-aware UTC values, and
+   null symbols are ingested as empty strings. A task whose symbol columns hold an
    index past the end of the loaded root `sym` file fails instead, before it
    yields a row, so nothing from that date is committed.
 5. The committed date offset prevents completed HDB dates from being read
@@ -301,8 +304,8 @@ in each table's `table_configuration`.
 
 - The schema comes from the first selected date partition. Columns that exist
   only in later partitions are not ingested; the driver logs a warning that
-  names them once per table. A later partition without a schema column fails
-  the read.
+  names them once per table. A later partition without a schema column, or
+  with a schema column of another q type, fails the read.
 - q column names are case-sensitive and Spark column names are not, so a
   table with columns such as `Price` and `price` fails schema inference with an
   error naming both. Rename one of them in the HDB.

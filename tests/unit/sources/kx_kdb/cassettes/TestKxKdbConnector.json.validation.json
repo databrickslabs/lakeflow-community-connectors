@@ -50,6 +50,6 @@
     "install_kdb.sh --offline -y rejects a run without --b64lic/--k4b64lic, so the license stays on the installer command line.",
     "Timestamps are timezone-aware UTC. With the Spark session time zone set to UTC, min and max of time on sampled dates of the managed table equal q's raw values from 2000.01.01 read as UTC.",
     "Table options: on the test managed pipeline, an option in connector_options.community_connector_options.options reached the connector although the connection's externalOptionsAllowList did not list it, when the connection left that option unset. An option already set on the connection kept the connection value. The managed pipeline did not pass these table options to read_table_metadata, so the connector's check there covers ingest.py pipelines; on managed pipelines the license Volume bound limits what a table option can select.",
-    "Real-q tests write partitions with q (.Q.dpft) and check the partition shape, the schema from q meta, an exact row range, the sym index check, and a column rewritten with another type."
+    "Real-q tests run the connector's q expressions on the q_files/hdb partition (written by .Q.dpft) and check the partition shape, the schema from q meta, an exact row range, the sym index check with a truncated sym, and a column rewritten by q with another type."
   ]
 }
