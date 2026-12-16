@@ -328,6 +328,9 @@ in each table's `table_configuration`.
   environment, which is why the PyKX wheels must be staged in the license
   Volume; see
   [issue #361](https://github.com/databrickslabs/lakeflow-community-connectors/issues/361).
+  The move to a stable PyKX 4 release, and the removal of this install, are
+  tracked in
+  [issue #378](https://github.com/databrickslabs/lakeflow-community-connectors/issues/378).
 - An older date whose `.d` lists a column without a file (q cannot select
   that partition either) stops ingestion until the partition is repaired, for
   example with dbmaint's `addcol`, or `missing_columns` is set to `null`.
