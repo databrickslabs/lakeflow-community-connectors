@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0/query",
+      "count": 4,
+      "param_shapes": [
+        [
+          "f",
+          "orderByFields",
+          "outFields",
+          "resultRecordCount",
+          "returnGeometry",
+          "where"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/1",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/1/query",
+      "count": 4,
+      "param_shapes": [
+        [
+          "f",
+          "orderByFields",
+          "outFields",
+          "resultRecordCount",
+          "returnGeometry",
+          "where"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/2",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/2/query",
+      "count": 8,
+      "param_shapes": [
+        [
+          "f",
+          "orderByFields",
+          "outFields",
+          "resultRecordCount",
+          "returnGeometry",
+          "where"
+        ]
+      ]
+    }
+  ]
+}

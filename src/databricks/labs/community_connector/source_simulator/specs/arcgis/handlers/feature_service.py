@@ -24,9 +24,9 @@ file ``layer_<id>_features.json`` and the layer metadata in
   ``supportsPagination``, and capped at the layer's ``maxRecordCount``. Without
   it the server returns ``maxRecordCount`` rows, as a real one does.
 * ``outFields``, ``returnGeometry`` and ``f=json`` / ``f=geojson``.
-* ``exceededTransferLimit``: set when rows remain past the page. GeoJSON
-  responses carry it under ``properties`` as well as at the top level, the
-  shape seen live.
+* ``exceededTransferLimit``: true when rows remain past the page, false
+  otherwise. GeoJSON responses also carry a true value under ``properties``,
+  the shape seen live.
 
 Corpus records are ``{"attributes": {...}, "geometry": <GeoJSON or null>}``;
 the Esri JSON geometry is derived from the GeoJSON one.
@@ -119,18 +119,27 @@ def run_query(records: List[Dict[str, Any]], info: Dict[str, Any], query: Dict[s
         _render(r, out_fields, return_geometry, info, query.get("f", "json")) for r in page
     ]
     if query.get("f") == "geojson":
-        body: Dict[str, Any] = {"type": "FeatureCollection", "features": features}
-        if exceeded:
-            body["exceededTransferLimit"] = True
-            body["properties"] = {"exceededTransferLimit": True}
-        return body
+        return {
+            "type": "FeatureCollection",
+            "features": features,
+            "exceededTransferLimit": exceeded,
+            "properties": {"exceededTransferLimit": True} if exceeded else {},
+        }
+    # The top-level keys a live /query returns, so record-mode validation matches.
+    oid_field = info.get("objectIdField")
     body = {
-        "objectIdFieldName": info.get("objectIdField"),
+        "objectIdFieldName": oid_field,
+        "uniqueIdField": {"name": oid_field, "isSystemMaintained": True},
+        "globalIdFieldName": info.get("globalIdField", ""),
+        "serverGens": {"minServerGen": 0, "serverGen": 0},
         "geometryType": info.get("geometryType"),
+        "spatialReference": {"wkid": 4326, "latestWkid": 4326},
+        "fields": [
+            {k: f[k] for k in ("name", "type", "alias") if k in f} for f in info.get("fields", [])
+        ],
         "features": features,
+        "exceededTransferLimit": exceeded,
     }
-    if exceeded:
-        body["exceededTransferLimit"] = True
     return body
 
 

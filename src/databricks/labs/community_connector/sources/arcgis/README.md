@@ -22,7 +22,7 @@ ArcGIS Online and ArcGIS Enterprise.
 
 | Parameter | Type | Required | Description | Example |
 |---|---|---|---|---|
-| `service_url` | string | Yes | Feature Service root URL | `https://services.arcgis.com/<org>/arcgis/rest/services/<name>/FeatureServer` |
+| `service_url` | string | Yes | Feature Service root URL. Must use `https` when `token` is set. Redirects are not followed, so use the final address | `https://services.arcgis.com/<org>/arcgis/rest/services/<name>/FeatureServer` |
 | `token` | string (secret) | No | API key or access token. Sent in the `X-Esri-Authorization` header, never in the URL. Omit for public services | `<ARCGIS_API_KEY>` |
 | `timeout` | string | No | HTTP timeout per request, in seconds. Default `30` | `60` |
 | `max_retries` | string | No | Retries for HTTP 429/500/502/503/504 and connection errors, with exponential backoff that honours `Retry-After`. Default `5` | `5` |
@@ -65,12 +65,21 @@ Tables are discovered from the service root:
 
 | Table name | Source | Ingestion type | Primary key | Cursor |
 |---|---|---|---|---|
-| `layer_<id>_<name>` | Feature layer (with geometry) | `cdc` with editor tracking, else `append` | `objectIdField` (usually `OBJECTID`) | edit date field (`cdc`) or `OBJECTID` (`append`) |
-| `table_<id>_<name>` | Non-spatial table | `cdc` with editor tracking, else `append` | `objectIdField` | edit date field (`cdc`) or `OBJECTID` (`append`) |
+| `layer_<id>_<name>` | Feature layer (with geometry) | `cdc` with editor tracking in UTC, else `append` | `objectIdField` (usually `OBJECTID`) | edit date field (`cdc`) or `OBJECTID` (`append`) |
+| `table_<id>_<name>` | Non-spatial table | `cdc` with editor tracking in UTC, else `append` | `objectIdField` | edit date field (`cdc`) or `OBJECTID` (`append`) |
 
 `<name>` is the layer name lower-cased, with runs of non-alphanumeric characters replaced by
 `_`: layer 0 `Park Assets` becomes `layer_0_park_assets`. Group layers are skipped. Columns come
-from each layer's `fields`, plus a `geometry` column for layers with geometry.
+from each layer's `fields`, plus a `geometry` column for layers with geometry. A table is
+found by its id, so a pipeline keeps working after the layer is renamed in ArcGIS: `layer_0`,
+`layer_0_park_assets` and `layer_0_<old name>` all read layer 0.
+
+**Ingestion type comes from editor tracking.** A layer is read as `cdc` only when it has editor
+tracking (`editFieldsInfo.editDateField`) and its dates are in UTC (no `dateFieldsTimeReference`,
+or one set to UTC). Other date fields are not used as a cursor, because a field the application
+maintains can be empty on insert. Turning editor tracking on or off changes a table between
+`append` and `cdc`; the next read then stops with an error asking for a full refresh of that
+table.
 
 **Deletes are not captured.** A feature deleted in ArcGIS stays in the destination table. The
 connector reads through the layer's `query` operation, which only returns features that still
@@ -100,11 +109,11 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
 | `return_geometry` | `true` | Include the `geometry` column |
 | `geometry_format` | `geojson` | `geojson` or `esri` |
 | `out_sr` | native | Output spatial reference WKID, e.g. `4326` for WGS84 lon/lat |
-| `page_size` | `1000` | Rows per request; capped at the layer's `maxRecordCount` |
+| `page_size` | layer's `maxRecordCount` | Rows per request; capped at the layer's `maxRecordCount` (1000 if the layer does not declare one) |
 | `max_records_per_batch` | `5000` | Rows per micro-batch. A batch ends at the first page boundary past this |
 | `start_date` | none | `cdc` only: first run reads edits at or after this time. Epoch milliseconds or ISO-8601 (`2024-01-01`, UTC if no offset). Anything else is an error |
 | `start_objectid` | `0` | `append` only: first run reads rows with a higher `OBJECTID` |
-| `lookback_ms` | `0` | `cdc` only: each run first re-reads this many milliseconds before the checkpoint. Use for services that keep client edit times (offline sync with preserved timestamps) |
+| `lookback_ms` | `0` | `cdc` only: each run first re-reads this many milliseconds before the checkpoint, in batches of `max_records_per_batch`. Use for services that keep client edit times (offline sync with preserved timestamps) |
 
 ### Incremental behaviour
 
@@ -186,6 +195,10 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 - **`the service requires a token (499)`**: the service is secured; set `token` on the connection.
 - **HTTP 429 or 5xx after retries**: the service is throttling or unavailable. Schedule less
   often or raise `max_retries`.
+- **`was last read as append and is now cdc`** (or the reverse): editor tracking was turned on or
+  off for the layer. Run a full refresh of that table.
+- **`was redirected (HTTP 30x) to ...`**: the service moved. Set `service_url` to the address in
+  the message.
 - **`does not support orderByFields`**: the layer cannot be paged in a stable order; upgrade the
   service or publish it as a hosted feature layer.
 - **`start_date must be epoch milliseconds or an ISO-8601 date`**: fix the `start_date` value.
@@ -195,7 +208,8 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 
 - Feature attachments and relationship classes are not ingested.
 - Deletes are not captured (see Supported Objects).
-- Date fields are read as UTC. Layers with a non-UTC `dateFieldsTimeReference` are not adjusted.
+- Date fields are read as UTC. A layer with a non-UTC `dateFieldsTimeReference` is read as
+  `append`, because its local edit times cannot be compared with a run's start time.
 - `cdc` needs edit dates reported to the second or finer; a layer that reports more coarsely fails
   with a clear error.
 - On `append` tables in Enterprise geodatabases, a row committed late with a lower `OBJECTID`

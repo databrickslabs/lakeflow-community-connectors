@@ -69,3 +69,41 @@ endpoints:
     synthesize_future_records:
       cursor_field: attributes.EditDate
       count: 3
+
+  - path: "/arcgis/rest/services/{service}/FeatureServer"
+    method: GET
+    corpus: service_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/{org}/arcgis/rest/services/{service}/FeatureServer"
+    method: GET
+    corpus: service_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/{service}/FeatureServer/{layer}"
+    method: GET
+    corpus: layer_0_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/{org}/arcgis/rest/services/{service}/FeatureServer/{layer}"
+    method: GET
+    corpus: layer_0_info
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/arcgis/rest/services/{service}/FeatureServer/{layer}/query"
+    method: GET
+    corpus: layer_0_features
+    handler: databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service:serve_query
+
+  - path: "/{org}/arcgis/rest/services/{service}/FeatureServer/{layer}/query"
+    method: GET
+    corpus: layer_0_features
+    handler: databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service:serve_query

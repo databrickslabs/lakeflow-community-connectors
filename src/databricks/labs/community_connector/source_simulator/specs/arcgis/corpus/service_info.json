@@ -28,5 +28,167 @@
       "name": "Inspections",
       "type": "Table"
     }
-  ]
+  ],
+  "advancedEditingCapabilities": {
+    "supportsSplit": true,
+    "supportsReturnServiceEditsInSourceSR": true,
+    "supportsAsyncApplyEdits": true
+  },
+  "allowGeometryUpdates": true,
+  "allowTrueCurvesUpdates": false,
+  "allowUpdateWithoutMValues": false,
+  "capabilities": "Query,Create,Update,Delete,Uploads,Editing",
+  "changeTrackingInfo": null,
+  "cimVersion": "2.9.0",
+  "copyrightText": "",
+  "datesInUnknownTimezone": false,
+  "datumTransformations": [
+    {
+      "geoTransforms": [
+        {
+          "wkid": 108001,
+          "latestWkid": 1241,
+          "transformForward": true,
+          "name": "NAD_1927_To_NAD_1983_NADCON"
+        }
+      ]
+    },
+    {
+      "geoTransforms": [
+        {
+          "wkid": 108001,
+          "latestWkid": 1241,
+          "transformForward": false,
+          "name": "NAD_1927_To_NAD_1983_NADCON"
+        }
+      ]
+    }
+  ],
+  "description": "",
+  "documentInfo": {
+    "Title": "Wild Fire Response",
+    "Author": "Author",
+    "Comments": "This map illustrates a collection schema for wildlfire information.\n\nThis is a sample service hosted by ESRI, powered by ArcGIS Server. ESRI reserves the right to change or remove this service at any time and without notice. ",
+    "Subject": "This map illustrates a collection schema for wildlfire information.",
+    "Category": "",
+    "Keywords": "Wildfire"
+  },
+  "editorTrackingInfo": null,
+  "enableZDefaults": false,
+  "extractChangesCapabilities": {
+    "supportsReturnIdsOnly": false,
+    "supportsReturnExtentOnly": false,
+    "supportsReturnAttachments": false,
+    "supportsLayerQueries": false,
+    "supportsGeometry": false,
+    "supportsFeatureReturn": false,
+    "supportsReturnHasGeometryUpdates": false
+  },
+  "fullExtent": {
+    "xmin": -22037299.633067917,
+    "ymin": -30240983.988164764,
+    "xmax": 39577146.27957781,
+    "ymax": 30240971.958386153,
+    "spatialReference": {
+      "wkid": 102100,
+      "latestWkid": 3857,
+      "xyTolerance": 0.001,
+      "zTolerance": 0.001,
+      "mTolerance": 0.001,
+      "falseX": -23788626.876457542,
+      "falseY": -33004742.21159024,
+      "xyUnits": 139299128.56294206,
+      "falseZ": -100000,
+      "zUnits": 10000,
+      "falseM": -100000,
+      "mUnits": 10000
+    }
+  },
+  "hasArchivedData": false,
+  "hasBranchVersionedData": false,
+  "hasSharedDomains": null,
+  "hasSharedTemplates": null,
+  "hasStaticData": null,
+  "hasVersionedData": false,
+  "initialExtent": {
+    "xmin": -12800616.666100327,
+    "ymin": 3803571.1214327915,
+    "xmax": -11144321.686843704,
+    "ymax": 5687408.222440326,
+    "spatialReference": {
+      "wkid": 102100,
+      "latestWkid": 3857,
+      "xyTolerance": 0.001,
+      "zTolerance": 0.001,
+      "mTolerance": 0.001,
+      "falseX": -23788626.876457542,
+      "falseY": -33004742.21159024,
+      "xyUnits": 139299128.56294206,
+      "falseZ": -100000,
+      "zUnits": 10000,
+      "falseM": -100000,
+      "mUnits": 10000
+    }
+  },
+  "layerOverridesEnabled": null,
+  "maxIdsCount": null,
+  "maxRecordCountFactor": 1,
+  "onlyAllowTrueCurveUpdatesByTrueCurveClients": true,
+  "referenceScale": 0,
+  "relationships": [],
+  "returnServiceEditsHaveSR": true,
+  "serviceItemId": "0000000000000000000000000000sim",
+  "size": 0,
+  "spatialReference": {
+    "wkid": 102100,
+    "latestWkid": 3857,
+    "xyTolerance": 0.001,
+    "zTolerance": 0.001,
+    "mTolerance": 0.001,
+    "falseX": -23788626.876457542,
+    "falseY": -33004742.21159024,
+    "xyUnits": 139299128.56294206,
+    "falseZ": -100000,
+    "zUnits": 10000,
+    "falseM": -100000,
+    "mUnits": 10000
+  },
+  "supportedAppendCapabilities": null,
+  "supportedContingentValuesFormats": null,
+  "supportedConvertContentFormats": null,
+  "supportedConvertFileFormats": null,
+  "supportedCurveTypes": null,
+  "supportedExportFormats": "sqlite,filegdb",
+  "supportedFullTextLocales": null,
+  "supportedTrueCurvePbfFeatureEncodings": null,
+  "supportsAppend": null,
+  "supportsApplyEditsWithGlobalIds": false,
+  "supportsContingentValuesJson": null,
+  "supportsDatumTransformation": true,
+  "supportsDisconnectedEditing": false,
+  "supportsLayerOverrides": null,
+  "supportsQueryContingentValues": true,
+  "supportsQueryDataElements": true,
+  "supportsQueryDomains": true,
+  "supportsRelationshipsResource": true,
+  "supportsReturnDeleteResults": null,
+  "supportsReturnServiceEditsOption": true,
+  "supportsSharedDomains": null,
+  "supportsSharedTemplates": null,
+  "supportsSharedTemplatesRelationshipId": null,
+  "supportsTemporalLayers": null,
+  "supportsTilesAndBasicQueriesMode": null,
+  "supportsTrueCurve": true,
+  "supportsVCSProjection": true,
+  "supportsWebHooks": null,
+  "syncCapabilities": null,
+  "syncEnabled": false,
+  "trueCurveSupportMode": null,
+  "units": "esriMeters",
+  "xssPreventionInfo": null,
+  "dateFieldsTimeReference": {
+    "timeZone": "UTC",
+    "timeZoneIANA": "Etc/UTC",
+    "respectsDaylightSaving": false
+  }
 }

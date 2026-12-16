@@ -203,8 +203,10 @@ Example from layer metadata:
 | layer or table **with** editor tracking | `cdc` | `objectIdField` | `editFieldsInfo.editDateField` | Edits update the edit date, so updated rows are re-read and upserted |
 | layer or table **without** editor tracking | `append` | `objectIdField` | `objectIdField` | Only new rows (higher `OBJECTID`) can be detected |
 
-- If `editFieldsInfo` is missing, a date field named `last_edited_date`, `lasteditdate`,
-  `edit_date` or `modified_date` is used as the cursor.
+- Only editor tracking's edit date is used as the cursor: the server sets it on every insert and
+  update. A layer without it, or whose `dateFieldsTimeReference` is not UTC, is read as `append`.
+- The offset records its mode (`"mode": "cdc"` or `"append"`). If editor tracking is turned on or
+  off, the stored offset no longer fits, and the read stops asking for a full refresh.
 - **Deletes** are not captured. ArcGIS exposes deletes only through `extractChanges` /
   `queryForDeletes` on services with change tracking or archiving, which this version does not use.
 

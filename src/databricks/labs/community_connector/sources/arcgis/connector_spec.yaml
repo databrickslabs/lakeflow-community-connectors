@@ -11,7 +11,8 @@ connection:
       description: >
         Feature Service root URL, e.g.
         ``https://services.arcgis.com/<org>/arcgis/rest/services/<name>/FeatureServer``.
-        Read only from the connection, never from table options.
+        Read only from the connection, never from table options. Must use https
+        when a token is set. Redirects are not followed.
     - name: token
       type: string
       required: false

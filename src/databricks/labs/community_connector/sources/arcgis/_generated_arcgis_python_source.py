@@ -18,6 +18,7 @@ from typing import (
 )
 import json
 import re
+import time
 
 from pyspark.sql import Row
 from pyspark.sql.datasource import (
@@ -48,6 +49,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 from requests.adapters import HTTPAdapter, Retry
+from urllib.parse import urlsplit
 import base64
 import requests
 
@@ -621,9 +623,9 @@ def register_lakeflow_source(spark):
         "esriFieldTypeGeometry": StringType(),
     }
 
-    # Used as the cdc cursor when the layer has a date field with one of these
-    # names but does not declare editFieldsInfo.
-    EDIT_DATE_FALLBACK_NAMES = ("last_edited_date", "lasteditdate", "edit_date", "modified_date")
+    # dateFieldsTimeReference values that mean UTC. A layer in another time zone
+    # stores local times, which the cdc cap (a UTC instant) cannot be compared with.
+    _UTC_ZONES = frozenset({"utc", "etc/utc", "gmt", "etc/gmt", "coordinated universal time"})
 
     # ArcGIS returns these token errors as HTTP 200 with an ``error`` body.
     TOKEN_ERROR_CODES = {
@@ -713,6 +715,11 @@ def register_lakeflow_source(spark):
         return int(parsed.timestamp() * 1000)
 
 
+    def _stored_mode(offset: dict) -> str:
+        """The read mode an offset was written in; offsets from before "mode" existed lack it."""
+        return offset.get("mode") or ("cdc" if "phase" in offset else "append")
+
+
     def _offset_int(offset: dict, key: str) -> int:
         value = offset.get(key)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -729,7 +736,7 @@ def register_lakeflow_source(spark):
         return_geometry: bool
         use_geojson: bool
         out_sr: Optional[str]
-        page_size: int
+        page_size: Optional[int]
         max_records_per_batch: int
         start_date_ms: Optional[int]
         start_objectid: int
@@ -751,7 +758,11 @@ def register_lakeflow_source(spark):
                 return_geometry=_bool_opt(options, "return_geometry", True),
                 use_geojson=geometry_format == "geojson",
                 out_sr=out_sr,
-                page_size=_int_opt(options, "page_size", DEFAULT_PAGE_SIZE, minimum=1),
+                page_size=(
+                    None
+                    if _opt(options, "page_size") is None
+                    else _int_opt(options, "page_size", DEFAULT_PAGE_SIZE, minimum=1)
+                ),
                 max_records_per_batch=_int_opt(
                     options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH, minimum=1
                 ),
@@ -808,10 +819,10 @@ def register_lakeflow_source(spark):
 
         def to_offset(self) -> dict:
             if self.phase == "oid":
-                return {"oid": self.oid}
+                return {"mode": "append", "oid": self.oid}
             if self.phase == "nulls":
-                return {"phase": "nulls", "oid": self.oid}
-            return {"phase": "edits", "cursor": self.edit_ms, "oid": self.oid}
+                return {"mode": "cdc", "phase": "nulls", "oid": self.oid}
+            return {"mode": "cdc", "phase": "edits", "cursor": self.edit_ms, "oid": self.oid}
 
 
     @dataclass
@@ -825,6 +836,7 @@ def register_lakeflow_source(spark):
         date_fields: frozenset
         page_size_cap: Optional[int]
         supports_pagination: bool
+        geometry_column: Optional[str]
 
 
     # ---------------------------------------------------------------------------
@@ -848,22 +860,30 @@ def register_lakeflow_source(spark):
                 )
             self._service_url = service_url
             self._timeout = _int_opt(options, "timeout", 30, minimum=1)
+            self._max_retries = _int_opt(options, "max_retries", 5)
 
             self._session = requests.Session()
             self._session.headers["Accept"] = "application/json"
             token = options.get("token")
             if token:
+                if urlsplit(service_url).scheme != "https":
+                    raise ValueError(
+                        "ArcGIS 'service_url' must use https when a 'token' is set, so the token "
+                        f"is not sent in clear text: {service_url}"
+                    )
                 # A header keeps the token out of URLs, proxy logs and exception text.
                 self._session.headers["X-Esri-Authorization"] = f"Bearer {token}"
             retry = Retry(
-                total=_int_opt(options, "max_retries", 5),
+                total=self._max_retries,
                 backoff_factor=1,
                 status_forcelist=RETRY_STATUS_CODES,
                 allowed_methods=frozenset({"GET"}),
                 respect_retry_after_header=True,
                 raise_on_status=False,
             )
-            self._session.mount("https://", HTTPAdapter(max_retries=retry))
+            adapter = HTTPAdapter(max_retries=retry)
+            for scheme in ("https", "http"):
+                self._session.mount(f"{scheme}://", adapter)
 
             # Upper bounds fixed for the life of this instance (one trigger).
             self._init_time = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -894,8 +914,8 @@ def register_lakeflow_source(spark):
                 )
                 for f in layer.info.get("fields", [])
             ]
-            if layer.info.get("geometryType") and settings.return_geometry:
-                fields.append(StructField(self._geometry_column(layer), StringType(), True))
+            if layer.geometry_column and settings.return_geometry:
+                fields.append(StructField(layer.geometry_column, StringType(), True))
             return StructType(fields)
 
         def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
@@ -917,7 +937,15 @@ def register_lakeflow_source(spark):
         ) -> tuple[Iterator[dict], dict]:
             layer = self._layer(table_name)
             settings = TableSettings.from_options(table_options)
-            if layer.edit_field:
+            mode = "cdc" if layer.edit_field else "append"
+            if start_offset:
+                stored = _stored_mode(start_offset)
+                if stored != mode:
+                    raise ValueError(
+                        f"ArcGIS table {table_name!r} was last read as {stored} and is now {mode}, "
+                        "because the layer's editor tracking changed. Run a full refresh of this table."
+                    )
+            if mode == "cdc":
                 return self._read_cdc(table_name, layer, settings, start_offset or {})
             return self._read_append(layer, settings, start_offset or {})
 
@@ -1008,7 +1036,7 @@ def register_lakeflow_source(spark):
             if end.phase == "edits":
                 end = self._read_edits(layer, settings, end, start, records)
 
-            if end.key() > start.key():
+            if end.key() != start.key():
                 return iter(records), end.to_offset()
             # Nothing new: the same offset ends the trigger.
             return iter([]), start_offset or start.to_offset()
@@ -1057,7 +1085,7 @@ def register_lakeflow_source(spark):
             """
             edit, oid = layer.edit_field, layer.oid_field
             cap = f"{edit} < {_sql_timestamp(self._init_time)}"
-            while not (len(records) >= settings.max_records_per_batch and pos.key() > floor.key()):
+            while not (len(records) >= settings.max_records_per_batch and pos.key() != floor.key()):
                 if pos.oid is not None:
                     where = (
                         f"({settings.where}) AND {edit} >= {_sql_timestamp(pos.edit_ms)}"
@@ -1092,6 +1120,8 @@ def register_lakeflow_source(spark):
                 )
                 if not features:
                     return _Position("edits", None, self._init_time)
+                # A cut-off page re-reads its last reported time as a bucket, so a
+                # backfill costs about two requests per page.
                 rows = [(feature, self._attributes(feature)) for feature in features]
                 last_ms = rows[-1][1][edit]
                 if pos.edit_ms is not None and last_ms + _BUCKET_MS <= pos.edit_ms:
@@ -1125,16 +1155,17 @@ def register_lakeflow_source(spark):
         ) -> tuple[list[dict], _Position, bool]:
             """Page through a keyset until the batch is full or the source is drained.
 
-            A batch stops at ``max_records_per_batch`` only once it has moved past
-            ``progress_floor`` (the checkpoint), so a call never returns a full
-            batch that ends at or before where it started. Returns
-            ``(records, last position, drained)``.
+            A batch stops at ``max_records_per_batch`` only at a position other than
+            ``progress_floor`` (the checkpoint), so a full batch never hands back the
+            offset it started from, which would end the trigger with rows unread. A
+            lookback batch can end before the checkpoint; the next call carries on
+            from there. Returns ``(records, last position, drained)``.
             """
             floor = progress_floor or start
             pos = start
             records: list[dict] = []
             while True:
-                if len(records) >= settings.max_records_per_batch and pos.key() > floor.key():
+                if len(records) >= settings.max_records_per_batch and pos.key() != floor.key():
                     return records, pos, False
                 page_start = pos
                 features, more = self._query_page(layer, settings, where_for(pos), order_by)
@@ -1159,7 +1190,7 @@ def register_lakeflow_source(spark):
             self, layer: _Layer, settings: TableSettings, where: str, order_by: str
         ) -> tuple[list[dict], bool]:
             """Run one ``/query`` call. Returns ``(features, more_available)``."""
-            page_size = settings.page_size
+            page_size = settings.page_size or layer.page_size_cap or DEFAULT_PAGE_SIZE
             if layer.page_size_cap:
                 page_size = min(page_size, layer.page_size_cap)
             params = {
@@ -1185,24 +1216,44 @@ def register_lakeflow_source(spark):
             return features, more
 
         def _get_json(self, url: str, params: Optional[dict] = None) -> dict:
-            """GET ``url`` with ``f=json`` defaults and turn every failure into a clear error."""
+            """GET ``url`` with ``f=json`` defaults and turn every failure into a clear error.
+
+            HTTP 429 and 5xx are retried by the session's adapter. ArcGIS also reports
+            server errors such as a query timeout as HTTP 200 with ``{"error": {"code": 504}}``,
+            which the adapter cannot see, so those codes are retried here with the same
+            ``max_retries`` limit. Redirects are not followed: the token header would go
+            with them to whatever host the ``Location`` names.
+            """
             query = {"f": "json", **(params or {})}
-            try:
-                response = self._session.get(url, params=query, timeout=self._timeout)
-            except requests.RequestException as exc:
-                raise RuntimeError(f"ArcGIS request to {url} failed: {exc}") from exc
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"ArcGIS request to {url} failed: HTTP {response.status_code} "
-                    f"{response.text[:500]}"
-                )
-            try:
-                body = response.json()
-            except ValueError as exc:
-                raise RuntimeError(f"ArcGIS returned a non-JSON response from {url}") from exc
-            error = body.get("error") if isinstance(body, dict) else None
-            if error:
+            for attempt in range(self._max_retries + 1):
+                try:
+                    response = self._session.get(
+                        url, params=query, timeout=self._timeout, allow_redirects=False
+                    )
+                except requests.RequestException as exc:
+                    raise RuntimeError(f"ArcGIS request to {url} failed: {exc}") from exc
+                if response.is_redirect:
+                    raise RuntimeError(
+                        f"ArcGIS request to {url} was redirected (HTTP {response.status_code}) to "
+                        f"{response.headers.get('Location')}. Set the connection's 'service_url' to "
+                        "the final address."
+                    )
+                if response.status_code != 200:
+                    raise RuntimeError(
+                        f"ArcGIS request to {url} failed: HTTP {response.status_code} "
+                        f"{response.text[:500]}"
+                    )
+                try:
+                    body = response.json()
+                except ValueError as exc:
+                    raise RuntimeError(f"ArcGIS returned a non-JSON response from {url}") from exc
+                error = body.get("error") if isinstance(body, dict) else None
+                if not error:
+                    return body
                 code = error.get("code")
+                if code in RETRY_STATUS_CODES and attempt < self._max_retries:
+                    time.sleep(min(2**attempt, 60))
+                    continue
                 if code in TOKEN_ERROR_CODES:
                     raise PermissionError(
                         f"ArcGIS rejected the request to {url}: {TOKEN_ERROR_CODES[code]} "
@@ -1213,7 +1264,7 @@ def register_lakeflow_source(spark):
                     f"ArcGIS error from {url}: {code} {error.get('message')}"
                     + (f" ({details})" if details else "")
                 )
-            return body
+            raise AssertionError("unreachable: the last attempt returns or raises")
 
         # ------------------------------------------------------------------
         # Metadata
@@ -1234,11 +1285,17 @@ def register_lakeflow_source(spark):
             return names
 
         def _layer(self, table_name: str) -> _Layer:
-            layer_id = self._table_ids().get(table_name)
+            ids = self._table_ids()
+            layer_id = ids.get(table_name)
             if layer_id is None:
-                raise ValueError(
-                    f"Unknown ArcGIS table {table_name!r}. Available: {sorted(self._table_ids())}"
-                )
+                # A table name carries the layer name, which can be renamed in ArcGIS.
+                # The id cannot, so a known id with any (or no) name suffix still matches.
+                match = re.fullmatch(r"(layer|table)_(\d+)(?:_.*)?", table_name)
+                prefix = f"{match[1]}_{match[2]}" if match else None
+                if prefix and any(n == prefix or n.startswith(prefix + "_") for n in ids):
+                    layer_id = int(match[2])
+            if layer_id is None:
+                raise ValueError(f"Unknown ArcGIS table {table_name!r}. Available: {sorted(ids)}")
             if layer_id not in self._layer_cache:
                 info = self._get_json(f"{self._service_url}/{layer_id}")
                 self._layer_cache[layer_id] = self._resolve_layer(layer_id, info)
@@ -1254,11 +1311,13 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"ArcGIS layer {layer_id} has no OBJECTID field")
             date_fields = frozenset(f["name"] for f in fields if f.get("type") == "esriFieldTypeDate")
 
+            # cdc needs editor tracking's edit date, which the server sets on every
+            # insert and update, recorded in UTC.
             edit_field = (info.get("editFieldsInfo") or {}).get("editDateField")
-            if edit_field not in date_fields:
-                edit_field = next(
-                    (n for n in date_fields if n.lower() in EDIT_DATE_FALLBACK_NAMES), None
-                )
+            time_ref = info.get("dateFieldsTimeReference") or {}
+            zone = (time_ref.get("timeZoneIANA") or time_ref.get("timeZone") or "UTC").lower()
+            if edit_field not in date_fields or zone not in _UTC_ZONES:
+                edit_field = None
 
             capabilities = info.get("advancedQueryCapabilities") or {}
             if capabilities.get("supportsOrderBy") is False:
@@ -1269,6 +1328,7 @@ def register_lakeflow_source(spark):
             supports_pagination = bool(
                 capabilities.get("supportsPagination", info.get("supportsPagination", False))
             )
+            names = {f.get("name", "").lower() for f in fields}
             return _Layer(
                 layer_id=layer_id,
                 info=info,
@@ -1277,6 +1337,11 @@ def register_lakeflow_source(spark):
                 date_fields=date_fields,
                 page_size_cap=info.get("maxRecordCount") or None,
                 supports_pagination=supports_pagination,
+                geometry_column=(
+                    ("geometry" if "geometry" not in names else "_geometry")
+                    if info.get("geometryType")
+                    else None
+                ),
             )
 
         def _oid_ceiling(self, layer: _Layer, settings: TableSettings) -> Optional[int]:
@@ -1312,20 +1377,16 @@ def register_lakeflow_source(spark):
             return ",".join(wanted)
 
         @staticmethod
-        def _geometry_column(layer: _Layer) -> str:
-            names = {f.get("name", "").lower() for f in layer.info.get("fields", [])}
-            return "geometry" if "geometry" not in names else "_geometry"
-
         def _to_record(
-            self, layer: _Layer, settings: TableSettings, feature: dict, attributes: dict
+            layer: _Layer, settings: TableSettings, feature: dict, attributes: dict
         ) -> dict[str, Any]:
             record = {
                 name: (_ms_to_iso(value) if name in layer.date_fields else value)
                 for name, value in attributes.items()
             }
-            if settings.return_geometry and layer.info.get("geometryType"):
+            if settings.return_geometry and layer.geometry_column:
                 geometry = feature.get("geometry")
-                record[self._geometry_column(layer)] = (
+                record[layer.geometry_column] = (
                     json.dumps(geometry) if geometry is not None else None
                 )
             return record
