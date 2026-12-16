@@ -18,7 +18,7 @@ Newest releases first. Versions match `version` in `sources/odata/pyproject.toml
 - Safe. Downgrading brings back the framework issues listed above.
 
 ### References
-- PR: TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/387
 
 ## 0.1.0 — 2026-11-03 - INITIAL
 

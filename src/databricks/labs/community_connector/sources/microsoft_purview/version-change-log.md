@@ -17,7 +17,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - Safe. Downgrading brings back the framework issues listed above.
 
 ### References
-- PR: TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/387
 
 ## 1.0.0 — 2026-11-04 - MAJOR
 

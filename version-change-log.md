@@ -24,7 +24,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 - Safe. Downgrading brings back the truncated snapshot reads, the replay gap and the value corruption.
 
 ### References
-- PR: TBD
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/387
 
 ## 0.1.0 — 2026-11-03 - INITIAL
 
