@@ -36,6 +36,7 @@ from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_cli
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_schema import (
     DATE_TYPES,
     SORTABLE_CURSOR_TYPES,
+    field_chain,
     find_field,
     has_builtin_date_format,
     normalize_document,
@@ -193,14 +194,20 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                 "(multi-fields such as 'title.keyword' are not in _source and cannot be used)"
             )
         field_type = field.get("type", "object")
-        if (
-            field_type not in SORTABLE_CURSOR_TYPES
-            or _under_nested(properties, configured)
-            or configured in arrays
-        ):
+        if field_type not in SORTABLE_CURSOR_TYPES:
             raise ValueError(
-                f"cursor_field '{configured}' has type '{field_type}'; use a single-valued "
-                "date, date_nanos, numeric or keyword field outside nested objects."
+                f"cursor_field '{configured}' has type '{field_type}'; use a date, "
+                "date_nanos, numeric or keyword field."
+            )
+        if _under_nested(properties, configured):
+            raise ValueError(
+                f"cursor_field '{configured}' is inside a nested field, which holds several "
+                "objects per document; use a field outside nested objects."
+            )
+        if configured in arrays:
+            raise ValueError(
+                f"cursor_field '{configured}' is listed in array_fields; a cursor needs a "
+                "single value per document."
             )
         if field_type in DATE_TYPES and not has_builtin_date_format(field):
             raise ValueError(
@@ -355,7 +362,8 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         Stops at ``max_records_per_batch`` but never between two documents with
         the same cursor value, so resuming strictly after the last cursor value
         neither skips nor repeats documents (safe for ``append`` too). A run of
-        equal cursor values longer than the limit is read in full.
+        equal cursor values longer than the limit is read in full up to
+        ``MAX_TIE_RUN_FACTOR`` times the limit; a longer run fails the read.
 
         For ``cdc`` tables with a date cursor, the first batch of each run
         starts ``lookback_seconds`` before the stored cursor, picking up
@@ -583,11 +591,8 @@ def _is_usable_date_cursor(field: dict | None) -> bool:
 
 
 def _under_nested(properties: dict, path: str) -> bool:
-    parts = path.split(".")
-    return any(
-        (find_field(properties, ".".join(parts[:i])) or {}).get("type") == "nested"
-        for i in range(1, len(parts))
-    )
+    chain = field_chain(properties, path, multi_fields=False) or []
+    return any(field.get("type") == "nested" for field in chain[:-1])
 
 
 def _int_option(table_options: dict[str, str], key: str, default: int, minimum: int) -> int:

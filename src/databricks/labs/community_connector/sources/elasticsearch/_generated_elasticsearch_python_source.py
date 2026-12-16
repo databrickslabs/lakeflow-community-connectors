@@ -944,20 +944,37 @@ def register_lakeflow_source(spark):
         )
 
 
-    def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
-        """Mapping of a dotted field path through object properties.
+    def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
+        """Mappings along a dotted field path, from the top-level field to the leaf.
 
-        With ``multi_fields``, also follows multi-fields (``title.raw``), which are
-        indexed but never part of ``_source``.
+        At each level the longest literal name wins, so names kept whole by
+        ``subobjects: false`` (``metrics.cpu``) resolve as well as object paths
+        (``host.name``). With ``multi_fields``, also follows multi-fields
+        (``title.raw``), which are indexed but never part of ``_source``.
         """
-        current: Any = {"properties": properties}
-        for part in path.split("."):
-            props = current.get("properties") or {}
-            sub = (current.get("fields") or {}) if multi_fields else {}
-            current = props.get(part, sub.get(part))
-            if not isinstance(current, dict):
-                return None
-        return current
+        return _field_chain({"properties": properties}, path.split(".") if path else [], multi_fields)
+
+
+    def _field_chain(current: dict, parts: list[str], multi_fields: bool) -> list[dict] | None:
+        if not parts:
+            return []
+        props = current.get("properties") or {}
+        sub = (current.get("fields") or {}) if multi_fields else {}
+        for end in range(len(parts), 0, -1):
+            name = ".".join(parts[:end])
+            child = props.get(name, sub.get(name))
+            if not isinstance(child, dict):
+                continue
+            rest = _field_chain(child, parts[end:], multi_fields)
+            if rest is not None:
+                return [child, *rest]
+        return None
+
+
+    def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
+        """Mapping of a dotted field path (see :func:`field_chain`)."""
+        chain = field_chain(properties, path, multi_fields)
+        return chain[-1] if chain else None
 
 
     def merge_properties(left: dict, right: dict, path: str = "") -> dict:
@@ -1197,6 +1214,12 @@ def register_lakeflow_source(spark):
         return int(number) if number is not None else None
 
 
+    def _to_long(value: Any) -> int | None:
+        """Signed 64-bit integer; values outside the ``long`` range become ``None``."""
+        number = _to_int(value)
+        return number if number is not None and -(2**63) <= number < 2**63 else None
+
+
     def _to_unsigned(value: Any) -> int | None:
         number = _to_int(value)
         return number if number is not None and 0 <= number < 2**64 else None
@@ -1221,7 +1244,7 @@ def register_lakeflow_source(spark):
 
 
     _SCALAR_CONVERTERS = {
-        "int": _to_int,
+        "int": _to_long,
         "unsigned_long": _to_unsigned,
         "float": _to_float,
         "boolean": _to_bool,
@@ -1467,14 +1490,20 @@ def register_lakeflow_source(spark):
                     "(multi-fields such as 'title.keyword' are not in _source and cannot be used)"
                 )
             field_type = field.get("type", "object")
-            if (
-                field_type not in SORTABLE_CURSOR_TYPES
-                or _under_nested(properties, configured)
-                or configured in arrays
-            ):
+            if field_type not in SORTABLE_CURSOR_TYPES:
                 raise ValueError(
-                    f"cursor_field '{configured}' has type '{field_type}'; use a single-valued "
-                    "date, date_nanos, numeric or keyword field outside nested objects."
+                    f"cursor_field '{configured}' has type '{field_type}'; use a date, "
+                    "date_nanos, numeric or keyword field."
+                )
+            if _under_nested(properties, configured):
+                raise ValueError(
+                    f"cursor_field '{configured}' is inside a nested field, which holds several "
+                    "objects per document; use a field outside nested objects."
+                )
+            if configured in arrays:
+                raise ValueError(
+                    f"cursor_field '{configured}' is listed in array_fields; a cursor needs a "
+                    "single value per document."
                 )
             if field_type in DATE_TYPES and not has_builtin_date_format(field):
                 raise ValueError(
@@ -1629,7 +1658,8 @@ def register_lakeflow_source(spark):
             Stops at ``max_records_per_batch`` but never between two documents with
             the same cursor value, so resuming strictly after the last cursor value
             neither skips nor repeats documents (safe for ``append`` too). A run of
-            equal cursor values longer than the limit is read in full.
+            equal cursor values longer than the limit is read in full up to
+            ``MAX_TIE_RUN_FACTOR`` times the limit; a longer run fails the read.
 
             For ``cdc`` tables with a date cursor, the first batch of each run
             starts ``lookback_seconds`` before the stored cursor, picking up
@@ -1857,11 +1887,8 @@ def register_lakeflow_source(spark):
 
 
     def _under_nested(properties: dict, path: str) -> bool:
-        parts = path.split(".")
-        return any(
-            (find_field(properties, ".".join(parts[:i])) or {}).get("type") == "nested"
-            for i in range(1, len(parts))
-        )
+        chain = field_chain(properties, path, multi_fields=False) or []
+        return any(field.get("type") == "nested" for field in chain[:-1])
 
 
     def _int_option(table_options: dict[str, str], key: str, default: int, minimum: int) -> int:

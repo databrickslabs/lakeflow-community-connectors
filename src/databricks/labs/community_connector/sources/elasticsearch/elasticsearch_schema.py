@@ -179,20 +179,37 @@ def properties_to_struct(
     )
 
 
-def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
-    """Mapping of a dotted field path through object properties.
+def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
+    """Mappings along a dotted field path, from the top-level field to the leaf.
 
-    With ``multi_fields``, also follows multi-fields (``title.raw``), which are
-    indexed but never part of ``_source``.
+    At each level the longest literal name wins, so names kept whole by
+    ``subobjects: false`` (``metrics.cpu``) resolve as well as object paths
+    (``host.name``). With ``multi_fields``, also follows multi-fields
+    (``title.raw``), which are indexed but never part of ``_source``.
     """
-    current: Any = {"properties": properties}
-    for part in path.split("."):
-        props = current.get("properties") or {}
-        sub = (current.get("fields") or {}) if multi_fields else {}
-        current = props.get(part, sub.get(part))
-        if not isinstance(current, dict):
-            return None
-    return current
+    return _field_chain({"properties": properties}, path.split(".") if path else [], multi_fields)
+
+
+def _field_chain(current: dict, parts: list[str], multi_fields: bool) -> list[dict] | None:
+    if not parts:
+        return []
+    props = current.get("properties") or {}
+    sub = (current.get("fields") or {}) if multi_fields else {}
+    for end in range(len(parts), 0, -1):
+        name = ".".join(parts[:end])
+        child = props.get(name, sub.get(name))
+        if not isinstance(child, dict):
+            continue
+        rest = _field_chain(child, parts[end:], multi_fields)
+        if rest is not None:
+            return [child, *rest]
+    return None
+
+
+def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
+    """Mapping of a dotted field path (see :func:`field_chain`)."""
+    chain = field_chain(properties, path, multi_fields)
+    return chain[-1] if chain else None
 
 
 def merge_properties(left: dict, right: dict, path: str = "") -> dict:
@@ -432,6 +449,12 @@ def _to_int(value: Any) -> int | None:
     return int(number) if number is not None else None
 
 
+def _to_long(value: Any) -> int | None:
+    """Signed 64-bit integer; values outside the ``long`` range become ``None``."""
+    number = _to_int(value)
+    return number if number is not None and -(2**63) <= number < 2**63 else None
+
+
 def _to_unsigned(value: Any) -> int | None:
     number = _to_int(value)
     return number if number is not None and 0 <= number < 2**64 else None
@@ -456,7 +479,7 @@ def _to_base64(value: Any) -> str | None:
 
 
 _SCALAR_CONVERTERS = {
-    "int": _to_int,
+    "int": _to_long,
     "unsigned_long": _to_unsigned,
     "float": _to_float,
     "boolean": _to_bool,

@@ -19,6 +19,11 @@ model. These handlers emulate the subset the connector uses:
   ``date`` / ``date_nanos`` field appends a few clones dated a year ahead,
   so the connector's ``_init_time`` cap is exercised (the equivalent of the
   declarative ``synthesize_future_records`` directive).
+
+  An index entry in ``corpus/_cluster.json`` with ``sim_shard_failures``
+  (a list of Elasticsearch shard-failure objects) makes every search on it
+  report those shards as failed, with the hits of the other shards. Tests
+  set it on a loaded corpus; the committed corpus has none.
 """
 
 from __future__ import annotations
@@ -169,8 +174,21 @@ def _search(corpus: Any, target: str, body: dict) -> dict:
     return {
         "took": 1,
         "timed_out": False,
-        "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+        "_shards": _shards(corpus, concrete),
         "hits": {"max_score": None, "hits": hits},
+    }
+
+
+def _shards(corpus: Any, concrete: list[str]) -> dict:
+    by_name = {e["name"]: e for e in _cluster(corpus)["indices"]}
+    failures = [f for i in concrete for f in by_name[i].get("sim_shard_failures") or []]
+    total = len(concrete) + len(failures)
+    return {
+        "total": total,
+        "successful": total - len(failures),
+        "skipped": 0,
+        "failed": len(failures),
+        **({"failures": failures} if failures else {}),
     }
 
 

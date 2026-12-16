@@ -120,7 +120,7 @@ All are optional and apply to any table:
 
 | Option | Default | Description |
 |---|---|---|
-| `cursor_field` | auto-detected | Field used as incremental cursor, for example `event.ingested` or `seq`. Dotted paths address object fields. |
+| `cursor_field` | auto-detected | Field used as incremental cursor, for example `event.ingested` or `seq`. Dotted paths address object fields; names kept whole by `subobjects: false` (`metrics.cpu`) work too. |
 | `ingestion_type` | `cdc` with a cursor, else `snapshot` | `cdc` (upsert by `_id`), `append` (insert only, for immutable documents such as logs) or `snapshot` (full reload every run). `cdc` and `append` need a cursor field. |
 | `max_records_per_batch` | `10000` | Documents per micro-batch for incremental tables. |
 | `page_size` | `1000` | Documents per search request (maximum `10000`). |
@@ -132,7 +132,7 @@ All are optional and apply to any table:
 
 The schema comes from the index mapping. Elasticsearch has no array type: any field can hold one value or several, and the mapping doesn't say which. By default, string columns keep every value (as a JSON array string), while numeric, boolean, date, object and `geo_point` columns keep only the **first** value. List multi-valued fields in the `array_fields` table option to get an `ARRAY` column with every value.
 
-Values are converted to the column type the way Elasticsearch coerces them (for example `"42"` to `42` in a `long` field). Values Elasticsearch would reject, which it keeps in `_source` when the field uses `ignore_malformed`, become `NULL` instead of failing the read.
+Values are converted to the column type the way Elasticsearch coerces them (for example `"42"` to `42` in a `long` field). Values Elasticsearch would reject, which it keeps in `_source` when the field uses `ignore_malformed`, become `NULL` instead of failing the read. This includes integers outside the 64-bit range of a `long` column.
 
 | Elasticsearch type | Databricks type | Notes |
 |---|---|---|

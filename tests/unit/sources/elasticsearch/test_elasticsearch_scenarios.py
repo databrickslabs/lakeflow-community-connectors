@@ -11,6 +11,7 @@ normalization helpers directly.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 from pathlib import Path
 from typing import Iterator
@@ -32,7 +33,6 @@ from databricks.labs.community_connector.libs.utils import parse_value
 from databricks.labs.community_connector.source_simulator import MODE_SIMULATE, Simulator
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch import (
     ElasticsearchLakeflowConnect,
-    _raise_on_shard_failures,
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_client import (
     auth_hint,
@@ -40,6 +40,7 @@ from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_cli
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_schema import (
     field_to_spark_type,
+    find_field,
     merge_properties,
     normalize_date,
     normalize_document,
@@ -563,12 +564,34 @@ def test_missing_default_cursor_message_names_the_reason(connector):
         )
 
 
-def test_partial_shard_results_fail_the_read():
-    _raise_on_shard_failures({"_shards": {"total": 2, "failed": 0}}, "t")
-    with pytest.raises(RuntimeError, match="failed on 1 of 2 shards: node left"):
-        _raise_on_shard_failures(
-            {"_shards": {"total": 2, "failed": 1, "failures": [{"reason": {"reason": "node left"}}]}},
-            "t",
+@pytest.mark.parametrize("ingestion_type", ["cdc", "snapshot"])
+def test_partial_shard_results_fail_the_read(ingestion_type):
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        cluster = copy.deepcopy(sim.corpus.get("_cluster"))
+        entry = next(e for e in cluster["indices"] if e["name"] == "lcc_orders")
+        entry["sim_shard_failures"] = [
+            {"shard": 1, "index": "lcc_orders", "reason": {"type": "node_left", "reason": "node left"}}
+        ]
+        sim.corpus.tables["_cluster"] = cluster
+
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        searches = []
+        post = connector._client.post
+
+        def spy(path, body=None, params=None):
+            if path.endswith("_search") and body and "pit" in body:
+                searches.append(params or {})
+            return post(path, body=body, params=params)
+
+        connector._client.post = spy
+        with pytest.raises(RuntimeError, match="failed on 1 of 2 shards: node left"):
+            records, _ = connector.read_table("lcc_orders", {}, {"ingestion_type": ingestion_type})
+            list(records)  # snapshots read lazily
+        assert searches and all(
+            p.get("allow_partial_search_results") == "false" for p in searches
         )
 
 
@@ -595,6 +618,11 @@ def test_malformed_values_become_null_instead_of_failing():
         properties,
     )
     assert doc == {k: None for k in properties}
+    # outside the 64-bit range of a long column
+    for big in (1e20, -(2**63) - 1, 2**63, "100000000000000000000"):
+        assert normalize_document({"n": big}, properties) == {"n": None}
+    assert normalize_document({"n": 2**63 - 1}, properties) == {"n": 2**63 - 1}
+    assert normalize_document({"n": -(2**63)}, properties) == {"n": -(2**63)}
     coerced = normalize_document({"n": " 42 ", "f": "1.5", "u": "18446744073709551615", "b": "false"},
                                  properties)
     assert coerced == {"n": 42, "f": 1.5, "u": 2**64 - 1, "b": False}
@@ -604,3 +632,42 @@ def test_literal_dotted_keys_with_subobjects_false():
     properties = {"metrics.cpu": {"type": "double"}, "host": {"properties": {"name": {"type": "keyword"}}}}
     doc = normalize_document({"metrics.cpu": 1.5, "host.name": "a"}, properties)
     assert doc == {"metrics.cpu": 1.5, "host": {"name": "a"}}
+
+
+def test_find_field_prefers_literal_dotted_names():
+    properties = {
+        "metrics.cpu": {"type": "double"},
+        "host": {"properties": {"name": {"type": "keyword"}}},
+        "stats": {"subobjects": False, "properties": {"cpu.user": {"type": "long"}}},
+    }
+    assert find_field(properties, "metrics.cpu") == {"type": "double"}
+    assert find_field(properties, "host.name") == {"type": "keyword"}
+    assert find_field(properties, "stats.cpu.user") == {"type": "long"}
+    assert find_field(properties, "metrics") is None
+
+
+def test_literal_dotted_names_as_cursor_and_array_fields(connector):
+    connector._properties["lcc_metrics"] = {
+        "metrics.cpu": {"type": "double"},
+        "tags.list": {"type": "keyword"},
+        "items": {"type": "nested", "properties": {"a.b": {"type": "long"}}},
+    }
+    metadata = connector.read_table_metadata("lcc_metrics", {"cursor_field": "metrics.cpu"})
+    assert metadata["cursor_field"] == "metrics.cpu"
+    schema = connector.get_table_schema("lcc_metrics", {"array_fields": "tags.list"})
+    assert schema["tags.list"].dataType == ArrayType(StringType(), True)
+    with pytest.raises(ValueError, match="inside a nested field"):
+        connector.read_table_metadata("lcc_metrics", {"cursor_field": "items.a.b"})
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"cursor_field": "title"}, "has type 'text'"),
+        ({"cursor_field": "items.qty"}, "inside a nested field"),
+        ({"cursor_field": "status", "array_fields": "status"}, "listed in array_fields"),
+    ],
+)
+def test_unusable_cursor_field_messages_name_the_cause(connector, options, message):
+    with pytest.raises(ValueError, match=message):
+        connector.read_table_metadata("lcc_orders", options)
