@@ -104,7 +104,7 @@ def test_replay_is_empty_when_first_read_makes_no_progress(caplog):
         rows = list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 5}))
     assert rows == []
     assert connector.calls == [("upsert", {"id": 0})]
-    assert "without landing on" in caplog.text
+    assert "no new data" in caplog.text
 
 
 def test_replay_of_empty_range_reads_nothing():
@@ -122,7 +122,7 @@ def test_replay_stops_at_read_cap_with_a_warning(monkeypatch, caplog):
         rows = list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 50}))
     assert _ids(rows) == [1, 2, 3]
     assert len(connector.calls) == 3
-    assert "stopped after 3 reads" in caplog.text
+    assert "3 reads were made" in caplog.text
 
 
 def test_replay_of_delete_flow_reads_deletes():
@@ -153,3 +153,17 @@ def test_replay_raises_when_a_read_returns_records_without_advancing():
 
     with pytest.raises(RuntimeError, match="without advancing"):
         list(_reader(_Stuck(total=1, page_size=1)).readBetweenOffsets({"id": 0}, {"id": 1}))
+
+
+def test_replay_matches_end_by_json_form():
+    # A tuple and a list are the same offset once stored as JSON; plain == says
+    # they differ, which would chain a second read here.
+    class _TupleOffsets(_PagedConnector):
+        def read_table(self, table_name, start_offset, table_options):
+            self.calls.append(("upsert", start_offset))
+            return iter([{"id": 1}]), {"k": (1, 2)}
+
+    connector = _TupleOffsets(total=1, page_size=1)
+    rows = list(_reader(connector).readBetweenOffsets({"k": [0]}, {"k": [1, 2]}))
+    assert _ids(rows) == [1]
+    assert len(connector.calls) == 1

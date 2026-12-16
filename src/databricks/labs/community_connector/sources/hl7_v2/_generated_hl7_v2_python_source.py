@@ -201,9 +201,9 @@ def register_lakeflow_source(spark):
     def _decode_base64(value: str) -> Optional[bytes]:
         """Strictly decode standard base64; ``None`` if the string is not base64.
 
-        Lenient decoding silently drops characters outside the alphabet, so text and
-        base64url values came back as the wrong bytes. Only line breaks, as in
-        line-wrapped base64, are ignored. base64url is not decoded: it can't be told
+        Strict, because lenient decoding drops characters outside the alphabet and turns
+        text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+        ignored. base64url is not decoded: it can't be told
         apart from text such as ``user_123``, so a connector that knows a field is
         base64url decodes it itself.
         """
@@ -6083,22 +6083,18 @@ def register_lakeflow_source(spark):
                             f"read() for table {self.options.get(TABLE_NAME)!r} returned "
                             f"records without advancing past offset {current}."
                         )
-                    _LOGGER.warning(
-                        "Replay of table %r from %s ended at %s without landing on the "
-                        "logged end offset %s; records after it may be read again by the "
-                        "next batch.",
-                        self.options.get(TABLE_NAME), start, current, end,
-                    )
-                    return
+                    reason = "the source returned no new data"
+                    break
                 yield from records
                 if _same_offset(offset, end):
                     return
                 current = offset
+            else:
+                reason = f"{MAX_REPLAY_READS} reads were made"
             _LOGGER.warning(
-                "Replay of table %r from %s stopped after %d reads at %s without landing on "
-                "the logged end offset %s; records after it may be read again by the next "
-                "batch.",
-                self.options.get(TABLE_NAME), start, MAX_REPLAY_READS, current, end,
+                "Replay of table %r from %s stopped at %s without landing on the logged end "
+                "offset %s (%s); records after it may be read again by the next batch.",
+                self.options.get(TABLE_NAME), start, current, end, reason,
             )
 
         def prepareForTriggerAvailableNow(self) -> None:

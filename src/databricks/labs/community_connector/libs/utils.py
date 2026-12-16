@@ -164,9 +164,9 @@ def _parse_timestamp(value: Any) -> datetime:
 def _decode_base64(value: str) -> Optional[bytes]:
     """Strictly decode standard base64; ``None`` if the string is not base64.
 
-    Lenient decoding silently drops characters outside the alphabet, so text and
-    base64url values came back as the wrong bytes. Only line breaks, as in
-    line-wrapped base64, are ignored. base64url is not decoded: it can't be told
+    Strict, because lenient decoding drops characters outside the alphabet and turns
+    text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+    ignored. base64url is not decoded: it can't be told
     apart from text such as ``user_123``, so a connector that knows a field is
     base64url decodes it itself.
     """

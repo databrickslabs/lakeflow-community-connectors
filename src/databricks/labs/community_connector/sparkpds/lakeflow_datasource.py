@@ -224,22 +224,18 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
                         f"read() for table {self.options.get(TABLE_NAME)!r} returned "
                         f"records without advancing past offset {current}."
                     )
-                _LOGGER.warning(
-                    "Replay of table %r from %s ended at %s without landing on the "
-                    "logged end offset %s; records after it may be read again by the "
-                    "next batch.",
-                    self.options.get(TABLE_NAME), start, current, end,
-                )
-                return
+                reason = "the source returned no new data"
+                break
             yield from records
             if _same_offset(offset, end):
                 return
             current = offset
+        else:
+            reason = f"{MAX_REPLAY_READS} reads were made"
         _LOGGER.warning(
-            "Replay of table %r from %s stopped after %d reads at %s without landing on "
-            "the logged end offset %s; records after it may be read again by the next "
-            "batch.",
-            self.options.get(TABLE_NAME), start, MAX_REPLAY_READS, current, end,
+            "Replay of table %r from %s stopped at %s without landing on the logged end "
+            "offset %s (%s); records after it may be read again by the next batch.",
+            self.options.get(TABLE_NAME), start, current, end, reason,
         )
 
     def prepareForTriggerAvailableNow(self) -> None:
