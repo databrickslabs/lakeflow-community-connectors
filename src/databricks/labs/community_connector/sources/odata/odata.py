@@ -1284,6 +1284,11 @@ class ODataLakeflowConnect(
     only one schema declares a given table name, ``namespace`` may be omitted.
     """
 
+    # start_offset=None reads the whole table uncapped (see
+    # _read_table_dispatch) and may return capability verdicts in the
+    # offset, so a batch read must not follow it.
+    batch_read_single_call = True
+
     def __init__(self, options: dict[str, str]) -> None:
         super().__init__(options)
         self.service_url = _require(options, "service_url")

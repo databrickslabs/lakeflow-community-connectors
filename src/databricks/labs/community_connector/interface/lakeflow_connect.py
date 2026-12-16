@@ -11,6 +11,12 @@ class LakeflowConnect(ABC):
     integrates with the community connector library and ingestion pipeline.
     """
 
+    # Set to True when read_table(table, None, options) always returns the
+    # whole table in one call (the connector treats start_offset None as a
+    # batch read). Batch reads then call read_table once instead of following
+    # the returned offset, which such a connector may use for bookkeeping.
+    batch_read_single_call: bool = False
+
     def __init__(self, options: dict[str, str]) -> None:
         """
         Initialize the source connector with parameters needed to connect to the source.
@@ -95,6 +101,13 @@ class LakeflowConnect(ABC):
         For tables that cannot be incrementally read, return None as the offset to
         read the entire table in one batch. Non-checkpointable synthetic offsets can
         be used to split the data into multiple batches.
+
+        Batch (snapshot) reads follow the same protocol from start_offset None and
+        stop when the returned offset is None, {} or equal to start_offset; a call
+        that returns its start_offset must return no records. Return {} or None
+        only once the whole table has been returned: a snapshot apply deletes every
+        row the read did not return. A connector that reads the whole table when
+        start_offset is None sets ``batch_read_single_call = True`` instead.
 
         Args:
             table_name: The name of the table to read.
