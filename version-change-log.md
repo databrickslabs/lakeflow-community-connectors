@@ -17,7 +17,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 - Safe.
 
 ### References
-- PR: __PR__
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/388
 
 ## 0.2.0 — 2026-12-16 - MINOR
 

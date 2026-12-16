@@ -17,7 +17,7 @@ Newest releases first. Versions match `version` in `sources/example/pyproject.to
 - Safe. Downgrading brings back the worker import error when the framework package is not installed.
 
 ### References
-- PR: __PR__
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/388
 
 ## 0.1.1 — 2026-12-16 - PATCH
 
