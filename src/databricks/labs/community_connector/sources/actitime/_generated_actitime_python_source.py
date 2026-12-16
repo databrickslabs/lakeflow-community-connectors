@@ -56,6 +56,7 @@ from urllib.parse import urljoin
 import base64
 import binascii
 import logging
+import math
 import requests
 
 
@@ -117,30 +118,31 @@ def register_lakeflow_source(spark):
 
 
     def _parse_integer(value: Any) -> int:
-        """Convert value to integer, rejecting values with a fractional part.
+        """Convert value to integer, truncating any fractional part toward zero.
 
-        Strings are parsed with Decimal rather than float so large integral values such as
-        ``"9007199254740993.0"`` keep every digit. A non-integral value raises instead of
-        being truncated, since truncation silently changes the value (and can merge
-        distinct primary keys).
+        Strings that are not plain integers are parsed with Decimal rather than float, so
+        large integral values such as ``"9007199254740993.0"`` keep every digit.
         """
         if isinstance(value, bool):
             return int(value)
         if isinstance(value, int):
             return value
         if isinstance(value, float):
-            if not value.is_integer():
-                raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
+            if not math.isfinite(value):
+                raise ValueError(f"Cannot convert {value} to integer")
             return int(value)
         if isinstance(value, str) and value.strip():
+            text = value.strip()
             try:
-                number = Decimal(value.strip())
+                return int(text)
+            except ValueError:
+                pass
+            try:
+                number = Decimal(text)
             except InvalidOperation as e:
                 raise ValueError(f"Cannot convert {value} to integer") from e
             if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
                 raise ValueError(f"Cannot convert {value} to integer")
-            if number != number.to_integral_value():
-                raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
             return int(number)
         raise ValueError(f"Cannot convert {value} to integer")
 
@@ -199,7 +201,7 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    _BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+    _BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 
     def _decode_base64(value: str) -> Optional[bytes]:
@@ -208,21 +210,27 @@ def register_lakeflow_source(spark):
         Lenient decoding silently drops characters outside the alphabet (base64url ``-``
         and ``_``, for example), returning the wrong bytes. Only ASCII whitespace, as in
         line-wrapped base64, is ignored. A string valid in both alphabets decodes as
-        standard base64, as before.
+        standard base64.
         """
         compact = "".join(value.split())
         try:
             return base64.b64decode(compact, validate=True)
         except ValueError:  # binascii.Error, or non-ASCII input
             pass
-        # Unpadded strings and strings without "-" or "_" keep their previous meaning
-        # (UTF-8 text unless they are hex), so only clearly base64url values decode here.
-        if ("-" in compact or "_" in compact) and _BASE64URL_PATTERN.fullmatch(compact):
-            unpadded = compact.rstrip("=")
+        # Text such as "hello-world" also uses only base64url characters. Decode as
+        # base64url only a string containing "-" or "_" whose length is a multiple of 4
+        # and that round-trips; anything else is left for hex and UTF-8.
+        if (
+            ("-" in compact or "_" in compact)
+            and len(compact) % 4 == 0
+            and _BASE64URL_PATTERN.fullmatch(compact)
+        ):
             try:
-                return base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
+                decoded = base64.urlsafe_b64decode(compact)
             except binascii.Error:
-                pass
+                return None
+            if base64.urlsafe_b64encode(decoded).decode("ascii") == compact:
+                return decoded
         return None
 
 
@@ -311,12 +319,6 @@ def register_lakeflow_source(spark):
         integrates with the community connector library and ingestion pipeline.
         """
 
-        # Set to True when read_table(table, None, options) always returns the
-        # whole table in one call (the connector treats start_offset None as a
-        # batch read). Batch reads then call read_table once instead of following
-        # the returned offset, which such a connector may use for bookkeeping.
-        batch_read_single_call: bool = False
-
         def __init__(self, options: dict[str, str]) -> None:
             """
             Initialize the source connector with parameters needed to connect to the source.
@@ -402,12 +404,10 @@ def register_lakeflow_source(spark):
             read the entire table in one batch. Non-checkpointable synthetic offsets can
             be used to split the data into multiple batches.
 
-            Batch (snapshot) reads follow the same protocol from start_offset None and
-            stop when the returned offset is None, {} or equal to start_offset; a call
-            that returns its start_offset must return no records. Return {} or None
-            only once the whole table has been returned: a snapshot apply deletes every
-            row the read did not return. A connector that reads the whole table when
-            start_offset is None sets ``batch_read_single_call = True`` instead.
+            A batch read (used for snapshot tables) calls read_table once with
+            start_offset None, and a snapshot apply deletes every row it does not
+            return. A table that pages across calls must opt in through
+            :meth:`batch_read_follows_offsets`.
 
             Args:
                 table_name: The name of the table to read.
@@ -426,6 +426,25 @@ def register_lakeflow_source(spark):
                     values according to get_table_schema(); the framework handles that.
                 offset: A dict representing the position after this batch.
             """
+
+        def batch_read_follows_offsets(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> bool:
+            """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+            The default False makes a batch read call read_table once with
+            start_offset None. Return True for a table whose read_table returns the
+            table across several calls: the batch read then keeps calling it with
+            the previous end offset, keeping every call's records, until the
+            returned offset is None, {} or equal to its start_offset.
+
+            Args:
+                table_name: The name of the table being read.
+                table_options: The read's table options.
+            Returns:
+                True to follow offsets in batch reads of the table.
+            """
+            return False
 
         def read_table_deletes(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -1792,10 +1811,17 @@ def register_lakeflow_source(spark):
     _NO_RECORD = object()
 
 
-    def _offset_key(offset) -> str:
-        # Offsets round-trip through Spark's offset log as JSON, so compare their
-        # serialized form; sort keys so key order doesn't matter.
-        return json.dumps(offset, sort_keys=True)
+    def _same_offset(a: dict | None, b: dict | None) -> bool:
+        """Compare offsets by their JSON form, ignoring key order.
+
+        Offsets round-trip through Spark's offset log as JSON, so two offsets are
+        the same when their serialized forms are.
+        """
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+    def _has_records(records) -> bool:
+        return next(iter(records), _NO_RECORD) is not _NO_RECORD
 
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
@@ -1822,52 +1848,36 @@ def register_lakeflow_source(spark):
         return decoded
 
 
-    def _same_offset(a: dict | None, b: dict | None) -> bool:
-        """Compare offsets by their JSON form, ignoring key order."""
-        return _offset_key(a) == _offset_key(b)
-
-
-    def _read_all_pages(
+    def read_whole_table(
         lakeflow_connect: LakeflowConnect,
         table_name: str,
         table_options: dict[str, str],
-        max_calls: int = MAX_BATCH_READ_CALLS,
     ) -> Iterator[dict]:
-        """Yield every record of ``table_name`` by following read_table's offsets.
+        """Yield every record of ``table_name`` for a batch read.
 
         A batch read must see the whole table: a snapshot apply deletes every row
-        the read does not return. read_table may split a table across calls with
-        offsets, so keep calling it, passing the previous end offset, until it
-        returns ``None``, ``{}`` or its start offset. A call that returns its
-        start offset must return no records, as the streaming path requires
-        (PySpark raises SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE); rows there
-        could never be read past, so raise rather than drop them. Connectors that
-        set ``batch_read_single_call`` get exactly one call. Records are yielded
-        lazily.
+        the read does not return. By default read_table is called once from
+        ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+        across calls instead: keep calling read_table with the previous end offset,
+        keeping every call's records, until it returns ``None``, ``{}`` or its start
+        offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+        partial table. Records are yielded lazily.
         """
-        if getattr(lakeflow_connect, "batch_read_single_call", False):
+        if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
             records, _ = lakeflow_connect.read_table(table_name, None, table_options)
             yield from records
             return
         start = None
-        for _ in range(max_calls):
+        for _ in range(MAX_BATCH_READ_CALLS):
             records, end = lakeflow_connect.read_table(table_name, start, table_options)
-            if start is not None and _same_offset(end, start):
-                if next(iter(records), _NO_RECORD) is not _NO_RECORD:
-                    raise RuntimeError(
-                        f"read_table for table '{table_name}' returned records with an "
-                        f"end offset equal to its start offset {start!r}; the offset must "
-                        f"advance past returned records."
-                    )
-                return
             yield from records
-            if end is None or end == {}:
+            if end is None or end == {} or (start is not None and _same_offset(end, start)):
                 return
             start = end
         raise RuntimeError(
             f"read_table for table '{table_name}' returned a new offset on each of "
-            f"{max_calls} calls without finishing; refusing to return a partial "
-            f"batch read. Last offset: {start!r}"
+            f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+            f"partial batch read. Last offset: {start!r}"
         )
 
 
@@ -1938,20 +1948,25 @@ def register_lakeflow_source(spark):
 
         def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
             # Spark calls this to replay a micro-batch whose offsets were logged but
-            # not committed before a restart. One read() from `start` can now end
-            # before `end` (smaller pages, a different batch cap), and the next batch
-            # starts at `end`, so the records in between would be lost. Chain reads
-            # until a read returns exactly `end`. If the source can't land on `end`,
-            # read until it makes no progress: that covers `end`, so nothing is lost,
-            # though records past `end` may be read again by the next batch.
-            end_key = _offset_key(end)
-            if _offset_key(start) == end_key:
+            # not committed before a restart, and the next batch starts at `end`. A
+            # replayed read() from `start` may end before `end` (paging or batch-cap
+            # options changed), which would leave a gap, so chain reads until one
+            # returns exactly `end`. If the source can't land on `end`, read until a
+            # read makes no progress: that covers `end`, so nothing is lost, though
+            # records past `end` may be read again by the next batch.
+            if _same_offset(start, end):
                 return
             current = start
             for _ in range(MAX_REPLAY_READS):
                 records, offset = self.read(current)
-                if _offset_key(offset) == _offset_key(current):
-                    # No progress: the live path drops these records too.
+                if _same_offset(offset, current):
+                    # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                    # records returned without advancing the offset are an error.
+                    if _has_records(records):
+                        raise RuntimeError(
+                            f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                            f"records without advancing past offset {current}."
+                        )
                     _LOGGER.warning(
                         "Replay of table %r from %s ended at %s without landing on the "
                         "logged end offset %s; records after it may be read again by the "
@@ -1960,7 +1975,7 @@ def register_lakeflow_source(spark):
                     )
                     return
                 yield from records
-                if _offset_key(offset) == end_key:
+                if _same_offset(offset, end):
                     return
                 current = offset
             raise RuntimeError(
@@ -1988,16 +2003,6 @@ def register_lakeflow_source(spark):
             schema: StructType,
             lakeflow_connect: LakeflowConnect,
         ):
-            # The partitioned protocol has no delete-reading method, so this reader
-            # can only return upserted records. A delete stream applies every record
-            # it reads as a delete, so reading upserts here would delete them.
-            if _is_delete_flow(options):
-                raise ValueError(
-                    f"LakeflowPartitionedStreamReader cannot read the delete flow "
-                    f"('{IS_DELETE_FLOW}=true') of table '{options.get(TABLE_NAME)}'. "
-                    f"Deleted records are read through read_table_deletes() on the "
-                    f"simple stream reader."
-                )
             self.options = options
             self.schema = schema
             self.lakeflow_connect = lakeflow_connect
@@ -2090,7 +2095,7 @@ def register_lakeflow_source(spark):
                     self.table_name, partition_desc, self.options
                 )
             else:
-                records = _read_all_pages(self.lakeflow_connect, self.table_name, self.options)
+                records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
             return map(lambda x: parse_value(x, self.schema), records)
 
         def _read_table_metadata(self):

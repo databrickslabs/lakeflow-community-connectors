@@ -66,10 +66,17 @@ _LOGGER = logging.getLogger(__name__)
 _NO_RECORD = object()
 
 
-def _offset_key(offset) -> str:
-    # Offsets round-trip through Spark's offset log as JSON, so compare their
-    # serialized form; sort keys so key order doesn't matter.
-    return json.dumps(offset, sort_keys=True)
+def _same_offset(a: dict | None, b: dict | None) -> bool:
+    """Compare offsets by their JSON form, ignoring key order.
+
+    Offsets round-trip through Spark's offset log as JSON, so two offsets are
+    the same when their serialized forms are.
+    """
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _has_records(records) -> bool:
+    return next(iter(records), _NO_RECORD) is not _NO_RECORD
 
 
 def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
@@ -96,52 +103,36 @@ def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str]
     return decoded
 
 
-def _same_offset(a: dict | None, b: dict | None) -> bool:
-    """Compare offsets by their JSON form, ignoring key order."""
-    return _offset_key(a) == _offset_key(b)
-
-
-def _read_all_pages(
+def read_whole_table(
     lakeflow_connect: LakeflowConnect,
     table_name: str,
     table_options: dict[str, str],
-    max_calls: int = MAX_BATCH_READ_CALLS,
 ) -> Iterator[dict]:
-    """Yield every record of ``table_name`` by following read_table's offsets.
+    """Yield every record of ``table_name`` for a batch read.
 
     A batch read must see the whole table: a snapshot apply deletes every row
-    the read does not return. read_table may split a table across calls with
-    offsets, so keep calling it, passing the previous end offset, until it
-    returns ``None``, ``{}`` or its start offset. A call that returns its
-    start offset must return no records, as the streaming path requires
-    (PySpark raises SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE); rows there
-    could never be read past, so raise rather than drop them. Connectors that
-    set ``batch_read_single_call`` get exactly one call. Records are yielded
-    lazily.
+    the read does not return. By default read_table is called once from
+    ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+    across calls instead: keep calling read_table with the previous end offset,
+    keeping every call's records, until it returns ``None``, ``{}`` or its start
+    offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+    partial table. Records are yielded lazily.
     """
-    if getattr(lakeflow_connect, "batch_read_single_call", False):
+    if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
         records, _ = lakeflow_connect.read_table(table_name, None, table_options)
         yield from records
         return
     start = None
-    for _ in range(max_calls):
+    for _ in range(MAX_BATCH_READ_CALLS):
         records, end = lakeflow_connect.read_table(table_name, start, table_options)
-        if start is not None and _same_offset(end, start):
-            if next(iter(records), _NO_RECORD) is not _NO_RECORD:
-                raise RuntimeError(
-                    f"read_table for table '{table_name}' returned records with an "
-                    f"end offset equal to its start offset {start!r}; the offset must "
-                    f"advance past returned records."
-                )
-            return
         yield from records
-        if end is None or end == {}:
+        if end is None or end == {} or (start is not None and _same_offset(end, start)):
             return
         start = end
     raise RuntimeError(
         f"read_table for table '{table_name}' returned a new offset on each of "
-        f"{max_calls} calls without finishing; refusing to return a partial "
-        f"batch read. Last offset: {start!r}"
+        f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+        f"partial batch read. Last offset: {start!r}"
     )
 
 
@@ -212,20 +203,25 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
 
     def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
         # Spark calls this to replay a micro-batch whose offsets were logged but
-        # not committed before a restart. One read() from `start` can now end
-        # before `end` (smaller pages, a different batch cap), and the next batch
-        # starts at `end`, so the records in between would be lost. Chain reads
-        # until a read returns exactly `end`. If the source can't land on `end`,
-        # read until it makes no progress: that covers `end`, so nothing is lost,
-        # though records past `end` may be read again by the next batch.
-        end_key = _offset_key(end)
-        if _offset_key(start) == end_key:
+        # not committed before a restart, and the next batch starts at `end`. A
+        # replayed read() from `start` may end before `end` (paging or batch-cap
+        # options changed), which would leave a gap, so chain reads until one
+        # returns exactly `end`. If the source can't land on `end`, read until a
+        # read makes no progress: that covers `end`, so nothing is lost, though
+        # records past `end` may be read again by the next batch.
+        if _same_offset(start, end):
             return
         current = start
         for _ in range(MAX_REPLAY_READS):
             records, offset = self.read(current)
-            if _offset_key(offset) == _offset_key(current):
-                # No progress: the live path drops these records too.
+            if _same_offset(offset, current):
+                # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                # records returned without advancing the offset are an error.
+                if _has_records(records):
+                    raise RuntimeError(
+                        f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                        f"records without advancing past offset {current}."
+                    )
                 _LOGGER.warning(
                     "Replay of table %r from %s ended at %s without landing on the "
                     "logged end offset %s; records after it may be read again by the "
@@ -234,7 +230,7 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
                 )
                 return
             yield from records
-            if _offset_key(offset) == end_key:
+            if _same_offset(offset, end):
                 return
             current = offset
         raise RuntimeError(
@@ -262,16 +258,6 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
         schema: StructType,
         lakeflow_connect: LakeflowConnect,
     ):
-        # The partitioned protocol has no delete-reading method, so this reader
-        # can only return upserted records. A delete stream applies every record
-        # it reads as a delete, so reading upserts here would delete them.
-        if _is_delete_flow(options):
-            raise ValueError(
-                f"LakeflowPartitionedStreamReader cannot read the delete flow "
-                f"('{IS_DELETE_FLOW}=true') of table '{options.get(TABLE_NAME)}'. "
-                f"Deleted records are read through read_table_deletes() on the "
-                f"simple stream reader."
-            )
         self.options = options
         self.schema = schema
         self.lakeflow_connect = lakeflow_connect
@@ -364,7 +350,7 @@ class LakeflowBatchReader(DataSourceReader):
                 self.table_name, partition_desc, self.options
             )
         else:
-            records = _read_all_pages(self.lakeflow_connect, self.table_name, self.options)
+            records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
         return map(lambda x: parse_value(x, self.schema), records)
 
     def _read_table_metadata(self):

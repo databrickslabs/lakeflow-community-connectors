@@ -1,8 +1,9 @@
-"""Unit tests for batch reads following read_table's offset pagination.
+"""Unit tests for batch reads and read_table offset pagination.
 
 A batch read feeds a snapshot apply, which deletes every row the read does
-not return, so ``LakeflowBatchReader`` must keep calling ``read_table`` until
-the connector signals the end instead of stopping after the first call.
+not return. By default ``LakeflowBatchReader`` calls ``read_table`` once; a
+table whose ``batch_read_follows_offsets`` returns True is read by following
+the returned offsets until the connector signals the end.
 """
 
 import json
@@ -24,6 +25,8 @@ _SCHEMA = StructType([StructField("id", LongType(), False)])
 class _ScriptedConnector(LakeflowConnect):
     """Returns pre-scripted (records, offset) pages keyed by the start offset."""
 
+    follows_offsets = True
+
     def __init__(self, pages):
         super().__init__({})
         # Map json(start_offset) -> (records, end_offset).
@@ -39,10 +42,19 @@ class _ScriptedConnector(LakeflowConnect):
     def read_table_metadata(self, table_name, table_options):
         return {"primary_keys": ["id"], "ingestion_type": "snapshot"}
 
+    def batch_read_follows_offsets(self, table_name, table_options):
+        return self.follows_offsets
+
     def read_table(self, table_name, start_offset, table_options):
         self.calls.append(start_offset)
         records, end = self._pages[json.dumps(start_offset, sort_keys=True)]
         return iter([{"id": i} for i in records]), end
+
+
+class _DefaultConnector(_ScriptedConnector):
+    """Keeps the interface default: batch reads call read_table once."""
+
+    batch_read_follows_offsets = LakeflowConnect.batch_read_follows_offsets
 
 
 def _read_ids(connector):
@@ -51,19 +63,32 @@ def _read_ids(connector):
     return [row.id for row in reader.read(partition)]
 
 
-def test_single_call_with_none_offset_reads_once():
+def test_default_reads_once_and_ignores_the_offset():
+    # A connector that returns bookkeeping in the offset of a whole-table read
+    # (or re-reads the table from it) must not be paged by default.
+    connector = _DefaultConnector(
+        [
+            (None, ([1, 2], {"verdict": False})),
+            ({"verdict": False}, ([1, 2], {"verdict": False})),
+        ]
+    )
+    assert _read_ids(connector) == [1, 2]
+    assert connector.calls == [None]
+
+
+def test_opted_in_none_offset_reads_once():
     connector = _ScriptedConnector([(None, ([1, 2], None))])
     assert _read_ids(connector) == [1, 2]
     assert connector.calls == [None]
 
 
-def test_empty_dict_offset_terminates():
+def test_opted_in_empty_dict_offset_terminates():
     connector = _ScriptedConnector([(None, ([1, 2], {}))])
     assert _read_ids(connector) == [1, 2]
     assert connector.calls == [None]
 
 
-def test_multi_page_snapshot_reads_every_page():
+def test_opted_in_multi_page_snapshot_reads_every_page():
     connector = _ScriptedConnector(
         [
             (None, ([1, 2], {"page": 2})),
@@ -75,45 +100,22 @@ def test_multi_page_snapshot_reads_every_page():
     assert connector.calls == [None, {"page": 2}, {"page": 3}]
 
 
-def test_unchanged_offset_with_no_records_terminates():
-    # A {"done": True}-style sentinel echoed back with no rows ends the read.
+def test_last_page_returned_with_unchanged_offset_is_kept():
+    # A continuation-token connector returns its last page with the offset it
+    # was called with; those rows belong to the table.
     connector = _ScriptedConnector(
         [
-            (None, ([1, 2], {"done": True})),
-            ({"done": True}, ([], {"done": True})),
+            (None, ([1, 2], {"continuationToken": "t2"})),
+            ({"continuationToken": "t2"}, ([3], {"continuationToken": "t2"})),
         ]
     )
-    assert _read_ids(connector) == [1, 2]
-    assert connector.calls == [None, {"done": True}]
-
-
-def test_unchanged_offset_with_records_raises():
-    # Rows returned without advancing the offset could never be read past;
-    # PySpark's streaming wrapper rejects this shape too, so fail loudly
-    # instead of silently dropping them from a snapshot.
-    connector = _ScriptedConnector(
-        [
-            (None, ([1, 2], {"cursor": "a"})),
-            ({"cursor": "a"}, ([3], {"cursor": "a"})),
-        ]
-    )
-    with pytest.raises(RuntimeError, match="table 't'"):
-        _read_ids(connector)
-
-
-def test_single_call_connector_is_read_once():
-    class _SingleCall(_ScriptedConnector):
-        batch_read_single_call = True
-
-    # The returned offset is bookkeeping for this connector, not a page.
-    connector = _SingleCall([(None, ([1, 2], {"verdict": False}))])
-    assert _read_ids(connector) == [1, 2]
-    assert connector.calls == [None]
+    assert _read_ids(connector) == [1, 2, 3]
+    assert connector.calls == [None, {"continuationToken": "t2"}]
 
 
 def test_drive_style_page_token_sequence_reads_every_page():
-    # Mirrors a Drive-list style connector: {"pageToken": next} while more
-    # pages exist, then {"pageToken": None}, which it echoes back with no rows.
+    # {"pageToken": next} while more pages exist, then {"pageToken": None},
+    # which the connector echoes back with no rows.
     connector = _ScriptedConnector(
         [
             (None, (list(range(0, 100)), {"pageToken": "p2"})),
@@ -139,17 +141,15 @@ def test_records_are_streamed_lazily():
     assert connector.calls == [None]
 
 
-def test_call_cap_raises_instead_of_truncating():
+def test_call_cap_raises_instead_of_truncating(monkeypatch):
     class _Endless(_ScriptedConnector):
         def read_table(self, table_name, start_offset, table_options):
             n = (start_offset or {}).get("n", 0)
             return iter([{"id": n}]), {"n": n + 1}
 
-    records = lakeflow_datasource._read_all_pages(  # pylint: disable=protected-access
-        _Endless([]), "t", {}, max_calls=3
-    )
+    monkeypatch.setattr(lakeflow_datasource, "MAX_BATCH_READ_CALLS", 3)
     with pytest.raises(RuntimeError, match="table 't'"):
-        list(records)
+        _read_ids(_Endless([]))
 
 
 class _BrokenPartitionConnector(_ScriptedConnector, SupportsPartition):
@@ -177,7 +177,7 @@ def test_partition_fallback_logs_and_reads_every_page(caplog):
 def test_same_offset_compares_json_not_python_equality():
     same = lakeflow_datasource._same_offset  # pylint: disable=protected-access
     # Python == treats these as equal; their JSON forms (what a checkpoint
-    # stores and PySpark compares) differ, so they are different offsets.
+    # stores) differ, so they are different offsets.
     assert not same({"n": 1}, {"n": 1.0})
     assert not same({"flag": True}, {"flag": 1})
     # Neither tuple-vs-list nor key order changes the offset: a connector that

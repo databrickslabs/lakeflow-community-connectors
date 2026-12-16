@@ -2,13 +2,14 @@
 
 Newest releases first. Versions match `version` in `sources/google_sheets_docs/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 0.1.1 — 2026-12-16 - PATCH
+## 0.2.0 — 2026-12-16 - MINOR
 
 ### Changes
-- Picks up the framework's data-loss fixes (framework 0.2.0): snapshot batch reads follow `read_table` offsets instead of reading only the first page, micro-batch replay no longer leaves a gap, and binary and integer values are no longer silently corrupted.
+- Snapshot batch reads of `spreadsheets` and `documents` follow the page offset (framework 0.2.0 `batch_read_follows_offsets`), so every page is read. Only the first page was read before, and the snapshot apply deleted the rows on the other pages.
+- Picks up the framework's data-loss fixes (see the framework change log).
 
 ### Compatibility
-- No configuration change. Integer values with a fractional part now fail the read instead of being stored truncated.
+- Requires framework `lakeflow-community-connectors>=0.2.0`. Tables with more than one page gain the rows that were missing; no configuration change.
 
 ### Upgrade instructions
 - No action required. To repair rows ingested with corrupted values, run a full refresh of the affected tables.

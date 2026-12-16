@@ -138,3 +138,14 @@ def test_replay_matches_offsets_regardless_of_key_order():
     rows = list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 5, "page": 1}))
     assert _ids(rows) == [1, 2, 3, 4, 5]
     assert len(connector.calls) == 1
+
+
+def test_replay_raises_when_a_read_returns_records_without_advancing():
+    # The live path rejects this shape (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE);
+    # dropping the records during a replay would lose rows inside the batch.
+    class _Stuck(_PagedConnector):
+        def read_table(self, table_name, start_offset, table_options):
+            return iter([{"id": 1}]), start_offset
+
+    with pytest.raises(RuntimeError, match="without advancing"):
+        list(_reader(_Stuck(total=1, page_size=1)).readBetweenOffsets({"id": 0}, {"id": 1}))

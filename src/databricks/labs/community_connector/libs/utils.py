@@ -1,6 +1,7 @@
 """Utility functions for data type conversion and parsing."""
 
 import base64
+import math
 import binascii
 import re
 from decimal import Decimal, InvalidOperation
@@ -79,30 +80,31 @@ _MAX_INTEGER_EXPONENT = 1000
 
 
 def _parse_integer(value: Any) -> int:
-    """Convert value to integer, rejecting values with a fractional part.
+    """Convert value to integer, truncating any fractional part toward zero.
 
-    Strings are parsed with Decimal rather than float so large integral values such as
-    ``"9007199254740993.0"`` keep every digit. A non-integral value raises instead of
-    being truncated, since truncation silently changes the value (and can merge
-    distinct primary keys).
+    Strings that are not plain integers are parsed with Decimal rather than float, so
+    large integral values such as ``"9007199254740993.0"`` keep every digit.
     """
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        if not value.is_integer():
-            raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
+        if not math.isfinite(value):
+            raise ValueError(f"Cannot convert {value} to integer")
         return int(value)
     if isinstance(value, str) and value.strip():
+        text = value.strip()
         try:
-            number = Decimal(value.strip())
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            number = Decimal(text)
         except InvalidOperation as e:
             raise ValueError(f"Cannot convert {value} to integer") from e
         if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
             raise ValueError(f"Cannot convert {value} to integer")
-        if number != number.to_integral_value():
-            raise ValueError(f"Cannot convert {value} to integer: it has a fractional part")
         return int(number)
     raise ValueError(f"Cannot convert {value} to integer")
 
@@ -161,7 +163,7 @@ def _parse_timestamp(value: Any) -> datetime:
     raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-_BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+_BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 
 def _decode_base64(value: str) -> Optional[bytes]:
@@ -170,21 +172,27 @@ def _decode_base64(value: str) -> Optional[bytes]:
     Lenient decoding silently drops characters outside the alphabet (base64url ``-``
     and ``_``, for example), returning the wrong bytes. Only ASCII whitespace, as in
     line-wrapped base64, is ignored. A string valid in both alphabets decodes as
-    standard base64, as before.
+    standard base64.
     """
     compact = "".join(value.split())
     try:
         return base64.b64decode(compact, validate=True)
     except ValueError:  # binascii.Error, or non-ASCII input
         pass
-    # Unpadded strings and strings without "-" or "_" keep their previous meaning
-    # (UTF-8 text unless they are hex), so only clearly base64url values decode here.
-    if ("-" in compact or "_" in compact) and _BASE64URL_PATTERN.fullmatch(compact):
-        unpadded = compact.rstrip("=")
+    # Text such as "hello-world" also uses only base64url characters. Decode as
+    # base64url only a string containing "-" or "_" whose length is a multiple of 4
+    # and that round-trips; anything else is left for hex and UTF-8.
+    if (
+        ("-" in compact or "_" in compact)
+        and len(compact) % 4 == 0
+        and _BASE64URL_PATTERN.fullmatch(compact)
+    ):
         try:
-            return base64.urlsafe_b64decode(unpadded + "=" * (-len(unpadded) % 4))
+            decoded = base64.urlsafe_b64decode(compact)
         except binascii.Error:
-            pass
+            return None
+        if base64.urlsafe_b64encode(decoded).decode("ascii") == compact:
+            return decoded
     return None
 
 

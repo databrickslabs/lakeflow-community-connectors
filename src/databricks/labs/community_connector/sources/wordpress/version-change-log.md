@@ -1,14 +1,14 @@
-# `lakeflow-community-connectors-wordpress` version history
+# `wordpress` connector version history
 
-Newest releases first. Versions match `version` in `pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
+Newest releases first. Versions match `version` in `sources/wordpress/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
-- Picks up the framework's data-loss fixes (framework 0.2.0): snapshot batch reads follow `read_table` offsets instead of reading only the first page, micro-batch replay no longer leaves a gap, and binary and integer values are no longer silently corrupted.
+- Picks up the framework's data-loss fixes (framework 0.2.0): micro-batch replay no longer leaves a gap, the delete stream always reads deletes, and base64url binary values and large integers are no longer corrupted.
 
 ### Compatibility
-- No configuration change. Integer values with a fractional part now fail the read instead of being stored truncated.
+- No configuration change.
 
 ### Upgrade instructions
 - No action required. To repair rows ingested with corrupted values, run a full refresh of the affected tables.

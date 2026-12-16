@@ -42,3 +42,53 @@ def test_resolve_table_options_passthrough_when_no_table_configs():
     )
     assert resolved is options
     assert resolved.get("spreadsheet_id") == "xyz789"
+
+
+class _DriveResponse:
+    status_code = 200
+
+    def __init__(self, body):
+        self._body = body
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._body
+
+
+@pytest.mark.parametrize("table", ["spreadsheets", "documents"])
+def test_batch_read_of_drive_listing_returns_every_page(table):
+    """Drive lists 100 files per call; a snapshot batch read must follow
+    pageToken, or the snapshot apply deletes every file past the first page."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        read_whole_table,
+    )
+
+    connector = GoogleSheetsDocsLakeflowConnect(
+        {"client_id": "id", "client_secret": "secret", "refresh_token": "token"}
+    )
+    pages = {
+        None: {"files": [{"id": "f1"}, {"id": "f2"}], "nextPageToken": "p2"},
+        "p2": {"files": [{"id": "f3"}]},
+    }
+    seen_tokens = []
+
+    def fake_request(method, url, *, params=None, **kwargs):
+        token = (params or {}).get("pageToken")
+        seen_tokens.append(token)
+        return _DriveResponse(pages[token])
+
+    connector._request = fake_request
+
+    records = list(read_whole_table(connector, table, {}))
+
+    assert [r["id"] for r in records] == ["f1", "f2", "f3"]
+    assert seen_tokens == [None, "p2"]
+
+
+def test_sheet_values_batch_read_is_a_single_call():
+    connector = GoogleSheetsDocsLakeflowConnect(
+        {"client_id": "id", "client_secret": "secret", "refresh_token": "token"}
+    )
+    assert connector.batch_read_follows_offsets("sheet_values", {}) is False

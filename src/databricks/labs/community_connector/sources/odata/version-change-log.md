@@ -2,14 +2,13 @@
 
 Newest releases first. Versions match `version` in `sources/odata/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 0.2.0 — 2026-12-16 - MINOR
+## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
-- Sets `batch_read_single_call`, so snapshot batch reads keep one `read_table` call under the framework's new offset-following batch read (framework 0.2.0). Without it, the first call's `{'delta_ok': False}` offset would re-read the table and return every row twice.
-- Picks up the framework's data-loss fixes (see the framework change log).
+- Picks up the framework's data-loss fixes (framework 0.2.0): micro-batch replay no longer leaves a gap, the delete stream always reads deletes, and base64url binary values and large integers are no longer corrupted.
 
 ### Compatibility
-- Requires framework `lakeflow-community-connectors>=0.2.0`.
+- No configuration change.
 
 ### Upgrade instructions
 - No action required. To repair rows ingested with corrupted values, run a full refresh of the affected tables.

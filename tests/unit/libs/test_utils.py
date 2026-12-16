@@ -93,15 +93,17 @@ class TestIntegerTypes:
         assert parse_value("123", field_type) == 123
 
     @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
-    @pytest.mark.parametrize("value", ["3.7", "-0.5", "1e-3"])
-    def test_non_integral_string_raises_instead_of_truncating(self, field_type, value):
-        with pytest.raises(ValueError):
-            parse_value(value, field_type)
+    def test_string_with_decimal_to_int(self, field_type):
+        # "3.7" should become 3 (truncated)
+        assert parse_value("3.7", field_type) == 3
 
     @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
-    def test_non_integral_float_raises_instead_of_truncating(self, field_type):
-        with pytest.raises(ValueError):
-            parse_value(3.9, field_type)
+    def test_float_to_int(self, field_type):
+        assert parse_value(3.9, field_type) == 3
+
+    @pytest.mark.parametrize("value, expected", [("-0.5", 0), ("-3.7", -3), ("1e-3", 0)])
+    def test_fraction_truncates_toward_zero(self, value, expected):
+        assert parse_value(value, LongType()) == expected
 
     @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
     @pytest.mark.parametrize(
@@ -115,8 +117,11 @@ class TestIntegerTypes:
         # float() would round this to 9007199254740992.
         assert parse_value("9007199254740993.0", LongType()) == 9007199254740993
 
-    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e5000"])
-    def test_non_finite_or_huge_string_raises(self, value):
+    def test_large_fractional_string_keeps_integer_digits(self):
+        assert parse_value("9007199254740993.7", LongType()) == 9007199254740993
+
+    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e5000", float("inf"), float("nan")])
+    def test_non_finite_or_huge_value_raises(self, value):
         with pytest.raises(ValueError):
             parse_value(value, LongType())
 
@@ -333,17 +338,22 @@ class TestBinaryType:
         assert encoded == "-_-_AQID"
         assert parse_value(encoded, BinaryType()) == raw
 
-    def test_unpadded_base64url_string_decoding(self):
+    def test_padded_base64url_string_decoding(self):
         raw = bytes([0xFB, 0xFF, 0x01, 0x02])
-        encoded = base64.urlsafe_b64encode(raw).decode().rstrip("=")
-        assert "=" not in encoded and ("-" in encoded or "_" in encoded)
+        encoded = base64.urlsafe_b64encode(raw).decode()
+        assert encoded.endswith("=") and ("-" in encoded or "_" in encoded)
         assert parse_value(encoded, BinaryType()) == raw
+
+    @pytest.mark.parametrize("text", ["hello-world", "my_file", "snake_case_name", "a-b"])
+    def test_text_with_hyphen_or_underscore_stays_text(self, text):
+        # These use only base64url characters but are not base64url values.
+        assert parse_value(text, BinaryType()) == text.encode("utf-8")
 
     def test_line_wrapped_base64_decoding(self):
         assert parse_value("SGVsbG8g\nV29ybGQ=", BinaryType()) == b"Hello World"
 
     def test_string_valid_as_standard_and_hex_keeps_base64_meaning(self):
-        # "deadbeef" is valid in both encodings; base64 wins, as before.
+        # "deadbeef" is valid in both encodings; base64 wins.
         assert parse_value("deadbeef", BinaryType()) == base64.b64decode("deadbeef")
 
     def test_text_with_characters_outside_base64_is_not_partially_decoded(self):

@@ -11,12 +11,6 @@ class LakeflowConnect(ABC):
     integrates with the community connector library and ingestion pipeline.
     """
 
-    # Set to True when read_table(table, None, options) always returns the
-    # whole table in one call (the connector treats start_offset None as a
-    # batch read). Batch reads then call read_table once instead of following
-    # the returned offset, which such a connector may use for bookkeeping.
-    batch_read_single_call: bool = False
-
     def __init__(self, options: dict[str, str]) -> None:
         """
         Initialize the source connector with parameters needed to connect to the source.
@@ -102,12 +96,10 @@ class LakeflowConnect(ABC):
         read the entire table in one batch. Non-checkpointable synthetic offsets can
         be used to split the data into multiple batches.
 
-        Batch (snapshot) reads follow the same protocol from start_offset None and
-        stop when the returned offset is None, {} or equal to start_offset; a call
-        that returns its start_offset must return no records. Return {} or None
-        only once the whole table has been returned: a snapshot apply deletes every
-        row the read did not return. A connector that reads the whole table when
-        start_offset is None sets ``batch_read_single_call = True`` instead.
+        A batch read (used for snapshot tables) calls read_table once with
+        start_offset None, and a snapshot apply deletes every row it does not
+        return. A table that pages across calls must opt in through
+        :meth:`batch_read_follows_offsets`.
 
         Args:
             table_name: The name of the table to read.
@@ -126,6 +118,25 @@ class LakeflowConnect(ABC):
                 values according to get_table_schema(); the framework handles that.
             offset: A dict representing the position after this batch.
         """
+
+    def batch_read_follows_offsets(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
+        """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+        The default False makes a batch read call read_table once with
+        start_offset None. Return True for a table whose read_table returns the
+        table across several calls: the batch read then keeps calling it with
+        the previous end offset, keeping every call's records, until the
+        returned offset is None, {} or equal to its start_offset.
+
+        Args:
+            table_name: The name of the table being read.
+            table_options: The read's table options.
+        Returns:
+            True to follow offsets in batch reads of the table.
+        """
+        return False
 
     def read_table_deletes(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]

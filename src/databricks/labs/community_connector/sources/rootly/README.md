@@ -122,10 +122,9 @@ of 1,000 for these list APIs in its [pagination overview](https://docs.rootly.co
 ### Batch reads and upgrades
 
 - Incremental tables are read through the Lakeflow pipeline's streaming reads. A plain batch read
-  (`spark.read.format("lakeflow_connect")`) follows the returned offsets until they stop changing, so
-  it walks every window up to the connector's start time in one read, without a checkpoint to resume
-  from. Use the pipeline (or `spark.readStream`) for incremental tables; full-refresh tables work with
-  batch reads.
+  (`spark.read.format("lakeflow_connect")`) calls the connector once, so for an incremental table it
+  returns only the first micro-batch, which is the empty batch that pins a new window. Use the
+  pipeline (or `spark.readStream`) for incremental tables; full-refresh tables work with batch reads.
 - Each window is pinned in a checkpoint before rows are read. Pipelines started on a pre-release
   build that read the first page without pinning should be fully refreshed if a run was interrupted
   mid-batch before upgrading; otherwise the replayed batch can resume past rows it planned to read.

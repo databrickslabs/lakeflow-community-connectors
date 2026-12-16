@@ -102,12 +102,6 @@ def test_upsert_flow_with_delete_flow_false_uses_partitioned_reader():
     assert IS_DELETE_FLOW not in reader.table_options
 
 
-def test_partitioned_reader_rejects_delete_flow():
-    options = {TABLE_NAME: "items", IS_DELETE_FLOW: "true"}
-    with pytest.raises(ValueError, match="read_table_deletes"):
-        LakeflowPartitionedStreamReader(options, _SCHEMA, _PartitionedCdcWithDeletes(options))
-
-
 def test_batch_read_rejects_delete_flow():
     source = _Source({TABLE_NAME: "items", IS_DELETE_FLOW: "true"})
     with pytest.raises(ValueError, match="streaming"):
