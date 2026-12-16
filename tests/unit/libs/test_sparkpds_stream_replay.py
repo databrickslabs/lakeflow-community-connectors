@@ -96,6 +96,17 @@ def test_replay_stops_when_source_stalls():
     assert connector.calls[-1] == ("upsert", {"id": 4})
 
 
+def test_replay_is_empty_when_first_read_makes_no_progress(caplog):
+    # The source now returns nothing after `start`; the live path would also
+    # treat a read that returns its own start offset as "no new data".
+    connector = _PagedConnector(total=0, page_size=5)
+    with caplog.at_level("WARNING", logger=lakeflow_datasource.__name__):
+        rows = list(_reader(connector).readBetweenOffsets({"id": 0}, {"id": 5}))
+    assert rows == []
+    assert connector.calls == [("upsert", {"id": 0})]
+    assert "without landing on" in caplog.text
+
+
 def test_replay_raises_at_read_cap(monkeypatch):
     monkeypatch.setattr(lakeflow_datasource, "MAX_REPLAY_READS", 3)
     connector = _PagedConnector(total=100, page_size=1)

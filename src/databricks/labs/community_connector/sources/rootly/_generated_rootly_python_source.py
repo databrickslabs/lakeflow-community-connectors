@@ -1764,9 +1764,10 @@ def register_lakeflow_source(spark):
                 if _offset_key(offset) == _offset_key(current):
                     # No progress: the live path drops these records too.
                     _LOGGER.warning(
-                        "Replay of table %r from %s stopped at %s before reaching %s; "
-                        "records after %s may be read again by the next batch.",
-                        self.options.get(TABLE_NAME), start, current, end, end,
+                        "Replay of table %r from %s ended at %s without landing on the "
+                        "logged end offset %s; records after it may be read again by the "
+                        "next batch.",
+                        self.options.get(TABLE_NAME), start, current, end,
                     )
                     return
                 yield from records
@@ -1776,7 +1777,8 @@ def register_lakeflow_source(spark):
             raise RuntimeError(
                 f"Replay of table {self.options.get(TABLE_NAME)!r} from {start} did not "
                 f"reach {end} within {MAX_REPLAY_READS} reads (last offset {current}). "
-                f"Failing instead of returning a partial batch."
+                f"Failing instead of returning a partial batch; every restart replays "
+                f"this batch again, so a full refresh of the table is needed to recover."
             )
 
         def prepareForTriggerAvailableNow(self) -> None:
