@@ -19,7 +19,7 @@ Newest releases first. Versions match `version` in `sources/wordpress/pyproject.
 - Downgrading to 0.1.0 brings back the single-call batch read.
 
 ### References
-- PR: PR_LINK_PLACEHOLDER
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/385
 
 ## 0.1.0 — 2026-11-12 - INITIAL
 
