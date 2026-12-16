@@ -177,3 +177,48 @@ def test_per_order_cap_does_not_fetch_later_empty_or_older_orders(monkeypatch):
     assert [r["id"] for r in records] == [1, 2]
     assert end_offset == {"updated_at": tie}
     assert fetched == [101]
+
+
+def test_per_order_cap_keeps_older_child_listed_after_cap(monkeypatch):
+    """Children of one order are not listed by cursor. A child listed after
+    the cap with an older cursor (but newer than the start offset) must
+    still be emitted, because the returned offset is the boundary value and
+    the next read's ``<= since`` filter would skip it for good."""
+    conn = _connector()
+    orders = [{"id": 101}]
+    by_order = {
+        101: [
+            {"id": 1, "order_id": 101, "updated_at": "2024-07-25T13:00:00-07:00"},
+            {"id": 2, "order_id": 101, "updated_at": "2024-07-25T14:00:00-07:00"},
+            {"id": 3, "order_id": 101, "updated_at": "2024-07-25T13:30:00-07:00"},
+        ],
+    }
+
+    monkeypatch.setattr(shopify_mod, "paginate_get", lambda *args, **kwargs: iter(orders))
+    monkeypatch.setattr(
+        shopify_mod,
+        "api_get",
+        lambda session, url, params, label: ({label: by_order[101]}, None),
+    )
+
+    emitted: list[int] = []
+    offset: dict = {}
+    end_offset: dict = {}
+    for _ in range(5):
+        records, end_offset = _drain(
+            conn._read_per_order_table(
+                offset,
+                {"max_records_per_batch": "2"},
+                sub_resource="fulfillments",
+                cursor_field="updated_at",
+            )
+        )
+        emitted.extend(r["id"] for r in records)
+        if end_offset == offset:
+            break
+        offset = end_offset
+
+    assert sorted(emitted) == [1, 2, 3]
+    # First read stops at the order boundary with the max child cursor;
+    # the next read drains the window and advances to init time.
+    assert end_offset == {"updated_at": _FAR_FUTURE}

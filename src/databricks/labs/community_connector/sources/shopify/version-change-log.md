@@ -5,10 +5,10 @@ Newest releases first. Versions match `version` in `sources/shopify/pyproject.to
 ## 0.1.2 — 2026-12-13 - PATCH
 
 ### Changes
-- When `max_records_per_batch` cuts a CDC batch, keep reading records that share the last emitted `updated_at` (or order-child cursor) and stop at the first strictly greater value, so same-second ties are not skipped on the next microbatch.
+- When `max_records_per_batch` cuts a CDC batch, keep reading records that share the last emitted `updated_at` and stop at the first strictly greater value, so same-second ties are not skipped on the next microbatch. For `fulfillments` and `refunds`, read the current order in full and stop before the next order.
 
 ### Compatibility
-- Existing pipelines keep working. `customers`, `products`, `orders`, `refunds` and `fulfillments` may now emit extra rows past the cap when they share the cap-boundary timestamp. A tie group larger than the cap is unbounded, so a batch can exceed `max_records_per_batch` by the size of that tie group.
+- Existing pipelines keep working. `customers`, `products` and `orders` may now emit extra rows past the cap when they share the cap-boundary timestamp. A tie group larger than the cap is unbounded, so a batch can exceed `max_records_per_batch` by the size of that tie group.
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
 
 ### Upgrade instructions
@@ -19,6 +19,7 @@ Newest releases first. Versions match `version` in `sources/shopify/pyproject.to
 
 ### References
 - Issue: https://github.com/databrickslabs/lakeflow-community-connectors/issues/356
+
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
