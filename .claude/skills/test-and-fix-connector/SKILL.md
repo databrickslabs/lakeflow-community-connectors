@@ -35,6 +35,22 @@ If the connector implements `SupportsPartition` or `SupportsPartitionedStream` (
 ### Write-back Tests (opt-in)
 Write-back tests live in a **separate mixin** (`tests/unit/sources/test_write_back_suite.LakeflowConnectWriteBackTests`) and require `CONNECTOR_TEST_MODE=live` against a real source. Do **not** mix it in for read-only connectors — the default `LakeflowConnectTests` is enough. Write-back support is set up in a different step (see `write-back-testing` skill).
 
+### Make the Suite Reach Paging and the Batch Cut
+The shared suite only exercises paging, the `max_records_per_batch` cut and resume if the data is bigger than one page and one batch. With a 5-record corpus and default options, every read fits in one page, so a broken pagination or resume path still passes.
+- Set `table_configs = {...}` on the test class for every incremental table, with a page size (the option the connector passes as the API's limit) and a `max_records_per_batch` that are both smaller than the corpus, e.g. page size 2 and cap 3 for a 10-record corpus.
+- Bootstrap the corpus with enough records for that (see S2), and give several records the same cursor value, so that ties at the cut are exercised.
+- For connectors that cap at `_init_ts`, declare `synthesize_future_records` in `endpoints.yaml` so that `test_read_terminates` really tests the cap (`self-review-connector` B13).
+
+### Connector-Specific Tests
+The shared `LakeflowConnectTests` checks the interface contract. It does not check your connector's own branches. Add tests to the same file for each branch the connector has:
+- **Paging:** a read that needs a second page returns the records from both pages.
+- **Cap and resume:** call `read_table` repeatedly from the returned offsets until `end_offset == start_offset`. The union of the records must equal the corpus for that table: no primary key missing, no row emitted twice on an append-only table. Include a cap that falls inside a group of records with the same cursor value.
+- **Retries:** patch the HTTP call and `time.sleep`. A 429 followed by a 200 retries once and honours `Retry-After`. A `requests.ConnectionError` is retried. A non-retriable 4xx raises instead of returning no rows.
+- **Options:** a malformed table option (not a number, `0`, an unknown value) raises `ValueError` that names the option.
+- **Type mapping:** a nested object lands as a struct or JSON text, never as a Python repr.
+
+Every test must fail when the code it covers is removed. Before you finish, break each branch on purpose (return early, skip the retry, drop the resume token), run the test, see it fail, then restore the code. Assert on values (keys, counts, offsets, the number of sleeps), not just on types or "not empty". Never replace the shared suite: the test class must subclass `LakeflowConnectTests`, or the shared tests never run.
+
 ---
 
 ## SIMULATE MODE
@@ -73,6 +89,8 @@ write_corpus_from_schemas(
 ```
 
 Records are shape-correct but synthetic. They're enough for shape-level tests; record mode replaces them with real data later.
+
+Five records per table only test shapes. For incremental tables, raise `records_per_table` above the page size and the `max_records_per_batch` you set in `table_configs` (for example, 10 or more), so that paging and the batch cut run (see "Make the Suite Reach Paging and the Batch Cut").
 
 ### S3. Run Simulate-Mode Tests
 
