@@ -47,7 +47,9 @@ Incremental model:
 Data quality tables (opt-in, ``include_data_quality``; Purview Data Quality
 API ``2026-01-12-preview``):
     ``dq_assets``, ``dq_rules`` and ``dq_rule_results`` are snapshots read per
-    business domain, its subdomains included, through two paths:
+    business domain, its subdomains included. ``domain_id`` on these tables
+    takes one or more comma-separated root domains; on ``data_products`` and
+    ``terms`` it is the API's single ``domainId`` filter. Two paths per domain:
 
     * Data products: each product of the domain, its data assets (catalog
       relationships), then ``.../data-products/{p}/data-assets/{a}/rules`` and

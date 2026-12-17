@@ -896,7 +896,7 @@ However, the connector should still handle token refresh defensively for very la
 
 ## Data Quality API (`dq_assets`, `dq_rules`, `dq_rule_results`)
 
-Purview Data Quality has its own REST API, versioned apart from the catalog API (`api-version=2026-01-12-preview`, preview), on the same host. The connector reads two families of calls per business domain, subdomains included (`parentId`):
+Purview Data Quality has its own REST API, versioned apart from the catalog API (`api-version=2026-01-12-preview`, preview), on the same host. The connector reads two families of calls per business domain, subdomains included (`parentId`). On the `dq_*` tables, the `domain_id` table option takes one root domain ID or several, comma-separated; each root and its subdomains are read in the order given, each domain once, and an unknown root fails the read. On `data_products` and `terms`, `domain_id` is the API's single-valued `domainId` filter, so a comma fails the read there:
 
 | Step | Call | Response |
 |---|---|---|

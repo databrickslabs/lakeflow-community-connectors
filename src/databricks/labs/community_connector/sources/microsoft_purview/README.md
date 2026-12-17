@@ -105,9 +105,9 @@ All tables work with no options. Optional table-specific options narrow the extr
 | Table | Required Options | Optional Options | Notes |
 |-------|------------------|------------------|-------|
 | `business_domains` | None | `write_only` | `write_only=true` maps to the endpoint's `writeOnly` filter (domains the principal can write). |
-| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). |
-| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. |
-| `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` reads that domain and every subdomain below it. |
+| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). It takes one ID: a comma fails the read. |
+| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. `domain_id` takes one ID: a comma fails the read. |
+| `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` takes one domain ID or several, comma-separated (`<id1>,<id2>`). Each is read with every subdomain below it, in the order given, and each domain once. An unknown ID fails the read. |
 
 To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only`. The allowlist no longer declares `page_size`; the connection option is the documented place for it. A connection whose allowlist still lists it passes a table's `page_size` through, and the connector uses it. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
 
@@ -211,7 +211,7 @@ Rows are deduplicated on the primary key. Live, an asset with no rules answers `
 
 **Permissions.** Besides reading the catalog, the principal needs a data quality role on each governance domain it reads. Microsoft documents two read-only ones, assigned on the domain's **Roles** tab: **Data Quality Metadata Reader** (rule definitions and rule-level scores, no error records) and **Data Quality Reader** (all data quality insights and rule definitions). Each also needs **Governance Domain Reader** and either **Global Catalog Reader** or **Local Catalog Reader** ([roles and permissions](https://learn.microsoft.com/en-us/purview/data-governance-roles-permissions)). In the live test, a user with only Data Catalog Reader read the catalog but got `403 DataQualityEntityAccessForbidden` on the data quality calls for domains where it had no data quality role; with **Data Quality Steward** and **Data Product Owner** on the domain, it read everything. The two reader roles were not tried live.
 
-**Call volume.** Each `dq_*` table walks domains, data products and assets on its own, so reading all three tables makes that walk three times. The pipeline reads each table through its own connector instance, so the connector can't reuse one table's walk for the next. One table's read makes these GET calls, one at a time: the `businessdomains` list; per domain, the `dataProducts` list and the list of assets outside data products; per data product, its relationships list; then one call per asset (`rules` for `dq_rules`, `snapshots` for `dq_rule_results`, and for `dq_assets` one `dataAssets` call per distinct catalog asset linked by a data product). Each list is one call per page. With D domains, P data products and A assets, that is roughly 1 + 2D + P + A calls per table. On a large tenant, set `domain_id` to read one domain and its subdomains, or put the `dq_*` tables in a pipeline that runs less often than the catalog tables.
+**Call volume.** Each `dq_*` table walks domains, data products and assets on its own, so reading all three tables makes that walk three times. The pipeline reads each table through its own connector instance, so the connector can't reuse one table's walk for the next. One table's read makes these GET calls, one at a time: the `businessdomains` list; per domain, the `dataProducts` list and the list of assets outside data products; per data product, its relationships list; then one call per asset (`rules` for `dq_rules`, `snapshots` for `dq_rule_results`, and for `dq_assets` one `dataAssets` call per distinct catalog asset linked by a data product). Each list is one call per page. With D domains, P data products and A assets, that is roughly 1 + 2D + P + A calls per table. On a large tenant, set `domain_id` to the domains to read (each with its subdomains), or put the `dq_*` tables in a pipeline that runs less often than the catalog tables.
 
 **Subdomains.** Data products made in a subdomain are listed only under that subdomain (the `domainId` filter on data products is exact). The DQ tables follow `parentId` down from each domain, so `domain_id` set to a parent reaches them. On the `data_products` table, `domain_id` stays exact.
 
@@ -233,13 +233,13 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 
 **Fix:**
 - Confirm the service principal is assigned a Data Catalog Reader (or equivalent) role in the Purview governance portal at the appropriate scope.
-- For the `dq_*` tables, assign a data quality reader role on each domain, or set `domain_id` to a domain where the principal has one.
+- For the `dq_*` tables, assign a data quality reader role on each domain, or set `domain_id` to the domains where the principal has one, as a comma-separated list.
 - Verify `tenant_id` and that the token is minted with scope `https://purview.azure.net/.default`.
 
 ### Empty results / no data
 
 **Causes:**
-- A `domain_id` / `parent_id` / `keyword` filter that matches nothing.
+- On `data_products` and `terms`, a `domain_id` / `parent_id` / `keyword` filter that matches nothing. On the `dq_*` tables, an unknown `domain_id` fails the read instead.
 - The Unified Catalog contains no published data products or terms yet (they exist only after being authored in the portal).
 
 **Fix:**
