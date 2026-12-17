@@ -34,16 +34,16 @@ Create a connection with the parameters above. Leave them empty for a public fee
 
 | Table | Ingestion type | Primary key | Cursor | Description |
 |---|---|---|---|---|
-| `items` | `cdc` | `feed_url`, `item_id` | `effective_at` | One row per entry. |
+| `items` | `cdc` | `feed_url`, `item_id` | `fetched_at` | One row per entry. |
 | `feeds` | `snapshot` | `feed_url` | none | One row describing the feed. |
 
 ### `items` columns
 
-`feed_url`, `item_id`, `raw_guid`, `title`, `link`, `links`, `summary`, `content`, `authors`, `categories`, `published_at`, `updated_at`, `effective_at`, `comments_url`, `enclosures`, `source`, `fetched_at`.
+`feed_url`, `item_id`, `raw_guid`, `title`, `link`, `links`, `summary`, `content`, `authors`, `categories`, `published_at`, `updated_at`, `comments_url`, `enclosures`, `source`, `fetched_at`.
 
-- `item_id` is the feed's own identifier for the entry (RSS `guid`, RSS 1.0 `rdf:about`, or Atom `id`). When an entry has none, `item_id` is a `sha256:`-prefixed hash of its link, title and published date. The same entry keeps the same id across runs as long as those three values do not change.
+- `item_id` is the feed's own identifier for the entry (RSS `guid`, RSS 1.0 `rdf:about`, or Atom `id`), kept verbatim. An entry with none gets a `sha256:`-prefixed hash of its link and published date, or of its title and published date when it has no link. See [Entry identity](#entry-identity).
 - `raw_guid` is the identifier exactly as the feed gave it. It is NULL for entries that had none.
-- `effective_at` is the cursor. It is `updated_at` when the entry has one, else `published_at`, else the time the connector fetched the feed. It is never NULL. It is used to order updates, so a changed entry with a newer date replaces the old row.
+- `fetched_at` is the cursor, and the connector sets it, not the feed. It is the connector's clock when a version of the entry was first emitted, moved forward where needed so that it is later than every earlier batch of the same feed. A later version of an entry therefore always has a later `fetched_at` than the version it replaces, whatever the feed says about the entry's dates. It is never NULL. The feed's own dates are the `published_at` and `updated_at` columns, and they do not affect ordering.
 - `content` is a single struct (`type`, `value`), not an array. RSS and Atom each allow at most one content body per entry. When the content is XHTML, `value` holds the serialised markup.
 - `enclosures` holds RSS `enclosure` and `media:content` entries, and Atom `rel="enclosure"` links. `length` is in bytes.
 
@@ -75,32 +75,44 @@ The first run reads every entry the feed currently publishes. Feeds usually carr
 
 ### How later runs find new entries
 
-Each run requests the feed with the last `ETag` and `Last-Modified` values. If the feed has not changed, the server replies `304 Not Modified`, and the run completes with no rows. If the feed has changed, the connector emits entries that are newer than the newest one it has already emitted, or that share that timestamp and have not been emitted yet.
+Each run requests the feed with the last `ETag` and `Last-Modified` values. If the feed has not changed, the server replies `304 Not Modified`, and the run completes with no rows. Otherwise the connector reads the whole feed, which is a small rolling window, and emits every entry whose content differs from the last version it emitted for that entry. A change to any field counts: the title, summary, content, links, authors, categories, enclosures, or either date. An entry whose content is unchanged is not emitted again, so a run that changes nothing returns the same offset. A change to the feed itself, such as a rebuilt `lastBuildDate`, emits nothing.
 
-Entries whose date is older than the newest emitted entry are not emitted again. Two cases follow from that:
+The offset keeps a short digest of the last emitted version of each entry, about 40 bytes per entry in the feed. Entries that have left the feed are dropped from it when the next batch is emitted.
 
-- An entry published with a back-dated timestamp after newer entries were already emitted is not picked up.
-- An edit to an entry that does not change its `updated` or `published` date is not picked up.
+Dates do not decide what is emitted. A back-dated entry, an entry whose date is in the future, and an entry that gains a date later are all handled by their content, not their position in time.
 
-Run a full refresh of the `items` table if you need either case.
+### Cursor and history
+
+Every batch takes its `fetched_at` from the connector's clock, so the cursor only moves forward for a feed. With SCD type 1 the destination keeps the latest version of each entry. With SCD type 2 each emitted version is one history row. A version is emitted only when its content changes, so history records real changes, not one row per run.
 
 ### Entries without dates
 
-An entry with no `updated` or `published` date cannot be placed on the timeline. The connector emits such an entry again only when its own content changes, and each emitted row replaces the earlier row with the same key. Changes elsewhere in the feed, such as a rebuilt `lastBuildDate`, do not re-emit it.
+An entry with no usable `updated` or `published` date is handled like any other: it is emitted when its content changes, and its `published_at` and `updated_at` are NULL. Its cursor is its fetch sequence, like every other row.
 
-### Duplicate identifiers
+### Entry identity
 
-If one feed document has two entries with the same `item_id`, the connector keeps the one with the later date and logs a warning.
+- An entry with a `guid`, an RSS 1.0 `rdf:about`, or an Atom `id` is identified by that value, verbatim.
+- An entry without one is identified by its link and its published date. When the date does not parse, the raw date text is used. An entry with no link is identified by its title and published date instead. Because an edited title does not change an entry that has a link, a title fix updates the row rather than adding one.
+- Entries that share a derived identity within one document are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped. If the feed reorders identical entries, their numbers follow the new order.
+- If one document repeats an explicit id, the first entry is kept and a warning is logged. The connector does not compare the dates of repeated entries.
+
+## Limitations
+
+- **No deletes.** An entry that leaves the feed stays in the destination. To rebuild the table from the feed's current window, run a full refresh of `items`.
+- **Re-emission after leaving the window.** An entry that leaves the feed and later returns with the same content is emitted again, because its digest was dropped. Under SCD type 2 this adds one history row.
+- **Dates are not checked.** A feed's dates are stored as published. A mistyped date appears in `published_at` or `updated_at` as written.
+- **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset. The connector stops the replay with a warning. The records it returns are the same entries. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
+- **Only the feed's window.** History older than the feed's own window is not available.
 
 ### Retries and errors
 
 - Retried, with exponential backoff (1 s, 2 s, 4 s, up to 60 s): HTTP 429, 500, 502, 503, 504, and connection errors or timeouts. `Retry-After` is honoured up to 120 s. `max_retries` (default 3) is the number of retries after the first attempt. After the last retry the read fails.
 - Fails the read at once, with the status code and the URL without its query string: any other 4xx or 5xx response, a document that is not well-formed XML, an unsupported root element, a document that declares XML entities, and a document larger than `max_feed_bytes`.
-- Logged and skipped: an unparseable date (stored as NULL), a non-integer `length` (stored as NULL), a duplicate `item_id` (the later entry is kept).
+- Logged and skipped: an unparseable date (stored as NULL), a non-integer `length` (stored as NULL), a repeated `item_id` (the first entry is kept).
 
 ### Security
 
-- The feed is parsed with the standard library. Documents declaring `<!ENTITY` are refused.
+- The feed is parsed with the standard library. A document whose DTD declares an entity (`<!ENTITY` in the document type) is refused. The text `<!ENTITY` inside CDATA or a comment is not affected.
 - Credentials are sent only in headers, never in the URL, and only to `base_url`'s origin. Redirects are followed one hop at a time: `Authorization`, the basic-auth header and `extra_headers` are left off any hop that leaves that origin, so a redirect to another host receives no credentials.
 - A table `feed_url` on another origin is refused when credentials or `extra_headers` are set. Tables that read public feeds can point anywhere while the connection has no credentials.
 - Relative links resolve against the final URL after redirects, or against an `xml:base` in scope.
@@ -110,7 +122,7 @@ If one feed document has two entries with the same `item_id`, the connector keep
 | Feed value | Spark type |
 |---|---|
 | Text, URLs | `STRING` |
-| Dates (RFC 822, RFC 3339, ISO 8601) | `TIMESTAMP`, in UTC |
+| Dates (RFC 822, RFC 3339, ISO 8601) | `TIMESTAMP`, in UTC (see below) |
 | `ttl`, `length` | `BIGINT` |
 | Links, authors, enclosures, source, image, content | `STRUCT`, in `ARRAY` where a feed can repeat the element |
 | Categories | `ARRAY<STRING>` |
@@ -152,6 +164,8 @@ Run the pipeline on the schedule you need. Feed hosts often publish on their own
 - `Feed declares XML entities`: the feed uses a DTD entity declaration, which the connector refuses. Ask the publisher for a feed without them.
 - `exceeds max_feed_bytes`: raise `max_feed_bytes` in the table options.
 - A row with NULL `published_at` on a dated feed: the feed's date is in a format the connector does not recognise. The row is still ingested. The value is logged at `WARNING`.
+
+Dates with no zone are read as UTC. A zone abbreviation is mapped when it is an RFC 822 zone (`UT`, `UTC`, `GMT`, `Z`, `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`, `PST`, `PDT`) or a common one (for example `CET`, `CEST`, `JST`, `AEST`). Other abbreviations, including `IST`, `BST` and `AST`, which name different zones in different countries, make the date NULL and log a warning. A numeric offset such as `+0100` is always exact.
 
 ## References
 

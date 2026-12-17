@@ -72,19 +72,19 @@ Feeds have no key of their own. The connector builds one.
 
 - `items` primary key: `(feed_url, item_id)`.
   - `item_id` is the RSS 2.0 `guid` text, the RSS 1.0 `rdf:about` value, or the Atom `id` text, when present.
-  - When none is present, `item_id` is `sha256:` followed by the SHA-256 of `link`, `title` and the normalised published date, joined by a unit separator. The same entry gives the same id on every read.
-  - If two entries in one document share an `item_id`, the one with the latest date is kept.
+  - When none is present, `item_id` is `sha256:` followed by the SHA-256 of the link and the normalised published date, joined by a unit separator. An entry with no link uses its title in place of the link. The same entry gives the same id on every read. Entries that share an id this way are numbered `#2`, `#3` in document order.
+  - If one document repeats an explicit `item_id`, the first entry is kept.
 - `feeds` primary key: `feed_url`.
 
 ## **Object's ingestion type**
 
-- `items`: `cdc` (change data capture). Rows are upserted by `(feed_url, item_id)`. The cursor is `effective_at`, a column the connector adds: the item's `updated_at`, else its `published_at`, else the time of the fetch. This keeps the cursor non-null for every row. Dated items keep a stable cursor across reads, and undated items use the fetch time.
+- `items`: `cdc` (change data capture). Rows are upserted by `(feed_url, item_id)`. The cursor is `fetched_at`, which the connector sets: the connector's clock for the batch that emits the row, moved forward so that it is later than every earlier batch of the feed. The feed's dates do not affect it.
 - `feeds`: `snapshot`. One row per feed, reread whole on every run.
 
 Feeds have no server-side filter, so every `items` read downloads the whole document. Two mechanisms keep that cheap:
 
 - The offset stores the `ETag` and `Last-Modified` of the last fully drained fetch, and the next read sends `If-None-Match` and `If-Modified-Since`. A `304 Not Modified` yields no records and an unchanged offset.
-- The offset stores a watermark (the newest dated item emitted) and the ids already emitted at that timestamp. Only newer or not-yet-emitted items are returned.
+- The offset stores a digest of the last emitted content of each entry in the feed window. Only entries whose content differs from their digest are returned, so unchanged entries are not emitted again, whatever their dates.
 
 ## **Read API for Data Retrieval**
 
@@ -94,13 +94,13 @@ Each read is one HTTP `GET` of `feed_url`.
 - Redirects are followed. Relative links resolve against the final URL, or against an `xml:base` in scope.
 - Response bodies may be gzip-compressed with or without a `Content-Encoding` header. Charset comes from the XML declaration or, when the declaration has none, from the HTTP `Content-Type` charset parameter.
 - Documents are capped at `max_feed_bytes` (default 20 MiB) after decompression.
-- Documents containing `<!ENTITY` declarations are refused, to prevent entity-expansion attacks.
+- Documents whose DTD declares entities (`<!ENTITY` in the document type) are refused, to prevent entity-expansion attacks. The same text inside CDATA or a comment is accepted.
 - Retries: HTTP 429, 500, 502, 503, 504 and connection errors or timeouts are retried with exponential backoff (1 s, 2 s, 4 s, ... capped at 60 s). `Retry-After` is honoured, capped at 120 s. The number of retries is `max_retries` (default 3).
 - Other 4xx and 5xx responses fail the read at once with the status code and the URL without its query string.
 
 Feeds do not expose pagination. The whole document is the unit of read. Large feeds are batched by `max_records_per_batch` on the client side, not by the server.
 
-Time fields: RFC 822 (`pubDate`, `lastBuildDate`) and RFC 3339 or ISO 8601 (`dc:date`, `published`, `updated`) are parsed and converted to UTC. A date without an offset is read as UTC.
+Time fields: RFC 822 (`pubDate`, `lastBuildDate`) and RFC 3339 or ISO 8601 (`dc:date`, `published`, `updated`) are parsed and converted to UTC. A date without a zone is read as UTC. RFC 822 zones and common abbreviations (`CET`, `CEST`, `JST`, `AEST`, and so on) are mapped. Ambiguous or unknown abbreviations, such as `IST`, `BST` and `AST`, make the value NULL and log a warning.
 
 ## **Field Type Mapping**
 

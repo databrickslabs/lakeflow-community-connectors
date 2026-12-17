@@ -6,8 +6,9 @@ Two tables:
 * ``feeds``: one row describing the feed itself (snapshot).
 
 Feeds cannot be filtered on the server, so every read fetches the whole document.
-The items offset carries the watermark plus HTTP validators, so an unchanged feed
-costs one conditional GET and an empty batch.
+Each run emits the entries whose content differs from the last version emitted for
+them, and the items offset keeps a digest of that version per entry. An unchanged
+feed costs one conditional GET and an empty batch.
 """
 
 import hashlib
@@ -57,8 +58,6 @@ MAX_RETRY_AFTER_SECONDS = 120
 AUTH_TYPES = frozenset({"none", "basic", "bearer"})
 
 _READ_CHUNK_BYTES = 64 * 1024
-# Allows for clock skew between the feed server and this host.
-_FUTURE_DATE_TOLERANCE = timedelta(days=1)
 
 
 class _FetchResult:
@@ -129,7 +128,7 @@ class RssLakeflowConnect(LakeflowConnect):
         if table_name == TABLE_ITEMS:
             return {
                 "primary_keys": ["feed_url", "item_id"],
-                "cursor_field": "effective_at",
+                "cursor_field": "fetched_at",
                 "ingestion_type": "cdc",
             }
         return {"primary_keys": ["feed_url"], "ingestion_type": "snapshot"}
@@ -192,17 +191,23 @@ class RssLakeflowConnect(LakeflowConnect):
             return iter([]), start_offset or {}
 
         parsed = self._parse(result, max_feed_bytes)
-        fetched_at = datetime.now(timezone.utc)
-        _drop_future_dates(parsed.items, fetched_at)
+        changed = [item for item in parsed.items if state.is_changed(item)]
+        if not changed:
+            if not state.partial:
+                # Nothing new. Returning the offset unchanged lets the framework see
+                # convergence even when ETag or Last-Modified change on every response.
+                return iter([]), start_offset or {}
+            # The entries still pending from the last batch have left the feed, so
+            # nothing is owed and the validators can be stored again.
+            cleared = state.advance(parsed.items, [], result, False, state.sequence)
+            return iter([]), cleared.to_offset()
 
-        batch, has_more = _select_batch(parsed.items, state, max_records)
-        if not batch and not has_more and not state.partial:
-            # Nothing new. Returning the offset unchanged lets the framework see
-            # convergence even when ETag or Last-Modified change on every response.
-            return iter([]), start_offset or {}
-        new_state = state.advance(batch, parsed.items, result, has_more)
-
-        records = [_item_record(item, feed_url, fetched_at) for item in batch]
+        batch = changed[:max_records]
+        sequence = _next_sequence(state.sequence)
+        new_state = state.advance(
+            parsed.items, batch, result, len(changed) > max_records, sequence
+        )
+        records = [_item_record(item, feed_url, sequence) for item in batch]
         return iter(records), new_state.to_offset()
 
     # ------------------------------------------------------------------
@@ -365,173 +370,114 @@ class RssLakeflowConnect(LakeflowConnect):
 class _ItemsState:
     """The items offset, decoded.
 
-    * ``watermark``/``tie_ids``: the newest dated item emitted, and the ids already
-      emitted at exactly that timestamp. Items older than the watermark are not
-      re-emitted.
-    * ``undated``: for each undated item emitted, a digest of its content. An
-      undated item is emitted again only when its own content changes, so unrelated
-      feed-level churn (a rebuild timestamp, say) does not re-emit it.
-    * ``etag``/``last_modified``: validators from the last read that emitted rows.
-      Reads that emit nothing return the offset unchanged, so they are not stored.
-    * ``partial``: the last batch stopped before the document was drained. While
-      partial, no validators are sent and the document is treated as unfinished, so
-      the next call continues where this one stopped.
+    * ``digests``: for each entry in the feed window, a digest of the content last
+      emitted for it, keyed by a hash of its item_id. An entry is emitted when its
+      content differs from that digest or it has no digest yet. Entries that have left
+      the feed are dropped from the map the next time a batch is emitted.
+    * ``sequence``: the cursor of the last batch. Every batch of a feed takes a
+      sequence later than the batch before it, so a later version of an entry always
+      sorts after the version it replaces, whatever the entry's own dates say.
+    * ``etag``/``last_modified``: validators from the last read that left nothing
+      pending. Reads that emit nothing return the offset unchanged, so they are not
+      stored.
+    * ``partial``: entries are still pending from the last batch. While partial, no
+      validators are sent, so the next read continues instead of getting a 304.
     """
 
     def __init__(
         self,
         feed_key: str,
-        watermark: Optional[datetime],
-        tie_ids: list[str],
+        sequence: Optional[datetime],
+        digests: dict[str, str],
         etag: Optional[str],
         last_modified: Optional[str],
-        undated: dict[str, str],
         partial: bool,
     ) -> None:
         self.feed_key = feed_key
-        self.watermark = watermark
-        self.tie_ids = tie_ids
+        self.sequence = sequence
+        self.digests = digests
         self.etag = etag
         self.last_modified = last_modified
-        self.undated = undated
         self.partial = partial
 
     @classmethod
     def from_offset(cls, offset: Optional[dict], feed_key: str) -> "_ItemsState":
         # An offset recorded for a different feed_url belongs to another table config.
         if not offset or offset.get("feed_key") != feed_key:
-            return cls(feed_key, None, [], None, None, {}, False)
-        watermark = offset.get("watermark")
+            return cls(feed_key, None, {}, None, None, False)
+        sequence = offset.get("sequence")
         return cls(
             feed_key=feed_key,
-            watermark=datetime.fromisoformat(watermark) if watermark else None,
-            tie_ids=list(offset.get("tie_ids") or []),
+            sequence=datetime.fromisoformat(sequence) if sequence else None,
+            digests=dict(offset.get("digests") or {}),
             etag=offset.get("etag"),
             last_modified=offset.get("last_modified"),
-            undated=dict(offset.get("undated") or {}),
             partial=bool(offset.get("partial")),
         )
 
+    def is_changed(self, item: dict[str, Any]) -> bool:
+        return self.digests.get(_entry_key(item["item_id"])) != _item_digest(item)
+
     def advance(
         self,
-        batch: list[dict[str, Any]],
         document_items: list[dict[str, Any]],
-        result: _FetchResult,
+        batch: list[dict[str, Any]],
+        result: "_FetchResult",
         has_more: bool,
+        sequence: Optional[datetime],
     ) -> "_ItemsState":
-        watermark, tie_ids = self.watermark, list(self.tie_ids)
-        dated = [item for item in batch if _dated_at(item) is not None]
-        if dated:
-            newest = max(_dated_at(item) for item in dated)
-            at_newest = sorted(item["item_id"] for item in dated if _dated_at(item) == newest)
-            if watermark is None or newest > watermark:
-                watermark, tie_ids = newest, at_newest
-            elif newest == watermark:
-                tie_ids = sorted(set(tie_ids) | set(at_newest))
-
-        # Keep a digest for every undated item that is already emitted and still in
-        # the document; items no longer present drop out of the map.
-        emitted_ids = {item["item_id"] for item in batch}
-        undated = {}
+        emitted = {item["item_id"] for item in batch}
+        digests: dict[str, str] = {}
         for item in document_items:
-            if _dated_at(item) is not None:
-                continue
-            digest = _item_digest(item)
-            if item["item_id"] in emitted_ids or self.undated.get(item["item_id"]) == digest:
-                undated[item["item_id"]] = digest
-
+            key = _entry_key(item["item_id"])
+            if item["item_id"] in emitted:
+                digests[key] = _item_digest(item)
+            elif key in self.digests:
+                # Not emitted in this batch: keep what was last emitted, so a change
+                # that is still pending stays pending.
+                digests[key] = self.digests[key]
         if has_more:
-            return _ItemsState(
-                feed_key=self.feed_key,
-                watermark=watermark,
-                tie_ids=tie_ids,
-                etag=None,
-                last_modified=None,
-                undated=undated,
-                partial=True,
-            )
+            return _ItemsState(self.feed_key, sequence, digests, None, None, True)
         return _ItemsState(
-            feed_key=self.feed_key,
-            watermark=watermark,
-            tie_ids=tie_ids,
-            etag=result.etag,
-            last_modified=result.last_modified,
-            undated=undated,
-            partial=False,
+            self.feed_key, sequence, digests, result.etag, result.last_modified, False
         )
 
     def to_offset(self) -> dict:
         return {
             "feed_key": self.feed_key,
-            "watermark": _iso(self.watermark),
-            "tie_ids": self.tie_ids,
+            "sequence": _iso(self.sequence),
+            "digests": self.digests,
             "etag": self.etag,
             "last_modified": self.last_modified,
-            "undated": self.undated,
             "partial": self.partial,
         }
 
 
-def _select_batch(
-    items: list[dict[str, Any]],
-    state: _ItemsState,
-    max_records: int,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Pick the next batch of items to emit, oldest dated first, then undated.
-
-    Dated items qualify when newer than the watermark, or at the watermark but not
-    yet emitted. Undated items qualify when their content digest differs from the
-    one recorded when they were last emitted.
-    """
-    dated_candidates = []
-    undated_candidates = []
-    for item in items:
-        dated = _dated_at(item)
-        if dated is None:
-            if state.undated.get(item["item_id"]) != _item_digest(item):
-                undated_candidates.append(item)
-            continue
-        if state.watermark is None or dated > state.watermark:
-            dated_candidates.append(item)
-        elif dated == state.watermark and item["item_id"] not in state.tie_ids:
-            dated_candidates.append(item)
-
-    dated_candidates.sort(key=lambda item: (_dated_at(item), item["item_id"]))
-    ordered = dated_candidates + undated_candidates
-    batch = ordered[:max_records]
-    return batch, len(ordered) > max_records
+def _next_sequence(previous: Optional[datetime]) -> datetime:
+    """The cursor for a new batch: the clock, moved forward if it has not passed the last batch."""
+    now = datetime.now(timezone.utc)
+    if previous is not None and now <= previous:
+        return previous + timedelta(microseconds=1)
+    return now
 
 
-def _dated_at(item: dict[str, Any]) -> Optional[datetime]:
-    return item.get("updated_at") or item.get("published_at")
-
-
-def _drop_future_dates(items: list[dict[str, Any]], now: datetime) -> None:
-    """Clear dates well ahead of the fetch time.
-
-    The watermark only moves forward, so one mistyped future date would hide every
-    real item dated before it. Such entries fall back to the undated path instead.
-    """
-    horizon = now + _FUTURE_DATE_TOLERANCE
-    cleared = 0
-    for item in items:
-        for key in ("updated_at", "published_at"):
-            if item.get(key) is not None and item[key] > horizon:
-                item[key] = None
-                cleared += 1
-    if cleared:
-        logger.warning("Ignoring %d feed date(s) more than a day in the future.", cleared)
+def _entry_key(item_id: str) -> str:
+    # A hash keeps the offset small and free of the feed's own identifiers.
+    return _short_hash(item_id)
 
 
 def _item_digest(item: dict[str, Any]) -> str:
     # default=str keeps datetimes stable across runs; sort_keys makes the digest
-    # independent of dict construction order.
-    material = json.dumps(item, sort_keys=True, default=str)
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    # independent of dict construction order. Position in the feed is not included,
+    # so an unchanged entry does not look changed when an entry above it is added.
+    return _short_hash(json.dumps(item, sort_keys=True, default=str))
 
 
-def _item_record(item: dict[str, Any], feed_url: str, fetched_at: datetime) -> dict[str, Any]:
-    dated = _dated_at(item)
+def _short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _item_record(item: dict[str, Any], feed_url: str, sequence: datetime) -> dict[str, Any]:
     return {
         "feed_url": feed_url,
         "item_id": item["item_id"],
@@ -545,13 +491,12 @@ def _item_record(item: dict[str, Any], feed_url: str, fetched_at: datetime) -> d
         "categories": item["categories"],
         "published_at": _iso(item["published_at"]),
         "updated_at": _iso(item["updated_at"]),
-        # Cursor for CDC sequencing. Dated items use their own date, so a re-seen item
-        # keeps its cursor. Undated items fall back to fetched_at, which is non-null.
-        "effective_at": _iso(dated or fetched_at),
         "comments_url": item["comments_url"],
         "enclosures": item["enclosures"],
         "source": item["source"],
-        "fetched_at": _iso(fetched_at),
+        # The cursor. It is this batch's sequence, not a date from the feed, so it is
+        # monotonic per entry whatever the entry's own dates are.
+        "fetched_at": _iso(sequence),
     }
 
 

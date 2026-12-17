@@ -10,6 +10,8 @@ import gzip
 import importlib
 import json
 import pickle
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ import responses
 from pyspark.sql.types import ArrayType, MapType, StructType, TimestampType
 
 from databricks.labs.community_connector.libs.utils import parse_value
+from databricks.labs.community_connector.sources.rss import _parser
 from databricks.labs.community_connector.sources.rss import rss as rss_module
 from databricks.labs.community_connector.sources.rss._schemas import ITEMS_SCHEMA
 from databricks.labs.community_connector.sources.rss.rss import RssLakeflowConnect
@@ -100,7 +103,7 @@ def test_list_tables_and_metadata():
     items = connector.read_table_metadata("items", _opts())
     assert items == {
         "primary_keys": ["feed_url", "item_id"],
-        "cursor_field": "effective_at",
+        "cursor_field": "fetched_at",
         "ingestion_type": "cdc",
     }
     feeds = connector.read_table_metadata("feeds", _opts())
@@ -113,7 +116,8 @@ def test_schema_uses_structs_and_longs_not_maps():
     assert schema == ITEMS_SCHEMA
     names = [f.name for f in schema.fields]
     assert len(names) == len(set(names))
-    for key in ("feed_url", "item_id", "effective_at", "fetched_at"):
+    assert "effective_at" not in names
+    for key in ("feed_url", "item_id", "fetched_at"):
         assert key in names
 
     def walk(data_type):
@@ -205,7 +209,7 @@ def test_rss2_items(mock_http):
     # -0500 is normalised to UTC: 08:30 local is 13:30 UTC.
     assert first["published_at"] == "2026-12-14T13:30:00+00:00"
     assert first["updated_at"] is None
-    assert first["effective_at"] == first["published_at"]
+    assert first["fetched_at"]
     assert first["categories"] == ["World", "Politics"]
     assert [a["name"] for a in first["authors"]] == [None, "Jane Reporter"]
     assert first["authors"][0]["email"] == "editor@example.com (Jane Editor)"
@@ -245,7 +249,7 @@ def test_atom_entries(mock_http):
     assert entry["enclosures"][0]["length"] == 9001
     assert entry["published_at"] == "2026-12-11T14:45:00+00:00"
     assert entry["updated_at"] == "2026-12-12T07:00:00+00:00"
-    assert entry["effective_at"] == entry["updated_at"]
+    assert entry["fetched_at"]
     assert entry["authors"] == [
         {"name": "Sam Writer", "email": "sam@example.net", "uri": "https://example.net/~sam"}
     ]
@@ -278,11 +282,12 @@ def test_html_content_with_inline_tags_keeps_text_and_plain_tag_names(mock_http)
     assert records[0]["content"]["value"] == "Hello <b>world</b> &amp; bye"
 
 
-def test_undated_entry_uses_fetched_at_as_effective_at(mock_http):
+def test_undated_entry_is_cursored_by_its_fetch_sequence(mock_http):
     mock_http.add(responses.GET, FEED_URL, body=_fixture("atom_sample.xml"))
     records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
     undated = next(r for r in records if r["item_id"] == "urn:uuid:second-entry")
-    assert undated["effective_at"] == undated["fetched_at"]
+    assert undated["published_at"] is None and undated["updated_at"] is None
+    assert undated["fetched_at"]
 
 
 def test_missing_guid_gets_stable_hash_id(mock_http):
@@ -298,11 +303,11 @@ def test_missing_guid_gets_stable_hash_id(mock_http):
     second, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
     assert second[0]["item_id"] == item_id
 
-    # A different title is a different entry.
+    # Identity is the link and date, so a retitled entry keeps its key (review m3).
     changed = _rss2(_rss2_item("Retitled", link="https://feeds.example.com/a", pub=_pub(14)))
     mock_http.replace(responses.GET, FEED_URL, body=changed.encode())
     third, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
-    assert third[0]["item_id"] != item_id
+    assert third[0]["item_id"] == item_id
 
 
 def test_bad_date_becomes_null_and_does_not_fail_the_feed(mock_http):
@@ -311,7 +316,7 @@ def test_bad_date_becomes_null_and_does_not_fail_the_feed(mock_http):
     records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
     assert len(records) == 1
     assert records[0]["published_at"] is None
-    assert records[0]["effective_at"] == records[0]["fetched_at"]
+    assert records[0]["fetched_at"]
 
 
 def test_feeds_snapshot_reports_format(mock_http):
@@ -470,7 +475,7 @@ def test_new_item_on_second_run_is_the_only_one_emitted(mock_http):
     mock_http.replace(responses.GET, FEED_URL, body=second_body.encode())
     new_records, new_offset, _ = _drain(connector, "items", _opts(), start=offset)
     assert [r["item_id"] for r in new_records] == ["c"]
-    assert new_offset["watermark"] == "2026-12-12T08:00:00+00:00"
+    assert "watermark" not in new_offset
 
 
 def test_batches_cover_every_item_once(mock_http):
@@ -580,14 +585,14 @@ def test_undated_item_is_re_emitted_only_when_its_own_content_changes(mock_http)
 
 
 def test_future_dated_entry_does_not_hide_real_entries(mock_http):
-    # A mistyped year must not move the watermark past every real entry.
+    # A mistyped year must not hide the real entries that follow it.
     typo = _rss2_item("typo", guid="typo", pub="Tue, 01 Dec 2099 10:00:00 GMT")
     real = _rss2_item("real", guid="real", pub=_pub(14))
     mock_http.add(responses.GET, FEED_URL, body=_rss2(typo).encode())
     connector = RssLakeflowConnect({})
     first, offset, _ = _drain(connector, "items", _opts())
     assert [r["item_id"] for r in first] == ["typo"]
-    assert first[0]["published_at"] is None
+    assert first[0]["published_at"].startswith("2099-12-01")
     mock_http.replace(responses.GET, FEED_URL, body=_rss2(typo + real).encode())
     second, _, _ = _drain(connector, "items", _opts(), start=offset)
     assert [r["item_id"] for r in second] == ["real"]
@@ -854,3 +859,336 @@ def test_merged_single_file_source_pickles_after_a_read(mock_http):
         "items", None, options
     )
     assert len(list(restored_rows)) == 2
+
+
+# ----------------------------------------------------------------------
+# Regression tests for the PR #390 data-integrity review
+# ----------------------------------------------------------------------
+
+HOME = "https://feeds.example.com/"
+
+
+def _ago(**delta) -> str:
+    return format_datetime(datetime.now(timezone.utc) - timedelta(**delta), usegmt=True)
+
+
+def _ahead(**delta) -> str:
+    return format_datetime(datetime.now(timezone.utc) + timedelta(**delta), usegmt=True)
+
+
+def _cursor(connector) -> str:
+    return connector.read_table_metadata("items", _opts())["cursor_field"]
+
+
+def _atom(entries: str, extra_head: str = "") -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>f</title>'
+        f"<id>urn:f</id><updated>2026-12-16T10:00:00Z</updated>{extra_head}"
+        f"{entries}</feed>"
+    ).encode()
+
+
+def test_backdated_entry_is_emitted_after_a_newer_one(mock_http):
+    # Review B1: a date watermark skipped every entry older than the newest emitted one.
+    newer = _rss2_item("A", guid="a", pub=_ago(hours=2))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(newer).encode())
+    connector = RssLakeflowConnect({})
+    _, offset, _ = _drain(connector, "items", _opts())
+    backdated = _rss2_item("B", guid="b", pub=_ago(hours=5))
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(newer + backdated).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    assert [r["item_id"] for r in second] == ["b"]
+
+
+def test_near_future_date_does_not_hide_later_entries(mock_http):
+    # Review B2: a date up to a day ahead became the watermark and hid real entries.
+    scheduled = _rss2_item("Scheduled", guid="s", pub=_ahead(hours=12))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(scheduled).encode())
+    connector = RssLakeflowConnect({})
+    _, offset, _ = _drain(connector, "items", _opts())
+    fresh = _rss2_item("Fresh", guid="f", pub=_ago(minutes=5))
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(scheduled + fresh).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    assert [r["item_id"] for r in second] == ["f"]
+
+
+def test_far_future_date_does_not_stop_later_entries(mock_http):
+    typo = _rss2_item("Typo", guid="typo", pub="Tue, 01 Dec 2099 10:00:00 GMT")
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(typo).encode())
+    connector = RssLakeflowConnect({})
+    _, offset, _ = _drain(connector, "items", _opts())
+    real = _rss2_item("Real", guid="real", pub=_ago(hours=1))
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(typo + real).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    assert [r["item_id"] for r in second] == ["real"]
+
+
+def test_undated_entry_that_gains_a_date_gets_a_later_cursor(mock_http):
+    # Review B3: the update must sort after the row it replaces.
+    mock_http.add(responses.GET, FEED_URL,
+                  body=_rss2(_rss2_item("Draft", guid="u")).encode())
+    connector = RssLakeflowConnect({})
+    first, offset, _ = _drain(connector, "items", _opts())
+    dated = _rss2_item("Final", guid="u", pub=_ago(days=2))
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(dated).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    cursor = _cursor(connector)
+    assert [r["title"] for r in second] == ["Final"]
+    assert second[0][cursor] > first[0][cursor]
+
+
+class _FrozenDatetime(datetime):
+    FROZEN = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.FROZEN
+
+
+def test_cursor_is_strictly_increasing_within_one_instant(mock_http, monkeypatch):
+    # Two runs at the same clock reading must still give the second update a later cursor.
+    monkeypatch.setattr(rss_module, "datetime", _FrozenDatetime)
+    mock_http.add(responses.GET, FEED_URL,
+                  body=_rss2(_rss2_item("Draft", guid="u")).encode())
+    connector = RssLakeflowConnect({})
+    first, offset, _ = _drain(connector, "items", _opts())
+    mock_http.replace(responses.GET, FEED_URL,
+                      body=_rss2(_rss2_item("Edited", guid="u")).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    cursor = _cursor(connector)
+    assert second[0][cursor] > first[0][cursor]
+
+
+def test_edit_that_keeps_the_entry_date_is_emitted(mock_http):
+    # Review limitation: an edit to a dated entry whose date did not change was dropped.
+    def story(summary: str) -> str:
+        return (
+            f"<item><guid>s</guid><title>Story</title><description>{summary}</description>"
+            f"<pubDate>{_ago(hours=3)}</pubDate></item>"
+        )
+
+    first_body = story("first draft")
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(first_body).encode())
+    connector = RssLakeflowConnect({})
+    _, offset, _ = _drain(connector, "items", _opts())
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(story("corrected")).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    assert [r["summary"] for r in second] == ["corrected"]
+
+
+def test_guidless_title_edit_keeps_one_row(mock_http):
+    # Review m3: a title edit must update the row, not add a second key.
+    link = "https://feeds.example.com/a"
+    mock_http.add(responses.GET, FEED_URL,
+                  body=_rss2(_rss2_item("Orig", link=link, pub=_pub(14))).encode())
+    connector = RssLakeflowConnect({})
+    first, offset, _ = _drain(connector, "items", _opts())
+    mock_http.replace(responses.GET, FEED_URL,
+                      body=_rss2(_rss2_item("Orig (fixed)", link=link, pub=_pub(14))).encode())
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    assert [r["item_id"] for r in second] == [first[0]["item_id"]]
+    assert second[0]["title"] == "Orig (fixed)"
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "<item><guid>x</guid><title>XML tips</title><description><![CDATA["
+        'Use <!ENTITY foo "bar"> carefully]]></description></item>',
+        '<!-- <!ENTITY foo "bar"> --><item><guid>x</guid><title>XML tips</title></item>',
+    ],
+    ids=["cdata", "comment"],
+)
+def test_entity_text_outside_the_doctype_does_not_refuse_the_feed(mock_http, wrapper):
+    # Review M1: only a real DTD declaration is refused.
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(wrapper).encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert [r["item_id"] for r in records] == ["x"]
+
+
+def test_guidless_items_with_same_title_link_and_bad_dates_are_both_kept(mock_http):
+    # Review M2: RSS 2.0 dropped the raw date text, so both items got the same id.
+    items = (
+        _rss2_item("Daily", link=HOME, pub="not a date A")
+        + _rss2_item("Daily", link=HOME, pub="not a date B")
+    )
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert len(records) == 2
+    assert len({r["item_id"] for r in records}) == 2
+
+
+def test_guidless_identical_items_are_both_kept_with_distinct_ids(mock_http):
+    # Entries that share every identity field get an ordinal, not a silent collapse.
+    items = (
+        f"<item><title>Daily</title><link>{HOME}</link><description>one</description></item>"
+        f"<item><title>Daily</title><link>{HOME}</link><description>two</description></item>"
+    )
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert sorted(r["summary"] for r in records) == ["one", "two"]
+    assert len({r["item_id"] for r in records}) == 2
+
+
+@pytest.mark.parametrize(
+    "encoding, header",
+    [
+        ("utf-8-sig", "iso-8859-1"),
+        ("utf-16", "utf-8"),
+    ],
+    ids=["utf8-bom-latin1-header", "utf16-bom-utf8-header"],
+)
+def test_byte_order_mark_wins_over_http_charset(mock_http, encoding, header):
+    # Review M3: a BOM must select the decoder, whatever the HTTP header says.
+    text = _rss2(_rss2_item("Café menu", guid="cafe-1", pub=_pub(14)))
+    body = text.replace('<?xml version="1.0" encoding="UTF-8"?>', "")
+    # utf-8-sig and utf-16 write their own byte order mark.
+    mock_http.add(responses.GET, FEED_URL, body=body.encode(encoding),
+                  content_type=f"application/rss+xml; charset={header}")
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert records[0]["title"] == "Café menu"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Mon, 01 Jun 2026 10:00:00 CEST", "2026-06-01T08:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 EDT", "2026-06-01T14:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 JST", "2026-06-01T01:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 AEST", "2026-06-01T00:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 +0200 (CEST)", "2026-06-01T08:00:00+00:00"),
+        # Ambiguous across countries (India, Israel, Ireland, UK, Bangladesh): refused.
+        ("Mon, 01 Jun 2026 10:00:00 IST", None),
+        ("Mon, 01 Jun 2026 10:00:00 BST", None),
+        ("Mon, 01 Jun 2026 10:00:00 XYZ", None),
+    ],
+)
+def test_zone_abbreviations_are_converted_or_refused(text, expected):
+    # Review M4: an unknown zone used to be read as UTC.
+    parsed = _parser.parse_datetime(text)
+    assert (parsed.isoformat() if parsed else None) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("2026-06-01T10:00:00.5Z", "2026-06-01T10:00:00.500000+00:00"),
+        ("2026-06-01T10:00:00.1234567Z", "2026-06-01T10:00:00.123456+00:00"),
+    ],
+)
+def test_iso_fractions_of_any_length_parse_on_python_310(text, expected):
+    # Review m1: Python 3.10 accepts only 3 or 6 fraction digits.
+    assert _parser.parse_datetime(text).isoformat() == expected
+
+
+def test_duplicate_id_with_a_mistyped_future_date_keeps_the_real_entry(mock_http):
+    # Review m2: the future date must not win the duplicate comparison.
+    real = _rss2_item("real", guid="g", pub=_ago(hours=3))
+    typo = _rss2_item("typo", guid="g", pub="Tue, 01 Dec 2099 10:00:00 GMT")
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(real + typo).encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert [r["title"] for r in records] == ["real"]
+
+
+def test_atom_logo_without_icon_is_the_feed_image(mock_http):
+    # Review m4: a text-only <logo> is falsy in ElementTree, so it was dropped.
+    body = _atom("", extra_head="<logo>https://blog.example.net/logo.png</logo>")
+    mock_http.add(responses.GET, FEED_URL, body=body)
+    rows = list(RssLakeflowConnect({}).read_table("feeds", None, _opts())[0])
+    assert rows[0]["image"]["url"] == "https://blog.example.net/logo.png"
+
+
+def test_atom_logo_wins_over_icon(mock_http):
+    body = _atom("", extra_head=(
+        "<logo>https://blog.example.net/logo.png</logo>"
+        "<icon>https://blog.example.net/icon.ico</icon>"
+    ))
+    mock_http.add(responses.GET, FEED_URL, body=body)
+    rows = list(RssLakeflowConnect({}).read_table("feeds", None, _opts())[0])
+    assert rows[0]["image"]["url"] == "https://blog.example.net/logo.png"
+
+
+def test_rss1_duplicate_about_keeps_one_row(mock_http):
+    item = (
+        '<item rdf:about="https://science.example.org/p/1"><title>{t}</title>'
+        "<link>https://science.example.org/p/1</link></item>"
+    )
+    body = (
+        '<?xml version="1.0"?><rdf:RDF xmlns="http://purl.org/rss/1.0/" '
+        'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<channel rdf:about="https://science.example.org/"><title>t</title></channel>'
+        + item.format(t="one") + item.format(t="two") + "</rdf:RDF>"
+    )
+    mock_http.add(responses.GET, FEED_URL, body=body.encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert len(records) == 1
+
+
+def test_atom_duplicate_id_keeps_the_first_entry(mock_http):
+    entries = (
+        '<entry><id>urn:e</id><title>old</title><updated>2026-12-10T10:00:00Z</updated></entry>'
+        '<entry><id>urn:e</id><title>new</title><updated>2026-12-12T10:00:00Z</updated></entry>'
+    )
+    mock_http.add(responses.GET, FEED_URL, body=_atom(entries))
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert [r["title"] for r in records] == ["old"]
+
+
+def test_partial_read_with_stored_etag_sends_no_validators(mock_http):
+    # The partial guard must hold even when an etag is still stored in the offset.
+    items = "".join(_rss2_item(f"P{i}", guid=f"p{i}", pub=_pub(10 + i)) for i in range(3))
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("If-None-Match"))
+        return (200, {"ETag": '"v1"'}, _rss2(items).encode())
+
+    mock_http.add_callback(responses.GET, FEED_URL, callback=handler)
+    connector = RssLakeflowConnect({})
+    _, offset = connector.read_table("items", None, _opts(max_records_per_batch="1"))
+    offset = {**offset, "etag": '"stored"'}
+    connector.read_table("items", offset, _opts(max_records_per_batch="1"))
+    assert seen[1] is None
+
+
+def test_feeds_snapshot_raises_instead_of_returning_empty(mock_http, sleeps):
+    # An empty snapshot would make apply_changes_from_snapshot delete the feed row.
+    mock_http.add(responses.GET, FEED_URL, status=503)
+    with pytest.raises(RuntimeError):
+        RssLakeflowConnect({"max_retries": "0"}).read_table("feeds", None, _opts())
+
+
+def test_replayed_read_yields_the_same_entries(mock_http):
+    # A micro-batch replayed after a restart re-reads the feed from the same start offset.
+    items = "".join(_rss2_item(f"R{i}", guid=f"r{i}", pub=_ago(hours=i + 1)) for i in range(3))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    connector = RssLakeflowConnect({})
+    first_rows, first_end = connector.read_table("items", None, _opts())
+    second_rows, second_end = connector.read_table("items", None, _opts())
+
+    def content(rows):
+        return sorted(json.dumps({k: v for k, v in r.items() if k != "fetched_at"},
+                                 sort_keys=True, default=str) for r in rows)
+
+    assert content(first_rows) == content(second_rows)
+    # The sequence is wall-clock, so the two end offsets differ; their content state must not.
+    assert first_end["digests"] == second_end["digests"]
+
+
+def test_pending_entries_that_leave_the_feed_do_not_stall_the_read(mock_http):
+    # A partial batch withholds validators. If the pending entries then leave the feed,
+    # the read must clear the partial state so validators (and a 304) work again.
+    items = "".join(_rss2_item(f"P{i}", guid=f"p{i}", pub=_ago(hours=i + 1)) for i in range(3))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode(), headers={"ETag": '"v1"'})
+    connector = RssLakeflowConnect({})
+    _, offset = connector.read_table("items", None, _opts(max_records_per_batch="1"))
+    assert offset["partial"] is True
+
+    remaining = _rss2_item("P0", guid="p0", pub=_ago(hours=1))
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(remaining).encode(),
+                      headers={"ETag": '"v2"'})
+    rows, cleared = connector.read_table("items", offset, _opts(max_records_per_batch="1"))
+    assert not list(rows)
+    assert cleared["partial"] is False
+    assert cleared["etag"] == '"v2"'

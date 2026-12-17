@@ -72,7 +72,6 @@ ITEMS_SCHEMA = StructType(
         StructField("categories", ArrayType(StringType(), True), True),
         StructField("published_at", TimestampType(), True),
         StructField("updated_at", TimestampType(), True),
-        StructField("effective_at", TimestampType(), False),
         StructField("comments_url", StringType(), True),
         StructField("enclosures", ArrayType(ENCLOSURE_STRUCT, True), True),
         StructField("source", SOURCE_STRUCT, True),

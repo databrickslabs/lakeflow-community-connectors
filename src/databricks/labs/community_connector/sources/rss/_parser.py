@@ -4,16 +4,19 @@ Uses only the standard library. Output rows are plain dicts whose timestamps are
 timezone-aware UTC ``datetime`` objects; the connector converts them to ISO strings.
 """
 
+import codecs
 import hashlib
 import logging
 import re
 import xml.etree.ElementTree as ET
 import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional, Union
 from urllib.parse import urljoin
+from xml.parsers import expat
 from xml.sax.saxutils import escape as xml_escape
 
 logger = logging.getLogger(__name__)
@@ -32,16 +35,38 @@ FEED_FORMAT_RSS2 = "rss2"
 FEED_FORMAT_RSS1 = "rss1"
 FEED_FORMAT_ATOM = "atom"
 
-# Checked per encoding: a UTF-16 or UTF-32 body has no ASCII "<!ENTITY" byte run.
-_ENTITY_MARKERS = tuple(
-    "<!ENTITY".encode(encoding)
-    for encoding in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+# UTF-32 marks come first: the UTF-32 LE mark starts with the UTF-16 LE mark.
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
 )
 _XML_DECLARATION_ENCODING = re.compile(
     rb"^\s*(?:\xef\xbb\xbf)?<\?xml[^>]*encoding\s*=", re.IGNORECASE
 )
 _CHARSET_PARAM = re.compile(r"charset\s*=\s*\"?([^\";\s]+)", re.IGNORECASE)
 _NUMERIC_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
+_ISO_FRACTION = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
+_TRAILING_COMMENT = re.compile(r"\s*\([^()]*\)\s*$")
+_TRAILING_ZONE = re.compile(r"\s+([A-Za-z]+)$")
+
+# Zones that RFC 822 defines, which email.utils maps itself.
+_RFC822_ZONES = frozenset(
+    {"UT", "UTC", "GMT", "Z", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT"}
+)
+# Abbreviations with one meaning in feeds, as minutes east of UTC. Abbreviations that
+# name different zones in different countries (IST, BST, AST) are left out on purpose:
+# a date carrying one of them is refused rather than guessed.
+_ZONE_OFFSETS_MINUTES = {
+    "WET": 0, "WEST": 60, "CET": 60, "CEST": 120, "WAT": 60, "EET": 120, "EEST": 180,
+    "CAT": 120, "SAST": 120, "EAT": 180, "MSK": 180, "IDT": 180, "PKT": 300,
+    "HKT": 480, "SGT": 480, "AWST": 480, "KST": 540, "JST": 540, "ACST": 570,
+    "ACDT": 630, "AEST": 600, "AEDT": 660, "NZST": 720, "NZDT": 780,
+    "HST": -600, "AKST": -540, "AKDT": -480, "ADT": -180,
+}
+_KNOWN_ZONES = _RFC822_ZONES | frozenset(_ZONE_OFFSETS_MINUTES)
 
 
 @dataclass
@@ -64,32 +89,32 @@ def charset_from_content_type(content_type: Optional[str]) -> Optional[str]:
 def decode_document(
     raw: bytes, http_charset: Optional[str], max_bytes: int
 ) -> Union[bytes, str]:
-    """Undo transport encodings and reject documents that declare entities.
+    """Undo transport encodings so the XML parser sees the document's own text.
 
     * A body that is gzip-compressed without a Content-Encoding header is inflated,
       with the output capped at ``max_bytes`` to stop decompression bombs.
-    * A document with ``<!ENTITY`` declarations is refused. Expanding them is the
-      entity-expansion attack path, and no supported feed format needs them.
-    * When the XML prolog has no encoding and HTTP declares a charset, the bytes are
-      decoded with that charset. Otherwise ElementTree reads the prolog encoding itself.
+    * A byte order mark picks the encoding and beats the HTTP charset, which often
+      labels a body the wrong way.
+    * Without a mark, when the XML prolog has no encoding and HTTP declares a charset,
+      the bytes are decoded with that charset. Otherwise ElementTree reads the prolog.
     """
     if raw[:2] == b"\x1f\x8b":
         raw = _gunzip_bounded(raw, max_bytes)
 
-    if any(marker in raw for marker in _ENTITY_MARKERS):
-        raise ValueError(
-            "Feed declares XML entities (<!ENTITY>), which are refused to prevent "
-            "entity-expansion attacks."
-        )
+    for mark, codec in _BYTE_ORDER_MARKS:
+        if raw.startswith(mark):
+            try:
+                return raw.decode(codec)
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Feed bytes are not valid {codec} text.") from exc
 
     if http_charset and not _XML_DECLARATION_ENCODING.search(raw):
         try:
-            text = raw.decode(http_charset)
+            return raw.decode(http_charset)
         except (LookupError, UnicodeDecodeError) as exc:
             raise ValueError(
                 f"Feed bytes are not valid for the declared charset {http_charset!r}."
             ) from exc
-        return text.lstrip("﻿")
     return raw
 
 
@@ -109,48 +134,65 @@ def _gunzip_bounded(raw: bytes, max_bytes: int) -> bytes:
 def parse_datetime(text: Optional[str]) -> Optional[datetime]:
     """Parse an RFC 822 or ISO 8601 date into an aware UTC datetime.
 
-    Dates without an offset are read as UTC. Unparseable values return None and
-    log a warning, so one bad date does not fail the whole feed.
+    A date with no zone at all is read as UTC. A zone abbreviation is mapped when it is
+    an RFC 822 zone or in ``_ZONE_OFFSETS_MINUTES``. Any other abbreviation makes the
+    date unparseable, because a guessed offset would move the entry by hours.
+    Unparseable values return None and log a warning, so one bad date does not fail
+    the whole feed.
     """
     if text is None:
         return None
-    value = text.strip()
+    value = _TRAILING_COMMENT.sub("", text.strip())
     if not value:
         return None
 
-    parsed: Optional[datetime] = None
-    try:
-        parsed = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
-        parsed = None
+    zone_match = _TRAILING_ZONE.search(value)
+    zone = zone_match.group(1).upper() if zone_match else None
+    if zone in _ZONE_OFFSETS_MINUTES:
+        value = value[: zone_match.start()] + " " + _format_offset(_ZONE_OFFSETS_MINUTES[zone])
 
-    if parsed is None:
-        iso = value
-        if iso[-1:] in ("Z", "z"):
-            iso = iso[:-1] + "+00:00"
-        iso = _NUMERIC_OFFSET.sub(r"\1:\2", iso)
-        try:
-            parsed = datetime.fromisoformat(iso)
-        except ValueError:
-            logger.warning("Ignoring unparseable feed date %r", value[:64])
-            return None
-
+    parsed = _parse_rfc822(value) or _parse_iso(value)
+    if parsed is None or (zone is not None and zone not in _KNOWN_ZONES):
+        logger.warning("Ignoring unparseable feed date %r", text.strip()[:64])
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
 
 
+def _parse_rfc822(value: str) -> Optional[datetime]:
+    try:
+        return parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _parse_iso(value: str) -> Optional[datetime]:
+    iso = value
+    if iso[-1:] in ("Z", "z"):
+        iso = iso[:-1] + "+00:00"
+    iso = _NUMERIC_OFFSET.sub(r"\1:\2", iso)
+    # Python 3.10 accepts only 3 or 6 fraction digits. Extra digits are truncated.
+    iso = _ISO_FRACTION.sub(lambda m: f"{m.group(1)}.{(m.group(2) + '000000')[:6]}", iso)
+    try:
+        return datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+
+
+def _format_offset(minutes: int) -> str:
+    sign = "+" if minutes >= 0 else "-"
+    hours, rest = divmod(abs(minutes), 60)
+    return f"{sign}{hours:02d}{rest:02d}"
+
+
 def parse_feed(document: Union[bytes, str], base_url: str) -> ParsedFeed:
-    """Parse an RSS 2.0, RSS 1.0 or Atom 1.0 document.
+    """Parse an RSS 2.0, RSS 1.0 (RDF) or Atom 1.0 document.
 
     ``base_url`` is the final URL of the fetch (after redirects). Relative links
     resolve against it, or against an ``xml:base`` in scope.
     """
-    try:
-        root = ET.fromstring(document)
-    except ET.ParseError as exc:
-        raise ValueError(f"Feed is not well-formed XML: {exc}") from None
-
+    root = _parse_xml(document)
     parents = {child: parent for parent in root.iter() for child in parent}
 
     if root.tag == "rss":
@@ -163,6 +205,37 @@ def parse_feed(document: Union[bytes, str], base_url: str) -> ParsedFeed:
         f"Unsupported feed root element <{_local_name(root.tag)}>; expected RSS 2.0, "
         "RSS 1.0 (RDF) or Atom 1.0."
     )
+
+
+def _parse_xml(document: Union[bytes, str]) -> ET.Element:
+    _refuse_entity_declarations(document)
+    try:
+        return ET.fromstring(document)
+    except ET.ParseError as exc:
+        raise ValueError(f"Feed is not well-formed XML: {exc}") from None
+
+
+def _refuse_entity_declarations(document: Union[bytes, str]) -> None:
+    """Refuse a document whose DTD declares entities.
+
+    Expanding entities is the attack path, and no supported feed format needs them.
+    Expat reports declarations only from the DTD, so the text ``<!ENTITY`` inside CDATA,
+    a comment or element content is accepted. Syntax errors are left to the
+    ElementTree parse, which reports them.
+    """
+    parser = expat.ParserCreate()
+
+    def refuse(*_declaration: Any) -> None:
+        raise ValueError(
+            "Feed declares XML entities (<!ENTITY>), which are refused to prevent "
+            "entity-expansion attacks."
+        )
+
+    parser.EntityDeclHandler = refuse
+    try:
+        parser.Parse(document, True)
+    except expat.ExpatError:
+        pass  # Left to the ElementTree parse, which reports the syntax error.
 
 
 # --------------------------------------------------------------------------
@@ -194,9 +267,7 @@ def _parse_rss2(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
         guid = _text(element.find("guid"))
         link = _resolve(base, _text(element.find("link")))
         title = _text(element.find("title"))
-        published = parse_datetime(_text(element.find("pubDate"))) or parse_datetime(
-            _text(element.find(_q(DC_NS, "date")))
-        )
+        published, published_raw = _rss2_published(element)
         authors = []
         author_email = _text(element.find("author"))
         if author_email:
@@ -258,10 +329,18 @@ def _parse_rss2(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
                 links=[{"href": link, "rel": "alternate", "type": None, "title": None}]
                 if link
                 else [],
+                published_raw=published_raw,
             )
         )
 
-    return ParsedFeed(FEED_FORMAT_RSS2, feed, _dedupe_by_id(items))
+    return ParsedFeed(FEED_FORMAT_RSS2, feed, _resolve_identities(items))
+
+
+def _rss2_published(element: ET.Element) -> tuple[Optional[datetime], Optional[str]]:
+    """An RSS 2.0 item's date: ``pubDate``, else ``dc:date``. Returns the value and its raw text."""
+    pub_raw = _text(element.find("pubDate"))
+    dc_raw = _text(element.find(_q(DC_NS, "date")))
+    return parse_datetime(pub_raw) or parse_datetime(dc_raw), pub_raw or dc_raw
 
 
 def _rss_image(image: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -329,10 +408,11 @@ def _parse_rss1(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
                 links=[{"href": link, "rel": "alternate", "type": None, "title": None}]
                 if link
                 else [],
+                published_raw=_text(element.find(_q(DC_NS, "date"))),
             )
         )
 
-    return ParsedFeed(FEED_FORMAT_RSS1, feed, _dedupe_by_id(items))
+    return ParsedFeed(FEED_FORMAT_RSS1, feed, _resolve_identities(items))
 
 
 def _rss_image_ns(image: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -353,7 +433,10 @@ def _rss_image_ns(image: Optional[ET.Element], base: str) -> Optional[dict]:
 def _parse_atom(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
     feed_base = _base_of(root, parents, base_url)
     alternate = _atom_link(root, "alternate")
-    logo = root.find(_q(ATOM_NS, "logo")) or root.find(_q(ATOM_NS, "icon"))
+    # ElementTree elements without children are falsy, so compare with None instead.
+    logo = root.find(_q(ATOM_NS, "logo"))
+    if logo is None:
+        logo = root.find(_q(ATOM_NS, "icon"))
 
     feed = {
         "title": _text(root.find(_q(ATOM_NS, "title"))),
@@ -452,7 +535,7 @@ def _parse_atom(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
             )
         )
 
-    return ParsedFeed(FEED_FORMAT_ATOM, feed, _dedupe_by_id(items))
+    return ParsedFeed(FEED_FORMAT_ATOM, feed, _resolve_identities(items))
 
 
 def _atom_content(element: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -543,40 +626,46 @@ def _fallback_id(
     published_at: Optional[datetime],
     published_raw: Optional[str],
 ) -> str:
-    """Stable identity for an entry that has no guid or id.
+    """Stable identity for an entry that has no guid, rdf:about or id.
 
-    The hash covers (link, title, published). Only the normalised date is used, so
-    re-serialising the same date does not change the id.
+    The identity is the entry's link and published date. The title is used only when
+    the entry has no link: an edited title would otherwise create a second row for the
+    same entry. A date is compared as its normalised instant, so re-serialising the same
+    date does not change the id, and a date that cannot be parsed is compared as text.
     """
     if published_at is not None:
         published = published_at.isoformat()
     else:
         published = published_raw or ""
-    material = "\x1f".join([link or "", title or "", published])
+    anchor = ("link", link) if link else ("title", title or "")
+    material = "\x1f".join([*anchor, published])
     return "sha256:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-def _dedupe_by_id(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep one row per item_id within a document.
+def _resolve_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Make item ids unique within one document, keeping document order.
 
-    When two entries share an id, keep the one with the latest date. Duplicate
-    primary keys in one batch would make the merge result depend on row order.
+    An explicit id that repeats keeps its first entry. The later copy cannot be told
+    apart from the first, and dates are not compared because a mistyped date would win.
+    A derived id that repeats gets an ordinal (``#2``, ``#3``), so entries that share
+    every identity field are all kept.
     """
-    chosen: dict[str, dict[str, Any]] = {}
+    seen_explicit: set[str] = set()
+    derived_counts: Counter = Counter()
+    kept = []
     for item in items:
-        existing = chosen.get(item["item_id"])
-        if existing is None:
-            chosen[item["item_id"]] = item
-            continue
-        logger.warning("Feed contains duplicate item id; keeping the most recent entry.")
-        new_date, old_date = _dated(item), _dated(existing)
-        if new_date is not None and (old_date is None or new_date > old_date):
-            chosen[item["item_id"]] = item
-    return list(chosen.values())
-
-
-def _dated(item: dict[str, Any]) -> Optional[datetime]:
-    return item.get("updated_at") or item.get("published_at")
+        if item["raw_guid"] is not None:
+            if item["item_id"] in seen_explicit:
+                logger.warning("Feed repeats an item id; keeping the first entry for it.")
+                continue
+            seen_explicit.add(item["item_id"])
+        else:
+            base = item["item_id"]
+            derived_counts[base] += 1
+            if derived_counts[base] > 1:
+                item["item_id"] = f"{base}#{derived_counts[base]}"
+        kept.append(item)
+    return kept
 
 
 def _base_of(element: ET.Element, parents: dict, feed_base: str) -> str:
