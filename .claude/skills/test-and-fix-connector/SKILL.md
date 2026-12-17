@@ -116,6 +116,8 @@ Iterate until all tests pass. Then exit.
 
 ## RECORD MODE
 
+`mode=record` is the phase name. Always set `CONNECTOR_TEST_MODE=live` for it, because `record` skips the drift report.
+
 You're in this mode when the invocation says `mode=record`. Skip this whole section if you're in simulate mode.
 
 ### R1. Confirm Inputs

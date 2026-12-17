@@ -34,7 +34,7 @@ Two commands, split at the credential boundary. Phase 1 is fully automatable; Ph
 # Phase 1: research, implement, simulator spec, simulate-mode tests, PR (no credentials)
 /develop-connector <source_name> [tables=t1,t2,...] [doc=<url_or_path>]
 
-# Phase 2: authenticate, run record-mode tests, optionally deploy
+# Phase 2: authenticate, run live-mode tests, optionally deploy
 /validate-connector <source_name>
 ```
 

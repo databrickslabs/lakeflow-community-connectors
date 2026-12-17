@@ -97,14 +97,14 @@ def main():
         with open(coverage) as f:
             c = json.load(f)
         s = v.get("summary", {})
-        print("RECORD MODE COMPLETE")
+        print("LIVE RUN COMPLETE")
         print(f"  Validation: {s.get('endpoints_validated', '?')}/{s.get('endpoints_total', '?')} endpoints validated")
         print(f"  Mismatched: {s.get('endpoints_mismatched', 0)}")
         print(f"  Coverage: {len(c.get('endpoints', []))} endpoints hit")
         print()
         print("Self-review B11/B12 will now PASS.")
     else:
-        print("RECORD MODE FAILED — cassette artifacts not generated.")
+        print("LIVE RUN FAILED — cassette artifacts not generated.")
         print(f"  Expected: {validation}")
         print(f"  Expected: {coverage}")
 

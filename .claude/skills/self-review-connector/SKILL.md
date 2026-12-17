@@ -185,8 +185,9 @@ tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json.covera
 tests/unit/sources/{{source_name}}/cassettes/Test{{Source}}Connector.json.validation.json
 ```
 
-Gitignored — they exist only on the developer's machine after they
-ran in live mode. **They are the evidence.** A `record` run (deprecated
+Only the raw cassette is gitignored; `.gitignore` keeps the validation
+and coverage reports, which are committed after a live run. **They are
+the evidence.** A `record` run (deprecated
 alias of `live`) refreshes the cassette and coverage but **not** the
 validation report, so it leaves a stale one.
 
