@@ -192,8 +192,10 @@ def parse_document(text: str) -> tuple:
         if parsed.name == "BEGIN":
             name = parsed.value.strip().upper()
             parents = _ALLOWED_PARENTS.get(name)
-            if parents is not None:
-                while len(stack) > 1 and stack[-1].name not in parents:
+            # Pop only when an allowed parent is open. Otherwise the component is nested
+            # where it appeared, and popping would close an enclosing VCALENDAR.
+            if parents is not None and any(open_.name in parents for open_ in stack[1:]):
+                while stack[-1].name not in parents:
                     stack.pop()
             component = Component(name=name)
             stack[-1].children.append(component)

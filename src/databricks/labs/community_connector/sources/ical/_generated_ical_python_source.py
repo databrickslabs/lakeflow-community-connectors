@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import (
     date,
     datetime,
-    time,
     timedelta,
     timezone,
     tzinfo,
@@ -1094,8 +1093,10 @@ def register_lakeflow_source(spark):
             if parsed.name == "BEGIN":
                 name = parsed.value.strip().upper()
                 parents = _ALLOWED_PARENTS.get(name)
-                if parents is not None:
-                    while len(stack) > 1 and stack[-1].name not in parents:
+                # Pop only when an allowed parent is open. Otherwise the component is nested
+                # where it appeared, and popping would close an enclosing VCALENDAR.
+                if parents is not None and any(open_.name in parents for open_ in stack[1:]):
+                    while stack[-1].name not in parents:
                         stack.pop()
                 component = Component(name=name)
                 stack[-1].children.append(component)
@@ -1930,7 +1931,7 @@ def register_lakeflow_source(spark):
         if value.is_date == series_start.is_date:
             return value
         if series_start.is_date:
-            return Temporal(True, datetime.combine(value.wall.date(), time()), None, False)
+            return Temporal(True, datetime.combine(value.wall.date(), datetime.min.time()), None, False)
         return Temporal(
             False,
             datetime.combine(value.wall.date(), series_start.wall.time()),
@@ -2138,8 +2139,13 @@ def register_lakeflow_source(spark):
         calendar_key: str,
         window: Window,
         max_per_event: int,
+        problems: list,
     ) -> list:
-        """Overrides and expanded instances of recurring events that overlap the window."""
+        """Overrides and expanded instances of recurring events that overlap the window.
+
+        Each series that could not be expanded, or was truncated, appends (UID, kind) to
+        ``problems`` whether or not any of its rows fall inside the window.
+        """
         overrides: dict = defaultdict(list)
         masters = []
         for event in calendar.events:
@@ -2171,6 +2177,7 @@ def register_lakeflow_source(spark):
                     window,
                     max_per_event,
                     calendar_key,
+                    problems,
                 )
             )
         return rows
@@ -2183,6 +2190,7 @@ def register_lakeflow_source(spark):
         window: Window,
         max_per_event: int,
         calendar_key: str,
+        problems: list,
     ) -> list:
         zone = master.series_zone
         span = _span(master, zone)
@@ -2194,10 +2202,13 @@ def register_lakeflow_source(spark):
             # Report the rule on the master instance alone rather than drop the series. An
             # override of that instance replaces it, so the master's row is left out.
             message = str(exc)
+            problems.append((master.uid, "failed"))
             for row in override_rows:
                 row["expansion_error"] = message
+            # One marker row per failed series, even when its DTSTART is outside the window,
+            # so the series is never absent from the snapshot without a trace.
             instance = _instance_key(master.dtstart, None, zone)
-            if instance in overridden or not _overlaps(master.dtstart, span, window, zone):
+            if instance in overridden:
                 return []
             return [
                 _occurrence(master, master.dtstart, span, instance, False, message, calendar_key,
@@ -2205,6 +2216,7 @@ def register_lakeflow_source(spark):
             ]
         if truncated:
             message = f"truncated at max_occurrences_per_event={max_per_event}"
+            problems.append((master.uid, "truncated"))
             for row in rows:
                 row["expansion_error"] = message
         logger.debug("expanded %d occurrence(s) for a series in %s", len(rows), calendar_key)
@@ -2567,13 +2579,15 @@ def register_lakeflow_source(spark):
                     start=now - timedelta(days=settings.expand_past_days),
                     end=now + timedelta(days=settings.expand_future_days),
                 )
+                problems: list = []
                 rows = occurrence_rows(
                     calendar,
                     settings.calendar_key,
                     window,
                     settings.max_occurrences_per_event,
+                    problems,
                 )
-                _log_expansion_problems(rows, settings.calendar_key)
+                _log_expansion_problems(problems, settings.calendar_key)
             return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
         # ------------------------------------------------------------------
@@ -2628,17 +2642,10 @@ def register_lakeflow_source(spark):
                 )
 
 
-    def _log_expansion_problems(rows: list, calendar_key_value: str) -> None:
-        """Count series whose rule could not be expanded, or that hit the per-event cap.
-
-        The rows carry the reason in expansion_error; this is the operator-visible count.
-        """
-        failed, truncated = set(), set()
-        for row in rows:
-            message = row["expansion_error"]
-            if not message:
-                continue
-            (truncated if message.startswith("truncated") else failed).add(row["uid"])
+    def _log_expansion_problems(problems: list, calendar_key_value: str) -> None:
+        """Count series whose rule could not be expanded, or that hit the per-event cap."""
+        failed = {uid for uid, kind in problems if kind == "failed"}
+        truncated = {uid for uid, kind in problems if kind == "truncated"}
         if failed or truncated:
             logger.warning(
                 "calendar_key %s: %d series could not be expanded and %d truncated at "

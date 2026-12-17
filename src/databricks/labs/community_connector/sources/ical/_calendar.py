@@ -15,7 +15,7 @@ import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from math import ceil
 from typing import Optional
 
@@ -377,7 +377,7 @@ def _as_instance(value: Temporal, series_start: Temporal) -> Temporal:
     if value.is_date == series_start.is_date:
         return value
     if series_start.is_date:
-        return Temporal(True, datetime.combine(value.wall.date(), time()), None, False)
+        return Temporal(True, datetime.combine(value.wall.date(), datetime.min.time()), None, False)
     return Temporal(
         False,
         datetime.combine(value.wall.date(), series_start.wall.time()),
@@ -585,8 +585,13 @@ def occurrence_rows(
     calendar_key: str,
     window: Window,
     max_per_event: int,
+    problems: list,
 ) -> list:
-    """Overrides and expanded instances of recurring events that overlap the window."""
+    """Overrides and expanded instances of recurring events that overlap the window.
+
+    Each series that could not be expanded, or was truncated, appends (UID, kind) to
+    ``problems`` whether or not any of its rows fall inside the window.
+    """
     overrides: dict = defaultdict(list)
     masters = []
     for event in calendar.events:
@@ -618,6 +623,7 @@ def occurrence_rows(
                 window,
                 max_per_event,
                 calendar_key,
+                problems,
             )
         )
     return rows
@@ -630,6 +636,7 @@ def _series_rows(
     window: Window,
     max_per_event: int,
     calendar_key: str,
+    problems: list,
 ) -> list:
     zone = master.series_zone
     span = _span(master, zone)
@@ -641,10 +648,13 @@ def _series_rows(
         # Report the rule on the master instance alone rather than drop the series. An
         # override of that instance replaces it, so the master's row is left out.
         message = str(exc)
+        problems.append((master.uid, "failed"))
         for row in override_rows:
             row["expansion_error"] = message
+        # One marker row per failed series, even when its DTSTART is outside the window,
+        # so the series is never absent from the snapshot without a trace.
         instance = _instance_key(master.dtstart, None, zone)
-        if instance in overridden or not _overlaps(master.dtstart, span, window, zone):
+        if instance in overridden:
             return []
         return [
             _occurrence(master, master.dtstart, span, instance, False, message, calendar_key,
@@ -652,6 +662,7 @@ def _series_rows(
         ]
     if truncated:
         message = f"truncated at max_occurrences_per_event={max_per_event}"
+        problems.append((master.uid, "truncated"))
         for row in rows:
             row["expansion_error"] = message
     logger.debug("expanded %d occurrence(s) for a series in %s", len(rows), calendar_key)

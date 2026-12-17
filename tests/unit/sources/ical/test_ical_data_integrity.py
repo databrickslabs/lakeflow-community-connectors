@@ -581,7 +581,7 @@ def test_schema_exposes_the_integrity_counters():
 # ----------------------------------------------------------------------
 
 
-def test_begin_line_without_colon_fails_the_read_by_default(mock_http):
+def test_stray_end_after_garbled_begin_is_damage(mock_http):
     body = _ics(
         "BEGIN:VCALENDAR", "VERSION:2.0",
         *_vevent("a@t", "DTSTART:20261210T090000Z"),
@@ -594,6 +594,8 @@ def test_begin_line_without_colon_fails_the_read_by_default(mock_http):
         _rows("events")
     rows = _rows("events", allow_partial_calendar="true")
     assert sorted(r["uid"] for r in rows) == ["a@t", "c@t"]
+    (calendar,) = _rows("calendars", allow_partial_calendar="true")
+    assert calendar["damaged_components"] == 1
 
 
 def test_unclosed_vtimezone_keeps_later_events_in_a_partial_read(mock_http):
@@ -693,10 +695,69 @@ def test_floating_recurrence_id_keys_the_same_whichever_order_the_feed_lists_it(
 
 def test_unsupported_rule_is_logged_with_a_count(mock_http, caplog):
     body = _ics(
-        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:h@t",
-        "DTSTART:20260101T100000Z", "RRULE:FREQ=HOURLY", "END:VEVENT", "END:VCALENDAR",
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:h@t", "DTSTART:20260101T100000Z", "RRULE:FREQ=HOURLY", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:cap@t", "DTSTART:20260101T100000Z", "RRULE:FREQ=DAILY",
+        "END:VEVENT", "END:VCALENDAR",
     )
     mock_http.add(responses.GET, CAL_URL, body=body)
     with caplog.at_level(logging.WARNING):
-        _rows("occurrences", now=UTC_JAN_1, expand_past_days="0", expand_future_days="2")
+        _rows("occurrences", now=UTC_JAN_1, expand_past_days="0", expand_future_days="2",
+              max_occurrences_per_event="1")
+    assert "1 series could not be expanded and 1 truncated" in caplog.text
+
+
+def test_merged_build_reads_all_day_series_with_timed_exdate(mock_http):
+    # The merged single-file source is what Spark ships; its module namespace differs
+    # from the per-module one (it does `import time`), so it needs its own check.
+    import importlib  # pylint: disable=import-outside-toplevel
+    from types import SimpleNamespace  # pylint: disable=import-outside-toplevel
+
+    merged = importlib.import_module(
+        "databricks.labs.community_connector.sources.ical._generated_ical_python_source"
+    )
+    registered = []
+    merged.register_lakeflow_source(
+        SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
+    )
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:merged@t", "DTSTART;VALUE=DATE:20260302",
+        "RRULE:FREQ=WEEKLY;COUNT=3", "EXDATE;TZID=Europe/Berlin:20260309T000000", "END:VEVENT",
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    options = {"tableName": "events", "calendar_url": CAL_URL}
+    instance = registered[0](options)
+    iterator, _ = instance.lakeflow_connect.read_table("events", None, options)
+    (row,) = list(iterator)
+    assert row["exdates"] == ["2026-03-09"]
+
+
+def test_lost_parent_begin_before_an_alarm_keeps_the_calendar_open(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("a@t", "DTSTART:20261210T090000Z"),
+        "UID:b@t", "DTSTART:20261211T090000Z",
+        "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT15M", "END:VALARM",
+        "END:VEVENT",
+        *_vevent("c@t", "DTSTART:20261212T090000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="allow_partial_calendar"):
+        _rows("events")
+    rows = _rows("events", allow_partial_calendar="true")
+    assert sorted(r["uid"] for r in rows) == ["a@t", "c@t"]
+
+
+def test_series_outside_the_window_that_cannot_expand_is_counted(mock_http, caplog):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:old-h@t",
+        "DTSTART:20250101T100000Z", "RRULE:FREQ=HOURLY", "END:VEVENT", "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with caplog.at_level(logging.WARNING):
+        _rows("occurrences", now=datetime(2026, 12, 17, tzinfo=timezone.utc),
+              expand_past_days="0", expand_future_days="2")
     assert "1 series could not be expanded" in caplog.text

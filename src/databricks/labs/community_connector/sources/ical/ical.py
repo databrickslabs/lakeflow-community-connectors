@@ -190,13 +190,15 @@ class IcalLakeflowConnect(LakeflowConnect):
                 start=now - timedelta(days=settings.expand_past_days),
                 end=now + timedelta(days=settings.expand_future_days),
             )
+            problems: list = []
             rows = occurrence_rows(
                 calendar,
                 settings.calendar_key,
                 window,
                 settings.max_occurrences_per_event,
+                problems,
             )
-            _log_expansion_problems(rows, settings.calendar_key)
+            _log_expansion_problems(problems, settings.calendar_key)
         return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
     # ------------------------------------------------------------------
@@ -251,17 +253,10 @@ class IcalLakeflowConnect(LakeflowConnect):
             )
 
 
-def _log_expansion_problems(rows: list, calendar_key_value: str) -> None:
-    """Count series whose rule could not be expanded, or that hit the per-event cap.
-
-    The rows carry the reason in expansion_error; this is the operator-visible count.
-    """
-    failed, truncated = set(), set()
-    for row in rows:
-        message = row["expansion_error"]
-        if not message:
-            continue
-        (truncated if message.startswith("truncated") else failed).add(row["uid"])
+def _log_expansion_problems(problems: list, calendar_key_value: str) -> None:
+    """Count series whose rule could not be expanded, or that hit the per-event cap."""
+    failed = {uid for uid, kind in problems if kind == "failed"}
+    truncated = {uid for uid, kind in problems if kind == "truncated"}
     if failed or truncated:
         logger.warning(
             "calendar_key %s: %d series could not be expanded and %d truncated at "

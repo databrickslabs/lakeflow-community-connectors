@@ -475,7 +475,9 @@ def test_occurrences_outside_the_window_are_not_emitted(mock_http):
     mock_http.add(responses.GET, CAL_URL, body=_fixture("recurrence.ics"))
     now = datetime(2026, 7, 1, tzinfo=timezone.utc)
     rows = _occurrences_at(mock_http, now, expand_past_days="0", expand_future_days="10")
-    assert not rows
+    # Only the unsupported series' marker row remains: it reports the failure even though
+    # its DTSTART is outside the window, so the series is never absent without a trace.
+    assert [(r["uid"], r["expansion_error"] is not None) for r in rows] == [("hourly@t", True)]
 
 
 def test_events_are_a_snapshot_of_the_feed(mock_http):
