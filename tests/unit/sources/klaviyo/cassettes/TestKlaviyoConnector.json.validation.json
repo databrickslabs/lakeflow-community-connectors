@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "generated_at": "2026-12-09T21:54:00.526210Z",
+  "generated_at": "2026-12-17T08:42:57.345159Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/campaigns/",
-      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-09T21%3A53%3A42Z%29",
+      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-17T08%3A42%3A18Z%29",
       "status": "validated",
       "calls": 4,
       "matched": 4,
@@ -18,8 +18,8 @@
       "spec_path": "/api/events/",
       "sample_url": "https://a.klaviyo.com/api/events/?page%5Bsize%5D=5&sort=datetime&filter=greater-or-equal%28datetime%2C2026-01-01T00%3A00%3A00Z%29%2Cless-than%28datetime%2C2026-01-15T00%3A00%3A00Z%29",
       "status": "validated",
-      "calls": 50,
-      "matched": 50,
+      "calls": 52,
+      "matched": 52,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -51,8 +51,8 @@
       "spec_path": "/api/metrics/",
       "sample_url": "https://a.klaviyo.com/api/metrics/",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []

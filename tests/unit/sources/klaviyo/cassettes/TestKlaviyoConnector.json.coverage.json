@@ -15,7 +15,7 @@
     {
       "method": "GET",
       "url": "https://a.klaviyo.com/api/events/",
-      "count": 50,
+      "count": 52,
       "param_shapes": [
         [
           "filter",
@@ -54,7 +54,7 @@
     {
       "method": "GET",
       "url": "https://a.klaviyo.com/api/metrics/",
-      "count": 3,
+      "count": 4,
       "param_shapes": [
         []
       ]
