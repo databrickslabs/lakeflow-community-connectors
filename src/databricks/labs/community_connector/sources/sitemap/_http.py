@@ -323,8 +323,8 @@ class SitemapHttp:
     def _read_body(self, response, url: str, with_secrets: bool, max_bytes: int):
         """Read one response body. A read that fails mid-stream re-requests the hop.
 
-        Headers are checked on every attempt, so the returned response is the one whose
-        body was read. A connection reset is as transient as a refused connection.
+        The returned response is the one whose body was read. A connection reset is as
+        transient as a refused connection.
         """
         attempt = 0
         while True:
@@ -337,6 +337,14 @@ class SitemapHttp:
                 self._backoff(attempt, None, url, type(e).__name__)
                 attempt += 1
                 response = self._send(url, with_secrets)
+                if response.status_code in REDIRECT_STATUS:
+                    # Redirects are followed only on the first request; a redirect here would be
+                    # recorded as a permanent status and blank the stored content.
+                    response.close()
+                    raise FetchError(
+                        f"{url} answered with a redirect while its body was being re-read; "
+                        "treating it as a transient failure"
+                    )
                 continue
             response.close()
             return response, body, too_large

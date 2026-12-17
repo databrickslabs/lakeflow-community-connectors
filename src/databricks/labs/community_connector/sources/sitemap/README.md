@@ -21,7 +21,7 @@ This connector ingests the URLs listed in a website's sitemaps (sitemaps.org pro
 | `username`, `password` | Basic authentication (`auth_type=basic`) | |
 | `token` | Bearer token (`auth_type=bearer`) | |
 | `user_agent` | User-Agent sent with every request | Identifies the connector |
-| `timeout_seconds` | Per-request timeout | `30` |
+| `timeout_seconds` | Per-request timeout, greater than 0 | `30` |
 | `max_retries` | Retries for 408, 425, 429, 5xx, network errors and body reads that fail mid-stream | `3` |
 | `extra_headers` | JSON object of extra request headers | none |
 | `respect_robots_txt` | Skip URLs disallowed by `robots.txt` | `true` |
@@ -58,7 +58,7 @@ Each table reads one site. To ingest several sites, add the same table several t
 | `exclude_patterns` | Regex, or JSON list of regexes. URLs matching one are dropped. | none |
 | `max_urls` | Keep this many URLs: the lowest in URL order, taken from the whole listing. `0` means no limit. Adding a URL that sorts before the cut moves the cut. Use `include_patterns` for a stable bound. | `0` |
 | `max_page_bytes` | Pages larger than this are recorded with `skipped_reason = too_large` and their body is not read further. | `5242880` (5 MiB) |
-| `same_host_only` | Drop sitemap entries and index children on other hosts. A page redirected off the host fails the run (see above). | `true` |
+| `same_host_only` | Drop sitemap entries and index children on other hosts. A listed sitemap on another host is skipped with a warning, and any same-host URLs it holds leave the table. A page redirected off the host fails the run (see above). | `true` |
 | `max_records_per_batch` | Rows per batch. For `pages`, also the number of URLs fetched per batch. | `1000` for `urls`, `100` for `pages` |
 | `max_failed_page_ratio` | Share of a run's pages (from 0 to 1) that may fail transiently or be refused before the run fails. The default fails the run on the first such page. See "What each run does". | `0` |
 | `max_unfetched_page_ratio` | Share of a run's pages (from 0 to 1) that may answer with a permanent HTTP error (404, 410 or another non-2xx status) before the run fails. A run in which most pages are 404 usually means a broken deploy. | `0.5` |
@@ -134,10 +134,10 @@ Schedule the pipeline periodically. Each run reads the whole listing, so its dur
 
 #### Troubleshooting
 
-- **`robots.txt returned HTTP 403, 429 or 5xx`**: the run fails because the crawl rules and the shard list are unknown. Retry later, or check whether a WAF is blocking the connector's User-Agent.
+- **`robots.txt for <origin> returned HTTP 403, 429 or 5xx`**: the run fails because the crawl rules and the shard list are unknown. Retry later, or check whether a WAF is blocking the connector's User-Agent.
 - **`sitemap ... returned HTTP 404 (or 410), but an index or robots.txt lists it`**: a shard is missing. The run fails rather than delete its URLs. Fix the sitemap, or set `skip_missing_child_sitemaps` if the shard was removed on purpose.
-- **`sitemap ... returned HTTP 5xx`, `unreadable sitemap`, `non-public address` or `no readable sitemap`**: a sitemap failed to download or parse, or resolves to a non-public address. Retry later. A run never writes a partial listing.
-- **`no readable sitemap ... The only sitemaps named are on other hosts`**: robots.txt or a sitemap index names sitemaps on another host. Set `same_host_only=false` to read them, or name the sitemap with `sitemap_url`.
+- **`sitemap ... returned HTTP 5xx`, `unreadable sitemap` or `non-public address`**: a sitemap failed to download or parse, or resolves to a non-public address. Retry later. A run never writes a partial listing.
+- **`no readable sitemap` (the message names sitemaps on other hosts)**: robots.txt or a sitemap index names sitemaps on another host only. Set `same_host_only=false` to read them, or name the sitemap with `sitemap_url`.
 - **`list no URL that this table reads` or `robots.txt disallows every one of the listed URLs`**: the run would write an empty table and delete every row. Check the sitemap, the patterns and robots.txt. Set `allow_empty_snapshot` to write an empty table on purpose.
 - **`is listed by an index or robots.txt but has no URLs`**: a shard that answers with no URLs would delete its rows. Check whether the shard was emptied on purpose; set `allow_empty_snapshot=true` if so.
 - **`no readable sitemap`**: `allow_empty_snapshot` does not apply. The root sitemap, or every sitemap it lists, could not be read; the message gives the cause.

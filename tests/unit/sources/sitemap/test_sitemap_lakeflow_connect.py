@@ -799,17 +799,53 @@ def test_pickled_connector_drops_http_and_run_state_and_rebuilds(rsps):
 # ------------------------------------------------------- retries & auth
 
 
-def test_connection_reset_mid_body_is_retried_then_succeeds(rsps):
+def _reset_first_body_read(monkeypatch, path):
+    """Fail the first body read of ``path`` with a connection reset, as a mid-stream drop would."""
+    real_read = _http._read_capped  # pylint: disable=protected-access
+    failed = []
+
+    def flaky_read(response, max_bytes):
+        if response.url == path and not failed:
+            failed.append(path)
+            raise requests.exceptions.ChunkedEncodingError("connection reset")
+        return real_read(response, max_bytes)
+
+    monkeypatch.setattr(_http, "_read_capped", flaky_read)
+
+
+def test_connection_reset_mid_body_is_retried_then_succeeds(rsps, monkeypatch):
     """A body read that fails once must not fail a long run; the hop is re-requested."""
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/p")))
-    rsps.add(responses.GET, f"{SITE}/p",
-             body=requests.exceptions.ChunkedEncodingError("connection reset"))
     rsps.add(responses.GET, f"{SITE}/p", body=html_page(title="Recovered"),
              content_type="text/html")
+    _reset_first_body_read(monkeypatch, f"{SITE}/p")
     rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
     assert rows[0]["skipped_reason"] is None
     assert rows[0]["title"] == "Recovered"
     assert len(fetched(rsps, f"{SITE}/p")) == 2
+
+
+def test_redirect_on_a_retried_body_read_is_a_transient_failure(rsps, monkeypatch):
+    """A retry that answers with a redirect must not be recorded as a permanent http_302 row,
+    which would blank the stored content; it fails the hop as a transient error instead."""
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/p")))
+    rsps.add(responses.GET, f"{SITE}/p", body=html_page(), content_type="text/html")
+    rsps.add(responses.GET, f"{SITE}/p", status=302, headers={"Location": f"{SITE}/q"})
+    rsps.add(responses.GET, f"{SITE}/q", body=html_page(title="Q"), content_type="text/html")
+    _reset_first_body_read(monkeypatch, f"{SITE}/p")
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert not fetched(rsps, f"{SITE}/q")
+
+
+def test_unfetched_ratio_message_names_the_reason_and_the_url(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(
+        url_entry(f"{SITE}/gone"), url_entry(f"{SITE}/ok")))
+    rsps.add(responses.GET, f"{SITE}/gone", status=404)
+    rsps.add(responses.GET, f"{SITE}/ok", body=html_page(), content_type="text/html")
+    with pytest.raises(FetchError, match="http_404") as error:
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP, "max_unfetched_page_ratio": "0"})
+    assert f"{SITE}/gone" in str(error.value)
 
 
 @pytest.mark.parametrize("status", [408, 425])

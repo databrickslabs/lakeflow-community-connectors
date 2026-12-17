@@ -53,13 +53,13 @@ connection:
       type: string
       required: false
       description: >
-        Per-request timeout in seconds. Default 30.
+        Per-request timeout in seconds. Must be greater than 0. Default 30.
     - name: max_retries
       type: string
       required: false
       description: >
-        Retries for 429, 5xx and network errors, with exponential backoff
-        and Retry-After honored. Default 3.
+        Retries for 408, 425, 429, 500, 502, 503, 504 and network errors, with exponential
+        backoff and Retry-After honored. Default 3.
     - name: extra_headers
       type: string
       required: false
