@@ -146,6 +146,12 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
             raise ValueError(f"Unsupported table: {table_name!r}")
         return TABLE_METADATA[table_name]
 
+    def batch_read_follows_offsets(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
+        """The users snapshot pages through X-MS-ContinuationToken across calls."""
+        return table_name == "users"
+
     def read_table(
         self,
         table_name: str,
@@ -923,8 +929,7 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
             if records and max_changed is None:
                 _LOG.warning(
                     "workitems: none of the %d items read for project %s has a "
-                    "parseable System.ChangedDate, so its watermark can't move and "
-                    "the batch is skipped",
+                    "parseable System.ChangedDate, so that project's watermark can't move",
                     len(records), project,
                 )
             for rec in records:

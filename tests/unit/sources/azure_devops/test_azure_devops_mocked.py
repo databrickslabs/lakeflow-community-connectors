@@ -165,6 +165,25 @@ def test_workitem_revisions_isLastBatch_false_returns_resume(conn):
     assert offset["resume"]["continuationToken"] == "mid-token"
 
 
+def test_workitem_revisions_mid_pagination_token_taken_from_next_link(conn):
+    """A mid-pagination batch (isLastBatch false) with the token only in
+    ``nextLink`` still saves a resume point; without it the next call would
+    restart the project from the beginning."""
+    conn._session.get.return_value = _response(
+        json_body={
+            "values": [{"id": 1, "rev": 1, "fields": {}}],
+            "isLastBatch": False,
+            "nextLink": (
+                "https://dev.azure.com/testorg/proj1/_apis/wit/reporting/"
+                "workItemRevisions?continuationToken=7;5;3&api-version=7.1"
+            ),
+        }
+    )
+
+    _, offset = conn._read_workitem_revisions({}, {"project": "proj1"})
+    assert offset["resume"] == {"project": "proj1", "continuationToken": "7;5;3"}
+
+
 def test_workitem_revisions_isLastBatch_true_finalizes_watermark(conn):
     """Phase 1 fix: isLastBatch=true ⇒ watermark advances, no resume key."""
     conn._session.get.return_value = _response(
@@ -774,3 +793,27 @@ def test_for_all_repos_propagates_non_runtime_error(conn):
 
     with pytest.raises(AttributeError):
         conn._for_all_repos({}, {}, buggy_reader)
+
+
+def test_batch_read_of_users_returns_every_page(conn):
+    """A snapshot batch read of users follows X-MS-ContinuationToken; reading
+    only the first page would make the snapshot apply delete the other users."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        read_whole_table,
+    )
+
+    conn._session.get.side_effect = [
+        _response(json_body={"value": [{"descriptor": "a"}, {"descriptor": "b"}]},
+                  headers={"X-MS-ContinuationToken": "t2"}),
+        _response(json_body={"value": [{"descriptor": "c"}]}, headers={}),
+    ]
+
+    records = list(read_whole_table(conn, "users", {}))
+
+    assert [r["descriptor"] for r in records] == ["a", "b", "c"]
+    assert conn._session.get.call_count == 2
+
+
+def test_only_users_follows_offsets_in_batch_reads(conn):
+    assert conn.batch_read_follows_offsets("users", {}) is True
+    assert conn.batch_read_follows_offsets("pullrequests", {}) is False

@@ -181,6 +181,25 @@ def test_offset_advance_reuses_the_termination_drain(harness):
     assert connector.calls == calls
 
 
+def test_cached_termination_result_still_fails_a_non_advancing_connector(harness):
+    # The offset check reads the result test_read_terminates cached for this
+    # class; that cached result must carry the failure, not a pass.
+    class CountingNotAdvancing(NotAdvancing):
+        def read_table(self, table, start, options):
+            self.calls += 1
+            return super().read_table(table, start, options)
+
+    connector = CountingNotAdvancing()
+    first = harness(connector)
+    first.test_read_terminates()
+    assert connector.calls > 0
+    calls = connector.calls
+    second = type(first)()
+    second.connector, second.table_configs = connector, {}
+    _fails(second.test_read_offset_advances_with_records, "did not advance")
+    assert connector.calls == calls  # answered from the cache
+
+
 def test_exemption_covers_a_known_violation(harness):
     harness(NotAdvancing(), offset_advance_exempt_tables=frozenset({"items"})).test_read_offset_advances_with_records()
 
@@ -344,6 +363,17 @@ def test_delete_path_is_drained_in_simulate_mode(harness):
     connector = WithDeletes()
     harness(connector).test_read_offset_advances_with_records()
     assert connector.delete_calls > 0
+
+
+class DeletesNotAdvancing(WithDeletes):
+    def read_table_deletes(self, table, start, options):
+        self.delete_calls += 1
+        return iter([{"id": "gone"}]), dict(start or {})
+
+
+def test_delete_path_that_does_not_advance_fails(harness):
+    _fails(harness(DeletesNotAdvancing()).test_read_offset_advances_with_records,
+           r"read_table_deletes[\s\S]*did not advance")
 
 
 def test_delete_path_makes_no_live_calls(harness, monkeypatch):
