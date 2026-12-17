@@ -31,7 +31,7 @@ Credentials and `extra_headers` are sent only to `base_url`'s origin, and a tabl
 `externalOptionsAllowList` is a required connection option, because the table options below must pass through to the connector:
 
 ```
-calendar_url,max_calendar_bytes,expand_past_days,expand_future_days,max_occurrences_per_event
+calendar_url,max_calendar_bytes,expand_past_days,expand_future_days,max_occurrences_per_event,allow_partial_calendar,allow_empty_calendar
 ```
 
 ### Obtaining the calendar URL
@@ -57,17 +57,19 @@ The connection can also be created using the standard Unity Catalog API.
 |---|---|---|---|
 | `events` | snapshot | `calendar_key`, `uid`, `recurrence_id` | One row per `VEVENT` as published. Recurring masters and their overrides are separate rows. |
 | `occurrences` | snapshot | `calendar_key`, `uid`, `recurrence_id` | Recurring events expanded into individual instances inside a time window. Overrides and cancellations are applied. |
-| `calendars` | snapshot | `calendar_key` | One row describing the calendar: name, description, time zone, producer, refresh interval, event count. |
+| `calendars` | snapshot | `calendar_key` | One row describing the calendar: name, description, time zone, producer, refresh interval, event count, a digest of the body, the text encoding used, and counters for content this read could not use. |
 
 All three tables are snapshots. Each pipeline run downloads the feed and replaces the table with what it contains. Events removed from the calendar disappear from the table on the next run. There is no incremental cursor, because the feed is always a complete document.
 
 `calendar_key` identifies the feed. It is the first 32 hex characters of the SHA-256 of the calendar URL. The URL itself is never written to a table, an offset, or an error message. Two pipelines that read the same URL produce the same key.
 
+Every column is a function of the feed content. No row records when the feed was read, so a row changes only when the event it describes changes. The rows of `occurrences` do depend on the time of the read, because the expansion window moves with it; the values of each row do not.
+
 ### Column notes
 
 - `start_at` and `end_at` are UTC timestamps for timed events. `start_date` and `end_date` are dates for all-day events, where `end_date` is exclusive (the day after the last day). `is_all_day` says which pair is populated.
-- `recurrence_id` is an empty string for a master event. For an override, it is the original start of the instance it replaces.
-- `rrule`, `rdates` and `exdates` keep the feed's values. `rdates` and `exdates` are canonical strings: `YYYY-MM-DD` for dates and `YYYY-MM-DDTHH:MM:SSZ` for date-times.
+- `recurrence_id` is an empty string for a master event. For an override, it is the key of the instance it replaces, in the same form as `rdates` and `exdates`. The same instant written with another `TZID`, or in UTC, gives the same key.
+- `rrule` keeps the feed's value. `rdates` and `exdates` are canonical strings: `YYYY-MM-DD` for an all-day series and `YYYY-MM-DDTHH:MM:SSZ` for a timed one. A `DATE` value on a timed series names the instance that starts at the series' start time on that date (see Recurrence expansion).
 - `attendees` and `organizer` are structs of `cn` and `email`; attendees also carry `role`, `partstat` and `rsvp`.
 - `raw_properties` holds unknown `X-` properties as a JSON object. Consumers can parse it with `from_json`.
 - `expansion_error` (in `occurrences`) is set when the connector could not expand a rule. The row is then the master's own first instance only. It is also set on every row of a series that hit `max_occurrences_per_event`.
@@ -75,7 +77,13 @@ All three tables are snapshots. Each pipeline run downloads the feed and replace
 
 ### Time zones
 
-Times are converted to UTC. A `TZID` that is an IANA zone (`America/New_York`) or a common Windows zone name (`Eastern Standard Time`, `W. Europe Standard Time`) is resolved. Floating times (no `Z`, no `TZID`) and unknown `TZID` values use the calendar's `X-WR-TIMEZONE` when it is set, otherwise UTC. The `tzid` column keeps the original value. Custom `VTIMEZONE` definitions are not read.
+Times are converted to UTC. A `TZID` that is an IANA zone (`America/New_York`) or a common Windows zone name (`Eastern Standard Time`, `W. Europe Standard Time`) is resolved. The `tzid` column keeps the original value. Custom `VTIMEZONE` definitions are not read.
+
+A floating value (no `Z`, no `TZID`) is read in the series' zone: the zone of DTSTART's `TZID`, or, when DTSTART is floating too, the calendar's `X-WR-TIMEZONE` (else UTC). This applies to DTSTART, RDATE, EXDATE, RECURRENCE-ID and a floating UNTIL. An UNTIL value ending in `Z` is compared in UTC. A `TZID` that does not resolve falls back to the same zone; it is listed in `calendars.unresolved_timezones` and logged, and the read still succeeds. Check that column for feeds that use custom zone names.
+
+### Text encoding
+
+The body is decoded with the charset in the response's `Content-Type` when one is given, then by a byte-order mark, then as UTF-8. A body that is not valid in its declared charset fails the read. A body that is none of those and is not valid UTF-8 is decoded as cp1252 (or latin-1), and `calendars.charset_fallback` is true: accented characters in such a feed may be wrong.
 
 ## Table Configurations
 
@@ -88,6 +96,8 @@ These options are set inside `table_configuration` for each table.
 | `expand_past_days` | `occurrences` | No | `30` | Days before the run's time to include in the expansion window, from 0 to 36500. |
 | `expand_future_days` | `occurrences` | No | `365` | Days after the run's time to include in the expansion window, from 0 to 36500. |
 | `max_occurrences_per_event` | `occurrences` | No | `1000` | Most instances emitted for one series in one run. Excess instances are not emitted and every row of that series reports `expansion_error`. |
+| `allow_partial_calendar` | all | No | `false` | `true` ingests a feed that has damaged or rejected components. The skipped events are missing from the table until the feed is fixed. |
+| `allow_empty_calendar` | all | No | `false` | `true` accepts a feed with no usable events. The snapshot then deletes every row of the table. |
 
 A bad value fails the run with a message naming the option. Values are never clamped or ignored. `expand_*` and `max_occurrences_per_event` are validated for every table, even though only `occurrences` uses them.
 
@@ -96,6 +106,8 @@ A bad value fails the run with a message naming the option. Values are never cla
 `occurrences` expands RRULE rules with `FREQ` set to `DAILY`, `WEEKLY`, `MONTHLY` or `YEARLY`, plus `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` (ordinals such as `2MO` or `-1FR` in monthly and yearly rules), `BYMONTHDAY`, `BYMONTH`, `BYSETPOS` and `WKST`. Expansion follows the wall-clock time of the event's start, so a series keeps its local time across daylight-saving changes. RDATE adds instances and EXDATE removes them. A RECURRENCE-ID override replaces the instance it refers to.
 
 Rules outside that subset (for example `HOURLY`, `BYYEARDAY`, `BYWEEKNO`) are reported in `expansion_error` and the events table still has the master. Single events that do not recur appear in `events` only.
+
+An EXDATE, RDATE or RECURRENCE-ID with a `DATE` value on a timed series refers to the instance that starts on that date at the series' start time, in the series' zone. An EXDATE removes that instance, and a RECURRENCE-ID replaces it. A `DATE` value on an all-day series is the date itself.
 
 ## Data Type Mapping
 
@@ -121,7 +133,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 ### Step 2: Configure Your Pipeline
 
-Add one table per calendar and table, each with its own `calendar_url`:
+Each pipeline reads one calendar. Add each table once, with the calendar's `calendar_url`:
 
 ```json
 {
@@ -135,7 +147,9 @@ Add one table per calendar and table, each with its own `calendar_url`:
 }
 ```
 
-Use `destination_table` to keep the tables for different calendars apart. The `calendar_key` column also distinguishes calendars in a shared table.
+Do not add a second entry for the same source table. The framework looks up a table's options by source table name, so a second `events` entry is read with the first entry's `calendar_url`, and its rows land in the first entry's destination.
+
+Do not point two pipelines at one destination table either. Each snapshot deletes every row it does not return, including the rows the other calendar wrote. To ingest several calendars, create one pipeline per calendar, each with its own destination tables. This is the only supported setup until the framework accepts several instances of one source table in a pipeline.
 
 ### Step 3: Run and Schedule the Pipeline
 
@@ -151,10 +165,12 @@ Use `destination_table` to keep the tables for different calendars apart. The `c
 
 - Retried: HTTP 429, 500, 502, 503 and 504, connection errors and timeouts. Up to `max_retries` retries (default 3, at most 10) with exponential backoff, capped at 60 seconds. `Retry-After` is honoured, capped at 120 seconds.
 - Not retried: other 4xx responses. A 403 or 404 fails the run.
-- Failures raise; they never produce an empty table. A response that is not an iCalendar document (for example a sign-in page returned with HTTP 200) fails the run for the same reason.
+- Failures raise; they never produce an empty table. A response that is not an iCalendar document (for example a sign-in page returned with HTTP 200, or any body that does not start with `BEGIN:VCALENDAR`) fails the run for the same reason.
 - An oversize document fails the run. Raise `max_calendar_bytes` to read it.
-- Malformed lines and events without a `UID` or `DTSTART` are skipped, and the skip counts are logged at WARNING.
-- A document with a `VCALENDAR` and no events is a valid, empty calendar. The snapshot then removes every row from the previous run, which is the correct result for an empty feed.
+- Malformed property lines are skipped and counted in `calendars.skipped_lines`, and logged at WARNING.
+- The run fails when the feed has a damaged component (a VEVENT, VALARM or VTIMEZONE whose END never arrives, or an event outside any `VCALENDAR`) or an event it cannot read (no `UID`, or a `DTSTART` or `RECURRENCE-ID` in a form it does not parse). Those events would be missing from the snapshot, and the next run would delete them. Set `allow_partial_calendar` to `true` to ingest the rest of the feed. The counts are in `calendars.rejected_events` and `calendars.damaged_components`.
+- The run fails when the feed has no events to ingest: an empty `VCALENDAR`, or a feed in which every event was rejected. Set `allow_empty_calendar` to `true` only for a feed that can really be empty. The snapshot then removes every row from the previous run.
+- Duplicate events within one feed resolve to one row per key. For the same UID, or the same UID and RECURRENCE-ID, the highest `SEQUENCE` wins, then the later `LAST-MODIFIED` (or `DTSTAMP` when `LAST-MODIFIED` is absent), then the copy that appears later in the feed. `calendars.duplicate_events` counts the copies that were not kept.
 
 #### Troubleshooting
 
@@ -163,6 +179,10 @@ Use `destination_table` to keep the tables for different calendars apart. The `c
 - `did not return an iCalendar document`: the URL is a web page or a sign-in page, not the `.ics` link. Check the link in a browser; for a private calendar, check `auth_type`.
 - `returned HTTP 403` or `404`: the link was regenerated, or the calendar was unpublished. Google secret links change if they are reset.
 - `exceeds max_calendar_bytes`: the calendar is large. Raise `max_calendar_bytes`.
+- `damaged component(s)` or `event(s) that could not be read`: the feed is malformed or uses a form this connector does not read. Fix the feed, or set `allow_partial_calendar` to `true` if the missing events are acceptable.
+- `has no events to ingest`: the feed has no events. Set `allow_empty_calendar` to `true` only if an empty calendar is expected.
+- `declared charset`: the body is not valid in the charset its server declared. The publisher's encoding is wrong; the connector does not guess it.
+- `unresolved_timezones` is not empty: some times were read in the calendar's zone instead of the named one. Check those values before relying on the times.
 - Rows with `expansion_error`: the series uses a rule outside the supported subset, or hit `max_occurrences_per_event`. The `events` table still has the master.
 - Times look shifted: check `tzid` and the calendar's `X-WR-TIMEZONE`. Floating times and unknown zones use that zone, or UTC.
 

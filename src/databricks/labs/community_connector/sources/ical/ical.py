@@ -26,6 +26,7 @@ from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sources.ical._calendar import (
     Window,
     calendar_row,
+    check_snapshot_safe,
     event_row,
     occurrence_rows,
     parse_calendar,
@@ -97,6 +98,9 @@ class _TableSettings:
             DEFAULT_MAX_OCCURRENCES_PER_EVENT,
             minimum=1,
         )
+        # Opt-ins: by default a damaged feed or an empty one fails the read.
+        self.allow_partial_calendar = _bool_option(table_options, "allow_partial_calendar")
+        self.allow_empty_calendar = _bool_option(table_options, "allow_empty_calendar")
 
 
 class IcalLakeflowConnect(LakeflowConnect):
@@ -169,32 +173,28 @@ class IcalLakeflowConnect(LakeflowConnect):
         """Download and parse the calendar, then return every row of the table.
 
         Snapshot tables are read in one call, and the offset is always empty. Any
-        download or parse failure raises, so the snapshot is never replaced by a
-        partial or empty result.
+        download or parse failure raises, and so does a feed whose snapshot would delete
+        rows it still contains (see allow_partial_calendar and allow_empty_calendar).
         """
         self._validate_table(table_name)
         settings = self._table_settings(table_options)
         calendar = self._load_calendar(settings)
-        fetched_at = datetime.now(timezone.utc)
 
         if table_name == TABLE_CALENDARS:
-            rows = [calendar_row(calendar, settings.calendar_key, fetched_at)]
+            rows = [calendar_row(calendar, settings.calendar_key)]
         elif table_name == TABLE_EVENTS:
-            rows = [
-                event_row(event, settings.calendar_key, calendar.default_zone, fetched_at)
-                for event in calendar.events
-            ]
+            rows = [event_row(event, settings.calendar_key) for event in calendar.events]
         else:
+            now = datetime.now(timezone.utc)
             window = Window(
-                start=fetched_at - timedelta(days=settings.expand_past_days),
-                end=fetched_at + timedelta(days=settings.expand_future_days),
+                start=now - timedelta(days=settings.expand_past_days),
+                end=now + timedelta(days=settings.expand_future_days),
             )
             rows = occurrence_rows(
                 calendar,
                 settings.calendar_key,
                 window,
                 settings.max_occurrences_per_event,
-                fetched_at,
             )
         return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
@@ -208,12 +208,11 @@ class IcalLakeflowConnect(LakeflowConnect):
         return settings
 
     def _load_calendar(self, settings: _TableSettings):
-        data = self._client.get_bytes(
+        download = self._client.get_bytes(
             settings.calendar_url, settings.calendar_key, settings.max_calendar_bytes
         )
-        text = data.decode("utf-8", errors="replace").lstrip("﻿")
         try:
-            calendar = parse_calendar(text)
+            calendar = parse_calendar(download.body, download.charset)
         except ICalendarError as exc:
             # An HTML login page or error page returns HTTP 200 and would otherwise
             # look like an empty calendar, which a snapshot would turn into a delete.
@@ -221,14 +220,26 @@ class IcalLakeflowConnect(LakeflowConnect):
                 f"calendar_key {settings.calendar_key} did not return an iCalendar "
                 f"document: {exc}"
             ) from None
-        if calendar.skipped_lines or calendar.skipped_components or calendar.duplicate_events:
+        check_snapshot_safe(
+            calendar,
+            settings.calendar_key,
+            settings.allow_partial_calendar,
+            settings.allow_empty_calendar,
+        )
+        if _has_integrity_notes(calendar):
             logger.warning(
-                "calendar_key %s: skipped %d malformed line(s), %d incomplete event(s), "
-                "%d duplicate event(s)",
+                "calendar_key %s: skipped %d malformed line(s), %d rejected event(s), "
+                "%d damaged component(s), %d duplicate event(s); %d unresolved timezone(s); "
+                "text decoded as %s%s",
                 settings.calendar_key,
                 calendar.skipped_lines,
-                calendar.skipped_components,
+                calendar.rejected_events,
+                calendar.damaged_components,
                 calendar.duplicate_events,
+                len(calendar.unresolved_timezones),
+                calendar.charset,
+                " by fallback, accented characters may be wrong"
+                if calendar.charset_fallback else "",
             )
         return calendar
 
@@ -237,6 +248,17 @@ class IcalLakeflowConnect(LakeflowConnect):
             raise ValueError(
                 f"Table '{table_name}' is not supported. Supported tables: {SUPPORTED_TABLES}"
             )
+
+
+def _has_integrity_notes(calendar) -> bool:
+    """Whether the read dropped, repaired or could not fully interpret any content."""
+    counts = (
+        calendar.skipped_lines,
+        calendar.rejected_events,
+        calendar.damaged_components,
+        calendar.duplicate_events,
+    )
+    return any(counts) or bool(calendar.unresolved_timezones) or calendar.charset_fallback
 
 
 def _check_calendar_origin(settings: _TableSettings, credential_origin: Optional[tuple]) -> None:
@@ -331,6 +353,16 @@ def _enum_option(options: dict[str, str], name: str, allowed: frozenset, default
     if value not in allowed:
         raise ValueError(f"Option '{name}' must be one of {sorted(allowed)}, got {value!r}.")
     return value
+
+
+def _bool_option(options: dict[str, Any], name: str) -> bool:
+    raw = options.get(name)
+    if raw is None or str(raw).strip() == "":
+        return False
+    value = str(raw).strip().lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"Option '{name}' must be 'true' or 'false', got {raw!r}.")
+    return value == "true"
 
 
 def _int_option(

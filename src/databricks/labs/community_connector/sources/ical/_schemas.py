@@ -1,7 +1,8 @@
 """Spark schemas for the iCalendar connector tables.
 
 Every field is nullable. Structs are used instead of maps, and LongType instead of
-IntegerType, so nothing overflows and nested values stay queryable.
+IntegerType, so nothing overflows and nested values stay queryable. No column records
+when the feed was read: a snapshot row must change only when the feed content does.
 """
 
 from pyspark.sql.types import (
@@ -86,7 +87,6 @@ EVENTS_SCHEMA = StructType(
         StructField("geo", GEO_STRUCT, True),
         StructField("alarms", ArrayType(ALARM_STRUCT, True), True),
         StructField("raw_properties", StringType(), True),
-        StructField("fetched_at", TimestampType(), True),
     ]
 )
 
@@ -104,7 +104,6 @@ OCCURRENCES_SCHEMA = StructType(
         StructField("url", StringType(), True),
         StructField("status", StringType(), True),
         StructField("expansion_error", StringType(), True),
-        StructField("fetched_at", TimestampType(), True),
     ]
 )
 
@@ -119,6 +118,15 @@ CALENDARS_SCHEMA = StructType(
         StructField("method", StringType(), True),
         StructField("refresh_interval", StringType(), True),
         StructField("event_count", LongType(), True),
-        StructField("fetched_at", TimestampType(), True),
+        # Integrity counters. Non-zero values mean the feed had content this read
+        # could not use; the default read fails instead, so they show up in partial reads.
+        StructField("content_sha256", StringType(), True),
+        StructField("charset", StringType(), True),
+        StructField("charset_fallback", BooleanType(), True),
+        StructField("rejected_events", LongType(), True),
+        StructField("damaged_components", LongType(), True),
+        StructField("skipped_lines", LongType(), True),
+        StructField("duplicate_events", LongType(), True),
+        StructField("unresolved_timezones", ArrayType(StringType(), True), True),
     ]
 )

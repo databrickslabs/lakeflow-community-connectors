@@ -3,13 +3,19 @@
 Masters and RECURRENCE-ID overrides are separate rows in ``events``, as published.
 ``occurrences`` expands recurring masters over a window and applies the overrides,
 EXDATE and RDATE to that expansion.
+
+Keys are normalised against the series they belong to. A DATE on a timed series names
+the instance that starts at the series' time on that date, and a floating value is read
+in the series' zone (DTSTART's TZID, else the calendar zone). Every row is then a
+function of the feed content, not of when it was read.
 """
 
+import hashlib
 import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, time, timedelta, tzinfo
 from math import ceil
 from typing import Optional
 
@@ -20,6 +26,9 @@ from databricks.labs.community_connector.sources.ical._parser import (
     Temporal,
     canonical_id,
     cal_address,
+    count_damaged,
+    decode_body,
+    parse_content_line,
     parse_document,
     parse_duration,
     parse_geo,
@@ -30,6 +39,7 @@ from databricks.labs.community_connector.sources.ical._parser import (
     split_text_list,
     to_utc,
     unescape_text,
+    unfold,
 )
 from databricks.labs.community_connector.sources.ical._recurrence import (
     RecurrenceError,
@@ -72,6 +82,12 @@ class VEvent:
     geo: Optional[tuple] = None
     alarms: list = field(default_factory=list)
     extra: dict = field(default_factory=dict)
+    # Set by _normalise: the canonical RECURRENCE-ID key, the keys of EXDATE and RDATE,
+    # and the zone that floating values of this event's series are read in.
+    key_rid: str = ""
+    exdate_keys: list = field(default_factory=list)
+    rdate_keys: list = field(default_factory=list)
+    series_zone: Optional[tzinfo] = None
 
 
 @dataclass
@@ -83,11 +99,16 @@ class Calendar:
     version: Optional[str]
     method: Optional[str]
     refresh_interval: Optional[str]
-    default_zone: tzinfo
     events: list
     skipped_lines: int
-    skipped_components: int
+    rejected_events: int
+    damaged_components: int
+    vevent_count: int
     duplicate_events: int
+    unresolved_timezones: list
+    content_sha256: str
+    charset: str
+    charset_fallback: bool
 
 
 @dataclass(frozen=True)
@@ -96,12 +117,19 @@ class Window:
     end: datetime
 
 
+class CalendarIntegrityError(ValueError):
+    """Reading this feed as a snapshot would delete rows the feed still contains."""
+
+
 # ----------------------------------------------------------------------
 # Parsing
 # ----------------------------------------------------------------------
 
 
-def parse_calendar(text: str) -> Calendar:
+def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calendar:
+    text, charset, fallback = decode_body(body, declared_charset)
+    text = text.removeprefix("﻿")
+    _require_calendar_start(text)
     root, skipped_lines = parse_document(text)
     calendars = root.components("VCALENDAR")
     if not calendars:
@@ -115,15 +143,18 @@ def parse_calendar(text: str) -> Calendar:
     zone_name = _text(head, "X-WR-TIMEZONE")
     default_zone = (resolve_zone(zone_name) if zone_name else None) or UTC
 
-    events, dropped = [], 0
-    for calendar in calendars:
-        for component in calendar.components("VEVENT"):
-            event = _build_event(component, default_zone)
-            if event is None:
-                dropped += 1
-            else:
-                events.append(event)
-    events, duplicates = _dedupe(events, default_zone)
+    vevents = [event for calendar in calendars for event in calendar.components("VEVENT")]
+    built, rejected = [], 0
+    for component in vevents:
+        if not component.closed:
+            # Damaged: counted by count_damaged, and its content is not trusted.
+            continue
+        event = _build_event(component, default_zone)
+        if event is None:
+            rejected += 1
+        else:
+            built.append(event)
+    events, duplicates = _normalise(built, default_zone)
 
     return Calendar(
         name=_text(head, "X-WR-CALNAME") or _text(head, "NAME"),
@@ -133,12 +164,51 @@ def parse_calendar(text: str) -> Calendar:
         version=_text(head, "VERSION"),
         method=_text(head, "METHOD"),
         refresh_interval=_raw(head, "REFRESH-INTERVAL"),
-        default_zone=default_zone,
         events=events,
         skipped_lines=skipped_lines,
-        skipped_components=dropped,
+        rejected_events=rejected,
+        damaged_components=count_damaged(root),
+        vevent_count=len(vevents),
         duplicate_events=duplicates,
+        unresolved_timezones=_unresolved_zones(zone_name, built),
+        content_sha256=hashlib.sha256(body).hexdigest(),
+        charset=charset,
+        charset_fallback=fallback,
     )
+
+
+def _require_calendar_start(text: str) -> None:
+    lines = unfold(text)
+    first = parse_content_line(lines[0]) if lines else None
+    if first is None or first.name != "BEGIN" or first.value.strip().upper() != "VCALENDAR":
+        raise ICalendarError("document does not start with BEGIN:VCALENDAR")
+
+
+def check_snapshot_safe(
+    calendar: Calendar, calendar_key: str, allow_partial: bool, allow_empty: bool
+) -> None:
+    """Refuse a read whose snapshot would delete rows the feed still has.
+
+    Partial and empty results are only ingested when the table option says so.
+    """
+    damaged, rejected = calendar.damaged_components, calendar.rejected_events
+    if (damaged or rejected) and not allow_partial:
+        raise CalendarIntegrityError(
+            f"calendar_key {calendar_key}: the feed has {damaged} damaged component(s) and "
+            f"{rejected} event(s) that could not be read. A snapshot would delete their rows. "
+            "Fix the feed, or set the table option allow_partial_calendar to 'true' to "
+            "ingest the rest of it."
+        )
+    if not calendar.events and not allow_empty:
+        if calendar.vevent_count == 0:
+            detail = "it contains no VEVENT components"
+        else:
+            detail = f"none of its {calendar.vevent_count} VEVENT component(s) could be read"
+        raise CalendarIntegrityError(
+            f"calendar_key {calendar_key} has no events to ingest: {detail}. A snapshot would "
+            "delete every row. Set the table option allow_empty_calendar to 'true' if the feed "
+            "can really be empty."
+        )
 
 
 def _text(component: Component, name: str) -> Optional[str]:
@@ -277,29 +347,99 @@ def _extra_properties(component: Component) -> dict:
     return extra
 
 
-def _event_key(event: VEvent, zone: tzinfo) -> tuple:
-    rid = canonical_id(event.recurrence_id, zone) if event.recurrence_id else ""
-    return event.uid, rid
+def _unresolved_zones(zone_name: Optional[str], events: list) -> list:
+    """TZIDs and the calendar zone that do not resolve; those times fall back to a zone."""
+    names = {zone_name} if zone_name else set()
+    for event in events:
+        values = [event.dtstart, event.dtend, event.recurrence_id, *event.rdates, *event.exdates]
+        names.update(value.tzid for value in values if value is not None and value.tzid)
+    return sorted(name for name in names if resolve_zone(name) is None)
 
 
-def _dedupe(events: list, zone: tzinfo) -> tuple:
-    """Keep one event per (UID, RECURRENCE-ID): the highest SEQUENCE, then latest update."""
+# ----------------------------------------------------------------------
+# Series normalisation: canonical keys and one row per (UID, instance)
+# ----------------------------------------------------------------------
+
+
+def _zone_of(start: Temporal, default_zone: tzinfo) -> tzinfo:
+    """The zone of a series: DTSTART's TZID, else the calendar zone."""
+    return (resolve_zone(start.tzid) if start.tzid else None) or default_zone
+
+
+def _as_instance(value: Temporal, series_start: Temporal) -> Temporal:
+    """Express a DATE or DATE-TIME as the same kind of value as the series' DTSTART.
+
+    A DATE on a timed series is the instance at the series' start time on that date.
+    A timed value on an all-day series is its date as written.
+    """
+    if value.is_date == series_start.is_date:
+        return value
+    if series_start.is_date:
+        return Temporal(True, datetime.combine(value.wall.date(), time()), None, False)
+    return Temporal(
+        False,
+        datetime.combine(value.wall.date(), series_start.wall.time()),
+        series_start.tzid,
+        series_start.is_utc,
+    )
+
+
+def _instance_key(value: Temporal, series_start: Optional[Temporal], zone: tzinfo) -> str:
+    if series_start is None:
+        return canonical_id(value, zone)
+    return canonical_id(_as_instance(value, series_start), zone)
+
+
+def _set_keys(event: VEvent, series_start: Optional[Temporal], default_zone: tzinfo) -> None:
+    """Fill the canonical keys of an event relative to its series."""
+    zone = _zone_of(series_start or event.dtstart, default_zone)
+    event.series_zone = zone
+    event.key_rid = (
+        _instance_key(event.recurrence_id, series_start, zone) if event.recurrence_id else ""
+    )
+    anchor = series_start or event.dtstart
+    event.exdate_keys = [_instance_key(value, anchor, zone) for value in event.exdates]
+    event.rdate_keys = [_instance_key(value, anchor, zone) for value in event.rdates]
+
+
+def _normalise(candidates: list, default_zone: tzinfo) -> tuple:
+    """Keys every event, then keeps one event per (UID, RECURRENCE-ID).
+
+    Masters are settled first, so each override is keyed against its master's DTSTART
+    and zone. Ties on SEQUENCE and LAST-MODIFIED (or DTSTAMP) keep the later copy in
+    the feed.
+    """
+    masters, master_duplicates = _dedupe(
+        [event for event in candidates if event.recurrence_id is None]
+    )
+    master_by_uid = {master.uid: master for master in masters}
+    for master in masters:
+        _set_keys(master, master.dtstart, default_zone)
+    overrides = [event for event in candidates if event.recurrence_id is not None]
+    for override in overrides:
+        master = master_by_uid.get(override.uid)
+        _set_keys(override, master.dtstart if master else None, default_zone)
+    kept_overrides, override_duplicates = _dedupe(overrides)
+    return masters + kept_overrides, master_duplicates + override_duplicates
+
+
+def _dedupe(events: list) -> tuple:
     chosen: dict = {}
     duplicates = 0
     for event in events:
-        key = _event_key(event, zone)
+        key = (event.uid, event.key_rid)
         if key not in chosen:
             chosen[key] = event
             continue
         duplicates += 1
-        if _revision(event) > _revision(chosen[key]):
+        if _revision(event) >= _revision(chosen[key]):
             chosen[key] = event
     return list(chosen.values()), duplicates
 
 
 def _revision(event: VEvent) -> tuple:
     sequence = event.sequence if event.sequence is not None else -1
-    return sequence, event.last_modified or EPOCH
+    return sequence, event.last_modified or event.dtstamp or EPOCH
 
 
 # ----------------------------------------------------------------------
@@ -352,7 +492,8 @@ def _iso(value: Optional[datetime]) -> Optional[str]:
 # ----------------------------------------------------------------------
 
 
-def calendar_row(calendar: Calendar, calendar_key: str, fetched_at: datetime) -> dict:
+def calendar_row(calendar: Calendar, calendar_key: str) -> dict:
+    """One row per calendar. Its counters let an operator alert on skipped content."""
     return {
         "calendar_key": calendar_key,
         "name": calendar.name,
@@ -363,16 +504,24 @@ def calendar_row(calendar: Calendar, calendar_key: str, fetched_at: datetime) ->
         "method": calendar.method,
         "refresh_interval": calendar.refresh_interval,
         "event_count": len(calendar.events),
-        "fetched_at": fetched_at.isoformat(),
+        "content_sha256": calendar.content_sha256,
+        "charset": calendar.charset,
+        "charset_fallback": calendar.charset_fallback,
+        "rejected_events": calendar.rejected_events,
+        "damaged_components": calendar.damaged_components,
+        "skipped_lines": calendar.skipped_lines,
+        "duplicate_events": calendar.duplicate_events,
+        "unresolved_timezones": calendar.unresolved_timezones,
     }
 
 
-def event_row(event: VEvent, calendar_key: str, zone: tzinfo, fetched_at: datetime) -> dict:
+def event_row(event: VEvent, calendar_key: str) -> dict:
+    zone = event.series_zone
     span = _span(event, zone)
     return {
         "calendar_key": calendar_key,
         "uid": event.uid,
-        "recurrence_id": canonical_id(event.recurrence_id, zone) if event.recurrence_id else "",
+        "recurrence_id": event.key_rid,
         "summary": event.summary,
         "description": event.description,
         "location": event.location,
@@ -386,8 +535,8 @@ def event_row(event: VEvent, calendar_key: str, zone: tzinfo, fetched_at: dateti
         **_timing(event.dtstart, span, zone),
         "tzid": event.dtstart.tzid,
         "rrule": event.rrule,
-        "rdates": [canonical_id(value, zone) for value in event.rdates],
-        "exdates": [canonical_id(value, zone) for value in event.exdates],
+        "rdates": event.rdate_keys,
+        "exdates": event.exdate_keys,
         "sequence": event.sequence,
         "created_at": _iso(event.created),
         "last_modified_at": _iso(event.last_modified),
@@ -395,7 +544,6 @@ def event_row(event: VEvent, calendar_key: str, zone: tzinfo, fetched_at: dateti
         "geo": {"lat": event.geo[0], "lon": event.geo[1]} if event.geo else None,
         "alarms": event.alarms,
         "raw_properties": json.dumps(event.extra, sort_keys=True) if event.extra else None,
-        "fetched_at": fetched_at.isoformat(),
     }
 
 
@@ -411,9 +559,9 @@ def _occurrence(
     recurrence_id: str,
     is_override: bool,
     expansion_error: Optional[str],
-    context: tuple,
+    calendar_key: str,
+    zone: tzinfo,
 ) -> dict:
-    calendar_key, zone, fetched_at = context
     return {
         "calendar_key": calendar_key,
         "uid": event.uid,
@@ -427,7 +575,6 @@ def _occurrence(
         "url": event.url,
         "status": event.status,
         "expansion_error": expansion_error,
-        "fetched_at": fetched_at.isoformat(),
     }
 
 
@@ -436,35 +583,40 @@ def occurrence_rows(
     calendar_key: str,
     window: Window,
     max_per_event: int,
-    fetched_at: datetime,
 ) -> list:
     """Overrides and expanded instances of recurring events that overlap the window."""
-    zone = calendar.default_zone
-    context = (calendar_key, zone, fetched_at)
     overrides: dict = defaultdict(list)
     masters = []
-    rows = []
     for event in calendar.events:
         if event.recurrence_id is not None:
             overrides[event.uid].append(event)
         elif event.rrule or event.rdates:
             masters.append(event)
 
+    rows: list = []
+    override_rows: dict = defaultdict(list)
     for event in calendar.events:
         if event.recurrence_id is None:
             continue
+        zone = event.series_zone
         span = _span(event, zone)
         if _overlaps(event.dtstart, span, window, zone):
-            rows.append(
-                _occurrence(
-                    event, event.dtstart, span,
-                    canonical_id(event.recurrence_id, zone), True, None, context,
-                )
+            row = _occurrence(
+                event, event.dtstart, span, event.key_rid, True, None, calendar_key, zone,
             )
+            rows.append(row)
+            override_rows[event.uid].append(row)
 
     for master in masters:
         rows.extend(
-            _series_rows(master, overrides.get(master.uid, []), window, max_per_event, context)
+            _series_rows(
+                master,
+                overrides.get(master.uid, []),
+                override_rows.get(master.uid, []),
+                window,
+                max_per_event,
+                calendar_key,
+            )
         )
     return rows
 
@@ -472,25 +624,29 @@ def occurrence_rows(
 def _series_rows(
     master: VEvent,
     overrides: list,
+    override_rows: list,
     window: Window,
     max_per_event: int,
-    context: tuple,
+    calendar_key: str,
 ) -> list:
-    calendar_key, zone, _ = context
+    zone = master.series_zone
     span = _span(master, zone)
-    overridden = {canonical_id(o.recurrence_id, zone) for o in overrides}
-    excluded = {canonical_id(value, zone) for value in master.exdates} | overridden
+    overridden = {override.key_rid for override in overrides}
+    excluded = set(master.exdate_keys) | overridden
     try:
-        rows, truncated = _expand(master, span, excluded, window, max_per_event, context)
+        rows, truncated = _expand(master, span, excluded, window, max_per_event, calendar_key)
     except RecurrenceError as exc:
-        # Report the rule on the master instance alone rather than drop the series.
-        if not _overlaps(master.dtstart, span, window, zone):
+        # Report the rule on the master instance alone rather than drop the series. An
+        # override of that instance replaces it, so the master's row is left out.
+        message = str(exc)
+        for row in override_rows:
+            row["expansion_error"] = message
+        instance = _instance_key(master.dtstart, None, zone)
+        if instance in overridden or not _overlaps(master.dtstart, span, window, zone):
             return []
         return [
-            _occurrence(
-                master, master.dtstart, span, canonical_id(master.dtstart, zone),
-                False, str(exc), context,
-            )
+            _occurrence(master, master.dtstart, span, instance, False, message, calendar_key,
+                        zone)
         ]
     if truncated:
         message = f"truncated at max_occurrences_per_event={max_per_event}"
@@ -506,12 +662,13 @@ def _expand(
     excluded: set,
     window: Window,
     max_per_event: int,
-    context: tuple,
+    calendar_key: str,
 ) -> tuple:
-    zone = context[1]
+    zone = master.series_zone
     rule = parse_rrule(master.rrule) if master.rrule else None
     until = None
     if rule is not None and rule.until:
+        # A floating UNTIL is read in the series' zone, like its DTSTART.
         until = parse_temporal(rule.until, {})
         if until is None:
             raise RecurrenceError("RRULE UNTIL is malformed")
@@ -536,18 +693,20 @@ def _expand(
         candidate_id = canonical_id(candidate, zone)
         seen.add(candidate_id)
         truncated = _take(
-            master, candidate, span, candidate_id, excluded, window, max_per_event, rows, context
+            master, candidate, span, candidate_id, excluded, window, max_per_event, rows,
+            zone, calendar_key,
         )
         if truncated:
             break
     if not truncated:
-        for value in master.rdates:
-            candidate_id = canonical_id(value, zone)
-            if candidate_id in seen:
+        for value, key in zip(master.rdates, master.rdate_keys):
+            if key in seen:
                 continue
-            seen.add(candidate_id)
+            seen.add(key)
+            instance = _as_instance(value, master.dtstart)
             truncated = _take(
-                master, value, span, candidate_id, excluded, window, max_per_event, rows, context
+                master, instance, span, key, excluded, window, max_per_event, rows,
+                zone, calendar_key,
             )
             if truncated:
                 break
@@ -563,15 +722,15 @@ def _take(
     window: Window,
     max_per_event: int,
     rows: list,
-    context: tuple,
+    zone: tzinfo,
+    calendar_key: str,
 ) -> bool:
     """Append the instance if it is in the window. Returns True when the cap is hit."""
-    zone = context[1]
     if candidate_id in excluded or not _overlaps(start, span, window, zone):
         return False
     if len(rows) >= max_per_event:
         return True
-    rows.append(_occurrence(master, start, span, candidate_id, False, None, context))
+    rows.append(_occurrence(master, start, span, candidate_id, False, None, calendar_key, zone))
     return False
 
 

@@ -8,8 +8,9 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.message import Message
 from email.utils import parsedate_to_datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -26,6 +27,12 @@ _READ_CHUNK_BYTES = 64 * 1024
 
 class CalendarFetchError(RuntimeError):
     """A calendar could not be downloaded after retries, or the response is unusable."""
+
+
+class Download(NamedTuple):
+    body: bytes
+    # charset parameter of the final response's Content-Type, lower-cased; None if absent.
+    charset: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -70,7 +77,7 @@ class CalendarHttp:
         origin = self._settings.credential_origin
         return origin is not None and origin_of(url) == origin
 
-    def get_bytes(self, url: str, calendar_key: str, max_bytes: int) -> bytes:
+    def get_bytes(self, url: str, calendar_key: str, max_bytes: int) -> Download:
         """GET the document, following redirects hop by hop.
 
         Credentials go only to hops on the credential origin (base_url). A redirect to
@@ -102,12 +109,13 @@ class CalendarHttp:
                         f"HTTP {response.status_code}"
                     )
                 try:
-                    return _read_bounded(response, max_bytes, calendar_key)
+                    body = _read_bounded(response, max_bytes, calendar_key)
                 except requests.RequestException as exc:
                     raise CalendarFetchError(
                         f"calendar at {describe(current, calendar_key)} failed while "
                         f"downloading: {type(exc).__name__}"
                     ) from None
+                return Download(body, _declared_charset(response))
             finally:
                 response.close()
         raise CalendarFetchError(
@@ -177,6 +185,16 @@ class CalendarHttp:
             response.close()
             time.sleep(wait)
         raise CalendarFetchError(f"calendar at {where} did not complete")  # pragma: no cover
+
+
+def _declared_charset(response: requests.Response) -> Optional[str]:
+    """The Content-Type charset. No default: RFC 6657 leaves text/calendar without one."""
+    header = response.headers.get("Content-Type")
+    if not header:
+        return None
+    message = Message()
+    message["Content-Type"] = header
+    return message.get_content_charset()
 
 
 def _read_bounded(response: requests.Response, max_bytes: int, calendar_key: str) -> bytes:

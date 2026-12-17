@@ -74,4 +74,4 @@ connection:
 # parameter of the UC connection to allow them to be passed through.
 # Use a comma-separated string of option names.
 # ============================================================================
-external_options_allowlist: "calendar_url,max_calendar_bytes,expand_past_days,expand_future_days,max_occurrences_per_event"
+external_options_allowlist: "calendar_url,max_calendar_bytes,expand_past_days,expand_future_days,max_occurrences_per_event,allow_partial_calendar,allow_empty_calendar"

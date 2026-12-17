@@ -77,7 +77,8 @@ Static, and enforced by the connector:
   primary key columns cannot be null in a merge. An override has a non-empty RECURRENCE-ID, so a
   master and its overrides never collide.
 - `occurrences`: (`calendar_key`, `uid`, `recurrence_id`). `recurrence_id` is the original scheduled
-  start of each instance, so a moved override keeps the key of the instance it replaces.
+  start of each instance, so a moved override keeps the key of the instance it replaces. A DATE
+  RECURRENCE-ID on a timed series is keyed as the instance at the series' start time on that date.
 - `calendars`: (`calendar_key`).
 
 `calendar_key` is the first 32 hex characters of the SHA-256 of the normalized calendar URL.

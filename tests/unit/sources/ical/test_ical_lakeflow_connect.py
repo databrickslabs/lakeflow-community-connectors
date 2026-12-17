@@ -336,7 +336,14 @@ def test_calendars_row_has_metadata(mock_http):
             "method": "PUBLISH",
             "refresh_interval": None,
             "event_count": 3,
-            "fetched_at": rows[0]["fetched_at"],
+            "content_sha256": hashlib.sha256(_fixture("google_export.ics")).hexdigest(),
+            "charset": "utf-8",
+            "charset_fallback": False,
+            "rejected_events": 0,
+            "damaged_components": 0,
+            "skipped_lines": 0,
+            "duplicate_events": 0,
+            "unresolved_timezones": [],
         }
     ]
 
@@ -353,14 +360,13 @@ def test_malformed_lines_are_tolerated_and_counted(mock_http, caplog):
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
         "this line has no property separator\r\n"
         "BEGIN:VEVENT\r\nUID:ok@t\r\nDTSTART:20260301T100000Z\r\nSUMMARY:Fine\r\nEND:VEVENT\r\n"
-        "BEGIN:VEVENT\r\nUID:no-start@t\r\nSUMMARY:Missing DTSTART\r\nEND:VEVENT\r\n"
         "END:VCALENDAR\r\n"
     ).encode()
     mock_http.add(responses.GET, CAL_URL, body=body)
     with caplog.at_level("WARNING"):
         rows, _ = _read(IcalLakeflowConnect({}), "events", _opts())
     assert [r["uid"] for r in rows] == ["ok@t"]
-    assert "skipped 1 malformed line(s), 1 incomplete event(s)" in caplog.text
+    assert "skipped 1 malformed line(s)" in caplog.text
     assert CAL_URL not in caplog.text
 
 

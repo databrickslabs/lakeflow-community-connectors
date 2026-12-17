@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import (
     date,
     datetime,
+    time,
     timedelta,
     timezone,
     tzinfo,
@@ -19,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
     Iterator,
+    NamedTuple,
     Optional,
     Sequence,
 )
@@ -28,6 +30,7 @@ import re
 import time
 
 from calendar import monthrange
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from math import ceil
 from pyspark.sql import Row
@@ -61,6 +64,7 @@ from pyspark.sql.types import (
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import base64
+import codecs
 import hashlib
 import logging
 import math
@@ -700,6 +704,12 @@ def register_lakeflow_source(spark):
         """A calendar could not be downloaded after retries, or the response is unusable."""
 
 
+    class Download(NamedTuple):
+        body: bytes
+        # charset parameter of the final response's Content-Type, lower-cased; None if absent.
+        charset: Optional[str]
+
+
     @dataclass(frozen=True)
     class HttpSettings:
         auth_type: str
@@ -742,7 +752,7 @@ def register_lakeflow_source(spark):
             origin = self._settings.credential_origin
             return origin is not None and origin_of(url) == origin
 
-        def get_bytes(self, url: str, calendar_key: str, max_bytes: int) -> bytes:
+        def get_bytes(self, url: str, calendar_key: str, max_bytes: int) -> Download:
             """GET the document, following redirects hop by hop.
 
             Credentials go only to hops on the credential origin (base_url). A redirect to
@@ -774,12 +784,13 @@ def register_lakeflow_source(spark):
                             f"HTTP {response.status_code}"
                         )
                     try:
-                        return _read_bounded(response, max_bytes, calendar_key)
+                        body = _read_bounded(response, max_bytes, calendar_key)
                     except requests.RequestException as exc:
                         raise CalendarFetchError(
                             f"calendar at {describe(current, calendar_key)} failed while "
                             f"downloading: {type(exc).__name__}"
                         ) from None
+                    return Download(body, _declared_charset(response))
                 finally:
                     response.close()
             raise CalendarFetchError(
@@ -851,6 +862,16 @@ def register_lakeflow_source(spark):
             raise CalendarFetchError(f"calendar at {where} did not complete")  # pragma: no cover
 
 
+    def _declared_charset(response: requests.Response) -> Optional[str]:
+        """The Content-Type charset. No default: RFC 6657 leaves text/calendar without one."""
+        header = response.headers.get("Content-Type")
+        if not header:
+            return None
+        message = Message()
+        message["Content-Type"] = header
+        return message.get_content_charset()
+
+
     def _read_bounded(response: requests.Response, max_bytes: int, calendar_key: str) -> bytes:
         declared = response.headers.get("Content-Length", "")
         if declared.isdigit() and int(declared) > max_bytes:
@@ -895,6 +916,26 @@ def register_lakeflow_source(spark):
     ########################################################
 
     UTC = timezone.utc
+
+    # Where each component may appear. When one of these begins while a component that
+    # is not an allowed parent is still open, that component is left unclosed (and counted
+    # as damaged), so an unclosed VEVENT cannot swallow the events after it.
+    _ALLOWED_PARENTS = {
+        "VCALENDAR": frozenset({"ROOT"}),
+        "VEVENT": frozenset({"VCALENDAR"}),
+        "VTODO": frozenset({"VCALENDAR"}),
+        "VJOURNAL": frozenset({"VCALENDAR"}),
+        "VFREEBUSY": frozenset({"VCALENDAR"}),
+        "VTIMEZONE": frozenset({"VCALENDAR"}),
+        "VALARM": frozenset({"VEVENT", "VTODO"}),
+        "STANDARD": frozenset({"VTIMEZONE"}),
+        "DAYLIGHT": frozenset({"VTIMEZONE"}),
+    }
+    _BYTE_ORDER_MARKS = (
+        (codecs.BOM_UTF8, "utf-8-sig", "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16", "utf-16"),
+        (codecs.BOM_UTF16_BE, "utf-16", "utf-16"),
+    )
 
     # Outlook and other Windows clients write these names instead of IANA zone ids.
     # Only common names are mapped; anything else falls back to the calendar's zone.
@@ -1037,7 +1078,11 @@ def register_lakeflow_source(spark):
 
 
     def parse_document(text: str) -> tuple:
-        """Return ``(root, skipped_lines)``. ``root`` holds the top-level components."""
+        """Return ``(root, skipped_lines)``. ``root`` holds the top-level components.
+
+        A component whose END never arrives keeps ``closed=False``. Use
+        :func:`count_damaged` to find those, rather than trusting the tree shape.
+        """
         root = Component(name="ROOT")
         stack = [root]
         skipped = 0
@@ -1047,7 +1092,12 @@ def register_lakeflow_source(spark):
                 skipped += 1
                 continue
             if parsed.name == "BEGIN":
-                component = Component(name=parsed.value.strip().upper())
+                name = parsed.value.strip().upper()
+                parents = _ALLOWED_PARENTS.get(name)
+                if parents is not None:
+                    while len(stack) > 1 and stack[-1].name not in parents:
+                        stack.pop()
+                component = Component(name=name)
                 stack[-1].children.append(component)
                 stack.append(component)
             elif parsed.name == "END":
@@ -1062,6 +1112,66 @@ def register_lakeflow_source(spark):
             else:
                 stack[-1].lines.append(parsed)
         return root, skipped
+
+
+    def count_damaged(root: Component) -> int:
+        """Components that were never closed, plus allowed components outside any VCALENDAR.
+
+        Both leave events out of the feed without any other sign, so each one counts once.
+        """
+        damaged = 0
+        pending = []
+        for child in root.children:
+            if child.name in _ALLOWED_PARENTS and child.name != "VCALENDAR":
+                damaged += 1
+            else:
+                pending.append(child)
+        while pending:
+            node = pending.pop()
+            if not node.closed:
+                damaged += 1
+            pending.extend(node.children)
+        return damaged
+
+
+    def _codec_name(charset: str) -> Optional[str]:
+        try:
+            return codecs.lookup(charset.strip().strip('"')).name
+        except LookupError:
+            return None
+
+
+    def _strict_decode(body: bytes, codec: str, source: str) -> str:
+        try:
+            return body.decode(codec)
+        except UnicodeDecodeError:
+            raise ICalendarError(f"body is not valid text in the {source}") from None
+
+
+    def decode_body(body: bytes, declared_charset: Optional[str]) -> tuple:
+        """Decode a calendar body as ``(text, charset, fallback)``.
+
+        Order: the charset the server declared, then a byte-order mark, then strict UTF-8.
+        A declared charset or a BOM that does not decode is an error, not a guess. Only a
+        body that is neither declared nor UTF-8 is guessed as cp1252, then latin-1 (which
+        never fails); ``fallback`` is then True, because accented characters may be wrong.
+        """
+        if declared_charset:
+            codec = _codec_name(declared_charset)
+            if codec is not None:
+                text = _strict_decode(body, codec, f"declared charset {declared_charset!r}")
+                return text, codec, False
+        for mark, codec, label in _BYTE_ORDER_MARKS:
+            if body.startswith(mark):
+                return _strict_decode(body, codec, "byte-order mark"), label, False
+        try:
+            return body.decode("utf-8"), "utf-8", False
+        except UnicodeDecodeError:
+            pass
+        try:
+            return body.decode("cp1252"), "cp1252", True
+        except UnicodeDecodeError:
+            return body.decode("latin-1"), "latin-1", True
 
 
     def unescape_text(value: str) -> str:
@@ -1520,6 +1630,12 @@ def register_lakeflow_source(spark):
         geo: Optional[tuple] = None
         alarms: list = field(default_factory=list)
         extra: dict = field(default_factory=dict)
+        # Set by _normalise: the canonical RECURRENCE-ID key, the keys of EXDATE and RDATE,
+        # and the zone that floating values of this event's series are read in.
+        key_rid: str = ""
+        exdate_keys: list = field(default_factory=list)
+        rdate_keys: list = field(default_factory=list)
+        series_zone: Optional[tzinfo] = None
 
 
     @dataclass
@@ -1531,11 +1647,16 @@ def register_lakeflow_source(spark):
         version: Optional[str]
         method: Optional[str]
         refresh_interval: Optional[str]
-        default_zone: tzinfo
         events: list
         skipped_lines: int
-        skipped_components: int
+        rejected_events: int
+        damaged_components: int
+        vevent_count: int
         duplicate_events: int
+        unresolved_timezones: list
+        content_sha256: str
+        charset: str
+        charset_fallback: bool
 
 
     @dataclass(frozen=True)
@@ -1544,12 +1665,19 @@ def register_lakeflow_source(spark):
         end: datetime
 
 
+    class CalendarIntegrityError(ValueError):
+        """Reading this feed as a snapshot would delete rows the feed still contains."""
+
+
     # ----------------------------------------------------------------------
     # Parsing
     # ----------------------------------------------------------------------
 
 
-    def parse_calendar(text: str) -> Calendar:
+    def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calendar:
+        text, charset, fallback = decode_body(body, declared_charset)
+        text = text.removeprefix("﻿")
+        _require_calendar_start(text)
         root, skipped_lines = parse_document(text)
         calendars = root.components("VCALENDAR")
         if not calendars:
@@ -1563,15 +1691,18 @@ def register_lakeflow_source(spark):
         zone_name = _text(head, "X-WR-TIMEZONE")
         default_zone = (resolve_zone(zone_name) if zone_name else None) or UTC
 
-        events, dropped = [], 0
-        for calendar in calendars:
-            for component in calendar.components("VEVENT"):
-                event = _build_event(component, default_zone)
-                if event is None:
-                    dropped += 1
-                else:
-                    events.append(event)
-        events, duplicates = _dedupe(events, default_zone)
+        vevents = [event for calendar in calendars for event in calendar.components("VEVENT")]
+        built, rejected = [], 0
+        for component in vevents:
+            if not component.closed:
+                # Damaged: counted by count_damaged, and its content is not trusted.
+                continue
+            event = _build_event(component, default_zone)
+            if event is None:
+                rejected += 1
+            else:
+                built.append(event)
+        events, duplicates = _normalise(built, default_zone)
 
         return Calendar(
             name=_text(head, "X-WR-CALNAME") or _text(head, "NAME"),
@@ -1581,12 +1712,51 @@ def register_lakeflow_source(spark):
             version=_text(head, "VERSION"),
             method=_text(head, "METHOD"),
             refresh_interval=_raw(head, "REFRESH-INTERVAL"),
-            default_zone=default_zone,
             events=events,
             skipped_lines=skipped_lines,
-            skipped_components=dropped,
+            rejected_events=rejected,
+            damaged_components=count_damaged(root),
+            vevent_count=len(vevents),
             duplicate_events=duplicates,
+            unresolved_timezones=_unresolved_zones(zone_name, built),
+            content_sha256=hashlib.sha256(body).hexdigest(),
+            charset=charset,
+            charset_fallback=fallback,
         )
+
+
+    def _require_calendar_start(text: str) -> None:
+        lines = unfold(text)
+        first = parse_content_line(lines[0]) if lines else None
+        if first is None or first.name != "BEGIN" or first.value.strip().upper() != "VCALENDAR":
+            raise ICalendarError("document does not start with BEGIN:VCALENDAR")
+
+
+    def check_snapshot_safe(
+        calendar: Calendar, calendar_key: str, allow_partial: bool, allow_empty: bool
+    ) -> None:
+        """Refuse a read whose snapshot would delete rows the feed still has.
+
+        Partial and empty results are only ingested when the table option says so.
+        """
+        damaged, rejected = calendar.damaged_components, calendar.rejected_events
+        if (damaged or rejected) and not allow_partial:
+            raise CalendarIntegrityError(
+                f"calendar_key {calendar_key}: the feed has {damaged} damaged component(s) and "
+                f"{rejected} event(s) that could not be read. A snapshot would delete their rows. "
+                "Fix the feed, or set the table option allow_partial_calendar to 'true' to "
+                "ingest the rest of it."
+            )
+        if not calendar.events and not allow_empty:
+            if calendar.vevent_count == 0:
+                detail = "it contains no VEVENT components"
+            else:
+                detail = f"none of its {calendar.vevent_count} VEVENT component(s) could be read"
+            raise CalendarIntegrityError(
+                f"calendar_key {calendar_key} has no events to ingest: {detail}. A snapshot would "
+                "delete every row. Set the table option allow_empty_calendar to 'true' if the feed "
+                "can really be empty."
+            )
 
 
     def _text(component: Component, name: str) -> Optional[str]:
@@ -1725,29 +1895,99 @@ def register_lakeflow_source(spark):
         return extra
 
 
-    def _event_key(event: VEvent, zone: tzinfo) -> tuple:
-        rid = canonical_id(event.recurrence_id, zone) if event.recurrence_id else ""
-        return event.uid, rid
+    def _unresolved_zones(zone_name: Optional[str], events: list) -> list:
+        """TZIDs and the calendar zone that do not resolve; those times fall back to a zone."""
+        names = {zone_name} if zone_name else set()
+        for event in events:
+            values = [event.dtstart, event.dtend, event.recurrence_id, *event.rdates, *event.exdates]
+            names.update(value.tzid for value in values if value is not None and value.tzid)
+        return sorted(name for name in names if resolve_zone(name) is None)
 
 
-    def _dedupe(events: list, zone: tzinfo) -> tuple:
-        """Keep one event per (UID, RECURRENCE-ID): the highest SEQUENCE, then latest update."""
+    # ----------------------------------------------------------------------
+    # Series normalisation: canonical keys and one row per (UID, instance)
+    # ----------------------------------------------------------------------
+
+
+    def _zone_of(start: Temporal, default_zone: tzinfo) -> tzinfo:
+        """The zone of a series: DTSTART's TZID, else the calendar zone."""
+        return (resolve_zone(start.tzid) if start.tzid else None) or default_zone
+
+
+    def _as_instance(value: Temporal, series_start: Temporal) -> Temporal:
+        """Express a DATE or DATE-TIME as the same kind of value as the series' DTSTART.
+
+        A DATE on a timed series is the instance at the series' start time on that date.
+        A timed value on an all-day series is its date as written.
+        """
+        if value.is_date == series_start.is_date:
+            return value
+        if series_start.is_date:
+            return Temporal(True, datetime.combine(value.wall.date(), time()), None, False)
+        return Temporal(
+            False,
+            datetime.combine(value.wall.date(), series_start.wall.time()),
+            series_start.tzid,
+            series_start.is_utc,
+        )
+
+
+    def _instance_key(value: Temporal, series_start: Optional[Temporal], zone: tzinfo) -> str:
+        if series_start is None:
+            return canonical_id(value, zone)
+        return canonical_id(_as_instance(value, series_start), zone)
+
+
+    def _set_keys(event: VEvent, series_start: Optional[Temporal], default_zone: tzinfo) -> None:
+        """Fill the canonical keys of an event relative to its series."""
+        zone = _zone_of(series_start or event.dtstart, default_zone)
+        event.series_zone = zone
+        event.key_rid = (
+            _instance_key(event.recurrence_id, series_start, zone) if event.recurrence_id else ""
+        )
+        anchor = series_start or event.dtstart
+        event.exdate_keys = [_instance_key(value, anchor, zone) for value in event.exdates]
+        event.rdate_keys = [_instance_key(value, anchor, zone) for value in event.rdates]
+
+
+    def _normalise(candidates: list, default_zone: tzinfo) -> tuple:
+        """Keys every event, then keeps one event per (UID, RECURRENCE-ID).
+
+        Masters are settled first, so each override is keyed against its master's DTSTART
+        and zone. Ties on SEQUENCE and LAST-MODIFIED (or DTSTAMP) keep the later copy in
+        the feed.
+        """
+        masters, master_duplicates = _dedupe(
+            [event for event in candidates if event.recurrence_id is None]
+        )
+        master_by_uid = {master.uid: master for master in masters}
+        for master in masters:
+            _set_keys(master, master.dtstart, default_zone)
+        overrides = [event for event in candidates if event.recurrence_id is not None]
+        for override in overrides:
+            master = master_by_uid.get(override.uid)
+            _set_keys(override, master.dtstart if master else None, default_zone)
+        kept_overrides, override_duplicates = _dedupe(overrides)
+        return masters + kept_overrides, master_duplicates + override_duplicates
+
+
+    def _dedupe(events: list) -> tuple:
         chosen: dict = {}
         duplicates = 0
         for event in events:
-            key = _event_key(event, zone)
+            key = (event.uid, event.key_rid)
             if key not in chosen:
                 chosen[key] = event
                 continue
             duplicates += 1
-            if _revision(event) > _revision(chosen[key]):
+            if _revision(event) >= _revision(chosen[key]):
                 chosen[key] = event
         return list(chosen.values()), duplicates
 
 
     def _revision(event: VEvent) -> tuple:
         sequence = event.sequence if event.sequence is not None else -1
-        return sequence, event.last_modified or EPOCH
+        return sequence, event.last_modified or event.dtstamp or EPOCH
 
 
     # ----------------------------------------------------------------------
@@ -1800,7 +2040,8 @@ def register_lakeflow_source(spark):
     # ----------------------------------------------------------------------
 
 
-    def calendar_row(calendar: Calendar, calendar_key: str, fetched_at: datetime) -> dict:
+    def calendar_row(calendar: Calendar, calendar_key: str) -> dict:
+        """One row per calendar. Its counters let an operator alert on skipped content."""
         return {
             "calendar_key": calendar_key,
             "name": calendar.name,
@@ -1811,16 +2052,24 @@ def register_lakeflow_source(spark):
             "method": calendar.method,
             "refresh_interval": calendar.refresh_interval,
             "event_count": len(calendar.events),
-            "fetched_at": fetched_at.isoformat(),
+            "content_sha256": calendar.content_sha256,
+            "charset": calendar.charset,
+            "charset_fallback": calendar.charset_fallback,
+            "rejected_events": calendar.rejected_events,
+            "damaged_components": calendar.damaged_components,
+            "skipped_lines": calendar.skipped_lines,
+            "duplicate_events": calendar.duplicate_events,
+            "unresolved_timezones": calendar.unresolved_timezones,
         }
 
 
-    def event_row(event: VEvent, calendar_key: str, zone: tzinfo, fetched_at: datetime) -> dict:
+    def event_row(event: VEvent, calendar_key: str) -> dict:
+        zone = event.series_zone
         span = _span(event, zone)
         return {
             "calendar_key": calendar_key,
             "uid": event.uid,
-            "recurrence_id": canonical_id(event.recurrence_id, zone) if event.recurrence_id else "",
+            "recurrence_id": event.key_rid,
             "summary": event.summary,
             "description": event.description,
             "location": event.location,
@@ -1834,8 +2083,8 @@ def register_lakeflow_source(spark):
             **_timing(event.dtstart, span, zone),
             "tzid": event.dtstart.tzid,
             "rrule": event.rrule,
-            "rdates": [canonical_id(value, zone) for value in event.rdates],
-            "exdates": [canonical_id(value, zone) for value in event.exdates],
+            "rdates": event.rdate_keys,
+            "exdates": event.exdate_keys,
             "sequence": event.sequence,
             "created_at": _iso(event.created),
             "last_modified_at": _iso(event.last_modified),
@@ -1843,7 +2092,6 @@ def register_lakeflow_source(spark):
             "geo": {"lat": event.geo[0], "lon": event.geo[1]} if event.geo else None,
             "alarms": event.alarms,
             "raw_properties": json.dumps(event.extra, sort_keys=True) if event.extra else None,
-            "fetched_at": fetched_at.isoformat(),
         }
 
 
@@ -1859,9 +2107,9 @@ def register_lakeflow_source(spark):
         recurrence_id: str,
         is_override: bool,
         expansion_error: Optional[str],
-        context: tuple,
+        calendar_key: str,
+        zone: tzinfo,
     ) -> dict:
-        calendar_key, zone, fetched_at = context
         return {
             "calendar_key": calendar_key,
             "uid": event.uid,
@@ -1875,7 +2123,6 @@ def register_lakeflow_source(spark):
             "url": event.url,
             "status": event.status,
             "expansion_error": expansion_error,
-            "fetched_at": fetched_at.isoformat(),
         }
 
 
@@ -1884,35 +2131,40 @@ def register_lakeflow_source(spark):
         calendar_key: str,
         window: Window,
         max_per_event: int,
-        fetched_at: datetime,
     ) -> list:
         """Overrides and expanded instances of recurring events that overlap the window."""
-        zone = calendar.default_zone
-        context = (calendar_key, zone, fetched_at)
         overrides: dict = defaultdict(list)
         masters = []
-        rows = []
         for event in calendar.events:
             if event.recurrence_id is not None:
                 overrides[event.uid].append(event)
             elif event.rrule or event.rdates:
                 masters.append(event)
 
+        rows: list = []
+        override_rows: dict = defaultdict(list)
         for event in calendar.events:
             if event.recurrence_id is None:
                 continue
+            zone = event.series_zone
             span = _span(event, zone)
             if _overlaps(event.dtstart, span, window, zone):
-                rows.append(
-                    _occurrence(
-                        event, event.dtstart, span,
-                        canonical_id(event.recurrence_id, zone), True, None, context,
-                    )
+                row = _occurrence(
+                    event, event.dtstart, span, event.key_rid, True, None, calendar_key, zone,
                 )
+                rows.append(row)
+                override_rows[event.uid].append(row)
 
         for master in masters:
             rows.extend(
-                _series_rows(master, overrides.get(master.uid, []), window, max_per_event, context)
+                _series_rows(
+                    master,
+                    overrides.get(master.uid, []),
+                    override_rows.get(master.uid, []),
+                    window,
+                    max_per_event,
+                    calendar_key,
+                )
             )
         return rows
 
@@ -1920,25 +2172,29 @@ def register_lakeflow_source(spark):
     def _series_rows(
         master: VEvent,
         overrides: list,
+        override_rows: list,
         window: Window,
         max_per_event: int,
-        context: tuple,
+        calendar_key: str,
     ) -> list:
-        calendar_key, zone, _ = context
+        zone = master.series_zone
         span = _span(master, zone)
-        overridden = {canonical_id(o.recurrence_id, zone) for o in overrides}
-        excluded = {canonical_id(value, zone) for value in master.exdates} | overridden
+        overridden = {override.key_rid for override in overrides}
+        excluded = set(master.exdate_keys) | overridden
         try:
-            rows, truncated = _expand(master, span, excluded, window, max_per_event, context)
+            rows, truncated = _expand(master, span, excluded, window, max_per_event, calendar_key)
         except RecurrenceError as exc:
-            # Report the rule on the master instance alone rather than drop the series.
-            if not _overlaps(master.dtstart, span, window, zone):
+            # Report the rule on the master instance alone rather than drop the series. An
+            # override of that instance replaces it, so the master's row is left out.
+            message = str(exc)
+            for row in override_rows:
+                row["expansion_error"] = message
+            instance = _instance_key(master.dtstart, None, zone)
+            if instance in overridden or not _overlaps(master.dtstart, span, window, zone):
                 return []
             return [
-                _occurrence(
-                    master, master.dtstart, span, canonical_id(master.dtstart, zone),
-                    False, str(exc), context,
-                )
+                _occurrence(master, master.dtstart, span, instance, False, message, calendar_key,
+                            zone)
             ]
         if truncated:
             message = f"truncated at max_occurrences_per_event={max_per_event}"
@@ -1954,12 +2210,13 @@ def register_lakeflow_source(spark):
         excluded: set,
         window: Window,
         max_per_event: int,
-        context: tuple,
+        calendar_key: str,
     ) -> tuple:
-        zone = context[1]
+        zone = master.series_zone
         rule = parse_rrule(master.rrule) if master.rrule else None
         until = None
         if rule is not None and rule.until:
+            # A floating UNTIL is read in the series' zone, like its DTSTART.
             until = parse_temporal(rule.until, {})
             if until is None:
                 raise RecurrenceError("RRULE UNTIL is malformed")
@@ -1984,18 +2241,20 @@ def register_lakeflow_source(spark):
             candidate_id = canonical_id(candidate, zone)
             seen.add(candidate_id)
             truncated = _take(
-                master, candidate, span, candidate_id, excluded, window, max_per_event, rows, context
+                master, candidate, span, candidate_id, excluded, window, max_per_event, rows,
+                zone, calendar_key,
             )
             if truncated:
                 break
         if not truncated:
-            for value in master.rdates:
-                candidate_id = canonical_id(value, zone)
-                if candidate_id in seen:
+            for value, key in zip(master.rdates, master.rdate_keys):
+                if key in seen:
                     continue
-                seen.add(candidate_id)
+                seen.add(key)
+                instance = _as_instance(value, master.dtstart)
                 truncated = _take(
-                    master, value, span, candidate_id, excluded, window, max_per_event, rows, context
+                    master, instance, span, key, excluded, window, max_per_event, rows,
+                    zone, calendar_key,
                 )
                 if truncated:
                     break
@@ -2011,15 +2270,15 @@ def register_lakeflow_source(spark):
         window: Window,
         max_per_event: int,
         rows: list,
-        context: tuple,
+        zone: tzinfo,
+        calendar_key: str,
     ) -> bool:
         """Append the instance if it is in the window. Returns True when the cap is hit."""
-        zone = context[1]
         if candidate_id in excluded or not _overlaps(start, span, window, zone):
             return False
         if len(rows) >= max_per_event:
             return True
-        rows.append(_occurrence(master, start, span, candidate_id, False, None, context))
+        rows.append(_occurrence(master, start, span, candidate_id, False, None, calendar_key, zone))
         return False
 
 
@@ -2105,7 +2364,6 @@ def register_lakeflow_source(spark):
             StructField("geo", GEO_STRUCT, True),
             StructField("alarms", ArrayType(ALARM_STRUCT, True), True),
             StructField("raw_properties", StringType(), True),
-            StructField("fetched_at", TimestampType(), True),
         ]
     )
 
@@ -2123,7 +2381,6 @@ def register_lakeflow_source(spark):
             StructField("url", StringType(), True),
             StructField("status", StringType(), True),
             StructField("expansion_error", StringType(), True),
-            StructField("fetched_at", TimestampType(), True),
         ]
     )
 
@@ -2138,7 +2395,16 @@ def register_lakeflow_source(spark):
             StructField("method", StringType(), True),
             StructField("refresh_interval", StringType(), True),
             StructField("event_count", LongType(), True),
-            StructField("fetched_at", TimestampType(), True),
+            # Integrity counters. Non-zero values mean the feed had content this read
+            # could not use; the default read fails instead, so they show up in partial reads.
+            StructField("content_sha256", StringType(), True),
+            StructField("charset", StringType(), True),
+            StructField("charset_fallback", BooleanType(), True),
+            StructField("rejected_events", LongType(), True),
+            StructField("damaged_components", LongType(), True),
+            StructField("skipped_lines", LongType(), True),
+            StructField("duplicate_events", LongType(), True),
+            StructField("unresolved_timezones", ArrayType(StringType(), True), True),
         ]
     )
 
@@ -2202,6 +2468,9 @@ def register_lakeflow_source(spark):
                 DEFAULT_MAX_OCCURRENCES_PER_EVENT,
                 minimum=1,
             )
+            # Opt-ins: by default a damaged feed or an empty one fails the read.
+            self.allow_partial_calendar = _bool_option(table_options, "allow_partial_calendar")
+            self.allow_empty_calendar = _bool_option(table_options, "allow_empty_calendar")
 
 
     class IcalLakeflowConnect(LakeflowConnect):
@@ -2274,32 +2543,28 @@ def register_lakeflow_source(spark):
             """Download and parse the calendar, then return every row of the table.
 
             Snapshot tables are read in one call, and the offset is always empty. Any
-            download or parse failure raises, so the snapshot is never replaced by a
-            partial or empty result.
+            download or parse failure raises, and so does a feed whose snapshot would delete
+            rows it still contains (see allow_partial_calendar and allow_empty_calendar).
             """
             self._validate_table(table_name)
             settings = self._table_settings(table_options)
             calendar = self._load_calendar(settings)
-            fetched_at = datetime.now(timezone.utc)
 
             if table_name == TABLE_CALENDARS:
-                rows = [calendar_row(calendar, settings.calendar_key, fetched_at)]
+                rows = [calendar_row(calendar, settings.calendar_key)]
             elif table_name == TABLE_EVENTS:
-                rows = [
-                    event_row(event, settings.calendar_key, calendar.default_zone, fetched_at)
-                    for event in calendar.events
-                ]
+                rows = [event_row(event, settings.calendar_key) for event in calendar.events]
             else:
+                now = datetime.now(timezone.utc)
                 window = Window(
-                    start=fetched_at - timedelta(days=settings.expand_past_days),
-                    end=fetched_at + timedelta(days=settings.expand_future_days),
+                    start=now - timedelta(days=settings.expand_past_days),
+                    end=now + timedelta(days=settings.expand_future_days),
                 )
                 rows = occurrence_rows(
                     calendar,
                     settings.calendar_key,
                     window,
                     settings.max_occurrences_per_event,
-                    fetched_at,
                 )
             return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
@@ -2313,12 +2578,11 @@ def register_lakeflow_source(spark):
             return settings
 
         def _load_calendar(self, settings: _TableSettings):
-            data = self._client.get_bytes(
+            download = self._client.get_bytes(
                 settings.calendar_url, settings.calendar_key, settings.max_calendar_bytes
             )
-            text = data.decode("utf-8", errors="replace").lstrip("﻿")
             try:
-                calendar = parse_calendar(text)
+                calendar = parse_calendar(download.body, download.charset)
             except ICalendarError as exc:
                 # An HTML login page or error page returns HTTP 200 and would otherwise
                 # look like an empty calendar, which a snapshot would turn into a delete.
@@ -2326,14 +2590,26 @@ def register_lakeflow_source(spark):
                     f"calendar_key {settings.calendar_key} did not return an iCalendar "
                     f"document: {exc}"
                 ) from None
-            if calendar.skipped_lines or calendar.skipped_components or calendar.duplicate_events:
+            check_snapshot_safe(
+                calendar,
+                settings.calendar_key,
+                settings.allow_partial_calendar,
+                settings.allow_empty_calendar,
+            )
+            if _has_integrity_notes(calendar):
                 logger.warning(
-                    "calendar_key %s: skipped %d malformed line(s), %d incomplete event(s), "
-                    "%d duplicate event(s)",
+                    "calendar_key %s: skipped %d malformed line(s), %d rejected event(s), "
+                    "%d damaged component(s), %d duplicate event(s); %d unresolved timezone(s); "
+                    "text decoded as %s%s",
                     settings.calendar_key,
                     calendar.skipped_lines,
-                    calendar.skipped_components,
+                    calendar.rejected_events,
+                    calendar.damaged_components,
                     calendar.duplicate_events,
+                    len(calendar.unresolved_timezones),
+                    calendar.charset,
+                    " by fallback, accented characters may be wrong"
+                    if calendar.charset_fallback else "",
                 )
             return calendar
 
@@ -2342,6 +2618,17 @@ def register_lakeflow_source(spark):
                 raise ValueError(
                     f"Table '{table_name}' is not supported. Supported tables: {SUPPORTED_TABLES}"
                 )
+
+
+    def _has_integrity_notes(calendar) -> bool:
+        """Whether the read dropped, repaired or could not fully interpret any content."""
+        counts = (
+            calendar.skipped_lines,
+            calendar.rejected_events,
+            calendar.damaged_components,
+            calendar.duplicate_events,
+        )
+        return any(counts) or bool(calendar.unresolved_timezones) or calendar.charset_fallback
 
 
     def _check_calendar_origin(settings: _TableSettings, credential_origin: Optional[tuple]) -> None:
@@ -2436,6 +2723,16 @@ def register_lakeflow_source(spark):
         if value not in allowed:
             raise ValueError(f"Option '{name}' must be one of {sorted(allowed)}, got {value!r}.")
         return value
+
+
+    def _bool_option(options: dict[str, Any], name: str) -> bool:
+        raw = options.get(name)
+        if raw is None or str(raw).strip() == "":
+            return False
+        value = str(raw).strip().lower()
+        if value not in ("true", "false"):
+            raise ValueError(f"Option '{name}' must be 'true' or 'false', got {raw!r}.")
+        return value == "true"
 
 
     def _int_option(

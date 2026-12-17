@@ -5,6 +5,7 @@ malformed content lines are counted and skipped, unknown properties and componen
 are ignored. A document without a VCALENDAR is an error, never an empty result.
 """
 
+import codecs
 import math
 import re
 from dataclasses import dataclass, field
@@ -13,6 +14,26 @@ from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 UTC = timezone.utc
+
+# Where each component may appear. When one of these begins while a component that
+# is not an allowed parent is still open, that component is left unclosed (and counted
+# as damaged), so an unclosed VEVENT cannot swallow the events after it.
+_ALLOWED_PARENTS = {
+    "VCALENDAR": frozenset({"ROOT"}),
+    "VEVENT": frozenset({"VCALENDAR"}),
+    "VTODO": frozenset({"VCALENDAR"}),
+    "VJOURNAL": frozenset({"VCALENDAR"}),
+    "VFREEBUSY": frozenset({"VCALENDAR"}),
+    "VTIMEZONE": frozenset({"VCALENDAR"}),
+    "VALARM": frozenset({"VEVENT", "VTODO"}),
+    "STANDARD": frozenset({"VTIMEZONE"}),
+    "DAYLIGHT": frozenset({"VTIMEZONE"}),
+}
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF8, "utf-8-sig", "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16", "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16", "utf-16"),
+)
 
 # Outlook and other Windows clients write these names instead of IANA zone ids.
 # Only common names are mapped; anything else falls back to the calendar's zone.
@@ -155,7 +176,11 @@ def parse_content_line(line: str) -> Optional[ContentLine]:
 
 
 def parse_document(text: str) -> tuple:
-    """Return ``(root, skipped_lines)``. ``root`` holds the top-level components."""
+    """Return ``(root, skipped_lines)``. ``root`` holds the top-level components.
+
+    A component whose END never arrives keeps ``closed=False``. Use
+    :func:`count_damaged` to find those, rather than trusting the tree shape.
+    """
     root = Component(name="ROOT")
     stack = [root]
     skipped = 0
@@ -165,7 +190,12 @@ def parse_document(text: str) -> tuple:
             skipped += 1
             continue
         if parsed.name == "BEGIN":
-            component = Component(name=parsed.value.strip().upper())
+            name = parsed.value.strip().upper()
+            parents = _ALLOWED_PARENTS.get(name)
+            if parents is not None:
+                while len(stack) > 1 and stack[-1].name not in parents:
+                    stack.pop()
+            component = Component(name=name)
             stack[-1].children.append(component)
             stack.append(component)
         elif parsed.name == "END":
@@ -180,6 +210,66 @@ def parse_document(text: str) -> tuple:
         else:
             stack[-1].lines.append(parsed)
     return root, skipped
+
+
+def count_damaged(root: Component) -> int:
+    """Components that were never closed, plus allowed components outside any VCALENDAR.
+
+    Both leave events out of the feed without any other sign, so each one counts once.
+    """
+    damaged = 0
+    pending = []
+    for child in root.children:
+        if child.name in _ALLOWED_PARENTS and child.name != "VCALENDAR":
+            damaged += 1
+        else:
+            pending.append(child)
+    while pending:
+        node = pending.pop()
+        if not node.closed:
+            damaged += 1
+        pending.extend(node.children)
+    return damaged
+
+
+def _codec_name(charset: str) -> Optional[str]:
+    try:
+        return codecs.lookup(charset.strip().strip('"')).name
+    except LookupError:
+        return None
+
+
+def _strict_decode(body: bytes, codec: str, source: str) -> str:
+    try:
+        return body.decode(codec)
+    except UnicodeDecodeError:
+        raise ICalendarError(f"body is not valid text in the {source}") from None
+
+
+def decode_body(body: bytes, declared_charset: Optional[str]) -> tuple:
+    """Decode a calendar body as ``(text, charset, fallback)``.
+
+    Order: the charset the server declared, then a byte-order mark, then strict UTF-8.
+    A declared charset or a BOM that does not decode is an error, not a guess. Only a
+    body that is neither declared nor UTF-8 is guessed as cp1252, then latin-1 (which
+    never fails); ``fallback`` is then True, because accented characters may be wrong.
+    """
+    if declared_charset:
+        codec = _codec_name(declared_charset)
+        if codec is not None:
+            text = _strict_decode(body, codec, f"declared charset {declared_charset!r}")
+            return text, codec, False
+    for mark, codec, label in _BYTE_ORDER_MARKS:
+        if body.startswith(mark):
+            return _strict_decode(body, codec, "byte-order mark"), label, False
+    try:
+        return body.decode("utf-8"), "utf-8", False
+    except UnicodeDecodeError:
+        pass
+    try:
+        return body.decode("cp1252"), "cp1252", True
+    except UnicodeDecodeError:
+        return body.decode("latin-1"), "latin-1", True
 
 
 def unescape_text(value: str) -> str:
