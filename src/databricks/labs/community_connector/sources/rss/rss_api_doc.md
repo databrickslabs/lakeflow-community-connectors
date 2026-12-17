@@ -70,15 +70,15 @@ Other elements used:
 
 Feeds have no key of their own. The connector builds one.
 
-- `items` primary key: `(feed_url, item_id)`.
+- `items` primary key: `(feed_key, item_id)`, where `feed_key` hashes the full feed URL.
   - `item_id` is the RSS 2.0 `guid` text, the RSS 1.0 `rdf:about` value, or the Atom `id` text, when present.
   - When none is present, `item_id` is `sha256:` followed by the SHA-256 of the UTF-8 text `link`, U+001F, the link, U+001F and the published date, as ISO-8601 when it parses and as the raw text when it does not. An entry with no link uses the label `title` and its title in place of the link. The same entry gives the same id on every read, unless another entry in the same document shares that derived id. Entries that share an id this way get a `#` suffix from a digest of their content, and identical entries are numbered `#2`, `#3` in document order.
   - If one document repeats an explicit `item_id`, the first entry is kept.
-- `feeds` primary key: `feed_url`.
+- `feeds` primary key: `feed_key`.
 
 ## **Object's ingestion type**
 
-- `items`: `cdc` (change data capture). Rows are upserted by `(feed_url, item_id)`. The cursor is `fetched_at`, which the connector sets: the connector's clock for the batch that emits the row, moved forward so that it is later than every earlier batch of the feed. The feed's dates do not affect it.
+- `items`: `cdc` (change data capture). Rows are upserted by `(feed_key, item_id)`. The cursor is `fetched_at`, which the connector sets: the connector's clock for the batch that emits the row, moved forward so that it is later than every earlier batch of the feed. The feed's dates do not affect it.
 - `feeds`: `snapshot`. One row per feed, reread whole on every run.
 
 Feeds have no server-side filter, so every `items` read downloads the whole document. Two mechanisms keep that cheap:

@@ -56,10 +56,12 @@ IMAGE_STRUCT = StructType(
     ]
 )
 
-# One row per feed entry. The primary key is (feed_url, item_id) so the same
-# feed can be configured several times with different destinations.
+# One row per feed entry. The primary key is (feed_key, item_id). feed_key hashes the
+# full feed URL, so a feed configured several times with different destinations, or
+# with different query values, keeps separate rows. feed_url is the redacted URL.
 ITEMS_SCHEMA = StructType(
     [
+        StructField("feed_key", StringType(), False),
         StructField("feed_url", StringType(), False),
         StructField("item_id", StringType(), False),
         StructField("raw_guid", StringType(), True),
@@ -79,9 +81,10 @@ ITEMS_SCHEMA = StructType(
     ]
 )
 
-# One row per feed URL. Snapshot table.
+# One row per feed URL. Snapshot table, keyed by feed_key.
 FEEDS_SCHEMA = StructType(
     [
+        StructField("feed_key", StringType(), False),
         StructField("feed_url", StringType(), False),
         StructField("title", StringType(), True),
         StructField("link", StringType(), True),

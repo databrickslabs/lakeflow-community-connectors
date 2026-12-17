@@ -2,7 +2,7 @@
 
 Two tables:
 
-* ``items``: one row per feed entry, incremental (cdc) keyed on (feed_url, item_id).
+* ``items``: one row per feed entry, incremental (cdc) keyed on (feed_key, item_id).
 * ``feeds``: one row describing the feed itself (snapshot).
 
 Feeds cannot be filtered on the server, so every read fetches the whole document.
@@ -127,11 +127,11 @@ class RssLakeflowConnect(LakeflowConnect):
         self._feed_url(table_options)
         if table_name == TABLE_ITEMS:
             return {
-                "primary_keys": ["feed_url", "item_id"],
+                "primary_keys": ["feed_key", "item_id"],
                 "cursor_field": "fetched_at",
                 "ingestion_type": "cdc",
             }
-        return {"primary_keys": ["feed_url"], "ingestion_type": "snapshot"}
+        return {"primary_keys": ["feed_key"], "ingestion_type": "snapshot"}
 
     def read_table(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -164,7 +164,8 @@ class RssLakeflowConnect(LakeflowConnect):
         parsed = self._parse(result, max_feed_bytes)
         feed = parsed.feed
         row = {
-            "feed_url": feed_url,
+            "feed_key": _feed_key(feed_url),
+            "feed_url": _row_feed_url(feed_url),
             "title": feed["title"],
             "link": feed["link"],
             "description": feed["description"],
@@ -201,6 +202,14 @@ class RssLakeflowConnect(LakeflowConnect):
                 # Nothing new. Returning the offset unchanged lets the framework see
                 # convergence even when ETag or Last-Modified change on every response.
                 return iter([]), start_offset or {}
+            if not parsed.items and state.digests:
+                # A page of a feed being read in pages that now has no entries is a bad
+                # response, not an empty feed. Failing keeps the offset, so the next run
+                # retries it; clearing the digests would re-emit every entry already read.
+                raise RuntimeError(
+                    f"Feed {_redact_url(feed_url)} returned no entries while it was being "
+                    "read in pages; the read is retried from the same offset."
+                )
             # The entries still pending from the last batch have left the feed, so
             # nothing is owed and the validators can be stored again.
             cleared = state.advance(parsed.items, [], result, False, state.sequence)
@@ -211,7 +220,8 @@ class RssLakeflowConnect(LakeflowConnect):
         new_state = state.advance(
             parsed.items, batch, result, len(changed) > max_records, sequence
         )
-        records = [_item_record(item, feed_url, sequence) for item in batch]
+        feed_key, row_url = state.feed_key, _row_feed_url(feed_url)
+        records = [_item_record(item, feed_key, row_url, sequence) for item in batch]
         return iter(records), new_state.to_offset()
 
     # ------------------------------------------------------------------
@@ -494,8 +504,11 @@ def _short_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _item_record(item: dict[str, Any], feed_url: str, sequence: datetime) -> dict[str, Any]:
+def _item_record(
+    item: dict[str, Any], feed_key: str, feed_url: str, sequence: datetime
+) -> dict[str, Any]:
     return {
+        "feed_key": feed_key,
         "feed_url": feed_url,
         "item_id": item["item_id"],
         "raw_guid": item["raw_guid"],
@@ -520,6 +533,25 @@ def _item_record(item: dict[str, Any], feed_url: str, sequence: datetime) -> dic
 # ----------------------------------------------------------------------
 # Option and HTTP helpers
 # ----------------------------------------------------------------------
+
+
+def _row_feed_url(feed_url: str) -> str:
+    """The feed URL as stored in rows: userinfo and fragment dropped, query values masked.
+
+    Parameter names stay, so the row still shows which parameters a feed uses. A bare
+    segment with no name is masked whole, since it may be the token itself.
+    """
+    parts = urlsplit(feed_url)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    segments = []
+    for segment in parts.query.split("&"):
+        if not segment:
+            continue
+        name, sep, _ = segment.partition("=")
+        segments.append(f"{name}=***" if sep else "***")
+    return urlunsplit((parts.scheme, host, parts.path, "&".join(segments), ""))
 
 
 def _feed_key(feed_url: str) -> str:

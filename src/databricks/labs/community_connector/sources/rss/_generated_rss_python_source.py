@@ -1468,10 +1468,12 @@ def register_lakeflow_source(spark):
         ]
     )
 
-    # One row per feed entry. The primary key is (feed_url, item_id) so the same
-    # feed can be configured several times with different destinations.
+    # One row per feed entry. The primary key is (feed_key, item_id). feed_key hashes the
+    # full feed URL, so a feed configured several times with different destinations, or
+    # with different query values, keeps separate rows. feed_url is the redacted URL.
     ITEMS_SCHEMA = StructType(
         [
+            StructField("feed_key", StringType(), False),
             StructField("feed_url", StringType(), False),
             StructField("item_id", StringType(), False),
             StructField("raw_guid", StringType(), True),
@@ -1491,9 +1493,10 @@ def register_lakeflow_source(spark):
         ]
     )
 
-    # One row per feed URL. Snapshot table.
+    # One row per feed URL. Snapshot table, keyed by feed_key.
     FEEDS_SCHEMA = StructType(
         [
+            StructField("feed_key", StringType(), False),
             StructField("feed_url", StringType(), False),
             StructField("title", StringType(), True),
             StructField("link", StringType(), True),
@@ -1605,11 +1608,11 @@ def register_lakeflow_source(spark):
             self._feed_url(table_options)
             if table_name == TABLE_ITEMS:
                 return {
-                    "primary_keys": ["feed_url", "item_id"],
+                    "primary_keys": ["feed_key", "item_id"],
                     "cursor_field": "fetched_at",
                     "ingestion_type": "cdc",
                 }
-            return {"primary_keys": ["feed_url"], "ingestion_type": "snapshot"}
+            return {"primary_keys": ["feed_key"], "ingestion_type": "snapshot"}
 
         def read_table(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -1642,7 +1645,8 @@ def register_lakeflow_source(spark):
             parsed = self._parse(result, max_feed_bytes)
             feed = parsed.feed
             row = {
-                "feed_url": feed_url,
+                "feed_key": _feed_key(feed_url),
+                "feed_url": _row_feed_url(feed_url),
                 "title": feed["title"],
                 "link": feed["link"],
                 "description": feed["description"],
@@ -1679,6 +1683,14 @@ def register_lakeflow_source(spark):
                     # Nothing new. Returning the offset unchanged lets the framework see
                     # convergence even when ETag or Last-Modified change on every response.
                     return iter([]), start_offset or {}
+                if not parsed.items and state.digests:
+                    # A page of a feed being read in pages that now has no entries is a bad
+                    # response, not an empty feed. Failing keeps the offset, so the next run
+                    # retries it; clearing the digests would re-emit every entry already read.
+                    raise RuntimeError(
+                        f"Feed {_redact_url(feed_url)} returned no entries while it was being "
+                        "read in pages; the read is retried from the same offset."
+                    )
                 # The entries still pending from the last batch have left the feed, so
                 # nothing is owed and the validators can be stored again.
                 cleared = state.advance(parsed.items, [], result, False, state.sequence)
@@ -1689,7 +1701,8 @@ def register_lakeflow_source(spark):
             new_state = state.advance(
                 parsed.items, batch, result, len(changed) > max_records, sequence
             )
-            records = [_item_record(item, feed_url, sequence) for item in batch]
+            feed_key, row_url = state.feed_key, _row_feed_url(feed_url)
+            records = [_item_record(item, feed_key, row_url, sequence) for item in batch]
             return iter(records), new_state.to_offset()
 
         # ------------------------------------------------------------------
@@ -1972,8 +1985,11 @@ def register_lakeflow_source(spark):
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-    def _item_record(item: dict[str, Any], feed_url: str, sequence: datetime) -> dict[str, Any]:
+    def _item_record(
+        item: dict[str, Any], feed_key: str, feed_url: str, sequence: datetime
+    ) -> dict[str, Any]:
         return {
+            "feed_key": feed_key,
             "feed_url": feed_url,
             "item_id": item["item_id"],
             "raw_guid": item["raw_guid"],
@@ -1998,6 +2014,25 @@ def register_lakeflow_source(spark):
     # ----------------------------------------------------------------------
     # Option and HTTP helpers
     # ----------------------------------------------------------------------
+
+
+    def _row_feed_url(feed_url: str) -> str:
+        """The feed URL as stored in rows: userinfo and fragment dropped, query values masked.
+
+        Parameter names stay, so the row still shows which parameters a feed uses. A bare
+        segment with no name is masked whole, since it may be the token itself.
+        """
+        parts = urlsplit(feed_url)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        segments = []
+        for segment in parts.query.split("&"):
+            if not segment:
+                continue
+            name, sep, _ = segment.partition("=")
+            segments.append(f"{name}=***" if sep else "***")
+        return urlunsplit((parts.scheme, host, parts.path, "&".join(segments), ""))
 
 
     def _feed_key(feed_url: str) -> str:

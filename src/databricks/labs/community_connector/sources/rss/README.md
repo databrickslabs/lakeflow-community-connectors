@@ -34,12 +34,12 @@ Create a connection with the parameters above. Leave them empty for a public fee
 
 | Table | Ingestion type | Primary key | Cursor | Description |
 |---|---|---|---|---|
-| `items` | `cdc` | `feed_url`, `item_id` | `fetched_at` | One row per entry. |
-| `feeds` | `snapshot` | `feed_url` | none | One row describing the feed. |
+| `items` | `cdc` | `feed_key`, `item_id` | `fetched_at` | One row per entry. |
+| `feeds` | `snapshot` | `feed_key` | none | One row describing the feed. |
 
 ### `items` columns
 
-`feed_url`, `item_id`, `raw_guid`, `title`, `link`, `links`, `summary`, `content`, `authors`, `categories`, `published_at`, `updated_at`, `comments_url`, `enclosures`, `source`, `fetched_at`.
+`feed_key`, `feed_url`, `item_id`, `raw_guid`, `title`, `link`, `links`, `summary`, `content`, `authors`, `categories`, `published_at`, `updated_at`, `comments_url`, `enclosures`, `source`, `fetched_at`.
 
 - `item_id` is the feed's own identifier for the entry (RSS `guid`, RSS 1.0 `rdf:about`, or Atom `id`), trimmed of surrounding whitespace. A blank identifier counts as missing. An entry with none gets a `sha256:`-prefixed hash of its link and published date, or of its title and published date when it has no link. See [Entry identity](#entry-identity).
 - `raw_guid` is the identifier from the feed, trimmed of surrounding whitespace. It is NULL for entries that had none, or whose identifier was blank.
@@ -49,7 +49,7 @@ Create a connection with the parameters above. Leave them empty for a public fee
 
 ### `feeds` columns
 
-`feed_url`, `title`, `link`, `description`, `language`, `updated_at`, `generator`, `image` (`url`, `title`, `link`), `ttl`, `feed_format` (`rss2`, `rss1` or `atom`), `fetched_at`.
+`feed_key`, `feed_url`, `title`, `link`, `description`, `language`, `updated_at`, `generator`, `image` (`url`, `title`, `link`), `ttl`, `feed_format` (`rss2`, `rss1` or `atom`), `fetched_at`.
 
 ## Table Configurations
 
@@ -61,7 +61,7 @@ Each table reads one feed. The same source table can be added many times to a pi
 
 | Option | Required | Default | Tables | Description |
 |---|---|---|---|---|
-| `feed_url` | yes | | both | `http` or `https` URL of the feed. Tokens placed in the query string are not written to logs or to the stored offset, but they are stored in the `feed_url` column (see Limitations). |
+| `feed_url` | yes | | both | `http` or `https` URL of the feed. Query values and userinfo are not written to logs, errors, the stored offset or rows: the `feed_url` column keeps the parameter names with `***` for each value (see Feed URL in rows). |
 | `max_records_per_batch` | no | `1000` | `items` | Maximum entries returned per read call. Must be at least 1. Larger feeds are emitted over several calls in the same run. |
 | `max_feed_bytes` | no | `20971520` (20 MiB) | both | Largest feed document accepted, measured after decompression. A larger document fails the read. Raise it for unusually large feeds. |
 
@@ -99,12 +99,13 @@ An entry with no usable `updated` or `published` date is handled like any other:
 
 ## Limitations
 
-- **Feed URL in rows.** `feed_url` is written verbatim to every `items` and `feeds` row and is part of the primary key, so a token in the query string reaches the destination. Changing the URL, for example rotating a token, starts a new offset and new keys, and the old rows stay.
+- **Feed URL in rows.** Rows carry `feed_key`, a hash of the full feed URL, which is the primary key with `item_id` (`items`) or alone (`feeds`). `feed_url` is the redacted form: no userinfo, no fragment, and every query value replaced with `***`. Two URLs that differ only in a query value get different `feed_key`s, so each has its own rows and offset. Changing the URL, for example rotating a token, starts a new offset and new keys, and the old rows stay.
 - **No deletes.** An entry that leaves the feed stays in the destination. To rebuild the table from the feed's current window, run a full refresh of `items`.
 - **Re-emission after leaving the window.** An entry that leaves the feed and later returns with the same content is emitted again, because its digest was dropped. Under SCD type 2 this adds one history row.
 - **Derived ids can change.** See Entry identity. An entry without a guid can gain a second row when its link and date collide with another entry.
 - **Dates are not checked.** A feed's dates are stored as published. A mistyped date appears in `published_at` or `updated_at` as written.
-- **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset, and the connector stops it with a warning. The replay returns what the live feed holds now, not the logged batch. An entry of the logged batch that has already left the feed is not returned, and the next batch does not emit it, because the offset records it as emitted. It stays missing until its content changes. If the feed later returns an entry to the content the offset recorded, a replayed newer version is not corrected. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
+- **Empty page while paging.** If a page of a feed read in pages has no entries, the read fails and the offset is kept, so the next run retries it. Stored entries are not cleared, so none are emitted twice. A feed that stays empty in the middle of paging keeps failing until it has entries again; reset the table's checkpoint to start it over.
+- **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset, and the connector stops it with a warning. The replay returns what the live feed holds now, not the logged batch. If an entry's content changed since the logged batch, the replay returns the new content, and the next batch corrects it if it has moved on; the table ends with each entry's current content. An entry of the logged batch that has already left the feed is not returned, and the next batch does not emit it, because the offset records it as emitted. It stays missing until its content changes. If the feed later returns an entry to the content the offset recorded, a replayed newer version is not corrected. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
 - **Replay and clock.** `fetched_at` is read from the clock of the driver that runs the read. A replay on a driver whose clock is ahead of the others can give an older version a `fetched_at` later than a newer version emitted afterwards. The newer version then loses under sequencing until the entry changes again.
 - **Offset size.** The offset holds one digest per entry in the feed, so it grows with the feed. While a feed is read in pages, each page downloads and parses the whole feed again.
 - **Only the feed's window.** History older than the feed's own window is not available.

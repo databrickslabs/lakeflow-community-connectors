@@ -101,12 +101,12 @@ def test_list_tables_and_metadata():
     assert connector.list_tables() == ["items", "feeds"]
     items = connector.read_table_metadata("items", _opts())
     assert items == {
-        "primary_keys": ["feed_url", "item_id"],
+        "primary_keys": ["feed_key", "item_id"],
         "cursor_field": "fetched_at",
         "ingestion_type": "cdc",
     }
     feeds = connector.read_table_metadata("feeds", _opts())
-    assert feeds == {"primary_keys": ["feed_url"], "ingestion_type": "snapshot"}
+    assert feeds == {"primary_keys": ["feed_key"], "ingestion_type": "snapshot"}
 
 
 def test_schema_uses_structs_and_longs_not_maps():

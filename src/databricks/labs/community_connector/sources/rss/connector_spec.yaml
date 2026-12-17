@@ -19,7 +19,8 @@ connection:
         Https URL of the host that the credentials and extra_headers belong to, for example
         https://feeds.example.com. Required when auth_type or extra_headers is set. Table
         feed_url values must have the same origin (scheme, host and port). Credentials are
-        never sent to other origins, including redirect targets.
+        never sent to other origins, including redirect targets. Rows store feed_url with
+        query values masked and feed_key hashed from the full URL, so the URL token is not kept.
     - name: auth_type
       type: string
       required: false
