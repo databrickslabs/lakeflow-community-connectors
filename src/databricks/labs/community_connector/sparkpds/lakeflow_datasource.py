@@ -161,6 +161,19 @@ def _is_delete_flow(options: dict[str, str]) -> bool:
     return options.get(IS_DELETE_FLOW) == "true"
 
 
+def _check_stream_trigger(connector: LakeflowConnect, table_name: str, prepared: bool) -> None:
+    """Check only during planning in simple read() or partitioned latestOffset().
+
+    Never call this from replay or partitions(). Workers may have fresh readers
+    that did not receive the trigger callback.
+    """
+    if not prepared and connector.requires_trigger_available_now(table_name):
+        raise ValueError(
+            f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
+            "Use .trigger(availableNow=True) or run the Lakeflow pipeline in triggered mode."
+        )
+
+
 # PySpark's DataSource API requires camelCase method names and inherits
 # semantics from the parent class, so per-method docstrings are redundant.
 # pylint: disable=invalid-name,missing-function-docstring
@@ -181,11 +194,18 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         self.options = options
         self.lakeflow_connect = lakeflow_connect
         self.schema = schema
+        self._available_now_prepared = False
 
     def initialOffset(self):
         return {}
 
-    def read(self, start: dict) -> (Iterator[tuple], dict):
+    def read(self, start: dict) -> tuple[Iterator[tuple], dict]:
+        _check_stream_trigger(
+            self.lakeflow_connect, self.options[TABLE_NAME], self._available_now_prepared
+        )
+        return self._read_from(start)
+
+    def _read_from(self, start: dict) -> tuple[Iterator[tuple], dict]:
         is_delete_flow = _is_delete_flow(self.options)
         # Strip delete flow options before passing to connector
         table_options = {
@@ -215,7 +235,8 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
             return
         current = start
         for _ in range(MAX_REPLAY_READS):
-            records, offset = self.read(current)
+            # Only the planning reader receives the AvailableNow callback.
+            records, offset = self._read_from(current)
             if _same_offset(offset, current):
                 # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
                 # records returned without advancing the offset are an error.
@@ -239,8 +260,7 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         )
 
     def prepareForTriggerAvailableNow(self) -> None:
-        # No need to do anything special here. Everything is handled in the __init__ method.
-        pass
+        self._available_now_prepared = True
 
 
 class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAvailableNow):
@@ -261,6 +281,7 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
         self.lakeflow_connect = lakeflow_connect
         self.table_name = options[TABLE_NAME]
         self.table_options = {k: v for k, v in options.items() if k != IS_DELETE_FLOW}
+        self._available_now_prepared = False
 
     def initialOffset(self):
         return {}
@@ -281,6 +302,7 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
                 f"got {type(limit).__name__}. Micro-batch sizing must be controlled "
                 f"by the connector implementation (table_options), not the engine."
             )
+        _check_stream_trigger(self.lakeflow_connect, self.table_name, self._available_now_prepared)
         return self.lakeflow_connect.latest_offset(
             self.table_name, self.table_options, start
         )
@@ -299,8 +321,7 @@ class LakeflowPartitionedStreamReader(DataSourceStreamReader, SupportsTriggerAva
         return map(lambda x: parse_value(x, self.schema), records)
 
     def prepareForTriggerAvailableNow(self) -> None:
-        # No need to do anything special here. Everything is handled in the __init__ method.
-        pass
+        self._available_now_prepared = True
 
 
 class LakeflowBatchReader(DataSourceReader):

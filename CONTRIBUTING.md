@@ -158,7 +158,7 @@ What counts as the framework:
 
 - Every connector declares the framework range it works with: `lakeflow-community-connectors>=<min>,<<next major>`, for example `>=0.1.0,<1.0`.
 - A connector raises `<min>` when it starts using a new framework feature, and bumps its own version (MINOR).
-- A connector bumps only when it changes itself, not because the framework did.
+- A connector bumps when its own package changes. This includes a PATCH bump when regeneration changes its bundled Spark source.
 - The wizard installs the framework and connector wheels from the same `master` revision, so every framework version on `master` must satisfy the range of every connector on `master`.
 
 #### Releasing a framework change

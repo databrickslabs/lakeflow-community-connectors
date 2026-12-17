@@ -20,6 +20,16 @@ class LakeflowConnect(ABC):
         """
         self.options = options
 
+    def requires_trigger_available_now(self, table_name: str) -> bool:
+        """Return whether streaming this table requires Spark Trigger.AvailableNow.
+
+        Return True if the table pins a target for the reader's lifetime and
+        would stop advancing after reaching it under a long-running trigger.
+        With True, planning under another trigger raises ValueError before reading.
+        Keep this check cheap and free of I/O. Batch reads do not consult it.
+        """
+        return False
+
     @abstractmethod
     def list_tables(self) -> list[str]:
         """

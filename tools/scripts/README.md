@@ -99,7 +99,7 @@ python3 tools/scripts/merge_python_source.py zendesk -o output/zendesk_merged.py
 
 The merged file has the following structure:
 - All imports are extracted and placed at the top (deduplicated)
-- All code is wrapped in a `register_lakeflow_source(spark)` function
+- `register_lakeflow_source(spark)` registers the class returned by `_build_lakeflow_source()`. The builder takes no Spark session, so the generated classes cannot capture the driver argument.
 - Three sections with clear headers showing the source files
 
 ```python
@@ -118,6 +118,10 @@ from pyspark.sql.datasource import DataSource
 
 def register_lakeflow_source(spark):
     """Register the Lakeflow Python source with Spark."""
+    spark.dataSource.register(_build_lakeflow_source())
+
+
+def _build_lakeflow_source():
 
     ########################################################
     # src/databricks/labs/community_connector/libs/utils.py
@@ -140,8 +144,7 @@ def register_lakeflow_source(spark):
     class LakeflowSource(DataSource):
         # ... content from sparkpds/lakeflow_datasource.py ...
     
-    # Register the data source with Spark
-    spark.dataSource.register(LakeflowSource)
+    return LakeflowSource
 ```
 
 ### Help
