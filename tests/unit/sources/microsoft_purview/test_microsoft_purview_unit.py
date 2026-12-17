@@ -818,7 +818,13 @@ _RULE = {
     # Portal-made rules carry these settings beside typeProperties.
     "filters": ["incremental"],
     "isClonedRule": False,
-    "threshold": {"lower": 80, "upper": 95, "status": "Active", "alert": True},
+    # Live shape: status is a boolean and alert an object.
+    "threshold": {
+        "lower": 80,
+        "upper": 95,
+        "status": True,
+        "alert": {"status": False, "condition": None, "receivers": []},
+    },
 }
 _SNAPSHOT = {
     "assetScore": 0.95,
@@ -1421,6 +1427,63 @@ class TestCatalogThroughSimulator:
             rows = list(records)
         assert len(rows) == 6
         assert len({r["id"] for r in rows}) == 6
+
+
+_LIVE_RULES = json.loads((Path(__file__).parent / "live_rule_shapes.json").read_text())
+_CORPUS = (
+    Path(mp.__file__).resolve().parents[2]
+    / "source_simulator/specs/microsoft_purview/corpus"
+)
+
+
+def _shape_diff(expected, actual, path="rule", optional=()):
+    """Where ``actual`` differs from ``expected`` in keys or value types, at every level."""
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return [f"{path}: {type(actual).__name__}, live dict"]
+        diffs = [f"{path}.{k}: missing" for k in sorted(set(expected) - set(actual) - set(optional))]
+        diffs += [f"{path}.{k}: not in the live rule" for k in sorted(set(actual) - set(expected))]
+        for k in sorted(set(expected) & set(actual)):
+            diffs += _shape_diff(expected[k], actual[k], f"{path}.{k}")
+        return diffs
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return [f"{path}: {type(actual).__name__}, live list"]
+        if not expected:  # an empty live list says nothing about its items
+            return []
+        return [d for i, x in enumerate(actual) for d in _shape_diff(expected[0], x, f"{path}[{i}]")]
+    if type(actual) is not type(expected):
+        return [f"{path}: {type(actual).__name__}, live {type(expected).__name__}"]
+    return []
+
+
+class TestCorpusRulesMatchLiveShapes:
+    """Every corpus rule has the keys and value types of the live rule of its
+    type (``live_rule_shapes.json``, generic values). ``dimension`` is optional."""
+
+    _RULES = json.loads((_CORPUS / "dq_rules.json").read_text())
+
+    @pytest.mark.parametrize("rule", _RULES, ids=lambda r: r["id"][-2:] + "-" + r["type"])
+    def test_rule_matches_the_live_shape(self, rule):
+        live = dict(
+            _LIVE_RULES["common"],
+            typeProperties=_LIVE_RULES["typeProperties_by_type"][rule["type"]],
+        )
+        assert _shape_diff(live, rule, optional=("dimension",)) == []
+
+    def test_snapshot_rules_carry_the_live_threshold_shape(self):
+        snapshots = json.loads((_CORPUS / "dq_snapshots.json").read_text())
+        thresholds = [r["threshold"] for s in snapshots for r in s["rules"] if "threshold" in r]
+        assert thresholds
+        live = _LIVE_RULES["common"]["threshold"]
+        assert [d for t in thresholds for d in _shape_diff(live, t, "threshold")] == []
+
+    def test_the_shape_check_catches_the_old_threshold(self):
+        old = dict(_LIVE_RULES["common"]["threshold"], status="Active", alert=True)
+        assert _shape_diff(_LIVE_RULES["common"]["threshold"], old, "threshold") == [
+            "threshold.alert: bool, live dict",
+            "threshold.status: str, live bool",
+        ]
 
 
 class TestDataQualitySimulator:

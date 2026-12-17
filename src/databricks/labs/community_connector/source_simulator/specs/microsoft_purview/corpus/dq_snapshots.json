@@ -44,8 +44,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 200,
         "passedRows": 190,
@@ -91,8 +95,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 200,
         "passedRows": 195,
@@ -144,8 +152,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 200,
         "passedRows": 200,
@@ -196,8 +208,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 200,
         "passedRows": 198,
@@ -254,8 +270,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 200,
         "passedRows": 186,
@@ -314,8 +334,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 50,
         "passedRows": 50,
@@ -361,8 +385,12 @@
         "threshold": {
           "lower": 80,
           "upper": 95,
-          "status": "Active",
-          "alert": true
+          "status": true,
+          "alert": {
+            "status": false,
+            "condition": null,
+            "receivers": []
+          }
         },
         "totalRows": 50,
         "passedRows": 47,

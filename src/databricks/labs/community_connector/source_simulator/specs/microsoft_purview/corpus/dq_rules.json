@@ -11,7 +11,7 @@
       }
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Completeness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -36,8 +36,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -53,7 +57,7 @@
       "pattern": "^[^@]+@[^@]+$"
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Conformity",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -78,8 +82,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -101,7 +109,7 @@
       ]
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Completeness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -126,8 +134,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -148,7 +160,7 @@
       ]
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Uniqueness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -173,8 +185,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -201,7 +217,7 @@
       }
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Consistency",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -226,8 +242,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -242,7 +262,7 @@
       }
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Uniqueness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -267,8 +287,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -284,7 +308,7 @@
       "dataType": "date"
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Conformity",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -309,8 +333,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -328,7 +356,7 @@
       ]
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Accuracy",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -353,8 +381,12 @@
     "threshold": {
       "lower": 80,
       "upper": 95,
-      "status": "Active",
-      "alert": true
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
     }
   },
   {
@@ -369,7 +401,7 @@
       }
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Completeness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -386,7 +418,21 @@
     "createdAt": "2026-12-01T08:00:00Z",
     "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
     "lastModifiedAt": "2026-12-01T09:00:00Z",
-    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
+    }
   },
   {
     "name": "Unique_rule_10",
@@ -400,7 +446,7 @@
       }
     },
     "status": "Active",
-    "score": -1,
+    "score": -1.0,
     "dimension": "Uniqueness",
     "businessDomain": {
       "type": "BusinessDomainReference",
@@ -417,6 +463,20 @@
     "createdAt": "2026-12-01T08:00:00Z",
     "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
     "lastModifiedAt": "2026-12-01T09:00:00Z",
-    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+    "filters": [
+      "incremental"
+    ],
+    "isClonedRule": false,
+    "threshold": {
+      "lower": 80,
+      "upper": 95,
+      "status": true,
+      "alert": {
+        "status": false,
+        "condition": null,
+        "receivers": []
+      }
+    }
   }
 ]
