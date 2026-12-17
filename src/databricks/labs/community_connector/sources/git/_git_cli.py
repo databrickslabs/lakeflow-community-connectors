@@ -425,9 +425,9 @@ class _GitWatchdog:
             self._cond.notify()
 
     def __exit__(self, *exc_info) -> None:
+        # No notify: a timed wait that wakes after this disarm finds _due unset and waits again.
         with self._cond:
             self._due = None
-            self._cond.notify()
 
     def close(self) -> None:
         with self._cond:
@@ -618,7 +618,8 @@ class GitRepo:
             # rather than as the cut-short output it usually causes.
             if timed_out.is_set():
                 raise GitCommandError(
-                    f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                    f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} seconds without "
+                    f"progress on one read, for {self.url}"
                 )
             if return_code != 0:
                 stderr_file.seek(0)
@@ -658,8 +659,8 @@ class GitRepo:
                     header = proc.stdout.readline().split()
                     if timed_out.is_set():
                         raise GitCommandError(
-                            "git cat-file timed out after "
-                            f"{GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                            f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds "
+                            f"without progress on one read, for {self.url}"
                         )
                     if len(header) == 2 and header[1] == b"missing":
                         raise GitCommandError(
@@ -672,8 +673,8 @@ class GitRepo:
                     proc.stdout.read(1)  # the newline after each object
                     if timed_out.is_set():
                         raise GitCommandError(
-                            "git cat-file timed out after "
-                            f"{GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                            f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds "
+                            f"without progress on one read, for {self.url}"
                         )
                 if len(data) != size:
                     raise GitCommandError(f"git cat-file stopped early for {self.url}")
@@ -691,7 +692,8 @@ class GitRepo:
                 return_code = proc.wait()
             if timed_out.is_set():
                 raise GitCommandError(
-                    f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                    f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds "
+                    f"without progress on one read, for {self.url}"
                 )
             if return_code != 0:
                 stderr_file.seek(0)
