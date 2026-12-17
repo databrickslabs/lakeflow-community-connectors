@@ -27,7 +27,7 @@ Set `CONNECTOR_TEST_MODE` to one of:
 | ---------- | -------- |
 | `simulate` | offline, from the spec and corpus; the default when a connector has a spec |
 | `live`     | tests hit the real source and write a cassette. With a simulator spec, it also writes the drift report, `*.validation.json`. The default only when there is no spec |
-| `record`   | deprecated alias of `live`; still writes a cassette but **skips the drift report** — use `live` |
+| `record`   | deprecated alias of `live`. It still writes a cassette. With a simulator spec, it also skips the drift report and the write-back tests. Use `live`. |
 | `replay`   | tests serve responses from the cassette; no network traffic. With a simulator spec it is treated as `simulate` |
 
 The harness picks the mode in `tests/unit/sources/test_suite.py`

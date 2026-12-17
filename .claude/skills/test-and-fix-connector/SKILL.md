@@ -127,7 +127,7 @@ Verify these exist:
 - A test file `tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py`
 - Live credentials reachable via `CONNECTOR_TEST_CONFIG_JSON` or `CONNECTOR_TEST_CONFIG_PATH` (or a `dev_config.json` written by `authenticate-source`)
 
-### R2. Run Record-Mode Tests
+### R2. Run Live-Mode Tests
 
 ```bash
 source .venv/bin/activate

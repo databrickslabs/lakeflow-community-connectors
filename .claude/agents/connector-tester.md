@@ -75,7 +75,7 @@ Workflow:
 5. Iterate until validator drift is gone, coverage is complete, and all
    tests pass.
 
-In record mode, large-account tests can take a long time — set
+In live mode, large-account tests can take a long time — set
 `dev_table_config.json` to constrain windows / batch sizes (see skill).
 
 ## Key References

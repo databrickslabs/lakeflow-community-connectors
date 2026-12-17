@@ -203,7 +203,7 @@ For B11:
 4. Compare validation-report mtime against
    `src/.../sources/{{source_name}}/{{source_name}}.py` mtime and
    `endpoints.yaml` mtime. If validation report is older → `warn`:
-   "Record run is stale relative to current connector / spec; re-run
+   "Live run is stale relative to current connector / spec; re-run
    in live mode."
 
 For B12: same shape — read `coverage.json`, list endpoints in spec
@@ -324,7 +324,7 @@ a "## Connector overview" heading, a Mermaid diagram and a table>
 - ✅ B1–B7
 - ✅ B8. All 8 connector URLs have spec entries
 - ✅ B9–B10. 47 passed / 3 skipped in default mode
-- ⚠️ B11. Last record run: 2026-04-13. Status: clean (0 drift).
+- ⚠️ B11. Last live run: 2026-04-13. Status: clean (0 drift).
        **Stale.**
 - ✅ B12. Coverage 100%
 - ❌ B13. `synthesize_future_records` directive missing on commits
