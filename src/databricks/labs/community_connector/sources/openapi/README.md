@@ -332,7 +332,9 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   reads in a row. If a declared field changes on every request, the connector then stops
   re-reading changes to that row at that cursor value and logs a warning. Until the cursor
   moves, later changes to that row are not read. Put the changing field in
-  `digest_exclude`.
+  `digest_exclude`. The guarantee covers a field that changes on every request. A field that
+  changes in some reads and is clean in others restarts its count after each clean read, so
+  it can be re-read for as long as it keeps changing; list it in `digest_exclude`.
 - A restart gives the connector a later read-time limit. A replay that starts from the
   logged offset may read past the logged end offset, and an `append` table then holds the
   rows read past it twice. Keep `append` tables on an API whose rows are not written after
