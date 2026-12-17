@@ -12,11 +12,11 @@ This connector ingests entries and feed metadata from any RSS 2.0, RSS 1.0 (RDF)
 
 ### Required Connection Parameters
 
-None. A public feed needs no connection parameters. Each parameter below is optional, except that `base_url` is required when `auth_type` or `extra_headers` is set:
+None for a public feed. A feed that needs credentials, or that receives `extra_headers`, needs `base_url` on the same connection as those secrets. The table lists every connection option:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `base_url` | | Https URL of the host that the credentials and `extra_headers` belong to, for example `https://feeds.example.com`. Required when `auth_type` or `extra_headers` is set. Table `feed_url` values must have the same origin (scheme, host and port). |
+| `base_url` | | Https URL of the host that receives the credentials and `extra_headers`, for example `https://feeds.example.com`. Required with `auth_type` `basic` or `bearer`, and with `extra_headers`. Table `feed_url` values must have the same origin (scheme, host and port). |
 | `auth_type` | `none` | `none`, `basic` (needs `username` and `password`) or `bearer` (needs `token`). |
 | `username` | | Basic-auth username. Used only with `auth_type = basic`. |
 | `password` | | Basic-auth password. Secret. Used only with `auth_type = basic`. |
@@ -121,6 +121,7 @@ An entry with no usable `updated` or `published` date is handled like any other:
 - The feed is parsed with the standard library. A document whose DTD declares an entity (`<!ENTITY` in the document type) is refused. The text `<!ENTITY` inside CDATA or a comment is not affected.
 - Credentials are sent only in headers, never in the URL, and only to `base_url`'s origin. Redirects are followed one hop at a time: `Authorization`, the basic-auth header and `extra_headers` are left off any hop that leaves that origin, so a redirect to another host receives no credentials.
 - A table `feed_url` on another origin is refused when credentials or `extra_headers` are set. Tables that read public feeds can point anywhere while the connection has no credentials.
+- Set `base_url` on the connection itself, in the same connection as the credentials. The platform refuses any pipeline option that tries to override a connection option, so a table cannot send the token or password to another host. An option that is not set on the connection can be supplied by any pipeline spec, so never rely on a table-level default for a security setting.
 - Relative links resolve against the final URL after redirects, or against an `xml:base` in scope.
 
 ## Data Type Mapping
