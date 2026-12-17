@@ -1109,6 +1109,11 @@ def register_lakeflow_source(spark):
                         break
                 else:
                     skipped += 1
+                    # An END with no open match means its BEGIN was garbled or lost, so the
+                    # component's properties landed on an enclosing one and the component is
+                    # gone. Record it as damaged; count_damaged reports root-level entries.
+                    if name in _ALLOWED_PARENTS and name != "VCALENDAR":
+                        root.children.append(Component(name=name, closed=False))
             else:
                 stack[-1].lines.append(parsed)
         return root, skipped
@@ -1910,7 +1915,9 @@ def register_lakeflow_source(spark):
 
 
     def _zone_of(start: Temporal, default_zone: tzinfo) -> tzinfo:
-        """The zone of a series: DTSTART's TZID, else the calendar zone."""
+        """The zone of a series: UTC for a UTC DTSTART, else its TZID, else the calendar zone."""
+        if start.is_utc:
+            return UTC
         return (resolve_zone(start.tzid) if start.tzid else None) or default_zone
 
 
@@ -2566,6 +2573,7 @@ def register_lakeflow_source(spark):
                     window,
                     settings.max_occurrences_per_event,
                 )
+                _log_expansion_problems(rows, settings.calendar_key)
             return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
         # ------------------------------------------------------------------
@@ -2618,6 +2626,27 @@ def register_lakeflow_source(spark):
                 raise ValueError(
                     f"Table '{table_name}' is not supported. Supported tables: {SUPPORTED_TABLES}"
                 )
+
+
+    def _log_expansion_problems(rows: list, calendar_key_value: str) -> None:
+        """Count series whose rule could not be expanded, or that hit the per-event cap.
+
+        The rows carry the reason in expansion_error; this is the operator-visible count.
+        """
+        failed, truncated = set(), set()
+        for row in rows:
+            message = row["expansion_error"]
+            if not message:
+                continue
+            (truncated if message.startswith("truncated") else failed).add(row["uid"])
+        if failed or truncated:
+            logger.warning(
+                "calendar_key %s: %d series could not be expanded and %d truncated at "
+                "max_occurrences_per_event; see expansion_error",
+                calendar_key_value,
+                len(failed),
+                len(truncated),
+            )
 
 
     def _has_integrity_notes(calendar) -> bool:

@@ -362,7 +362,9 @@ def _unresolved_zones(zone_name: Optional[str], events: list) -> list:
 
 
 def _zone_of(start: Temporal, default_zone: tzinfo) -> tzinfo:
-    """The zone of a series: DTSTART's TZID, else the calendar zone."""
+    """The zone of a series: UTC for a UTC DTSTART, else its TZID, else the calendar zone."""
+    if start.is_utc:
+        return UTC
     return (resolve_zone(start.tzid) if start.tzid else None) or default_zone
 
 

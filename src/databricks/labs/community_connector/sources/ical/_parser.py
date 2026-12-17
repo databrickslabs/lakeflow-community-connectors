@@ -207,6 +207,11 @@ def parse_document(text: str) -> tuple:
                     break
             else:
                 skipped += 1
+                # An END with no open match means its BEGIN was garbled or lost, so the
+                # component's properties landed on an enclosing one and the component is
+                # gone. Record it as damaged; count_damaged reports root-level entries.
+                if name in _ALLOWED_PARENTS and name != "VCALENDAR":
+                    root.children.append(Component(name=name, closed=False))
         else:
             stack[-1].lines.append(parsed)
     return root, skipped

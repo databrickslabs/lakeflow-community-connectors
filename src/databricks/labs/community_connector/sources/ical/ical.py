@@ -196,6 +196,7 @@ class IcalLakeflowConnect(LakeflowConnect):
                 window,
                 settings.max_occurrences_per_event,
             )
+            _log_expansion_problems(rows, settings.calendar_key)
         return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
 
     # ------------------------------------------------------------------
@@ -248,6 +249,27 @@ class IcalLakeflowConnect(LakeflowConnect):
             raise ValueError(
                 f"Table '{table_name}' is not supported. Supported tables: {SUPPORTED_TABLES}"
             )
+
+
+def _log_expansion_problems(rows: list, calendar_key_value: str) -> None:
+    """Count series whose rule could not be expanded, or that hit the per-event cap.
+
+    The rows carry the reason in expansion_error; this is the operator-visible count.
+    """
+    failed, truncated = set(), set()
+    for row in rows:
+        message = row["expansion_error"]
+        if not message:
+            continue
+        (truncated if message.startswith("truncated") else failed).add(row["uid"])
+    if failed or truncated:
+        logger.warning(
+            "calendar_key %s: %d series could not be expanded and %d truncated at "
+            "max_occurrences_per_event; see expansion_error",
+            calendar_key_value,
+            len(failed),
+            len(truncated),
+        )
 
 
 def _has_integrity_notes(calendar) -> bool:

@@ -247,11 +247,12 @@ def test_floating_until_on_a_tzid_series_is_read_in_dtstart_zone(mock_http):
 
 
 def test_utc_until_on_a_tzid_series_compares_in_utc(mock_http):
-    body = _ics(*LA_SERIES_HEAD, "RRULE:FREQ=DAILY;UNTIL=20260108T170000Z", "END:VEVENT",
+    body = _ics(*LA_SERIES_HEAD, "RRULE:FREQ=DAILY;UNTIL=20260108T165959Z", "END:VEVENT",
                 "END:VCALENDAR")
     mock_http.add(responses.GET, CAL_URL, body=body)
     rows = _rows("occurrences", now=UTC_JAN_1, expand_past_days="0", expand_future_days="31")
-    assert _occurrence_ids(rows)[-1] == "2026-01-08T17:00:00Z"
+    # 17:00 UTC on 8 January is one second after UNTIL, so 7 January is the last instance.
+    assert _occurrence_ids(rows)[-1] == "2026-01-07T17:00:00Z"
 
 
 def test_floating_exdate_on_a_tzid_series_removes_the_local_instance(mock_http):
@@ -573,3 +574,129 @@ def test_schema_exposes_the_integrity_counters():
     assert {"rejected_events", "damaged_components", "skipped_lines", "duplicate_events",
             "unresolved_timezones", "content_sha256", "charset",
             "charset_fallback"} <= names
+
+
+# ----------------------------------------------------------------------
+# Round 2: stray END lines, UTC series, all-day series, key order, log counts
+# ----------------------------------------------------------------------
+
+
+def test_begin_line_without_colon_fails_the_read_by_default(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("a@t", "DTSTART:20261210T090000Z"),
+        "BEGlN:VEVENT", "UID:b@t", "DTSTART:20261211T090000Z", "END:VEVENT",
+        *_vevent("c@t", "DTSTART:20261212T090000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="allow_partial_calendar"):
+        _rows("events")
+    rows = _rows("events", allow_partial_calendar="true")
+    assert sorted(r["uid"] for r in rows) == ["a@t", "c@t"]
+
+
+def test_unclosed_vtimezone_keeps_later_events_in_a_partial_read(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VTIMEZONE", "TZID:Europe/Berlin",
+        *_vevent("x@t", "DTSTART:20261210T090000Z"),
+        *_vevent("y@t", "DTSTART:20261211T090000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("events", allow_partial_calendar="true")
+    assert sorted(r["uid"] for r in rows) == ["x@t", "y@t"]
+    (row,) = _rows("calendars", allow_partial_calendar="true")
+    assert row["damaged_components"] == 1
+
+
+def test_utc_series_reads_floating_until_and_exdate_in_utc(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "X-WR-TIMEZONE:Asia/Tokyo",
+        "BEGIN:VEVENT", "UID:utc@t", "DTSTART:20250301T170000Z",
+        "DTEND:20250301T180000Z", "RRULE:FREQ=DAILY;UNTIL=20250305T170000",
+        "EXDATE:20250303T170000", "END:VEVENT", "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=datetime(2025, 2, 28, tzinfo=timezone.utc),
+                 expand_past_days="0", expand_future_days="14")
+    assert _occurrence_ids(rows, "utc@t") == [
+        "2025-03-01T17:00:00Z", "2025-03-02T17:00:00Z",
+        "2025-03-04T17:00:00Z", "2025-03-05T17:00:00Z",
+    ]
+
+
+def test_duplicate_uid_keeps_the_newer_copy_wherever_it_sits_in_the_feed(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("d@t", "DTSTART:20260302T090000Z", "SEQUENCE:3", "SUMMARY:newer"),
+        *_vevent("d@t", "DTSTART:20260302T090000Z", "SEQUENCE:2", "SUMMARY:older"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    (row,) = _rows("events")
+    assert row["summary"] == "newer"
+    (calendar,) = _rows("calendars")
+    assert calendar["duplicate_events"] == 1
+
+
+def test_exact_tie_between_duplicates_keeps_the_later_copy(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("t@t", "DTSTART:20260302T090000Z", "SEQUENCE:1", "SUMMARY:first copy"),
+        *_vevent("t@t", "DTSTART:20260302T090000Z", "SEQUENCE:1", "SUMMARY:later copy"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    (row,) = _rows("events")
+    assert row["summary"] == "later copy"
+
+
+def test_all_day_series_with_timed_exdate_and_override_keys_by_date(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:allday@t", "DTSTART;VALUE=DATE:20260302",
+        "RRULE:FREQ=WEEKLY;COUNT=3", "EXDATE;TZID=Europe/Berlin:20260309T000000", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:allday@t", "RECURRENCE-ID;TZID=Europe/Berlin:20260316T000000",
+        "DTSTART;VALUE=DATE:20260317", "DTEND;VALUE=DATE:20260318", "SUMMARY:moved",
+        "END:VEVENT", "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_MAR_1, expand_past_days="0", expand_future_days="60")
+    assert _occurrence_ids(rows, "allday@t") == ["2026-03-02", "2026-03-16"]
+    moved = [r for r in rows if r["recurrence_id"] == "2026-03-16"][0]
+    assert moved["is_override"] is True
+    assert moved["start_date"] == "2026-03-17"
+    (event,) = [r for r in _rows("events") if r["uid"] == "allday@t" and r["recurrence_id"] == ""]
+    assert event["exdates"] == ["2026-03-09"]
+
+
+@pytest.mark.parametrize("override_first", [False, True], ids=["master-first", "override-first"])
+def test_floating_recurrence_id_keys_the_same_whichever_order_the_feed_lists_it(
+    mock_http, override_first
+):
+    header, master_head = LA_SERIES_HEAD[:2], LA_SERIES_HEAD[2:]
+    master = [*master_head, "RRULE:FREQ=DAILY;COUNT=3", "END:VEVENT"]
+    override = [
+        "BEGIN:VEVENT", "UID:series@t", "RECURRENCE-ID:20260106T090000",
+        "DTSTART;TZID=America/Los_Angeles:20260106T100000",
+        "DTEND;TZID=America/Los_Angeles:20260106T110000", "SUMMARY:moved", "END:VEVENT",
+    ]
+    parts = override + master if override_first else master + override
+    body = _ics(*header, *parts, "END:VCALENDAR")
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_JAN_1, expand_past_days="0", expand_future_days="31")
+    assert _occurrence_ids(rows) == [
+        "2026-01-05T17:00:00Z", "2026-01-06T17:00:00Z", "2026-01-07T17:00:00Z",
+    ]
+
+
+def test_unsupported_rule_is_logged_with_a_count(mock_http, caplog):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:h@t",
+        "DTSTART:20260101T100000Z", "RRULE:FREQ=HOURLY", "END:VEVENT", "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with caplog.at_level(logging.WARNING):
+        _rows("occurrences", now=UTC_JAN_1, expand_past_days="0", expand_future_days="2")
+    assert "1 series could not be expanded" in caplog.text
