@@ -1021,7 +1021,7 @@ def register_lakeflow_source(spark):
         lines: list = field(default_factory=list)
         children: list = field(default_factory=list)
         closed: bool = False  # True once its END line was read
-        skipped: int = 0  # malformed lines inside this component; its content is not trusted
+        skipped: list = field(default_factory=list)  # property names of malformed lines inside
 
         def first(self, name: str) -> Optional[ContentLine]:
             for line in self.lines:
@@ -1106,6 +1106,20 @@ def register_lakeflow_source(spark):
         return ContentLine(name=name, params=params, value=value)
 
 
+    # Properties whose value decides which event a VEVENT is, or when it occurs. A malformed
+    # line for any other property (a raw newline in DESCRIPTION, say) changes nothing that a
+    # snapshot keys on, so the event is kept.
+    IDENTITY_PROPERTIES = frozenset({
+        "UID", "RECURRENCE-ID", "DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE",
+        "SEQUENCE", "LAST-MODIFIED", "DTSTAMP", "STATUS",
+    })
+
+
+    def _leading_name(line: str) -> str:
+        """The property name at the start of a line, even when the rest of it is malformed."""
+        return re.split(r'[;:"]', line, maxsplit=1)[0].strip().upper()
+
+
     def parse_document(text: str) -> tuple:
         """Return ``(root, skipped_lines)``. ``root`` holds the top-level components.
 
@@ -1119,7 +1133,7 @@ def register_lakeflow_source(spark):
             parsed = parse_content_line(line)
             if parsed is None:
                 skipped += 1
-                stack[-1].skipped += 1
+                stack[-1].skipped.append(_leading_name(line))
                 continue
             if parsed.name == "BEGIN":
                 name = parsed.value.strip().upper()
@@ -1264,27 +1278,12 @@ def register_lakeflow_source(spark):
         return Temporal(False, wall, tzid, is_utc)
 
 
-    _ZONE_MEMO: dict = {}
-    _ZONE_MEMO_LIMIT = 512
-
-
     def resolve_zone(tzid: str) -> Optional[tzinfo]:
         """The zone for a TZID, or None when it is unknown.
 
         Accepts IANA ids, Windows names and the ``/vendor/Europe/Berlin`` form some
-        old clients emit (the trailing segments are tried in turn). Failed lookups are
-        memoised too: every instance of an unknown-zone series would otherwise retry them.
+        old clients emit (the trailing segments are tried in turn).
         """
-        if tzid in _ZONE_MEMO:
-            return _ZONE_MEMO[tzid]
-        zone = _lookup_zone(tzid)
-        if len(_ZONE_MEMO) >= _ZONE_MEMO_LIMIT:
-            _ZONE_MEMO.clear()
-        _ZONE_MEMO[tzid] = zone
-        return zone
-
-
-    def _lookup_zone(tzid: str) -> Optional[tzinfo]:
         name = tzid.strip().strip('"')
         name = WINDOWS_ZONES.get(name, name)
         parts = name.split("/")
@@ -1752,9 +1751,9 @@ def register_lakeflow_source(spark):
             if not component.closed:
                 # Damaged: counted by count_damaged, and its content is not trusted.
                 continue
-            if component.skipped:
-                # A malformed line may be a RECURRENCE-ID: keeping the rest would turn an
-                # override into a second master that replaces the series.
+            if IDENTITY_PROPERTIES.intersection(component.skipped):
+                # A malformed RECURRENCE-ID (or DTSTART, RRULE, ...) would turn an override
+                # into a second master, or move an instance; keeping the rest would be wrong.
                 damaged_vevents += 1
                 continue
             event = _build_event_or_none(component, default_zone)
@@ -1762,7 +1761,8 @@ def register_lakeflow_source(spark):
                 rejected += 1
             else:
                 built.append(event)
-        events, duplicates = _normalise(built, default_zone)
+        events, duplicates, unkeyable = _normalise(built, default_zone)
+        rejected += unkeyable
 
         return Calendar(
             name=_text(head, "X-WR-CALNAME") or _text(head, "NAME"),
@@ -2043,20 +2043,41 @@ def register_lakeflow_source(spark):
 
         Masters are settled first, so each override is keyed against its master's DTSTART
         and zone. Ties on SEQUENCE and LAST-MODIFIED (or DTSTAMP) keep the later copy in
-        the feed.
+        the feed. An event whose keys overflow is dropped and counted; a master that
+        overflows takes its overrides with it, since they cannot be keyed against it.
         """
         masters, master_duplicates = _dedupe(
             [event for event in candidates if event.recurrence_id is None]
         )
-        master_by_uid = {master.uid: master for master in masters}
+        unkeyable = 0
+        keyed_masters = []
         for master in masters:
-            _set_keys(master, master.dtstart, default_zone)
+            try:
+                _set_keys(master, master.dtstart, default_zone)
+            except OverflowError:
+                unkeyable += 1
+                continue
+            keyed_masters.append(master)
+        master_by_uid = {master.uid: master for master in keyed_masters}
         overrides = [event for event in candidates if event.recurrence_id is not None]
+        keyed_overrides = []
         for override in overrides:
             master = master_by_uid.get(override.uid)
-            _set_keys(override, master.dtstart if master else None, default_zone)
-        kept_overrides, override_duplicates = _dedupe(overrides)
-        return masters + kept_overrides, master_duplicates + override_duplicates
+            if master is None and any(m.uid == override.uid for m in masters):
+                unkeyable += 1
+                continue
+            try:
+                _set_keys(override, master.dtstart if master else None, default_zone)
+            except OverflowError:
+                unkeyable += 1
+                continue
+            keyed_overrides.append(override)
+        kept_overrides, override_duplicates = _dedupe(keyed_overrides)
+        return (
+            keyed_masters + kept_overrides,
+            master_duplicates + override_duplicates,
+            unkeyable,
+        )
 
 
     def _dedupe(events: list) -> tuple:
@@ -2336,9 +2357,9 @@ def register_lakeflow_source(spark):
         rows, seen, truncated = [], set(), False
         end_limit = window.end + WINDOW_MARGIN
         for wall in starts:
-            candidate = Temporal(
-                master.dtstart.is_date, wall, master.dtstart.tzid, master.dtstart.is_utc
-            )
+            # No TZID on a candidate: its wall time is already in the series zone, which is
+            # passed separately. Leaving it off skips a zone lookup for every instance.
+            candidate = Temporal(master.dtstart.is_date, wall, None, master.dtstart.is_utc)
             if _after_until(candidate, until, zone) or to_utc(candidate, zone) >= end_limit:
                 break
             candidate_id = canonical_id(candidate, zone)

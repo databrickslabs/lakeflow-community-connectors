@@ -120,7 +120,7 @@ class Component:
     lines: list = field(default_factory=list)
     children: list = field(default_factory=list)
     closed: bool = False  # True once its END line was read
-    skipped: int = 0  # malformed lines inside this component; its content is not trusted
+    skipped: list = field(default_factory=list)  # property names of malformed lines inside
 
     def first(self, name: str) -> Optional[ContentLine]:
         for line in self.lines:
@@ -205,6 +205,20 @@ def parse_content_line(line: str) -> Optional[ContentLine]:
     return ContentLine(name=name, params=params, value=value)
 
 
+# Properties whose value decides which event a VEVENT is, or when it occurs. A malformed
+# line for any other property (a raw newline in DESCRIPTION, say) changes nothing that a
+# snapshot keys on, so the event is kept.
+IDENTITY_PROPERTIES = frozenset({
+    "UID", "RECURRENCE-ID", "DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE",
+    "SEQUENCE", "LAST-MODIFIED", "DTSTAMP", "STATUS",
+})
+
+
+def _leading_name(line: str) -> str:
+    """The property name at the start of a line, even when the rest of it is malformed."""
+    return re.split(r'[;:"]', line, maxsplit=1)[0].strip().upper()
+
+
 def parse_document(text: str) -> tuple:
     """Return ``(root, skipped_lines)``. ``root`` holds the top-level components.
 
@@ -218,7 +232,7 @@ def parse_document(text: str) -> tuple:
         parsed = parse_content_line(line)
         if parsed is None:
             skipped += 1
-            stack[-1].skipped += 1
+            stack[-1].skipped.append(_leading_name(line))
             continue
         if parsed.name == "BEGIN":
             name = parsed.value.strip().upper()
@@ -363,27 +377,12 @@ def parse_temporal(value: str, params: dict) -> Optional[Temporal]:
     return Temporal(False, wall, tzid, is_utc)
 
 
-_ZONE_MEMO: dict = {}
-_ZONE_MEMO_LIMIT = 512
-
-
 def resolve_zone(tzid: str) -> Optional[tzinfo]:
     """The zone for a TZID, or None when it is unknown.
 
     Accepts IANA ids, Windows names and the ``/vendor/Europe/Berlin`` form some
-    old clients emit (the trailing segments are tried in turn). Failed lookups are
-    memoised too: every instance of an unknown-zone series would otherwise retry them.
+    old clients emit (the trailing segments are tried in turn).
     """
-    if tzid in _ZONE_MEMO:
-        return _ZONE_MEMO[tzid]
-    zone = _lookup_zone(tzid)
-    if len(_ZONE_MEMO) >= _ZONE_MEMO_LIMIT:
-        _ZONE_MEMO.clear()
-    _ZONE_MEMO[tzid] = zone
-    return zone
-
-
-def _lookup_zone(tzid: str) -> Optional[tzinfo]:
     name = tzid.strip().strip('"')
     name = WINDOWS_ZONES.get(name, name)
     parts = name.split("/")

@@ -20,6 +20,7 @@ from math import ceil
 from typing import Optional
 
 from databricks.labs.community_connector.sources.ical._parser import (
+    IDENTITY_PROPERTIES,
     UTC,
     Component,
     ICalendarError,
@@ -149,9 +150,9 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
         if not component.closed:
             # Damaged: counted by count_damaged, and its content is not trusted.
             continue
-        if component.skipped:
-            # A malformed line may be a RECURRENCE-ID: keeping the rest would turn an
-            # override into a second master that replaces the series.
+        if IDENTITY_PROPERTIES.intersection(component.skipped):
+            # A malformed RECURRENCE-ID (or DTSTART, RRULE, ...) would turn an override
+            # into a second master, or move an instance; keeping the rest would be wrong.
             damaged_vevents += 1
             continue
         event = _build_event_or_none(component, default_zone)
@@ -159,7 +160,8 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
             rejected += 1
         else:
             built.append(event)
-    events, duplicates = _normalise(built, default_zone)
+    events, duplicates, unkeyable = _normalise(built, default_zone)
+    rejected += unkeyable
 
     return Calendar(
         name=_text(head, "X-WR-CALNAME") or _text(head, "NAME"),
@@ -440,20 +442,41 @@ def _normalise(candidates: list, default_zone: tzinfo) -> tuple:
 
     Masters are settled first, so each override is keyed against its master's DTSTART
     and zone. Ties on SEQUENCE and LAST-MODIFIED (or DTSTAMP) keep the later copy in
-    the feed.
+    the feed. An event whose keys overflow is dropped and counted; a master that
+    overflows takes its overrides with it, since they cannot be keyed against it.
     """
     masters, master_duplicates = _dedupe(
         [event for event in candidates if event.recurrence_id is None]
     )
-    master_by_uid = {master.uid: master for master in masters}
+    unkeyable = 0
+    keyed_masters = []
     for master in masters:
-        _set_keys(master, master.dtstart, default_zone)
+        try:
+            _set_keys(master, master.dtstart, default_zone)
+        except OverflowError:
+            unkeyable += 1
+            continue
+        keyed_masters.append(master)
+    master_by_uid = {master.uid: master for master in keyed_masters}
     overrides = [event for event in candidates if event.recurrence_id is not None]
+    keyed_overrides = []
     for override in overrides:
         master = master_by_uid.get(override.uid)
-        _set_keys(override, master.dtstart if master else None, default_zone)
-    kept_overrides, override_duplicates = _dedupe(overrides)
-    return masters + kept_overrides, master_duplicates + override_duplicates
+        if master is None and any(m.uid == override.uid for m in masters):
+            unkeyable += 1
+            continue
+        try:
+            _set_keys(override, master.dtstart if master else None, default_zone)
+        except OverflowError:
+            unkeyable += 1
+            continue
+        keyed_overrides.append(override)
+    kept_overrides, override_duplicates = _dedupe(keyed_overrides)
+    return (
+        keyed_masters + kept_overrides,
+        master_duplicates + override_duplicates,
+        unkeyable,
+    )
 
 
 def _dedupe(events: list) -> tuple:
@@ -733,9 +756,9 @@ def _expand(
     rows, seen, truncated = [], set(), False
     end_limit = window.end + WINDOW_MARGIN
     for wall in starts:
-        candidate = Temporal(
-            master.dtstart.is_date, wall, master.dtstart.tzid, master.dtstart.is_utc
-        )
+        # No TZID on a candidate: its wall time is already in the series zone, which is
+        # passed separately. Leaving it off skips a zone lookup for every instance.
+        candidate = Temporal(master.dtstart.is_date, wall, None, master.dtstart.is_utc)
         if _after_until(candidate, until, zone) or to_utc(candidate, zone) >= end_limit:
             break
         candidate_id = canonical_id(candidate, zone)
