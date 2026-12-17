@@ -1,9 +1,9 @@
 """Tests for the RSS / Atom LakeflowConnect connector.
 
-Everything here is hermetic: HTTP is mocked with ``responses`` and the fixture
-feeds live next to this file. The shared ``LakeflowConnectTests`` harness is not
-used because it needs a simulator spec and corpus, and the simulator cannot model
-an arbitrary per-table ``feed_url`` serving XML.
+The focused tests are hermetic: HTTP is mocked with ``responses`` and the fixture
+feeds live next to this file. ``TestRssConnector`` runs the shared
+``LakeflowConnectTests`` suite against the simulator spec in
+``source_simulator/specs/rss``, which serves the feed from its corpus.
 """
 
 import gzip
@@ -25,6 +25,7 @@ from databricks.labs.community_connector.sources.rss import _parser
 from databricks.labs.community_connector.sources.rss import rss as rss_module
 from databricks.labs.community_connector.sources.rss._schemas import ITEMS_SCHEMA
 from databricks.labs.community_connector.sources.rss.rss import RssLakeflowConnect
+from tests.unit.sources.test_suite import LakeflowConnectTests
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_URL = "https://feeds.example.com/news.xml"
@@ -1464,3 +1465,27 @@ def test_parse_errors_name_the_feed(mock_http):
     with pytest.raises(ValueError, match="feeds.example.com/broken.xml") as exc:
         RssLakeflowConnect({}).read_table("items", None, {"feed_url": url})
     assert "TOPSECRET" not in str(exc.value)
+
+
+class TestRssConnector(LakeflowConnectTests):
+    connector_class = RssLakeflowConnect
+    simulator_source = "rss"
+    # Every key ``RssLakeflowConnect.__init__`` reads. Bearer auth with a same-origin
+    # base_url is the credentialed path, so the harness exercises the origin check too.
+    replay_config = {
+        "base_url": FEED_BASE,
+        "auth_type": "bearer",
+        "token": "simulator-fake-token",
+        "username": "simulator-user",
+        "password": "simulator-fake-password",
+        "user_agent": "lakeflow-rss-simulator/0.1",
+        "timeout_seconds": "10",
+        "max_retries": "1",
+        "extra_headers": '{"X-Api-Version": "2"}',
+    }
+    # A batch of 2 makes the 4-item corpus take several reads, so test_read_terminates
+    # walks the pending-entries path as well as the final 304.
+    table_configs = {
+        "items": {"feed_url": FEED_URL, "max_records_per_batch": "2"},
+        "feeds": {"feed_url": FEED_URL},
+    }
