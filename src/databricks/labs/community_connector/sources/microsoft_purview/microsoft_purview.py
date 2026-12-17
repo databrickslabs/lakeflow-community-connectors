@@ -321,22 +321,28 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         keys = TABLE_METADATA[table_name]["primary_keys"]
         rows: dict[tuple, dict[str, Any]] = {}
         seen: set[tuple] = set()
+        fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
         for scope in self._dq_scopes(table_options):
             scope_key = tuple(scope[k] for k in _DQ_SCOPE)
             if scope_key in seen:
                 continue
             seen.add(scope_key)
-            for rec in self._dq_rows(table_name, scope):
+            for rec in self._dq_rows(table_name, scope, fqns):
                 rows.setdefault(tuple(rec[k] for k in keys), rec)
         return iter(list(rows.values())), {}
 
-    def _dq_rows(self, table_name: str, scope: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    def _dq_rows(
+        self, table_name: str, scope: dict[str, Any], fqns: dict[str, str | None]
+    ) -> Iterator[dict[str, Any]]:
         ids = {k: scope[k] for k in _DQ_SCOPE}
         if table_name == "dq_assets":
+            # Only a product scope's assetId is a catalog asset ID. Several data
+            # products can link the same asset, so each is looked up once.
+            if "fqn" not in scope and scope["assetId"] not in fqns:
+                fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"])
             yield {
                 **ids,
-                # Only a product scope's assetId is a catalog asset ID.
-                "fqn": scope["fqn"] if "fqn" in scope else self._catalog_fqn(scope["assetId"]),
+                "fqn": scope["fqn"] if "fqn" in scope else fqns[scope["assetId"]],
                 "purview_tenant_id": self.tenant_id,
             }
             return

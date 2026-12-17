@@ -1028,6 +1028,16 @@ class TestDataQualityTables:
             f"https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/{_CAT}"
         ]
 
+    def test_an_asset_linked_by_two_products_is_looked_up_once(self):
+        def products(url, params):
+            rows = [{"id": p, "domain": _SUB} for p in ("prod-1", "prod-2")]
+            return _Resp(json_body={"value": rows if params["domainId"] == _SUB else []})
+
+        conn = _dq(_routes(**{"dataProducts$": products}))
+        rows = {(r["dataProductId"], r["assetId"]): r["fqn"] for r in _read(conn, "dq_assets")}
+        assert rows == {("prod-1", _CAT): _FQN, ("prod-2", _CAT): _FQN}
+        assert len(conn._session.to("dataAssets/")) == 1
+
     def test_deleted_catalog_asset_has_a_null_fqn_and_the_others_land(self):
         # A stale relationship can point at a data asset deleted from the catalog.
         def data_asset(url, params):
