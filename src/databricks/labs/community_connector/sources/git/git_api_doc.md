@@ -7,7 +7,7 @@ Scope: any git repository reachable over `https`, `http`, `ssh`, `git` or `file`
 Git has no API key scheme. The connector supports three modes:
 
 - **None.** Public repositories over `https://`, `git://` or `file://`.
-- **HTTP Basic with a token.** The token is sent as an `Authorization: Basic base64(username:token)` header. The connector sets `http.<origin>/.extraHeader` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so the header is scoped to the repository's origin and is not sent on a redirect to another host. The token never appears in argv or in the URL. Default username `x-access-token`; hosts that need a named account set `username`. Plain `http://` is refused.
+- **HTTP Basic with a token.** The token is sent as an `Authorization: Basic base64(username:token)` header. The connector sets `http.<origin>/.extraHeader` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so the header is scoped to the repository's origin. Redirects are refused (`http.followRedirects=false`) because git does not re-check that scope when it follows a redirect, so the header could reach another host. The token never appears in argv or in the URL. Default username `x-access-token`; hosts that need a named account set `username`. Plain `http://` is refused.
 - **SSH key.** The private key is written to a 0600 file in a process-private directory. `GIT_SSH_COMMAND` runs `ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<file>`. Host checking is on by default and needs the host's known_hosts line.
 
 Environment for every git call: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=https:http:ssh:git:file`, `GIT_NO_LAZY_FETCH=1` (every command except fetch), and `HOME` set to the private directory. The environment starts empty apart from `PATH`, so caller `GIT_*` variables and credential helpers cannot change behaviour. `GIT_NO_LAZY_FETCH` is why the connector needs git 2.44: on a partial mirror a missing object fails at once rather than being fetched one object at a time.
@@ -118,14 +118,14 @@ Keys are unique within one repository. Git's SHA-1 object names are unique, and 
 Git has no cursor for "commits since X". The connector uses the commit graph instead:
 
 ```
-git log -z --format=<COMMIT_FORMAT> --skip=<skip> --max-count=<batch> [--since=<iso>] --stdin
+git log -z --format=<COMMIT_FORMAT> --skip=<skip> --max-count=<batch> [--since-as-filter=<iso>] --stdin
     stdin: <tip sha per line>
            ^<excluded sha per line>
 ```
 
 - **Tips.** Commit SHAs of the selected branches (glob-filtered on short names, default all) and, if `include_tags`, of tags. Annotated tags are peeled to their commit. Tags that point at trees or blobs are skipped.
 - **Excluded.** The SHAs of the tips that were fully read in earlier runs and still exist in the mirror. Objects that are missing are dropped from the list.
-- **Offset.** In-progress: `{"completed": {ref: sha}, "target": {ref: sha}, "exclude": [sha], "skip": n, "tips_digest": hex}`. Completed: `{"completed": {ref: sha}, "tips_digest": hex}`. `tips_digest` is the digest of the selected `ref name -> tip` map at the start of the walk. A missing offset is read as an empty completed set.
+- **Offset.** In-progress: `{"completed": {ref: sha}, "target": {ref: sha}, "exclude": [sha], "skip": n, "tips_digest": hex, "selection": {...}}`. Completed: `{"completed": {ref: sha}, "tips_digest": hex, "selection": {...}}`. `tips_digest` is the digest of the selected `ref name -> tip` map at the start of the walk. `selection` holds `repo_url`, `since`, `branches` and `include_tags` as the walk read them. A read whose selection differs from the offset's starts over with an empty completed set. A missing offset is read as an empty completed set.
 - **No-op check.** On the first call of a trigger (no `target`), the selected tips are read with `ls-remote`. If their digest equals the offset's `tips_digest`, the call returns the same offset without fetching. This is the termination of an unchanged read, and it costs one round trip.
 
 Reading rules:
@@ -133,9 +133,9 @@ Reading rules:
 1. A completed offset whose tips equal the live tips: return no rows and the same offset. This is the termination signal.
 2. A completed offset whose tips differ, or no offset: start a new walk. Pin the live tips as `target`, exclude the completed tips, and set `skip = 0`.
 3. An in-progress offset: if a pinned tip is missing from the mirror (force-pushed away and not refetched), restart at step 2 with the live tips. If an excluded tip has gone missing, restart the walk with `skip = 0`, because a changed exclusion set shifts the list. Otherwise continue at `skip`.
-4. Fetch up to `max_records_per_batch` commits. If fewer came back, the walk is complete: return the rows and `{"completed": target}`. Otherwise return the rows and `{"target", "exclude", "skip": skip + n}`.
+4. Fetch up to `max_records_per_batch` commits. If fewer came back, the walk is complete: return the rows and `{"completed": target, "tips_digest", "selection"}`. Otherwise return the rows and `{"completed", "target", "exclude", "skip": skip + n, "tips_digest", "selection"}`.
 
-The offset only moves forward, and it only describes commits that were emitted. A batch that stops mid-walk resumes at the exact `skip`. Commits are not skipped unless a pinned tip is force-pushed away mid-walk. Only a restart after a force push can emit a commit again.
+The offset only moves forward, and it only describes commits that were emitted. A batch that stops mid-walk resumes at the exact `skip`. Commits are not skipped unless a pinned tip is force-pushed away mid-walk. A commit is emitted again only after a restart: a force push that moves a pinned tip, an exclusion set that shrinks, a changed selection, or a mirror that had to be rebuilt. The primary key makes such re-emission idempotent for `cdc` tables.
 
 `--skip` walks from the tips on each batch, so a very large history costs O(n²/batch) commit visits in total. Raise `max_records_per_batch` to cut the number of pages; lower it if one batch is too slow. Each fetch writes a commit-graph, which makes every walk cheaper.
 
@@ -203,10 +203,10 @@ Timestamps are emitted as ISO 8601 strings with `+00:00`, which the framework pa
 
 | Option | Applies to | Default | Notes |
 |---|---|---|---|
-| `repo_url` | all | required | Validated: allowed scheme, no leading `-`, no whitespace or control characters, no credentials in the URL, `file://` needs an absolute path. Scp form `user@host:path` is accepted. |
+| `repo_url` | all | required | Validated: allowed scheme, no leading `-`, no whitespace, control characters, `?` or `#`, no credentials in the URL, `file://` needs an absolute path. Scp form `user@host:path` is accepted when the path has no `@` or `:`; the host is the text before the first colon. |
 | `branches` | `commits`, `file_changes` | all | Comma list of names or `fnmatch` globs. |
 | `include_tags` | `commits`, `file_changes` | `true` | `true` or `false`. |
-| `since` | `commits`, `file_changes` | none | ISO 8601. Naive values are read as UTC. Passed to `git log --since`, which compares committer date. |
+| `since` | `commits`, `file_changes` | none | ISO 8601. Naive values are read as UTC. Passed to `git log --since-as-filter`, which compares committer date and, unlike `--since`, does not stop at the first older commit. Dates before 1970-01-01 are refused, because git reads them as recent dates. |
 | `max_records_per_batch` | `commits`, `file_changes` | 10000 / 1000 | At least 1. For `file_changes` it counts commits. |
 | `ref` | `files` | `HEAD` | Leading `-` and control characters are rejected. |
 | `include_content` | `files` | `false` | `true` or `false`. Reads blob contents as described under File contents. |

@@ -47,6 +47,7 @@ DEFAULT_FILE_CHANGE_BATCH = 1000
 DEFAULT_MAX_FILE_BYTES = 1 << 20
 # Git's own binary test looks at the first 8000 bytes; this probe is the same idea.
 _BINARY_PROBE_BYTES = 8192
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _BRANCH_PREFIX = "refs/heads/"
 _TAG_PREFIX = "refs/tags/"
 _LOGGER = logging.getLogger(__name__)
@@ -108,6 +109,12 @@ def _parse_since(raw: Optional[str]) -> Optional[str]:
         ) from None
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)  # naive values are read as UTC
+    if value < _EPOCH:
+        # git's date parser reads years before 1970 as recent dates, so the walk would
+        # silently skip most of the history.
+        raise ValueError(
+            f"table option 'since' must be on or after 1970-01-01, got {raw!r}"
+        )
     return value.isoformat()
 
 
@@ -282,11 +289,9 @@ class GitLakeflowConnect(LakeflowConnect):
             remote = repo.remote_refs()
             selected = tip_digest(_select_refs(remote[0], options))
             if start.get("tips_digest") == selected:
-                return iter(()), {
-                    "completed": dict(start.get("completed") or {}),
-                    "tips_digest": selected,
-                    "selection": selection,
-                }
+                return iter(()), _history_offset(
+                    selection, dict(start.get("completed") or {}), selected
+                )
             repo.ensure_fetched(remote=remote)
         elif not _pinned_walk_is_local(repo, start):
             repo.ensure_fetched(force=True)
@@ -298,11 +303,7 @@ class GitLakeflowConnect(LakeflowConnect):
         if pinned is None:
             # Once the tips are fully read, return the same offset so the trigger ends.
             if live == completed:
-                return iter(()), {
-                    "completed": completed,
-                    "tips_digest": mirror_digest,
-                    "selection": selection,
-                }
+                return iter(()), _history_offset(selection, completed, mirror_digest)
             target, exclude, skip, digest = _restart_walk(repo, completed, live, mirror_digest)
         else:
             target = dict(pinned)
@@ -323,7 +324,7 @@ class GitLakeflowConnect(LakeflowConnect):
 
         shas = sorted(set(target.values()))
         if not shas:
-            return iter(()), {"completed": target, "tips_digest": digest, "selection": selection}
+            return iter(()), _history_offset(selection, target, digest)
 
         extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
         if options.since:
@@ -338,22 +339,28 @@ class GitLakeflowConnect(LakeflowConnect):
             count, rows = parse_change_records(raw, repo.url)
 
         if count < options.batch:
-            return iter(rows), {"completed": target, "tips_digest": digest, "selection": selection}
+            return iter(rows), _history_offset(selection, target, digest)
         # ``completed`` travels with the walk so a restart after a force push still
         # excludes what was already ingested.
-        return iter(rows), {
-            "completed": completed,
-            "target": target,
-            "exclude": exclude,
-            "skip": skip + count,
-            "tips_digest": digest,
-            "selection": selection,
-        }
+        return iter(rows), _history_offset(
+            selection,
+            completed,
+            digest,
+            target=target,
+            exclude=exclude,
+            skip=skip + count,
+        )
+
+
+def _history_offset(selection: dict, completed: dict, digest: str, **walk) -> dict:
+    """The offset a history read returns. Every shape carries the selection, or the walk restarts."""
+    return {"completed": completed, "tips_digest": digest, "selection": selection, **walk}
 
 
 def _history_selection(options: _Options) -> dict:
     """The commits a history walk selects, in the JSON form an offset stores."""
     return {
+        "repo_url": options.repo_url,
         "since": options.since,
         "branches": sorted(options.branches) if options.branches is not None else None,
         "include_tags": options.include_tags,

@@ -12,9 +12,9 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 FIELD_SEP = "\x1f"
-COMMIT_FORMAT = (
-    "--format=%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%B"
-)
+# Fields are NUL-separated: git allows any byte but NUL in a name, so a 0x1f inside an
+# identity cannot shift the fields that follow it.
+COMMIT_FORMAT = "--format=%H%x00%P%x00%T%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%B"
 # A commit header ("\x1e" + sha, parents, committer time) starts each commit in
 # the file-change output; the raw and numstat entries that follow it are
 # dispatched by their first byte.
@@ -55,6 +55,17 @@ def _text(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
+def _ref_text(raw: bytes) -> str:
+    """A ref name as text. Replacing invalid bytes could merge two refs into one."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(
+            "git returned a branch or tag name that is not valid UTF-8, which this connector "
+            "cannot read; rename that ref to read the repository"
+        ) from None
+
+
 def _path(raw: bytes) -> str:
     # Paths are not required to be UTF-8. A literal backslash is doubled before the
     # invalid bytes are written as \xNN, so no two byte strings share one escaped
@@ -63,14 +74,17 @@ def _path(raw: bytes) -> str:
 
 
 def parse_commit_records(raw: bytes, repo_url: str) -> list:
+    # Every record is ten NUL-terminated fields. The message may be empty, so the tokens
+    # are counted, not skipped when empty; only the final terminator is dropped.
+    tokens = raw.split(b"\0")
+    if tokens and tokens[-1].strip(b"\n") == b"":
+        tokens.pop()
+    if len(tokens) % 10:
+        raise ValueError(f"unexpected git log output with {len(tokens)} fields")
     rows = []
-    for record in raw.split(b"\0"):
-        record = record.lstrip(b"\n")
-        if not record:
-            continue
-        fields = _text(record).split(FIELD_SEP, 9)
-        if len(fields) != 10:
-            raise ValueError(f"unexpected git log record with {len(fields)} fields")
+    for start in range(0, len(tokens), 10):
+        fields = [_text(token) for token in tokens[start : start + 10]]
+        fields[0] = fields[0].lstrip("\n")
         sha, parents_raw, tree, an, ae, at, cn, ce, ct, message = fields
         message = message[:-1] if message.endswith("\n") else message
         parents = parents_raw.split()
@@ -176,7 +190,7 @@ def parse_ref_records(raw: bytes, peel: Callable[[str], Optional[tuple]]) -> lis
     for start in range(0, len(parts) - 8, 9):
         fields = [_text(part) for part in parts[start : start + 9]]
         # for-each-ref ends each record with a newline, so the next refname is prefixed by one.
-        fields[0] = fields[0].lstrip("\n")
+        fields[0] = _ref_text(parts[start].lstrip(b"\n"))
         refname, objectname, objecttype, peeled, peeled_type = fields[:5]
         tagger_name, tagger_email, tagger_date, contents = fields[5:9]
         is_branch = refname.startswith("refs/heads/")

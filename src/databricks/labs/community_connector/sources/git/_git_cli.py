@@ -123,6 +123,10 @@ def validate_repo_url(repo_url: str) -> str:
         raise ValueError("repo_url must not contain whitespace or control characters")
     if repo_url.startswith("-"):
         raise ValueError(f"repo_url must not start with '-': {repo_url!r}")
+    if "?" in repo_url or "#" in repo_url:
+        # urlsplit ends the authority at ? and #, while git and ssh read on, so a host
+        # check on the split URL can name a different host from the one git connects to.
+        raise ValueError("repo_url must not contain '?' or '#'")
 
     if "://" not in repo_url:
         if _SCP_LIKE_URL.match(repo_url):
@@ -180,6 +184,8 @@ def endpoint_of(url: str) -> tuple:
 def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
     """The endpoint that receives the credentials: an https origin, or an ssh host and port."""
     text = base_url.strip()
+    if "?" in text or "#" in text:
+        raise ValueError("base_url must not contain '?' or '#'")
     if auth_type == "https_token":
         parts = urlsplit(text)
         if parts.scheme.lower() != "https" or not parts.hostname:
@@ -297,6 +303,19 @@ KIND_SNAPSHOT = "snapshot"  # one resolved ref of the files table, fetched with 
 _KINDS = (KIND_REFS, KIND_TREELESS, KIND_FULL, KIND_SNAPSHOT)
 _SNAPSHOT_REF = "refs/lakeflow/snapshot"
 _LAZY_FETCH_VAR = "GIT_NO_LAZY_FETCH"
+# Written last in a mirror's setup, so a setup that failed partway is started again.
+_READY_MARKER = "lakeflow-ready"
+
+
+def _ref_output_text(out: bytes) -> str:
+    """ls-remote output as text. Ref names must decode: replacing bytes could merge two refs."""
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(
+            "git returned a branch or tag name that is not valid UTF-8, which this connector "
+            "cannot read; rename that ref to read the repository"
+        ) from None
 
 
 def tip_value(ref: dict) -> str:
@@ -541,7 +560,10 @@ class GitRepo:
                     *complete, pending = (pending + chunk).split(b"\0")
                     yield from complete
                 if pending:
-                    yield pending
+                    # Every record ends with NUL, so unterminated bytes mean a cut-short output.
+                    raise GitCommandError(
+                        f"git {args[0]} output ended in the middle of a record for {self.url}"
+                    )
             finally:
                 timer.cancel()
                 proc.stdout.close()
@@ -624,23 +646,31 @@ class GitRepo:
     # mirror lifecycle
     # ------------------------------------------------------------------
 
+    def _config(self, *args: str) -> None:
+        """Run ``git config`` during setup. Not via :meth:`_run`, which would re-enter setup."""
+        self._exec(self._argv(["config", *args]), ["config"])
+
     def _ensure_mirror(self) -> None:
         with _ROOT_LOCK:
-            if (self._mirror / "HEAD").exists():
+            ready = self._mirror / _READY_MARKER
+            if ready.exists():
                 return
-            # A mirror that was removed is created again, and nothing is known about its contents.
+            # A mirror without the marker is one whose setup failed partway, or one that was
+            # removed. Either way nothing is known about its contents, so it is built again.
+            shutil.rmtree(self._mirror, ignore_errors=True)
             self._synced = None
             self._complete = set()
             self._exec([self._git, "init", "--bare", "--quiet", str(self._mirror)], ["init"])
-            self._run(["config", "remote.origin.url", self.url])
+            self._config("remote.origin.url", self.url)
             if self.kind in (KIND_FULL, KIND_TREELESS):
                 # Commit-graph files make the paged `git log --skip` walks several times cheaper.
-                self._run(["config", "fetch.writeCommitGraph", "true"])
+                self._config("fetch.writeCommitGraph", "true")
             if self.kind == KIND_TREELESS:
                 # Declares the partial clone. A missing tree is then a promised object, and
                 # reads fail fast on it because lazy fetch is off.
-                self._run(["config", "remote.origin.promisor", "true"])
-                self._run(["config", "remote.origin.partialclonefilter", "tree:0"])
+                self._config("remote.origin.promisor", "true")
+                self._config("remote.origin.partialclonefilter", "tree:0")
+            ready.touch()
 
     def ensure_fetched(self, force: bool = False, remote: Optional[tuple] = None) -> None:
         """Bring the mirror's branches and tags up to the remote's, fetching only if they moved.
@@ -701,7 +731,7 @@ class GitRepo:
         out = self._run(
             ["ls-remote", "--symref", self.url, "HEAD", "refs/heads/*", "refs/tags/*"], lazy=True
         )
-        return parse_ls_remote(out.decode("utf-8", "replace"))
+        return parse_ls_remote(_ref_output_text(out))
 
     def resolve_remote_ref(self, ref: str) -> Optional[tuple]:
         """``(remote_name, commit_sha)`` of a branch, tag or HEAD on the remote, or None.
@@ -718,7 +748,7 @@ class GitRepo:
         else:
             names = (f"refs/tags/{ref}", f"refs/heads/{ref}")
         out = self._run(["ls-remote", "--symref", self.url, *names], lazy=True)
-        refs, _, head_sha = parse_ls_remote(out.decode("utf-8", "replace"))
+        refs, _, head_sha = parse_ls_remote(_ref_output_text(out))
         if names == ("HEAD",):
             return ("HEAD", head_sha) if head_sha else None
         tips = {r["ref_name"]: tip_value(r) for r in refs}

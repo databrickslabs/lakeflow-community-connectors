@@ -685,9 +685,9 @@ def register_lakeflow_source(spark):
     ########################################################
 
     FIELD_SEP = "\x1f"
-    COMMIT_FORMAT = (
-        "--format=%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%B"
-    )
+    # Fields are NUL-separated: git allows any byte but NUL in a name, so a 0x1f inside an
+    # identity cannot shift the fields that follow it.
+    COMMIT_FORMAT = "--format=%H%x00%P%x00%T%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%B"
     # A commit header ("\x1e" + sha, parents, committer time) starts each commit in
     # the file-change output; the raw and numstat entries that follow it are
     # dispatched by their first byte.
@@ -728,6 +728,17 @@ def register_lakeflow_source(spark):
         return raw.decode("utf-8", "replace")
 
 
+    def _ref_text(raw: bytes) -> str:
+        """A ref name as text. Replacing invalid bytes could merge two refs into one."""
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(
+                "git returned a branch or tag name that is not valid UTF-8, which this connector "
+                "cannot read; rename that ref to read the repository"
+            ) from None
+
+
     def _path(raw: bytes) -> str:
         # Paths are not required to be UTF-8. A literal backslash is doubled before the
         # invalid bytes are written as \xNN, so no two byte strings share one escaped
@@ -736,14 +747,17 @@ def register_lakeflow_source(spark):
 
 
     def parse_commit_records(raw: bytes, repo_url: str) -> list:
+        # Every record is ten NUL-terminated fields. The message may be empty, so the tokens
+        # are counted, not skipped when empty; only the final terminator is dropped.
+        tokens = raw.split(b"\0")
+        if tokens and tokens[-1].strip(b"\n") == b"":
+            tokens.pop()
+        if len(tokens) % 10:
+            raise ValueError(f"unexpected git log output with {len(tokens)} fields")
         rows = []
-        for record in raw.split(b"\0"):
-            record = record.lstrip(b"\n")
-            if not record:
-                continue
-            fields = _text(record).split(FIELD_SEP, 9)
-            if len(fields) != 10:
-                raise ValueError(f"unexpected git log record with {len(fields)} fields")
+        for start in range(0, len(tokens), 10):
+            fields = [_text(token) for token in tokens[start : start + 10]]
+            fields[0] = fields[0].lstrip("\n")
             sha, parents_raw, tree, an, ae, at, cn, ce, ct, message = fields
             message = message[:-1] if message.endswith("\n") else message
             parents = parents_raw.split()
@@ -849,7 +863,7 @@ def register_lakeflow_source(spark):
         for start in range(0, len(parts) - 8, 9):
             fields = [_text(part) for part in parts[start : start + 9]]
             # for-each-ref ends each record with a newline, so the next refname is prefixed by one.
-            fields[0] = fields[0].lstrip("\n")
+            fields[0] = _ref_text(parts[start].lstrip(b"\n"))
             refname, objectname, objecttype, peeled, peeled_type = fields[:5]
             tagger_name, tagger_email, tagger_date, contents = fields[5:9]
             is_branch = refname.startswith("refs/heads/")
@@ -996,6 +1010,10 @@ def register_lakeflow_source(spark):
             raise ValueError("repo_url must not contain whitespace or control characters")
         if repo_url.startswith("-"):
             raise ValueError(f"repo_url must not start with '-': {repo_url!r}")
+        if "?" in repo_url or "#" in repo_url:
+            # urlsplit ends the authority at ? and #, while git and ssh read on, so a host
+            # check on the split URL can name a different host from the one git connects to.
+            raise ValueError("repo_url must not contain '?' or '#'")
 
         if "://" not in repo_url:
             if _SCP_LIKE_URL.match(repo_url):
@@ -1053,6 +1071,8 @@ def register_lakeflow_source(spark):
     def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
         """The endpoint that receives the credentials: an https origin, or an ssh host and port."""
         text = base_url.strip()
+        if "?" in text or "#" in text:
+            raise ValueError("base_url must not contain '?' or '#'")
         if auth_type == "https_token":
             parts = urlsplit(text)
             if parts.scheme.lower() != "https" or not parts.hostname:
@@ -1170,6 +1190,19 @@ def register_lakeflow_source(spark):
     _KINDS = (KIND_REFS, KIND_TREELESS, KIND_FULL, KIND_SNAPSHOT)
     _SNAPSHOT_REF = "refs/lakeflow/snapshot"
     _LAZY_FETCH_VAR = "GIT_NO_LAZY_FETCH"
+    # Written last in a mirror's setup, so a setup that failed partway is started again.
+    _READY_MARKER = "lakeflow-ready"
+
+
+    def _ref_output_text(out: bytes) -> str:
+        """ls-remote output as text. Ref names must decode: replacing bytes could merge two refs."""
+        try:
+            return out.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(
+                "git returned a branch or tag name that is not valid UTF-8, which this connector "
+                "cannot read; rename that ref to read the repository"
+            ) from None
 
 
     def tip_value(ref: dict) -> str:
@@ -1414,7 +1447,10 @@ def register_lakeflow_source(spark):
                         *complete, pending = (pending + chunk).split(b"\0")
                         yield from complete
                     if pending:
-                        yield pending
+                        # Every record ends with NUL, so unterminated bytes mean a cut-short output.
+                        raise GitCommandError(
+                            f"git {args[0]} output ended in the middle of a record for {self.url}"
+                        )
                 finally:
                     timer.cancel()
                     proc.stdout.close()
@@ -1497,23 +1533,31 @@ def register_lakeflow_source(spark):
         # mirror lifecycle
         # ------------------------------------------------------------------
 
+        def _config(self, *args: str) -> None:
+            """Run ``git config`` during setup. Not via :meth:`_run`, which would re-enter setup."""
+            self._exec(self._argv(["config", *args]), ["config"])
+
         def _ensure_mirror(self) -> None:
             with _ROOT_LOCK:
-                if (self._mirror / "HEAD").exists():
+                ready = self._mirror / _READY_MARKER
+                if ready.exists():
                     return
-                # A mirror that was removed is created again, and nothing is known about its contents.
+                # A mirror without the marker is one whose setup failed partway, or one that was
+                # removed. Either way nothing is known about its contents, so it is built again.
+                shutil.rmtree(self._mirror, ignore_errors=True)
                 self._synced = None
                 self._complete = set()
                 self._exec([self._git, "init", "--bare", "--quiet", str(self._mirror)], ["init"])
-                self._run(["config", "remote.origin.url", self.url])
+                self._config("remote.origin.url", self.url)
                 if self.kind in (KIND_FULL, KIND_TREELESS):
                     # Commit-graph files make the paged `git log --skip` walks several times cheaper.
-                    self._run(["config", "fetch.writeCommitGraph", "true"])
+                    self._config("fetch.writeCommitGraph", "true")
                 if self.kind == KIND_TREELESS:
                     # Declares the partial clone. A missing tree is then a promised object, and
                     # reads fail fast on it because lazy fetch is off.
-                    self._run(["config", "remote.origin.promisor", "true"])
-                    self._run(["config", "remote.origin.partialclonefilter", "tree:0"])
+                    self._config("remote.origin.promisor", "true")
+                    self._config("remote.origin.partialclonefilter", "tree:0")
+                ready.touch()
 
         def ensure_fetched(self, force: bool = False, remote: Optional[tuple] = None) -> None:
             """Bring the mirror's branches and tags up to the remote's, fetching only if they moved.
@@ -1574,7 +1618,7 @@ def register_lakeflow_source(spark):
             out = self._run(
                 ["ls-remote", "--symref", self.url, "HEAD", "refs/heads/*", "refs/tags/*"], lazy=True
             )
-            return parse_ls_remote(out.decode("utf-8", "replace"))
+            return parse_ls_remote(_ref_output_text(out))
 
         def resolve_remote_ref(self, ref: str) -> Optional[tuple]:
             """``(remote_name, commit_sha)`` of a branch, tag or HEAD on the remote, or None.
@@ -1591,7 +1635,7 @@ def register_lakeflow_source(spark):
             else:
                 names = (f"refs/tags/{ref}", f"refs/heads/{ref}")
             out = self._run(["ls-remote", "--symref", self.url, *names], lazy=True)
-            refs, _, head_sha = parse_ls_remote(out.decode("utf-8", "replace"))
+            refs, _, head_sha = parse_ls_remote(_ref_output_text(out))
             if names == ("HEAD",):
                 return ("HEAD", head_sha) if head_sha else None
             tips = {r["ref_name"]: tip_value(r) for r in refs}
@@ -1826,6 +1870,7 @@ def register_lakeflow_source(spark):
     DEFAULT_MAX_FILE_BYTES = 1 << 20
     # Git's own binary test looks at the first 8000 bytes; this probe is the same idea.
     _BINARY_PROBE_BYTES = 8192
+    _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
     _BRANCH_PREFIX = "refs/heads/"
     _TAG_PREFIX = "refs/tags/"
     _LOGGER = logging.getLogger(__name__)
@@ -1887,6 +1932,12 @@ def register_lakeflow_source(spark):
             ) from None
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)  # naive values are read as UTC
+        if value < _EPOCH:
+            # git's date parser reads years before 1970 as recent dates, so the walk would
+            # silently skip most of the history.
+            raise ValueError(
+                f"table option 'since' must be on or after 1970-01-01, got {raw!r}"
+            )
         return value.isoformat()
 
 
@@ -2061,11 +2112,9 @@ def register_lakeflow_source(spark):
                 remote = repo.remote_refs()
                 selected = tip_digest(_select_refs(remote[0], options))
                 if start.get("tips_digest") == selected:
-                    return iter(()), {
-                        "completed": dict(start.get("completed") or {}),
-                        "tips_digest": selected,
-                        "selection": selection,
-                    }
+                    return iter(()), _history_offset(
+                        selection, dict(start.get("completed") or {}), selected
+                    )
                 repo.ensure_fetched(remote=remote)
             elif not _pinned_walk_is_local(repo, start):
                 repo.ensure_fetched(force=True)
@@ -2077,11 +2126,7 @@ def register_lakeflow_source(spark):
             if pinned is None:
                 # Once the tips are fully read, return the same offset so the trigger ends.
                 if live == completed:
-                    return iter(()), {
-                        "completed": completed,
-                        "tips_digest": mirror_digest,
-                        "selection": selection,
-                    }
+                    return iter(()), _history_offset(selection, completed, mirror_digest)
                 target, exclude, skip, digest = _restart_walk(repo, completed, live, mirror_digest)
             else:
                 target = dict(pinned)
@@ -2102,7 +2147,7 @@ def register_lakeflow_source(spark):
 
             shas = sorted(set(target.values()))
             if not shas:
-                return iter(()), {"completed": target, "tips_digest": digest, "selection": selection}
+                return iter(()), _history_offset(selection, target, digest)
 
             extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
             if options.since:
@@ -2117,22 +2162,28 @@ def register_lakeflow_source(spark):
                 count, rows = parse_change_records(raw, repo.url)
 
             if count < options.batch:
-                return iter(rows), {"completed": target, "tips_digest": digest, "selection": selection}
+                return iter(rows), _history_offset(selection, target, digest)
             # ``completed`` travels with the walk so a restart after a force push still
             # excludes what was already ingested.
-            return iter(rows), {
-                "completed": completed,
-                "target": target,
-                "exclude": exclude,
-                "skip": skip + count,
-                "tips_digest": digest,
-                "selection": selection,
-            }
+            return iter(rows), _history_offset(
+                selection,
+                completed,
+                digest,
+                target=target,
+                exclude=exclude,
+                skip=skip + count,
+            )
+
+
+    def _history_offset(selection: dict, completed: dict, digest: str, **walk) -> dict:
+        """The offset a history read returns. Every shape carries the selection, or the walk restarts."""
+        return {"completed": completed, "tips_digest": digest, "selection": selection, **walk}
 
 
     def _history_selection(options: _Options) -> dict:
         """The commits a history walk selects, in the JSON form an offset stores."""
         return {
+            "repo_url": options.repo_url,
             "since": options.since,
             "branches": sorted(options.branches) if options.branches is not None else None,
             "include_tags": options.include_tags,

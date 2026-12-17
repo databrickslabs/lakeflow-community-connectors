@@ -112,10 +112,10 @@ Set these inside `table_configuration`, next to the common options.
 
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
-| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). Whitespace and control characters are rejected. |
+| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). Whitespace, control characters, `?` and `#` are rejected. |
 | `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. |
 | `include_tags` | `commits`, `file_changes` | No | `true` | `true` includes history reachable only from tags. `false` walks only the selected branches. Must be `true` or `false`. |
-| `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
+| `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. Dates before 1970-01-01 are refused. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
 | `max_records_per_batch` | `commits`, `file_changes` | No | `10000` for `commits`, `1000` for `file_changes` | Commits read per batch. For `file_changes` every row of a commit stays in the same batch, so a batch can hold more rows than the number of commits given here. Must be a whole number of at least 1. |
 | `ref` | `files` | No | `HEAD` | Branch, tag or commit whose tree is listed. `HEAD` follows the repository's default branch. |
 | `include_content` | `files` | No | `false` | `true` reads each file's contents into `content`, along with `content_sha256`, `is_binary`, `content_is_lossy` and `content_skipped_reason`. Contents are read only for blobs within `max_file_bytes`. Must be `true` or `false`. |
@@ -219,7 +219,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 #### Troubleshooting
 
 **Common issues:**
-- `needs the 'git' executable on PATH` or `needs git 2.31 or newer`: install or upgrade git on the pipeline's environment.
+- `needs the 'git' executable on PATH` or `needs git 2.44 or newer`: install or upgrade git on the pipeline's environment.
 - `repo_url scheme ... is not allowed` or `must not embed credentials`: use one of the accepted URL forms and move credentials to the `auth_type` parameters.
 - `git ls-remote failed` or `git fetch failed` with an authentication or permission message from the host: check the token's scope, or that the deploy key is registered on the repository. Error text never includes the token or key.
 - `repo_url ... must name the host of base_url`: a table is on a different host from the connection's `base_url`. Move the table to that host, or create a connection for the other host.
@@ -288,6 +288,8 @@ Example table configuration:
 - Shallow history is never used for `commits` or `file_changes`. `files` fetches one ref with depth 1, which holds the tree and contents of that ref.
 - `files` is a snapshot and has no incremental mode (see "Why `files` is a snapshot").
 - `ssh_key` has not been tested against a live SSH server in this release; the unit tests cover its URL validation, key-file permissions and host-key settings only.
+- A branch or tag whose name is not valid UTF-8 makes every `refs`, `tags` and history read fail with an error that says so. Rename the ref to read the repository.
+- A git command that runs longer than 15 minutes is stopped as a whole, including the time the pipeline takes to consume its rows. A very large first fetch, or a `files` read with `include_content` on a very large tree, can therefore never finish within that limit.
 
 ## References
 

@@ -1370,6 +1370,8 @@ def test_widening_branches_and_tags_after_a_run_reads_the_new_history(tmp_path):
         {"repo_url": _url(repo), "branches": "main", "include_tags": "false"},
     )
     assert {r["sha"] for r in first} == {main}
+    assert offset["selection"]["branches"] == ["main"]
+    assert offset["selection"]["include_tags"] is False
 
     second, _ = _drain(
         GitLakeflowConnect({}),
@@ -1465,6 +1467,7 @@ def test_commit_dated_after_year_9999_is_read_with_null_committer_at(tmp_path, t
 
     dated = {r["sha"]: r["committer_at"] for r in records if r["sha"] == future}
     assert dated == {future: None}
+    assert GitLakeflowConnect({}).get_table_schema(table, {})["committer_at"].nullable
     assert {r["committer_at"] for r in records if r["sha"] != future} == {
         "2020-01-01T00:00:00+00:00"
     }
@@ -1492,7 +1495,7 @@ def test_annotated_tag_recreated_on_the_same_commit_refreshes_tags(tmp_path):
         "git@evil.example:x@github.com:org/repo.git",
         "git@github.com:org@evil.example/repo.git",
         "git@github.com:org/repo:name.git",
-        "git@x@github.com:org/repo.git",
+        "git@github.com:org/a@b.git",
     ],
 )
 def test_scp_url_with_an_extra_at_or_colon_is_rejected(repo_url):
@@ -1519,3 +1522,136 @@ def test_scp_base_url_cannot_name_a_host_past_an_at_sign():
                 "base_url": "git@evil.example:x@github.com",
             }
         )
+
+
+@pytest.mark.parametrize("since", ["1900-01-01", "1969-06-01T00:00:00Z"])
+def test_since_before_1970_is_refused_instead_of_misread(tmp_path, since):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+
+    with pytest.raises(ValueError, match="'since'"):
+        GitLakeflowConnect({}).read_table(
+            "commits", {}, {"repo_url": _url(repo), "since": since}
+        )
+
+
+def test_identity_names_with_unit_separator_keep_their_fields(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    weird = "a\x1f1000\x1fb"
+    dates = {"GIT_AUTHOR_DATE": "@1577836800 +0000", "GIT_COMMITTER_DATE": "@1577836800 +0000"}
+    (repo / "f").write_text("1")
+    _git(repo, "add", "-A")
+    _git(
+        repo,
+        "commit",
+        "-q",
+        "-m",
+        "msg",
+        env={**dates, "GIT_AUTHOR_NAME": weird, "GIT_COMMITTER_NAME": weird},
+    )
+    _git(
+        repo,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "--allow-empty-message",
+        "-m",
+        "",
+        env={**dates, "GIT_AUTHOR_NAME": "plain", "GIT_COMMITTER_NAME": "plain"},
+    )
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+    by_name = {r["author_name"]: r for r in records}
+
+    assert set(by_name) == {weird, "plain"}
+    assert by_name[weird]["committer_name"] == weird
+    assert by_name[weird]["author_email"] == "author@example.com"
+    assert by_name[weird]["committer_at"] == "2020-01-01T00:00:00+00:00"
+    assert by_name[weird]["subject"] == "msg"
+    assert by_name["plain"]["subject"] == ""
+    assert by_name["plain"]["committer_at"] == "2020-01-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "ssh://github.com?@evil.example/org/repo.git",
+        "ssh://github.com#@evil.example/org/repo.git",
+        "git://example.com/repo.git?x",
+        "https://github.com/org/repo.git#frag",
+    ],
+)
+def test_repo_url_with_query_or_fragment_is_rejected(repo_url):
+    with pytest.raises(ValueError):
+        validate_repo_url(repo_url)
+
+
+def test_base_url_with_query_or_fragment_is_rejected():
+    with pytest.raises(ValueError):
+        GitLakeflowConnect(
+            {
+                "auth_type": "ssh_key",
+                "ssh_private_key": "KEY",
+                "ssh_known_hosts": "github.com ssh-ed25519 AAAA",
+                "base_url": "ssh://github.com?@evil.example",
+            }
+        )
+
+
+def test_repointed_table_reads_the_same_history_from_its_new_url(tmp_path):
+    origin = _init_repo(tmp_path / "origin")
+    first = _commit(origin, "c1", files={"a": "1"})
+    second = _commit(origin, "c2", files={"b": "2"})
+    copy = tmp_path / "copy"
+    _git(tmp_path, "clone", "-q", _url(origin), str(copy))
+
+    before, offset = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(origin)})
+    assert {r["sha"] for r in before} == {first, second}
+
+    after, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(copy)}, start=offset)
+
+    assert {r["sha"] for r in after} == {first, second}
+
+
+def test_tag_name_that_is_not_utf8_is_an_error_not_a_collision(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    _commit(repo, "c2", files={"b": "2"})
+    # Git accepts any byte in a ref name. The name is the invalid byte 0xff, which
+    # decodes to nothing valid, so two such names would collide once replaced.
+    _git(repo, "tag", os.fsdecode(b"t\xff"), "HEAD~1")
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})
+
+
+def test_output_that_ends_mid_record_is_an_error_not_a_partial_row(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    mirror = GitRepo(_url(repo), GitAuth(), KIND_FULL)
+    monkeypatch.setattr(mirror, "_argv", lambda args: ["printf", "truncated"])
+
+    with pytest.raises(GitCommandError, match="middle of a record"):
+        list(mirror.stream_nul_records(["ls-tree"]))
+
+
+def test_mirror_whose_setup_failed_partway_is_set_up_again_on_the_next_read(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    url = _url(repo)
+    real_config = GitRepo._config
+    failed_once = []
+
+    def fail_first_config(self, *args):
+        if not failed_once:
+            failed_once.append(True)
+            raise GitCommandError("simulated failure while configuring the mirror")
+        return real_config(self, *args)
+
+    monkeypatch.setattr(GitRepo, "_config", fail_first_config)
+    with pytest.raises(GitCommandError):
+        GitLakeflowConnect({}).read_table("commits", {}, {"repo_url": url})
+    monkeypatch.setattr(GitRepo, "_config", real_config)
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+    assert len(records) == 1
