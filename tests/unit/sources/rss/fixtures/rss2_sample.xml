@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Example Daily</title>
+    <link>https://news.example.com/</link>
+    <description>Daily example news</description>
+    <language>en-us</language>
+    <lastBuildDate>Tue, 15 Dec 2026 09:00:00 +0000</lastBuildDate>
+    <generator>ExampleCMS 4.2</generator>
+    <ttl>60</ttl>
+    <image>
+      <url>/static/logo.png</url>
+      <title>Example Daily</title>
+      <link>https://news.example.com/</link>
+    </image>
+    <item>
+      <title>First story</title>
+      <link>/stories/1</link>
+      <guid isPermaLink="false">story-1</guid>
+      <pubDate>Mon, 14 Dec 2026 08:30:00 -0500</pubDate>
+      <description>Short summary of the first story.</description>
+      <author>editor@example.com (Jane Editor)</author>
+      <dc:creator>Jane Reporter</dc:creator>
+      <category>World</category>
+      <category>Politics</category>
+      <comments>https://news.example.com/stories/1#comments</comments>
+      <enclosure url="/media/1.mp3" type="audio/mpeg" length="123456"/>
+      <media:content url="https://cdn.example.com/1.jpg" type="image/jpeg" fileSize="2048"/>
+      <source url="https://wire.example.org/rss">Wire Service</source>
+      <content:encoded><![CDATA[<p>Full <b>story</b> body.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Second story</title>
+      <link>https://news.example.com/stories/2</link>
+      <guid>story-2</guid>
+      <pubDate>Tue, 15 Dec 2026 10:15:00 GMT</pubDate>
+      <dc:date>2026-12-15T10:15:00Z</dc:date>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://blog.example.net/posts/" xml:lang="en">
+  <title>Example Blog</title>
+  <subtitle>Engineering notes</subtitle>
+  <link rel="alternate" href="https://blog.example.net/"/>
+  <link rel="self" href="https://blog.example.net/feed.atom"/>
+  <updated>2026-12-12T07:00:00Z</updated>
+  <generator>Example Atom Writer</generator>
+  <logo>https://blog.example.net/logo.png</logo>
+  <entry>
+    <id>urn:uuid:60a76c80-d399-11d9-b93C-0003939e0af6</id>
+    <title>Shipping a parser</title>
+    <link rel="alternate" href="2026/parser.html"/>
+    <link rel="enclosure" type="audio/ogg" href="media/parser.ogg" length="9001"/>
+    <link rel="replies" href="2026/parser.html#comments"/>
+    <published>2026-12-11T16:45:00+02:00</published>
+    <updated>2026-12-12T07:00:00Z</updated>
+    <author>
+      <name>Sam Writer</name>
+      <email>sam@example.net</email>
+      <uri>https://example.net/~sam</uri>
+    </author>
+    <category term="engineering"/>
+    <category term="parsing"/>
+    <summary>How we ship it.</summary>
+    <content type="html">&lt;p&gt;Escaped &lt;em&gt;html&lt;/em&gt;.&lt;/p&gt;</content>
+    <source>
+      <title>Upstream Planet</title>
+      <link rel="alternate" href="https://planet.example.org/"/>
+    </source>
+  </entry>
+  <entry>
+    <id>urn:uuid:second-entry</id>
+    <title>No dates here</title>
+    <link href="https://blog.example.net/undated"/>
+    <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Markup <strong>kept</strong>.</p></div></content>
+  </entry>
+</feed>
