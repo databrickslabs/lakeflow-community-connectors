@@ -1,9 +1,9 @@
 """Tests for the iCalendar LakeflowConnect connector.
 
-Everything here is hermetic: HTTP is mocked with ``responses`` and the fixture
-calendars live next to this file. The shared ``LakeflowConnectTests`` harness is
-used for the interface contract only, because its default setup installs a
-simulator that proxies live HTTP.
+Everything here is hermetic. The focused tests mock HTTP with ``responses`` and read
+the fixture calendars next to this file. The shared ``LakeflowConnectTests`` harness
+runs the interface contract against the simulator spec in
+``source_simulator/specs/ical``, which serves the corpus as a VCALENDAR.
 """
 
 import hashlib
@@ -13,6 +13,7 @@ import pickle
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import requests
@@ -601,38 +602,66 @@ def test_every_request_has_a_user_agent(mock_http):
 # ----------------------------------------------------------------------
 
 
-class TestIcalContract(LakeflowConnectTests):
-    """Runs the shared interface checks against the fixture calendar, offline.
+HARNESS_NOW = datetime(2026, 3, 10, 12, tzinfo=timezone.utc)
 
-    The default ``setup_class`` installs a simulator in live mode, which would proxy
-    real HTTP. Here ``responses`` serves the fixture instead.
+
+class _HarnessClock(datetime):
+    """Fixed clock for the simulated read; the corpus series are dated around HARNESS_NOW."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return HARNESS_NOW.astimezone(tz) if tz else HARNESS_NOW
+
+
+class TestIcalContract(LakeflowConnectTests):
+    """Runs the shared interface checks against the simulated calendar, offline.
+
+    The simulator serves ``specs/ical/corpus/team_calendar.json`` as a VCALENDAR at
+    ``/ical/team.ics``. The occurrence window depends on the clock, so the clock is
+    pinned for the class to keep the results deterministic.
     """
 
     connector_class = IcalLakeflowConnect
-    replay_config: dict = {}
+    simulator_source = "ical"
+    # Stand-in values for every connection option __init__ reads. The simulator does not
+    # check them; bearer auth with base_url makes the reads send and scope credentials.
+    replay_config = {
+        "auth_type": "bearer",
+        "token": "replay-only-token",
+        "username": "replay-only-user",
+        "password": "replay-only-password",
+        "base_url": CAL_BASE,
+        "extra_headers": '{"X-Api-Version": "2"}',
+        "user_agent": "lakeflow-ical-connector/0.1",
+        "timeout_seconds": "30",
+        "max_retries": "3",
+    }
+    table_configs = {
+        "events": {"calendar_url": CAL_URL},
+        "occurrences": {"calendar_url": CAL_URL, "expand_past_days": "60",
+                        "expand_future_days": "120"},
+        "calendars": {"calendar_url": CAL_URL},
+    }
     sample_records = 50
-    _mock = None
+    _clock_patch = None
 
     @classmethod
     def setup_class(cls):
-        cls._mock = responses.RequestsMock(assert_all_requests_are_fired=False)
-        cls._mock.start()
-        cls._mock.add(responses.GET, CAL_URL, body=_fixture("recurrence.ics"))
-        cls.table_configs = {
-            "events": {"calendar_url": CAL_URL},
-            "occurrences": {"calendar_url": CAL_URL, "expand_past_days": "60",
-                            "expand_future_days": "120"},
-            "calendars": {"calendar_url": CAL_URL},
-        }
-        cls.config = {}
-        cls.connector = IcalLakeflowConnect(cls.config)
+        clock_patch = mock.patch.object(ical_module, "datetime", _HarnessClock)
+        clock_patch.start()
+        try:
+            super().setup_class()
+        except Exception:
+            clock_patch.stop()
+            raise
+        cls._clock_patch = clock_patch
 
     @classmethod
     def teardown_class(cls):
-        if cls._mock is not None:
-            cls._mock.stop()
-            cls._mock.reset()
-            cls._mock = None
+        super().teardown_class()
+        if cls._clock_patch is not None:
+            cls._clock_patch.stop()
+            cls._clock_patch = None
 
 
 def test_fixture_rows_parse_against_declared_schemas(mock_http):
