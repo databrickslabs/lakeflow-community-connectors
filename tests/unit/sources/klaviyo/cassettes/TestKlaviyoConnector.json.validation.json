@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "generated_at": "2026-12-17T09:42:34.933202Z",
+  "generated_at": "2026-12-17T19:57:24.495863Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/campaigns/",
-      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-17T09%3A41%3A53Z%29",
+      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-17T19%3A57%3A01Z%29",
       "status": "validated",
       "calls": 4,
       "matched": 4,
