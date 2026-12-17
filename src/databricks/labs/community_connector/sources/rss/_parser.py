@@ -6,6 +6,7 @@ timezone-aware UTC ``datetime`` objects; the connector converts them to ISO stri
 
 import codecs
 import hashlib
+import json
 import logging
 import re
 import xml.etree.ElementTree as ET
@@ -46,6 +47,11 @@ _BYTE_ORDER_MARKS = (
 _XML_DECLARATION_ENCODING = re.compile(
     rb"^\s*(?:\xef\xbb\xbf)?<\?xml[^>]*encoding\s*=", re.IGNORECASE
 )
+_PROLOG_ENCODING = re.compile(
+    rb"^\s*<\?xml[^>]*encoding\s*=\s*[\"']([A-Za-z0-9._-]+)[\"']", re.IGNORECASE
+)
+# Encodings expat decodes itself. Any other declared encoding is decoded here first.
+_EXPAT_ENCODINGS = frozenset({"utf-8", "utf-16", "ascii", "iso8859-1"})
 _CHARSET_PARAM = re.compile(r"charset\s*=\s*\"?([^\";\s]+)", re.IGNORECASE)
 _NUMERIC_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
 _ISO_FRACTION = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
@@ -95,6 +101,8 @@ def decode_document(
       with the output capped at ``max_bytes`` to stop decompression bombs.
     * A byte order mark picks the encoding and beats the HTTP charset, which often
       labels a body the wrong way.
+    * A prolog encoding that expat cannot decode itself (for example gb2312 or
+      shift_jis) is decoded here.
     * Without a mark, when the XML prolog has no encoding and HTTP declares a charset,
       the bytes are decoded with that charset. Otherwise ElementTree reads the prolog.
     """
@@ -107,6 +115,19 @@ def decode_document(
                 return raw.decode(codec)
             except UnicodeDecodeError as exc:
                 raise ValueError(f"Feed bytes are not valid {codec} text.") from exc
+
+    declared = _PROLOG_ENCODING.search(raw)
+    if declared:
+        name = declared.group(1).decode("ascii")
+        try:
+            codec = codecs.lookup(name).name
+        except LookupError:
+            codec = None  # Unknown names are left to expat, which reports them.
+        if codec is not None and codec not in _EXPAT_ENCODINGS:
+            try:
+                return raw.decode(name)
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Feed bytes are not valid {name} text.") from exc
 
     if http_charset and not _XML_DECLARATION_ENCODING.search(raw):
         try:
@@ -647,11 +668,26 @@ def _resolve_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     An explicit id that repeats keeps its first entry. The later copy cannot be told
     apart from the first, and dates are not compared because a mistyped date would win.
-    A derived id that repeats gets an ordinal (``#2``, ``#3``), so entries that share
-    every identity field are all kept.
+
+    A derived id that repeats is made unique by a digest of the entry's own content, so
+    the id follows the entry and not its position: a new entry above it does not move
+    the key onto another entry's row. Entries whose content is identical as well get an
+    ordinal (``#2``, ``#3``) in document order, so none is dropped.
     """
     seen_explicit: set[str] = set()
-    derived_counts: Counter = Counter()
+    derived = [item for item in items if item["raw_guid"] is None]
+    shared = Counter(item["item_id"] for item in derived)
+    for item in derived:
+        if shared[item["item_id"]] > 1:
+            item["item_id"] = f"{item['item_id']}#{_content_digest(item)}"
+    repeats: Counter = Counter()
+    final_counts = Counter(item["item_id"] for item in derived)
+    for item in derived:
+        if final_counts[item["item_id"]] > 1:
+            repeats[item["item_id"]] += 1
+            if repeats[item["item_id"]] > 1:
+                item["item_id"] = f"{item['item_id']}#{repeats[item['item_id']]}"
+
     kept = []
     for item in items:
         if item["raw_guid"] is not None:
@@ -659,13 +695,15 @@ def _resolve_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 logger.warning("Feed repeats an item id; keeping the first entry for it.")
                 continue
             seen_explicit.add(item["item_id"])
-        else:
-            base = item["item_id"]
-            derived_counts[base] += 1
-            if derived_counts[base] > 1:
-                item["item_id"] = f"{base}#{derived_counts[base]}"
         kept.append(item)
     return kept
+
+
+def _content_digest(item: dict[str, Any]) -> str:
+    material = {key: value for key, value in item.items() if key != "item_id"}
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:12]
 
 
 def _base_of(element: ET.Element, parents: dict, feed_base: str) -> str:

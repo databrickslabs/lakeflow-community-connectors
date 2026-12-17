@@ -72,7 +72,7 @@ Feeds have no key of their own. The connector builds one.
 
 - `items` primary key: `(feed_url, item_id)`.
   - `item_id` is the RSS 2.0 `guid` text, the RSS 1.0 `rdf:about` value, or the Atom `id` text, when present.
-  - When none is present, `item_id` is `sha256:` followed by the SHA-256 of the link and the normalised published date, joined by a unit separator. An entry with no link uses its title in place of the link. The same entry gives the same id on every read. Entries that share an id this way are numbered `#2`, `#3` in document order.
+  - When none is present, `item_id` is `sha256:` followed by the SHA-256 of the link and the normalised published date, joined by a unit separator. An entry with no link uses its title in place of the link. The same entry gives the same id on every read. Entries that share an id this way get a `#` suffix from a digest of their content, and identical entries are numbered `#2`, `#3` in document order.
   - If one document repeats an explicit `item_id`, the first entry is kept.
 - `feeds` primary key: `feed_url`.
 

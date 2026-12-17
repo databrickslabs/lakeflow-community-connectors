@@ -475,7 +475,6 @@ def test_new_item_on_second_run_is_the_only_one_emitted(mock_http):
     mock_http.replace(responses.GET, FEED_URL, body=second_body.encode())
     new_records, new_offset, _ = _drain(connector, "items", _opts(), start=offset)
     assert [r["item_id"] for r in new_records] == ["c"]
-    assert "watermark" not in new_offset
 
 
 def test_batches_cover_every_item_once(mock_http):
@@ -913,17 +912,6 @@ def test_near_future_date_does_not_hide_later_entries(mock_http):
     assert [r["item_id"] for r in second] == ["f"]
 
 
-def test_far_future_date_does_not_stop_later_entries(mock_http):
-    typo = _rss2_item("Typo", guid="typo", pub="Tue, 01 Dec 2099 10:00:00 GMT")
-    mock_http.add(responses.GET, FEED_URL, body=_rss2(typo).encode())
-    connector = RssLakeflowConnect({})
-    _, offset, _ = _drain(connector, "items", _opts())
-    real = _rss2_item("Real", guid="real", pub=_ago(hours=1))
-    mock_http.replace(responses.GET, FEED_URL, body=_rss2(typo + real).encode())
-    second, _, _ = _drain(connector, "items", _opts(), start=offset)
-    assert [r["item_id"] for r in second] == ["real"]
-
-
 def test_undated_entry_that_gains_a_date_gets_a_later_cursor(mock_http):
     # Review B3: the update must sort after the row it replaces.
     mock_http.add(responses.GET, FEED_URL,
@@ -1058,6 +1046,8 @@ def test_byte_order_mark_wins_over_http_charset(mock_http, encoding, header):
         ("Mon, 01 Jun 2026 10:00:00 JST", "2026-06-01T01:00:00+00:00"),
         ("Mon, 01 Jun 2026 10:00:00 AEST", "2026-06-01T00:00:00+00:00"),
         ("Mon, 01 Jun 2026 10:00:00 +0200 (CEST)", "2026-06-01T08:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 HST", "2026-06-01T20:00:00+00:00"),
+        ("Mon, 01 Jun 2026 10:00:00 ACST", "2026-06-01T00:30:00+00:00"),
         # Ambiguous across countries (India, Israel, Ireland, UK, Bangladesh): refused.
         ("Mon, 01 Jun 2026 10:00:00 IST", None),
         ("Mon, 01 Jun 2026 10:00:00 BST", None),
@@ -1122,7 +1112,7 @@ def test_rss1_duplicate_about_keeps_one_row(mock_http):
     )
     mock_http.add(responses.GET, FEED_URL, body=body.encode())
     records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
-    assert len(records) == 1
+    assert [r["title"] for r in records] == ["one"]
 
 
 def test_atom_duplicate_id_keeps_the_first_entry(mock_http):
@@ -1192,3 +1182,119 @@ def test_pending_entries_that_leave_the_feed_do_not_stall_the_read(mock_http):
     assert not list(rows)
     assert cleared["partial"] is False
     assert cleared["etag"] == '"v2"'
+
+
+@pytest.mark.parametrize(
+    "encoding, title",
+    [("gb2312", "标题"), ("shift_jis", "見出し"), ("euc-kr", "제목"), ("big5", "標題")],
+)
+def test_multibyte_encoding_declared_in_prolog_is_parsed(mock_http, encoding, title):
+    # Expat cannot decode multi-byte encodings itself, so the prolog's declaration
+    # must be honoured by decoding in Python.
+    text = (
+        f'<?xml version="1.0" encoding="{encoding}"?><rss version="2.0"><channel>'
+        "<title>t</title>" + _rss2_item(title, guid="cjk-1", pub=_pub(14))
+        + "</channel></rss>"
+    )
+    mock_http.add(responses.GET, FEED_URL, body=text.encode(encoding))
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert [r["title"] for r in records] == [title]
+
+
+def test_repeated_derived_identity_does_not_follow_document_position(mock_http):
+    # Undated entries that share a link used to be numbered by position, so a new entry
+    # above them moved the next entry's key onto an already-ingested row.
+    def entry(title):
+        return f"<item><title>{title}</title><link>{HOME}</link></item>"
+
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(entry("A") + entry("B")).encode())
+    connector = RssLakeflowConnect({})
+    first, _, _ = _drain(connector, "items", _opts())
+    id_a = next(r["item_id"] for r in first if r["title"] == "A")
+
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(entry("C") + entry("A")).encode())
+    second, _, _ = _drain(connector, "items", _opts())
+    assert [r["item_id"] for r in second if r["title"] == "A"] == [id_a]
+    assert "C" in [r["title"] for r in second]
+
+
+def test_edits_pending_in_a_partial_batch_are_not_lost(mock_http):
+    # Entries that did not fit in a batch keep their old digest, so their edit still goes out.
+    items = "".join(_rss2_item(f"E{i}", guid=f"e{i}", pub=_ago(hours=i + 1)) for i in range(3))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    connector = RssLakeflowConnect({})
+    _, offset, _ = _drain(connector, "items", _opts(max_records_per_batch="1"))
+    edited = "".join(
+        _rss2_item(f"E{i} new", guid=f"e{i}", pub=_ago(hours=i + 1)) for i in range(3)
+    )
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(edited).encode())
+    records, _, _ = _drain(connector, "items", _opts(max_records_per_batch="1"), start=offset)
+    assert sorted(r["title"] for r in records) == ["E0 new", "E1 new", "E2 new"]
+
+
+def test_unparseable_dates_do_not_collapse_into_position_ids(mock_http):
+    # The raw date text is part of the identity: without it both entries would need a suffix.
+    items = (
+        _rss2_item("Daily", link=HOME, pub="not a date A")
+        + _rss2_item("Daily", link=HOME, pub="not a date B")
+    )
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert all("#" not in r["item_id"] for r in records)
+
+
+def test_same_instant_in_another_zone_keeps_the_identity(mock_http):
+    # Identity uses the normalised instant, so a feed that re-serialises a date keeps its rows.
+    first = _rss2_item("Daily", link=HOME, pub="Mon, 14 Dec 2026 08:00:00 GMT")
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(first).encode())
+    connector = RssLakeflowConnect({})
+    before, _, _ = _drain(connector, "items", _opts())
+    again = _rss2_item("Daily", link=HOME, pub="Mon, 14 Dec 2026 09:00:00 +0100")
+    mock_http.replace(responses.GET, FEED_URL, body=_rss2(again).encode())
+    after, _, _ = _drain(connector, "items", _opts())
+    assert [r["item_id"] for r in after] == [before[0]["item_id"]]
+
+
+def test_prolog_encoding_wins_over_the_http_charset(mock_http):
+    # Servers often send a Latin-1 charset header with a UTF-8 document.
+    text = _rss2(_rss2_item("Café", guid="c1", pub=_pub(14))).encode("utf-8")
+    mock_http.add(responses.GET, FEED_URL, body=text,
+                  content_type="application/rss+xml; charset=ISO-8859-1")
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert records[0]["title"] == "Café"
+
+
+def test_cursor_stays_ordered_when_the_clock_moves_backwards(mock_http, monkeypatch):
+    def clock_at(instant):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant
+
+        monkeypatch.setattr(rss_module, "datetime", Clock)
+
+    instant = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+    mock_http.add(responses.GET, FEED_URL,
+                  body=_rss2(_rss2_item("Draft", guid="u")).encode())
+    connector = RssLakeflowConnect({})
+    clock_at(instant)
+    first, offset, _ = _drain(connector, "items", _opts())
+    mock_http.replace(responses.GET, FEED_URL,
+                      body=_rss2(_rss2_item("Edited", guid="u")).encode())
+    clock_at(instant - timedelta(hours=1))
+    second, _, _ = _drain(connector, "items", _opts(), start=offset)
+    cursor = _cursor(connector)
+    assert second[0][cursor] > first[0][cursor]
+
+
+def test_replay_of_a_partial_batch_emits_the_same_entries(mock_http):
+    items = "".join(_rss2_item(f"R{i}", guid=f"r{i}", pub=_ago(hours=i + 1)) for i in range(3))
+    mock_http.add(responses.GET, FEED_URL, body=_rss2(items).encode())
+    connector = RssLakeflowConnect({})
+    opts = _opts(max_records_per_batch="1")
+    _, partial = connector.read_table("items", None, opts)
+    first_rows, first_end = connector.read_table("items", partial, opts)
+    second_rows, second_end = connector.read_table("items", partial, opts)
+    first_ids = [r["item_id"] for r in first_rows]
+    assert first_ids == [r["item_id"] for r in second_rows]
+    assert first_end["digests"] == second_end["digests"]

@@ -93,7 +93,7 @@ An entry with no usable `updated` or `published` date is handled like any other:
 
 - An entry with a `guid`, an RSS 1.0 `rdf:about`, or an Atom `id` is identified by that value, verbatim.
 - An entry without one is identified by its link and its published date. When the date does not parse, the raw date text is used. An entry with no link is identified by its title and published date instead. Because an edited title does not change an entry that has a link, a title fix updates the row rather than adding one.
-- Entries that share a derived identity within one document are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped. If the feed reorders identical entries, their numbers follow the new order.
+- Entries that share a derived identity within one document are told apart by a short digest of their own content, so an entry keeps its id when other entries are added or reordered. Entries identical in every field are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped.
 - If one document repeats an explicit id, the first entry is kept and a warning is logged. The connector does not compare the dates of repeated entries.
 
 ## Limitations
@@ -101,7 +101,7 @@ An entry with no usable `updated` or `published` date is handled like any other:
 - **No deletes.** An entry that leaves the feed stays in the destination. To rebuild the table from the feed's current window, run a full refresh of `items`.
 - **Re-emission after leaving the window.** An entry that leaves the feed and later returns with the same content is emitted again, because its digest was dropped. Under SCD type 2 this adds one history row.
 - **Dates are not checked.** A feed's dates are stored as published. A mistyped date appears in `published_at` or `updated_at` as written.
-- **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset. The connector stops the replay with a warning. The records it returns are the same entries. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
+- **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset, and the connector stops it with a warning. The replay returns what the live feed holds now, not the logged batch. An entry of the logged batch that has already left the feed is not returned, and the next batch does not emit it, because the offset records it as emitted. It stays missing until its content changes. If the feed later returns an entry to the content the offset recorded, a replayed newer version is not corrected. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
 - **Only the feed's window.** History older than the feed's own window is not available.
 
 ### Retries and errors
