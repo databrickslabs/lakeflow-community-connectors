@@ -22,6 +22,13 @@ endpoints:
     corpus: urls
     handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.sitemaps:serve_sitemap
 
+  # The connector's fallback when robots.txt names no sitemap. This site has none, so it
+  # answers 404, and the explicit entry keeps the page catch-all from serving it.
+  - path: "/sitemap.xml"
+    method: GET
+    corpus: urls
+    handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.sitemaps:serve_sitemap
+
   - path: "/{slug}"
     method: GET
     corpus: pages
