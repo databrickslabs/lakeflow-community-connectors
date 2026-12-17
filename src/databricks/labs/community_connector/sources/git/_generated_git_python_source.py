@@ -56,6 +56,7 @@ import atexit
 import base64
 import fnmatch
 import hashlib
+import ipaddress
 import logging
 import math
 import shlex
@@ -1074,6 +1075,25 @@ def register_lakeflow_source(spark):
         if scheme == "ssh":
             return ("ssh", parts.hostname, parts.port or 22)
         return scheme, parts.hostname, parts.port
+
+
+    def is_local_repo(repo_url: str) -> bool:
+        """True when git reads the repository from this machine.
+
+        That is a file:// URL, or a loopback host: an ssh or git daemon on this machine reads the
+        local disk for the caller, and a server on it can expose the same disk.
+        """
+        scheme, host, _ = endpoint_of(repo_url)
+        if scheme == "file":
+            return True
+        if not host:
+            return False
+        if host == "localhost" or host.endswith(".localhost"):
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
 
 
     def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
@@ -2096,6 +2116,11 @@ def register_lakeflow_source(spark):
             self._auth = GitAuth.from_options(options)
             # Credentials are sent only to this endpoint, so a table cannot name another host.
             self._base_endpoint = _base_endpoint_option(options, self._auth)
+            # Read from the connection options only. A table option of the same name must not
+            # enable local repositories (see _check_local_repo).
+            self._allow_local_repos = parse_bool_option(
+                options.get("allow_local_repos"), "allow_local_repos", default=False
+            )
             # The mirrors this instance has used. The mirrors are shared by every instance in
             # the process (see _MIRRORS), so instances do not clone the same repository twice.
             self._repos: dict[str, GitRepo] = {}
@@ -2110,6 +2135,16 @@ def register_lakeflow_source(spark):
                 "for https_token, same host and port for ssh_key), because credentials are sent "
                 f"only to base_url. This table is on {describe_endpoint(endpoint_of(repo_url))}, "
                 f"and base_url is on {describe_endpoint(self._base_endpoint)}."
+            )
+
+        def _check_local_repo(self, repo_url: str) -> None:
+            # The message names the endpoint's kind, not the URL, so no path or credential is echoed.
+            if self._allow_local_repos or not is_local_repo(repo_url):
+                return
+            raise ValueError(
+                "table option 'repo_url' names a repository on this machine (a file:// URL or a "
+                "loopback host), which is refused by default. To read it, set the connection "
+                "option 'allow_local_repos' to 'true'. A table option cannot enable it."
             )
 
         def _use(self, repo: GitRepo) -> GitRepo:
@@ -2135,6 +2170,7 @@ def register_lakeflow_source(spark):
             _check_table(table_name)
             options = _parse_options(table_name, table_options)
             self._check_repo_endpoint(options.repo_url)
+            self._check_local_repo(options.repo_url)
             start = dict(start_offset or {})
             if table_name in HISTORY_TABLES:
                 return self._read_history(table_name, start, options)

@@ -9,6 +9,7 @@ error text is redacted before it is raised.
 import atexit
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -190,6 +191,25 @@ def endpoint_of(url: str) -> tuple:
     if scheme == "ssh":
         return ("ssh", parts.hostname, parts.port or 22)
     return scheme, parts.hostname, parts.port
+
+
+def is_local_repo(repo_url: str) -> bool:
+    """True when git reads the repository from this machine.
+
+    That is a file:// URL, or a loopback host: an ssh or git daemon on this machine reads the
+    local disk for the caller, and a server on it can expose the same disk.
+    """
+    scheme, host, _ = endpoint_of(repo_url)
+    if scheme == "file":
+        return True
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def base_endpoint_of(base_url: str, auth_type: str) -> tuple:

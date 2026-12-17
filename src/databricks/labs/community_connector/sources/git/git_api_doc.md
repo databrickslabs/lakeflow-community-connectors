@@ -1,12 +1,12 @@
 # **Git Protocol API Documentation**
 
-Scope: any git repository reachable over `https`, `http`, `ssh`, `git` or `file`. The connector reads repositories through git's own plumbing, not a hosting API, so there is no REST surface, pagination token, or rate limit. This document covers the git commands the connector runs, the output formats it parses, and the ingestion semantics those formats support. Every command and format below was checked against a local git 2.54 install with `file://` repositories. Target runtime: git 2.47 on serverless, which has the same flags used here.
+Scope: any git repository reachable over `https`, `http`, `ssh` or `git`, and a `file` repository or a loopback host when the connection sets `allow_local_repos` to `true`. The connector reads repositories through git's own plumbing, not a hosting API, so there is no REST surface, pagination token, or rate limit. This document covers the git commands the connector runs, the output formats it parses, and the ingestion semantics those formats support. Every command and format below was checked against a local git 2.54 install with `file://` repositories. Target runtime: git 2.47 on serverless, which has the same flags used here.
 
 ## **Authorization**
 
 Git has no API key scheme. The connector supports three modes:
 
-- **None.** Public repositories over `https://`, `git://` or `file://`.
+- **None.** Public repositories over `https://` or `git://`. A `file://` repository or loopback host needs `allow_local_repos` = `true` on the connection (see the README, Local repositories).
 - **HTTP Basic with a token.** The token is sent as an `Authorization: Basic base64(username:token)` header. The connector sets `http.<origin>/.extraHeader` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so the header is scoped to the repository's origin. Redirects are refused (`http.followRedirects=false`) because git does not re-check that scope when it follows a redirect, so the header could reach another host. The token never appears in argv or in the URL. Default username `x-access-token`; hosts that need a named account set `username`. Plain `http://` is refused.
 - **SSH key.** The private key is written to a 0600 file in a process-private directory. `GIT_SSH_COMMAND` runs `ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<file>`. Host checking is on by default and needs the host's known_hosts line.
 
@@ -109,7 +109,7 @@ Keys are unique within one repository. Git's SHA-1 object names are unique, and 
 
 - **`commits`: `cdc`**, cursor `committer_at`. Commits are immutable, so an upsert on `(repo_url, sha)` is idempotent. `append` would duplicate rows whenever a restarted connector re-walks history after a force push.
 - **`file_changes`: `cdc`**, cursor `committer_at`, same reasoning on `(repo_url, sha, path)`.
-- **`refs`, `tags`, `files`: `snapshot`.** Branches, tags and trees move, so the full state is read each run. Snapshot apply deletes rows that are not returned, which is the intended result.
+- **`refs`, `tags`, `files`: `snapshot`.** Branches, tags and trees move, so the full state is read each run. Snapshot apply deletes rows that are not returned, which is the intended result. An empty result is a valid answer and deletes the target rows: `refs` for an empty repository, `tags` for a repository with no tags, `files` for a tree with no files or when the path filters match nothing. A failed git command raises instead, so it never produces an empty snapshot.
 
 ## **Read API for Data Retrieval**
 

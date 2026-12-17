@@ -1,6 +1,6 @@
 # Lakeflow Git Community Connector
 
-This documentation provides setup instructions and reference information for the Git source connector. The connector reads any git repository that is reachable over the git protocol (`https://`, `http://`, `ssh://`, `git://`, scp-style `user@host:path`, or `file://`). It reads the repository itself, so it works with GitHub, GitLab, Bitbucket, Azure DevOps, self-hosted servers and local bare repositories alike. It does not call a hosting API.
+This documentation provides setup instructions and reference information for the Git source connector. The connector reads any git repository that is reachable over the git protocol (`https://`, `http://`, `ssh://`, `git://`, scp-style `user@host:path`, or `file://` when `allow_local_repos` is `true`). It reads the repository itself, so it works with GitHub, GitLab, Bitbucket, Azure DevOps, self-hosted servers and local bare repositories alike. It does not call a hosting API.
 
 ## Prerequisites
 
@@ -23,6 +23,7 @@ Set `auth_type` to choose how the connector authenticates. It defaults to `none`
 | `ssh_private_key` | string (secret) | Yes for `ssh_key` | OpenSSH private key that can read the repository. |
 | `ssh_known_hosts` | string | Yes for `ssh_key` unless host checking is off | The `known_hosts` line for the repository host, for example the output of `ssh-keyscan -t ed25519 <host>`. |
 | `ssh_strict_host_key_checking` | string | No | `true` (default) verifies the host key against `ssh_known_hosts`. `false` accepts any host key, which exposes the connection to man-in-the-middle attacks. |
+| `allow_local_repos` | string | No | `"true"` lets a table's `repo_url` name a repository on this machine: a `file://` URL or a loopback host (`localhost`, `127.0.0.0/8`, `::1`). Must be `true` or `false`. Default `false`. See [Local repositories](#local-repositories). |
 
 The repository URL is a table option, not a connection parameter. With `auth_type = none` one connection can read any repositories. When `auth_type` is set, the credentials go only to `base_url`, so every table's `repo_url` must name `base_url`'s host (and port). A table on another host fails with an error that names both hosts. To read repositories on several hosts with credentials, create one connection per host.
 
@@ -36,9 +37,17 @@ repo_url,branches,include_tags,since,max_records_per_batch,ref,include_content,m
 
 ### Getting the required parameters
 
-- **Public repository.** Use `auth_type = none`. The `https://`, `git://` and `file://` forms need no credentials.
+- **Public repository.** Use `auth_type = none`. The `https://` and `git://` forms need no credentials. A `file://` repository also needs `allow_local_repos = "true"` (see [Local repositories](#local-repositories)).
 - **Token over https.** Create a personal access token on your host with read access to the repository (for GitHub, a fine-grained token with *Contents: read*). Set `auth_type = https_token`, `token` to the token, and `base_url` to the host's origin, for example `https://github.com`. Use an `https://` URL on that host: the connector refuses to send a token over plain `http://`.
 - **SSH deploy key.** Create an SSH key pair, add the public key to the repository as a read-only deploy key, and paste the private key into `ssh_private_key`. Run `ssh-keyscan -t ed25519 <host>` and paste the output into `ssh_known_hosts`. Set `base_url` to `ssh://<host>` (or `git@<host>`). Use an `ssh://` or `user@host:path` URL on that host.
+
+### Local repositories
+
+A `file://` URL, or a host that is loopback (`localhost`, `127.0.0.0/8`, `::1`), names a repository on the machine that runs the pipeline. The connector refuses those by default with an error that names `allow_local_repos`, because a table option is written by whoever can edit a pipeline spec, and without the check that person could read any git repository on the compute's disk.
+
+Set `allow_local_repos` to `"true"` on the **connection** only when the repository is there on purpose: fixtures in tests, or a repository mounted on the compute. The flag is read from the connection options when the connector is created, and a table option of the same name is never consulted. The Spark path hands the connector one merged option dictionary, so the connector cannot tell the two apart by origin. The platform's `externalOptionsAllowList` is what keeps a table option of this name out, so keep `allow_local_repos` out of `external_options_allowlist`. Bare filesystem paths (`/abs/path`, `./path`) were never accepted and are still refused.
+
+When credentials are set, the origin check for `base_url` runs first. A local URL on another host fails that check; a local URL on `base_url`'s host still needs `allow_local_repos`.
 
 Credentials are sent only to `base_url`. The token is scoped to that origin for every request, and redirects are refused while `https_token` is set (git would otherwise send the header to whichever host a redirect names). A repository that has moved must be configured at its new URL. With `auth_type = none` no credentials exist, so redirects are followed as git does by default.
 
@@ -112,7 +121,7 @@ Set these inside `table_configuration`, next to the common options.
 
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
-| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). Whitespace, control characters, `?` and `#` are rejected. |
+| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). `file:///abs/path` and loopback hosts are refused unless the connection sets `allow_local_repos` to `true` (see [Local repositories](#local-repositories)). Whitespace, control characters, `?` and `#` are rejected. |
 | `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. Tags are not filtered by this option: they still count unless `include_tags` is `false`. |
 | `include_tags` | `commits`, `file_changes` | No | `true` | `true` includes history reachable only from tags. `false` walks only the selected branches. Must be `true` or `false`. |
 | `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. Dates before 1970-01-01 are refused. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
@@ -155,6 +164,16 @@ Options are validated before any git command runs. A bad value raises an error t
   - A submodule has `content_skipped_reason` `not_a_blob`.
   - Git LFS files are read as their pointer text, because the LFS object is not in the repository.
 - `files` rows are the listing after `include_paths` and `exclude_paths`. A path left out by a filter is absent from the snapshot, which is what snapshot semantics need.
+
+### Empty results
+
+`refs`, `tags` and `files` are snapshots, so each run replaces the target rows with what the read returned. An empty result is therefore a real answer that deletes every target row, and the connector does not treat it as an error. Each case below is a healthy read:
+
+- `refs` is empty only when the remote advertises no branch or tag, which is an empty repository. Git errors raise, so a failed `ls-remote` never becomes an empty snapshot.
+- `tags` is empty for a repository with no tags.
+- `files` is empty when the ref's tree has no files, or when `include_paths` and `exclude_paths` leave none.
+
+If a target table must not be emptied, do not point a snapshot at a repository that can become empty, or filter the table downstream.
 
 ## How to Run
 
@@ -222,6 +241,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - `needs the 'git' executable on PATH` or `needs git 2.44 or newer`: install or upgrade git on the pipeline's environment.
 - `repo_url scheme ... is not allowed` or `must not embed credentials`: use one of the accepted URL forms and move credentials to the `auth_type` parameters.
 - `git ls-remote failed` or `git fetch failed` with an authentication or permission message from the host: check the token's scope, or that the deploy key is registered on the repository. Error text never includes the token or key.
+- `table option 'repo_url' names a repository on this machine`: the URL is `file://` or a loopback host and the connection does not set `allow_local_repos` to `true`. Set it on the connection, not in the table, and only for a repository that is there on purpose.
 - `table option 'repo_url' must match base_url`: a table is on a different host from the connection's `base_url`. Move the table to that host, or create a connection for the other host.
 - `returned error: 301` (or 302, 307, 308) with `auth_type = https_token`: the repository was moved, and redirects are refused so the token stays on `base_url`. Set `repo_url` to the new address.
 - `Host key verification failed`: add the host's current `known_hosts` line to `ssh_known_hosts`.

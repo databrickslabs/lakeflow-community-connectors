@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from databricks.labs.community_connector.sources.git import _git_cli
 from databricks.labs.community_connector.sources.git._git_cli import (
@@ -33,6 +34,7 @@ from databricks.labs.community_connector.sources.git._git_cli import (
     GitRepo,
     base_endpoint_of,
     endpoint_of,
+    is_local_repo,
     same_endpoint,
     validate_repo_url,
 )
@@ -109,6 +111,11 @@ def _url(repo: Path) -> str:
     return f"file://{repo}"
 
 
+def _local_connector() -> GitLakeflowConnect:
+    """A connector that may read the local file:// fixtures, which the default refuses."""
+    return GitLakeflowConnect({"allow_local_repos": "true"})
+
+
 def _drain(connector, table, options, start=None, max_calls=500):
     """Call read_table until the offset stops changing, the way a trigger does."""
     offset = start if start is not None else {}
@@ -152,7 +159,8 @@ def _build_fixture_repo(root: Path) -> Path:
 
 class TestGitConnector(LakeflowConnectTests):
     connector_class = GitLakeflowConnect
-    replay_config: dict = {}
+    # The fixture repository is a file:// URL, so the connection has to allow local repositories.
+    replay_config: dict = {"allow_local_repos": "true"}
     sample_records = 50
 
     @classmethod
@@ -184,7 +192,7 @@ def test_initial_read_emits_each_commit_once(tmp_path):
     shas = [_commit(repo, f"c{i}", files={f"f{i}.txt": "x"}) for i in range(5)]
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
 
-    records, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    records, offset = _drain(_local_connector(), "commits", options)
 
     emitted = [r["sha"] for r in records]
     assert sorted(emitted) == sorted(shas)
@@ -196,9 +204,9 @@ def test_second_read_without_changes_is_empty_and_keeps_offset(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     options = {"repo_url": _url(repo)}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
 
-    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, same = _drain(_local_connector(), "commits", options, start=offset)
 
     assert not records
     assert same == offset
@@ -208,10 +216,10 @@ def test_second_read_emits_only_new_commits(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
     new_sha = _commit(repo, "c2", files={"b": "2"})
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
 
     assert [r["sha"] for r in records] == [new_sha]
 
@@ -221,14 +229,14 @@ def test_force_push_emits_rewritten_history_without_loss(tmp_path):
     c1 = _commit(repo, "c1", files={"a": "1"})
     _commit(repo, "c2", files={"b": "2"})
     options = {"repo_url": _url(repo)}
-    first_records, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    first_records, offset = _drain(_local_connector(), "commits", options)
     assert len(first_records) == 2
 
     _git(repo, "reset", "-q", "--hard", c1)
     rewritten = _commit(repo, "d1 after force push", files={"d": "4"})
 
     # Same process: the old tip object is still in the mirror.
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
     assert [r["sha"] for r in records] == [rewritten]
 
 
@@ -237,7 +245,7 @@ def test_force_push_with_fresh_mirror_does_not_lose_rewritten_history(tmp_path):
     c1 = _commit(repo, "c1", files={"a": "1"})
     _commit(repo, "c2", files={"b": "2"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
 
     _git(repo, "reset", "-q", "--hard", c1)
     rewritten = _commit(repo, "d1", files={"d": "4"})
@@ -246,7 +254,7 @@ def test_force_push_with_fresh_mirror_does_not_lose_rewritten_history(tmp_path):
     # A new process starts with no mirror, so the old tips are unavailable.
     shutil.rmtree(_mirror_dir(_url(repo)))
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
 
     emitted = {r["sha"] for r in records}
     assert {rewritten, d2, c1} <= emitted
@@ -261,9 +269,9 @@ def test_interrupted_batch_resumes_without_duplicates_across_triggers(tmp_path):
     offset = {}
     # Each trigger uses a new connector instance, as the framework does.
     for _ in range(3):
-        iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+        iterator, offset = _local_connector().read_table("commits", offset, options)
         emitted.extend(r["sha"] for r in iterator)
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
     emitted.extend(r["sha"] for r in records)
 
     assert sorted(emitted) == sorted(shas)
@@ -274,7 +282,7 @@ def test_merge_commit_is_flagged_with_two_parents(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     options = {"repo_url": _url(repo)}
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+    records, _ = _drain(_local_connector(), "commits", options)
 
     merges = [r for r in records if r["is_merge"]]
     assert len(merges) == 1
@@ -288,7 +296,7 @@ def test_since_limits_commits_by_committer_date(tmp_path):
     new = _commit(repo, "new", files={"b": "2"}, when=1_735_689_600)  # 2025-01-01
     options = {"repo_url": _url(repo), "since": "2024-01-01"}
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+    records, _ = _drain(_local_connector(), "commits", options)
 
     assert [r["sha"] for r in records] == [new]
     assert old not in {r["sha"] for r in records}
@@ -298,7 +306,7 @@ def test_commit_row_fields_are_utc_and_escaped_text(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     options = {"repo_url": _url(repo)}
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+    records, _ = _drain(_local_connector(), "commits", options)
 
     tricky = [r for r in records if r["subject"] == "Add unicode dir"]
     assert len(tricky) == 1
@@ -317,7 +325,7 @@ def test_file_changes_report_rename_binary_and_unicode_paths(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
 
-    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
+    records, _ = _drain(_local_connector(), "file_changes", options)
 
     by_path = {(r["sha"], r["path"]): r for r in records}
     rename = [r for r in records if r["change_type"] == "R"]
@@ -342,7 +350,7 @@ def test_merge_file_changes_are_relative_to_first_parent(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     options = {"repo_url": _url(repo)}
 
-    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
+    records, _ = _drain(_local_connector(), "file_changes", options)
 
     merge_sha = _git(repo, "rev-parse", "main")
     merge_rows = [r for r in records if r["sha"] == merge_sha]
@@ -353,8 +361,8 @@ def test_file_changes_converge_when_batched_by_commit(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
 
-    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
-    all_rows, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": _url(repo)})
+    records, _ = _drain(_local_connector(), "file_changes", options)
+    all_rows, _ = _drain(_local_connector(), "file_changes", {"repo_url": _url(repo)})
 
     assert sorted((r["sha"], r["path"]) for r in records) == sorted(
         (r["sha"], r["path"]) for r in all_rows
@@ -369,7 +377,7 @@ def test_file_changes_converge_when_batched_by_commit(tmp_path):
 def test_refs_list_branches_and_tags_with_peeled_targets(tmp_path):
     repo = _build_fixture_repo(tmp_path)
 
-    records, _ = GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})
+    records, _ = _local_connector().read_table("refs", {}, {"repo_url": _url(repo)})
     refs = {r["ref_name"]: r for r in records}
 
     assert refs["refs/heads/main"]["ref_type"] == "branch"
@@ -384,7 +392,7 @@ def test_refs_list_branches_and_tags_with_peeled_targets(tmp_path):
 def test_tags_distinguish_annotated_from_lightweight(tmp_path):
     repo = _build_fixture_repo(tmp_path)
 
-    records, _ = GitLakeflowConnect({}).read_table("tags", {}, {"repo_url": _url(repo)})
+    records, _ = _local_connector().read_table("tags", {}, {"repo_url": _url(repo)})
     tags = {r["tag_name"]: r for r in records}
 
     assert set(tags) == {"v1", "lw"}
@@ -402,7 +410,7 @@ def test_files_snapshot_lists_tree_at_ref(tmp_path):
     repo = _build_fixture_repo(tmp_path)
     head = _git(repo, "rev-parse", "main")
 
-    records, offset = GitLakeflowConnect({}).read_table(
+    records, offset = _local_connector().read_table(
         "files", {}, {"repo_url": _url(repo)}
     )
     rows = list(records)
@@ -419,7 +427,7 @@ def test_files_snapshot_lists_tree_at_ref(tmp_path):
 def test_files_snapshot_honours_ref_option(tmp_path):
     repo = _build_fixture_repo(tmp_path)
 
-    records, _ = GitLakeflowConnect({}).read_table(
+    records, _ = _local_connector().read_table(
         "files", {}, {"repo_url": _url(repo), "ref": "feature"}
     )
     paths = {r["path"] for r in records}
@@ -443,7 +451,7 @@ def test_branch_glob_and_include_tags_select_commit_tips(tmp_path):
     _git(repo, "branch", "-D", "scratch")
 
     release_only, _ = _drain(
-        GitLakeflowConnect({}),
+        _local_connector(),
         "commits",
         {"repo_url": _url(repo), "branches": "release/*", "include_tags": "false"},
     )
@@ -451,10 +459,10 @@ def test_branch_glob_and_include_tags_select_commit_tips(tmp_path):
     # tag are left out.
     assert {r["sha"] for r in release_only} == {main_only, release}
 
-    everything, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+    everything, _ = _drain(_local_connector(), "commits", {"repo_url": _url(repo)})
     assert scratch in {r["sha"] for r in everything}
     no_tags, _ = _drain(
-        GitLakeflowConnect({}), "commits", {"repo_url": _url(repo), "include_tags": "false"}
+        _local_connector(), "commits", {"repo_url": _url(repo), "include_tags": "false"}
     )
     assert scratch not in {r["sha"] for r in no_tags}
 
@@ -463,13 +471,13 @@ def test_empty_repository_reads_nothing_and_converges(tmp_path):
     repo = _init_repo(tmp_path / "empty")
     options = {"repo_url": _url(repo)}
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
-    refs, _ = GitLakeflowConnect({}).read_table("refs", {}, options)
+    records, _ = _drain(_local_connector(), "commits", options)
+    refs, _ = _local_connector().read_table("refs", {}, options)
 
     assert not records
     assert not list(refs)
     with pytest.raises(ValueError, match="does not resolve"):
-        GitLakeflowConnect({}).read_table("files", {}, options)
+        _local_connector().read_table("files", {}, options)
 
 
 # ----------------------------------------------------------------------
@@ -613,7 +621,7 @@ def test_bad_batch_size_names_the_option(tmp_path, value):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     with pytest.raises(ValueError, match="max_records_per_batch"):
-        GitLakeflowConnect({}).read_table(
+        _local_connector().read_table(
             "commits", {}, {"repo_url": _url(repo), "max_records_per_batch": value}
         )
 
@@ -622,24 +630,24 @@ def test_bad_since_and_include_tags_name_the_option(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     with pytest.raises(ValueError, match="'since'"):
-        GitLakeflowConnect({}).read_table(
+        _local_connector().read_table(
             "commits", {}, {"repo_url": _url(repo), "since": "last tuesday"}
         )
     with pytest.raises(ValueError, match="'include_tags'"):
-        GitLakeflowConnect({}).read_table(
+        _local_connector().read_table(
             "commits", {}, {"repo_url": _url(repo), "include_tags": "maybe"}
         )
 
 
 def test_missing_repo_url_is_named_and_unknown_table_is_rejected():
     with pytest.raises(ValueError, match="'repo_url' is required"):
-        GitLakeflowConnect({}).read_table("commits", {}, {})
+        _local_connector().read_table("commits", {}, {})
     with pytest.raises(ValueError, match="Unknown table"):
-        GitLakeflowConnect({}).read_table_metadata("nope", {})
+        _local_connector().read_table_metadata("nope", {})
 
 
 def test_table_metadata_matches_documented_ingestion_types():
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
     assert connector.read_table_metadata("commits", {})["ingestion_type"] == "cdc"
     assert connector.read_table_metadata("file_changes", {})["primary_keys"] == [
         "repo_url",
@@ -659,9 +667,9 @@ def test_nested_and_tree_tags_resolve_to_commits_or_are_skipped(tmp_path):
 
     refs = {
         r["ref_name"]: r
-        for r in GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})[0]
+        for r in _local_connector().read_table("refs", {}, {"repo_url": _url(repo)})[0]
     }
-    commits, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+    commits, _ = _drain(_local_connector(), "commits", {"repo_url": _url(repo)})
 
     assert refs["refs/tags/outer"]["peeled_sha"] == head
     assert refs["refs/tags/treetag"]["peeled_sha"] == _git(repo, "rev-parse", "HEAD^{tree}")
@@ -673,7 +681,7 @@ def test_connector_instance_sees_commits_pushed_after_its_last_read(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "one", files={"a": "1"})
     options = {"repo_url": _url(repo)}
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
     _, offset = _drain(connector, "commits", options)
 
     later = _commit(repo, "two", files={"b": "2"})
@@ -690,17 +698,17 @@ def test_pinned_walk_is_not_shifted_by_commits_pushed_mid_pagination(tmp_path):
     emitted = []
     offset = {}
     # Finish the pinned walk one trigger at a time; each trigger is a new instance.
-    iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+    iterator, offset = _local_connector().read_table("commits", offset, options)
     emitted.extend(r["sha"] for r in iterator)
     assert "target" in offset
     late = _commit(repo, "pushed mid-walk")
     while "target" in offset:
-        iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+        iterator, offset = _local_connector().read_table("commits", offset, options)
         emitted.extend(r["sha"] for r in iterator)
 
     assert sorted(emitted) == sorted(shas)
     assert len(emitted) == len(set(emitted))
-    later, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    later, _ = _drain(_local_connector(), "commits", options, start=offset)
     assert [r["sha"] for r in later] == [late]
 
 
@@ -711,29 +719,29 @@ def test_pinned_walk_resumed_in_a_new_process_after_a_mid_walk_push_still_reads_
     for i in range(8):
         _commit(repo, f"c{i}", files={f"f{i}": "x"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
-    iterator, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    iterator, offset = _local_connector().read_table("commits", {}, options)
     list(iterator)
     assert "target" in offset
     late = _commit(repo, "pushed mid-walk")
     # The pinned walk resumes in a new process, which fetches the late commit. The walk must
     # keep its saved digest so the commit is read once the walk ends.
     _new_process(_url(repo))
-    rest, offset = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    rest, offset = _drain(_local_connector(), "commits", options, start=offset)
 
     assert late in {r["sha"] for r in rest}
-    assert _drain(GitLakeflowConnect({}), "commits", options, start=offset)[0] == []
+    assert _drain(_local_connector(), "commits", options, start=offset)[0] == []
 
 
 def test_force_push_mid_walk_keeps_completed_exclusions_after_mirror_loss(tmp_path):
     repo = _init_repo(tmp_path / "r")
     base = _commit(repo, "base", files={"a": "1"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
     assert list(offset["completed"].values()) == [base]
 
     for i in range(4):
         _commit(repo, f"n{i}", files={f"n{i}": "x"})
-    _, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+    _, offset = _local_connector().read_table("commits", offset, options)
     assert "target" in offset
 
     # Rewrite history on top of base, then lose the mirror as a new process would.
@@ -741,7 +749,7 @@ def test_force_push_mid_walk_keeps_completed_exclusions_after_mirror_loss(tmp_pa
     rewritten = _commit(repo, "r1", files={"r": "9"})
     shutil.rmtree(_mirror_dir(_url(repo)))
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
 
     # base was ingested before the pause, so the restarted walk must not emit it again.
     assert [r["sha"] for r in records] == [rewritten]
@@ -755,7 +763,7 @@ def test_batch_read_of_history_table_returns_every_commit(tmp_path):
     repo = _init_repo(tmp_path / "r")
     shas = [_commit(repo, f"c{i}", files={f"f{i}": "x"}) for i in range(5)]
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
 
     assert connector.batch_read_follows_offsets("commits", options)
     for table in ("commits", "file_changes"):
@@ -807,7 +815,7 @@ def test_pinned_pages_after_the_first_do_not_fetch_again(tmp_path, monkeypatch):
     for i in range(6):
         _commit(repo, f"c{i}", files={f"f{i}": "x"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
-    _, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    _, offset = _local_connector().read_table("commits", {}, options)
     assert "target" in offset
 
     fetches = []
@@ -818,7 +826,7 @@ def test_pinned_pages_after_the_first_do_not_fetch_again(tmp_path, monkeypatch):
         real_fetch(self)
 
     monkeypatch.setattr(_git_cli.GitRepo, "ensure_fetched", counting_fetch)
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
     _, offset = connector.read_table("commits", offset, options)
 
     assert not fetches
@@ -849,7 +857,7 @@ def test_consumer_time_between_blobs_does_not_count_against_the_git_timeout(
     options = {"repo_url": _url(source), "include_content": "true"}
 
     rows = []
-    for row in GitLakeflowConnect({}).read_table("files", {}, options)[0]:
+    for row in _local_connector().read_table("files", {}, options)[0]:
         time.sleep(0.4)  # four rows take 1.6 s, longer than the timeout
         rows.append(row)
 
@@ -1019,7 +1027,12 @@ def test_merged_single_file_source_pickles_after_a_read(tmp_path):
         SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
     )
     source_cls = registered[0]
-    options = {"tableName": "commits", "repo_url": _url(_build_fixture_repo(tmp_path))}
+    # The Spark path builds the connector from this same dict, so the connection flag goes here.
+    options = {
+        "tableName": "commits",
+        "repo_url": _url(_build_fixture_repo(tmp_path)),
+        "allow_local_repos": "true",
+    }
     instance = source_cls(options)
     first_records, _ = _drain(instance.lakeflow_connect, "commits", options)
     assert first_records
@@ -1088,7 +1101,7 @@ def _new_process(repo_url: str) -> None:
 
 def _files(repo_url: str, **table_options) -> list:
     options = {"repo_url": repo_url, **table_options}
-    records, _ = GitLakeflowConnect({}).read_table("files", {}, options)
+    records, _ = _local_connector().read_table("files", {}, options)
     return list(records)
 
 
@@ -1098,11 +1111,11 @@ def test_unchanged_repo_is_read_with_one_ls_remote_and_no_fetch(tmp_path, git_ca
         _commit(repo, f"c{i}", files={f"f{i}": "x"})
     url = _url(repo)
     options = {"repo_url": url}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
 
     _new_process(url)
     git_calls.clear()
-    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, same = _drain(_local_connector(), "commits", options, start=offset)
 
     assert not records
     assert same == offset
@@ -1114,11 +1127,11 @@ def test_new_process_resumes_from_offset_and_reads_only_new_commits(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
     new_sha = _commit(repo, "c2", files={"b": "2"})
 
     _new_process(options["repo_url"])
-    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, _ = _drain(_local_connector(), "commits", options, start=offset)
 
     assert [r["sha"] for r in records] == [new_sha]
 
@@ -1129,7 +1142,7 @@ def test_refs_are_listed_with_ls_remote_and_nothing_is_cloned(tmp_path, git_call
     _new_process(url)
     git_calls.clear()
 
-    records, _ = GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": url})
+    records, _ = _local_connector().read_table("refs", {}, {"repo_url": url})
     refs = {r["ref_name"]: r for r in records}
 
     assert "refs/heads/feature" in refs and "refs/tags/v1" in refs
@@ -1142,7 +1155,7 @@ def test_commits_use_a_treeless_mirror_and_reads_never_fetch_lazily(tmp_path, gi
     _new_process(url)
     git_calls.clear()
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+    records, _ = _drain(_local_connector(), "commits", {"repo_url": url})
 
     assert len(records) == int(_git(repo, "rev-list", "--all", "--count"))
     fetches = [argv for argv, _ in git_calls if _verb(argv) == "fetch"]
@@ -1167,7 +1180,7 @@ def test_file_changes_fetch_every_object_into_a_full_mirror(tmp_path, git_calls)
     _new_process(url)
     git_calls.clear()
 
-    records, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+    records, _ = _drain(_local_connector(), "file_changes", {"repo_url": url})
 
     assert any(r["change_type"] == "R" for r in records)
     fetches = [argv for argv, _ in git_calls if _verb(argv) == "fetch"]
@@ -1180,10 +1193,10 @@ def test_full_mirror_serves_commits_without_a_second_clone(tmp_path, git_calls):
     repo = _build_fixture_repo(tmp_path)
     url = _url(repo)
     _new_process(url)
-    _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+    _drain(_local_connector(), "file_changes", {"repo_url": url})
     git_calls.clear()
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+    records, _ = _drain(_local_connector(), "commits", {"repo_url": url})
 
     assert len(records) > 0
     assert "fetch" not in _verbs(git_calls)
@@ -1209,13 +1222,13 @@ def test_pinned_pages_resume_in_a_new_process_with_one_fetch(tmp_path, git_calls
     for i in range(7):
         _commit(repo, f"c{i}", files={f"f{i}": "x"})
     options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
-    iterator, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    iterator, offset = _local_connector().read_table("commits", {}, options)
     assert "target" in offset
     emitted = [r["sha"] for r in iterator]
 
     _new_process(options["repo_url"])
     git_calls.clear()
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
     while "target" in offset:
         iterator, offset = connector.read_table("commits", offset, options)
         emitted.extend(r["sha"] for r in iterator)
@@ -1232,11 +1245,11 @@ def test_no_op_check_agrees_with_the_mirror_for_nested_and_tree_tags(tmp_path, g
     _git(repo, "tag", "-a", "outer", "-m", "tag of a tag", "v1")
     _git(repo, "tag", "-a", "treetag", "-m", "tree tag", "HEAD^{tree}")
     options = {"repo_url": _url(repo)}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
 
     _new_process(options["repo_url"])
     git_calls.clear()
-    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, same = _drain(_local_connector(), "commits", options, start=offset)
 
     assert not records and same == offset
     assert "fetch" not in _verbs(git_calls)
@@ -1285,7 +1298,7 @@ def test_files_read_from_a_full_mirror_that_already_has_the_commit(tmp_path, git
     repo = _build_fixture_repo(tmp_path)
     url = _url(repo)
     _new_process(url)
-    _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+    _drain(_local_connector(), "file_changes", {"repo_url": url})
     git_calls.clear()
 
     paths = {r["path"] for r in _files(url)}
@@ -1415,7 +1428,7 @@ def test_bad_file_content_options_name_the_option(tmp_path, table_options, optio
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c", files={"a": "1"})
     with pytest.raises(ValueError, match=option):
-        GitLakeflowConnect({}).read_table(
+        _local_connector().read_table(
             "files", {}, {"repo_url": _url(repo), **table_options}
         )
 
@@ -1431,11 +1444,11 @@ def test_widening_since_after_a_run_reads_the_older_commits(tmp_path, table):
     old = _commit(repo, "old", files={"a": "1"}, when=1_577_836_800)  # 2020-01-01
     new = _commit(repo, "new", files={"b": "2"}, when=1_735_689_600)  # 2025-01-01
     narrow = {"repo_url": _url(repo), "since": "2024-01-01"}
-    first, offset = _drain(GitLakeflowConnect({}), table, narrow)
+    first, offset = _drain(_local_connector(), table, narrow)
     assert {r["sha"] for r in first} == {new}
 
     wide = {"repo_url": _url(repo), "since": "2019-01-01"}
-    second, _ = _drain(GitLakeflowConnect({}), table, wide, start=offset)
+    second, _ = _drain(_local_connector(), table, wide, start=offset)
 
     assert {old, new} <= {r["sha"] for r in second}
 
@@ -1449,7 +1462,7 @@ def test_since_does_not_stop_at_an_older_commit_behind_a_skewed_date(tmp_path, t
     tip = _commit(repo, "c2023", files={"c": "3"}, when=1_672_531_200)
     options = {"repo_url": _url(repo), "since": "2021-01-01", "max_records_per_batch": "1"}
 
-    records, _ = _drain(GitLakeflowConnect({}), table, options)
+    records, _ = _drain(_local_connector(), table, options)
 
     shas = {r["sha"] for r in records}
     assert in_range_root in shas
@@ -1467,7 +1480,7 @@ def test_widening_branches_and_tags_after_a_run_reads_the_new_history(tmp_path):
     _git(repo, "branch", "-D", "feature")
 
     first, offset = _drain(
-        GitLakeflowConnect({}),
+        _local_connector(),
         "commits",
         {"repo_url": _url(repo), "branches": "main", "include_tags": "false"},
     )
@@ -1476,7 +1489,7 @@ def test_widening_branches_and_tags_after_a_run_reads_the_new_history(tmp_path):
     assert offset["selection"]["include_tags"] is False
 
     second, _ = _drain(
-        GitLakeflowConnect({}),
+        _local_connector(),
         "commits",
         {"repo_url": _url(repo), "branches": "main", "include_tags": "true"},
         start=offset,
@@ -1492,7 +1505,7 @@ def test_file_changes_page_over_commits_that_have_no_file_changes(tmp_path):
     last = _commit(repo, "files again", files={"b": "2"})
 
     records, _ = _drain(
-        GitLakeflowConnect({}),
+        _local_connector(),
         "file_changes",
         {"repo_url": _url(repo), "max_records_per_batch": "1"},
     )
@@ -1530,7 +1543,7 @@ def test_two_paths_that_escape_alike_in_one_commit_are_both_kept(tmp_path):
     (repo / os.fsdecode(b"x\xff")).write_bytes(b"A\n")
     second = _commit(repo, "two files", files={"x\\xff": "B\n"})
 
-    records, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": _url(repo)})
+    records, _ = _drain(_local_connector(), "file_changes", {"repo_url": _url(repo)})
     paths = [r["path"] for r in records if r["sha"] == second]
     files = {r["path"] for r in _files(_url(repo))}
 
@@ -1565,11 +1578,11 @@ def test_commit_dated_after_year_9999_is_read_with_null_committer_at(tmp_path, t
     _commit(repo, "ok", files={"a": "1"}, when=1_577_836_800)
     future = _commit(repo, "future", files={"b": "2"}, when=253_402_300_800)
 
-    records, _ = _drain(GitLakeflowConnect({}), table, {"repo_url": _url(repo)})
+    records, _ = _drain(_local_connector(), table, {"repo_url": _url(repo)})
 
     dated = {r["sha"]: r["committer_at"] for r in records if r["sha"] == future}
     assert dated == {future: None}
-    assert GitLakeflowConnect({}).get_table_schema(table, {})["committer_at"].nullable
+    assert _local_connector().get_table_schema(table, {})["committer_at"].nullable
     assert {r["committer_at"] for r in records if r["sha"] != future} == {
         "2020-01-01T00:00:00+00:00"
     }
@@ -1579,12 +1592,12 @@ def test_annotated_tag_recreated_on_the_same_commit_refreshes_tags(tmp_path):
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     _git(repo, "tag", "-a", "v1", "-m", "first message")
-    connector = GitLakeflowConnect({})
+    connector = _local_connector()
     first, _ = connector.read_table("tags", {}, {"repo_url": _url(repo)})
     assert [t["message"].strip() for t in first] == ["first message"]
 
     _git(repo, "tag", "-f", "-a", "v1", "-m", "second message", "HEAD")
-    second, _ = GitLakeflowConnect({}).read_table("tags", {}, {"repo_url": _url(repo)})
+    second, _ = _local_connector().read_table("tags", {}, {"repo_url": _url(repo)})
     tags = list(second)
 
     assert [t["message"].strip() for t in tags] == ["second message"]
@@ -1632,7 +1645,7 @@ def test_since_before_1970_is_refused_instead_of_misread(tmp_path, since):
     _commit(repo, "c1", files={"a": "1"})
 
     with pytest.raises(ValueError, match="'since'"):
-        GitLakeflowConnect({}).read_table(
+        _local_connector().read_table(
             "commits", {}, {"repo_url": _url(repo), "since": since}
         )
 
@@ -1662,7 +1675,7 @@ def test_identity_names_with_unit_separator_keep_their_fields(tmp_path):
         env={**dates, "GIT_AUTHOR_NAME": "plain", "GIT_COMMITTER_NAME": "plain"},
     )
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+    records, _ = _drain(_local_connector(), "commits", {"repo_url": _url(repo)})
     by_name = {r["author_name"]: r for r in records}
 
     assert set(by_name) == {weird, "plain"}
@@ -1707,10 +1720,10 @@ def test_repointed_table_reads_the_same_history_from_its_new_url(tmp_path):
     copy = tmp_path / "copy"
     _git(tmp_path, "clone", "-q", _url(origin), str(copy))
 
-    before, offset = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(origin)})
+    before, offset = _drain(_local_connector(), "commits", {"repo_url": _url(origin)})
     assert {r["sha"] for r in before} == {first, second}
 
-    after, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(copy)}, start=offset)
+    after, _ = _drain(_local_connector(), "commits", {"repo_url": _url(copy)}, start=offset)
 
     assert {r["sha"] for r in after} == {first, second}
     assert {r["repo_url"] for r in after} == {_url(copy)}
@@ -1725,7 +1738,7 @@ def test_tag_name_that_is_not_utf8_is_an_error_not_a_collision(tmp_path):
     _git(repo, "tag", os.fsdecode(b"t\xff"), "HEAD~1")
 
     with pytest.raises(ValueError, match="UTF-8"):
-        GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})
+        _local_connector().read_table("refs", {}, {"repo_url": _url(repo)})
 
 
 def test_output_that_ends_mid_record_is_an_error_not_a_partial_row(tmp_path, monkeypatch):
@@ -1754,10 +1767,10 @@ def test_mirror_whose_setup_failed_partway_is_set_up_again_on_the_next_read(tmp_
 
     monkeypatch.setattr(GitRepo, "_config", fail_first_config)
     with pytest.raises(GitCommandError):
-        GitLakeflowConnect({}).read_table("commits", {}, {"repo_url": url})
+        _local_connector().read_table("commits", {}, {"repo_url": url})
     monkeypatch.setattr(GitRepo, "_config", real_config)
 
-    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+    records, _ = _drain(_local_connector(), "commits", {"repo_url": url})
     assert len(records) == 1
 
 
@@ -1779,11 +1792,11 @@ def test_selection_with_no_branches_left_keeps_the_exclusion_set(tmp_path):
     side = _commit(repo, "side", files={"s": "2"})
     _git(repo, "checkout", "-q", "main")
     options = {"repo_url": _url(repo), "branches": "side", "include_tags": "false"}
-    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    _, offset = _drain(_local_connector(), "commits", options)
     assert offset["completed"] == {"refs/heads/side": side}
     _git(repo, "branch", "-D", "side")
 
-    records, offset_after = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    records, offset_after = _drain(_local_connector(), "commits", options, start=offset)
 
     assert records == []
     # The walk read `side` before it was deleted; an empty selection must not forget that.
@@ -1819,10 +1832,10 @@ def test_rebuilt_mirror_keeps_its_partial_clone_setting(tmp_path, monkeypatch):
 
     monkeypatch.setattr(GitRepo, "_config", fail_first_config)
     with pytest.raises(GitCommandError):
-        GitLakeflowConnect({}).read_table("commits", {}, {"repo_url": url})
+        _local_connector().read_table("commits", {}, {"repo_url": url})
     monkeypatch.setattr(GitRepo, "_config", real_config)
 
-    _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+    _drain(_local_connector(), "commits", {"repo_url": url})
 
     assert _git(_mirror_dir(url), "config", "remote.origin.partialclonefilter") == "tree:0"
 
@@ -1836,7 +1849,7 @@ def test_since_includes_a_commit_dated_exactly_at_the_bound(tmp_path, table):
     _commit(repo, "after", files={"c": "3"}, when=bound + 3600)
 
     records, _ = _drain(
-        GitLakeflowConnect({}),
+        _local_connector(),
         table,
         {"repo_url": _url(repo), "since": "2024-01-01T00:00:00Z"},
     )
@@ -1863,3 +1876,157 @@ def test_transient_git_failure_while_peeling_a_tag_is_an_error_not_unpeelable(tm
     monkeypatch.setattr(GitRepo, "_run", busy_on_rev_parse)
     with pytest.raises(GitCommandError, match="index.lock busy"):
         mirror.peel("refs/tags/nested")
+
+
+# ----------------------------------------------------------------------
+# Local repositories: refused unless the connection allows them
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("table", ["commits", "file_changes", "refs", "tags", "files"])
+def test_file_url_is_refused_by_default(tmp_path, table):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    connector = GitLakeflowConnect({})
+
+    with pytest.raises(ValueError, match="allow_local_repos"):
+        connector.read_table(table, {}, {"repo_url": _url(repo)})
+    assert connector._repos == {}  # pylint: disable=protected-access
+
+
+def test_table_option_cannot_enable_local_repos(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    options = {"repo_url": _url(repo), "allow_local_repos": "true"}
+
+    for connection in ({}, {"allow_local_repos": "false"}):
+        with pytest.raises(ValueError, match="allow_local_repos"):
+            GitLakeflowConnect(connection).read_table("commits", {}, options)
+
+
+def test_connection_option_allows_local_repos(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    shas = [_commit(repo, "c1", files={"a": "1"}), _commit(repo, "c2", files={"b": "2"})]
+
+    records, _ = _drain(
+        GitLakeflowConnect({"allow_local_repos": "true"}), "commits", {"repo_url": _url(repo)}
+    )
+
+    assert sorted(r["sha"] for r in records) == sorted(shas)
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on", "maybe"])
+def test_allow_local_repos_accepts_only_true_or_false(value):
+    with pytest.raises(ValueError, match="'allow_local_repos' must be 'true' or 'false'"):
+        GitLakeflowConnect({"allow_local_repos": value})
+
+
+def test_allow_local_repos_is_off_when_unset():
+    assert GitLakeflowConnect({})._allow_local_repos is False  # pylint: disable=protected-access
+
+
+def test_default_connector_is_refused_after_a_local_connector_read_the_same_repo(tmp_path):
+    # The mirrors are shared by every connector in the process, so the refusal must come
+    # before a cached mirror is reused.
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    options = {"repo_url": _url(repo)}
+    _drain(_local_connector(), "commits", options)
+
+    refused = GitLakeflowConnect({})
+    with pytest.raises(ValueError, match="allow_local_repos"):
+        refused.read_table("commits", {}, options)
+    assert refused._repos == {}  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "file:///tmp/x/repo",
+        "ssh://git@localhost/org/repo.git",
+        "git@localhost:org/repo.git",
+        "https://localhost:8443/org/repo.git",
+        "git://127.0.0.1/repo.git",
+        "http://127.0.0.2/repo.git",
+        "ssh://git@app.localhost/repo.git",
+    ],
+)
+def test_local_urls_are_recognised(repo_url):
+    assert is_local_repo(repo_url)
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "https://github.com/org/repo.git",
+        "git@github.com:org/repo.git",
+        "ssh://git@10.0.0.5/repo.git",
+        "git://example.com/repo.git",
+    ],
+)
+def test_remote_urls_are_not_local(repo_url):
+    assert not is_local_repo(repo_url)
+
+
+def test_loopback_host_is_refused_by_default_and_names_the_option():
+    with pytest.raises(ValueError, match="allow_local_repos"):
+        GitLakeflowConnect({}).read_table(
+            "commits", {}, {"repo_url": "ssh://git@localhost/org/repo.git"}
+        )
+
+
+@pytest.mark.parametrize(
+    "options, repo_url",
+    [
+        (
+            {
+                "auth_type": "ssh_key",
+                "ssh_private_key": "SSH-SECRET-KEY",
+                "ssh_known_hosts": "localhost ssh-ed25519 KNOWN-HOSTS-SECRET",
+                "base_url": "ssh://git@localhost",
+            },
+            "ssh://git@localhost/org/PATH-SECRET.git",
+        ),
+        (
+            {
+                "auth_type": "https_token",
+                "token": "TOKEN-SECRET",
+                "base_url": "https://localhost:8443",
+            },
+            "https://localhost:8443/org/PATH-SECRET.git",
+        ),
+    ],
+)
+def test_local_refusal_does_not_echo_secrets(options, repo_url):
+    connector = GitLakeflowConnect(options)
+
+    with pytest.raises(ValueError, match="allow_local_repos") as exc:
+        connector.read_table("commits", {}, {"repo_url": repo_url})
+
+    for secret in ("TOKEN-SECRET", "SSH-SECRET-KEY", "KNOWN-HOSTS-SECRET", "PATH-SECRET"):
+        assert secret not in str(exc.value)
+
+
+def test_allow_local_repos_is_a_connection_parameter_and_not_allowlisted():
+    spec_path = Path(_git_cli.__file__).parent / "connector_spec.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+
+    parameters = {p["name"] for p in spec["connection"]["parameters"]}
+    allowlist = {item.strip() for item in spec["external_options_allowlist"].split(",")}
+    assert "allow_local_repos" in parameters
+    # A pipeline table option only reaches the connector when it is allowlisted.
+    assert "allow_local_repos" not in allowlist
+
+
+def test_empty_tags_and_empty_tree_are_empty_results_not_errors(tmp_path):
+    # A repository with no tags, and a commit with an empty tree, are healthy reads that
+    # return no rows. Only an error raises.
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "no files, no tags")
+    options = {"repo_url": _url(repo)}
+
+    tags, _ = _local_connector().read_table("tags", {}, options)
+    files, _ = _local_connector().read_table("files", {}, options)
+
+    assert list(tags) == []
+    assert list(files) == []

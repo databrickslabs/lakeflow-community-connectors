@@ -72,6 +72,15 @@ connection:
       description: >
         Authentication method. Set to "none", "https_token" or "ssh_key" to match
         the selected authentication method. Defaults to "none".
+    - name: allow_local_repos
+      type: string
+      required: false
+      description: >
+        "true" lets a table's repo_url name a repository on this machine: a file://
+        URL or a loopback host (localhost, 127.0.0.0/8, ::1). Defaults to "false",
+        which refuses them. Set it for test fixtures or for a repository mounted on
+        the compute on purpose. It is a connection option, so a table option cannot
+        enable it, and it is not listed in external_options_allowlist.
 
 # ============================================================================
 # External Options Allowlist
