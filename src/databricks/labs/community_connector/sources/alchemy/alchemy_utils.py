@@ -37,6 +37,9 @@ _LOG = logging.getLogger(__name__)
 
 _TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
 
+# Statuses that mean the API key is wrong or lacks access.
+AUTH_ERROR_STATUS_CODES: frozenset[int] = frozenset({401, 403})
+
 
 # Alchemy puts the API key in the URL path, always as the segment after
 # the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
@@ -145,6 +148,13 @@ def api_call(
     body included for debugging, after removing the API key from it.
     """
     resp = request_with_retry(session, method, url, label=label, params=params, json_body=json_body)
+    if resp.status_code in AUTH_ERROR_STATUS_CODES:
+        body = _scrub(resp.text[:500], url)
+        raise RuntimeError(
+            f"Alchemy rejected the credentials for {label} ({resp.status_code}). "
+            "Check the 'api_key' connection option, and that the app has this "
+            f"API and network enabled. Response: {body}"
+        )
     if resp.status_code >= 400:
         body = _scrub(resp.text[:500], url)
         raise RuntimeError(f"Alchemy API error for {label}: {resp.status_code} {body}")

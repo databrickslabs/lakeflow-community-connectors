@@ -37,6 +37,7 @@ from databricks.labs.community_connector.sources.alchemy.alchemy_schemas import 
     TABLE_SCHEMAS,
     TRANSFERS_CATEGORIES,
     TRANSFERS_DEFAULT_MAX_RECORDS,
+    HISTORICAL_DEFAULT_MAX_RECORDS,
     TRANSFERS_DEFAULT_PAGE_SIZE,
     TRANSFERS_DIRECTIONS,
     TRANSFERS_INTERNAL_NETWORKS,
@@ -72,6 +73,8 @@ def _nft_v3_base_url(network: str) -> str:
 # Default historical interval window per Alchemy's documented limits.
 # See alchemy_api_doc.md: 5m → 7d, 1h → 30d, 1d → 365d.
 _HISTORICAL_INTERVAL_DAYS = {"5m": 7, "1h": 30, "1d": 365}
+# Price points per day for each interval, used to size micro-batches.
+_HISTORICAL_POINTS_PER_DAY = {"5m": 288, "1h": 24, "1d": 1}
 _DEFAULT_INTERVAL = "1d"
 NFTS_DEFAULT_PAGE_SIZE = 100
 
@@ -83,6 +86,33 @@ def _interval(table_options: dict[str, str]) -> str:
 def _interval_window_days(table_options: dict[str, str]) -> int:
     """Maximum days Alchemy serves in one historical request for the interval."""
     return _HISTORICAL_INTERVAL_DAYS.get(_interval(table_options), _HISTORICAL_INTERVAL_DAYS["1d"])
+
+
+def _historical_partition_days(table_options: dict[str, str]) -> int:
+    """Window size in days: ``partition_days``, capped at the interval maximum."""
+    max_days = _interval_window_days(table_options)
+    return max(1, min(parse_int_option(table_options, "partition_days", max_days), max_days))
+
+
+def _historical_max_records(table_options: dict[str, str]) -> int:
+    """Records per micro-batch for ``token_prices_historical`` (default 10,000)."""
+    return parse_max_records(table_options) or HISTORICAL_DEFAULT_MAX_RECORDS
+
+
+def _historical_windows_per_batch(table_options: dict[str, str], days_per_window: int) -> int:
+    """Whole windows that fit in one micro-batch under the record cap."""
+    points_per_day = _HISTORICAL_POINTS_PER_DAY.get(_interval(table_options), 1)
+    points_per_window = max(1, days_per_window * points_per_day)
+    return max(1, _historical_max_records(table_options) // points_per_window)
+
+
+def _require_time_range(start: str | None, end: str | None) -> None:
+    """Raise when the historical range bounds cannot be parsed."""
+    if _parse_iso(start) is None or _parse_iso(end) is None:
+        raise ValueError(
+            "token_prices_historical has an unparseable start_time/end_time: "
+            f"{start!r} / {end!r}"
+        )
 
 
 class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -230,18 +260,29 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         table_options: dict[str, str],
         start_offset: dict | None = None,
     ) -> dict:
-        """Return the high-water-mark offset, capped at ``_init_ts``.
+        """Return the end offset of the next micro-batch.
 
         Only invoked for partitioned-streaming tables — see
-        ``is_partitioned``.
+        ``is_partitioned``.  The range is capped at ``end_time`` and
+        ``_init_ts`` (so streaming converges), and each micro-batch
+        covers at most as many whole windows as fit in
+        ``max_records_per_batch`` (default 10,000), so a multi-year
+        ``start_time`` is spread over several micro-batches.
         """
         if table_name != "token_prices_historical":
             # Defensive; the framework should not call this for tables
             # whose ``is_partitioned`` returns False.
             return {"cursor": self._init_ts}
 
-        # Cap at init time so streaming converges.
-        return {"cursor": _earliest(self._resolve_end_time(table_options), self._init_ts)}
+        end = _earliest(self._resolve_end_time(table_options), self._init_ts)
+        start = (start_offset or {}).get("cursor") or self._resolve_start_time(table_options)
+        _require_time_range(start, end)
+        days = _historical_partition_days(table_options)
+        windows = _split_time_range_into_partitions(start, end, days, include_start=True)
+        max_windows = _historical_windows_per_batch(table_options, days)
+        if len(windows) > max_windows:
+            return {"cursor": windows[max_windows - 1]["end"]}
+        return {"cursor": end}
 
     def get_partitions(
         self,
@@ -266,9 +307,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # Users can override with ``partition_days`` if they want finer
         # granularity (e.g. higher parallelism at the cost of more
         # requests).
-        max_days_per_window = _interval_window_days(table_options)
-        partition_days = parse_int_option(table_options, "partition_days", max_days_per_window)
-        partition_days = max(1, min(partition_days, max_days_per_window))
+        partition_days = _historical_partition_days(table_options)
 
         if start_offset is None and end_offset is None:
             # Batch mode: cover the full user-supplied range.
@@ -284,8 +323,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 start = self._resolve_start_time(table_options)
             end = (end_offset or {}).get("cursor", self._init_ts)
 
-        if not start or not end:
-            return []
+        # An unparseable bound would give no partitions while the offset
+        # still moves on, so fixing the option later would not backfill.
+        _require_time_range(start, end)
         # Empty when ``start`` is not before ``end`` (compared as datetimes).
         return _split_time_range_into_partitions(
             start, end, partition_days, include_start=include_start
@@ -424,7 +464,11 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         rows: list[dict] = []
         page_key: str | None = None
         while True:
-            request = {**body, "pageKey": page_key} if page_key else body
+            # Ask only for the rows still allowed, so a capped batch does
+            # not fetch a full page and then re-fetch its tail next time.
+            request = {**body, "maxCount": min(body["maxCount"], max_records - len(rows))}
+            if page_key:
+                request["pageKey"] = page_key
             page = self._transfers_page(url, request)
             transfers = page.get("transfers") or []
             for transfer in transfers:
@@ -559,17 +603,15 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         start_time = existing_cursor or self._resolve_start_time(table_options)
         end_time = _earliest(self._resolve_end_time(table_options), self._init_ts)
-        start_dt = _parse_iso(start_time)
-        if start_dt is None or _parse_iso(end_time) is None:
-            raise ValueError(
-                "token_prices_historical has an unparseable start_time/end_time: "
-                f"{start_time!r} / {end_time!r}"
-            )
-        terminal = {"cursor": self._init_ts}
-        if start_dt >= _parse_iso(end_time):
+        _require_time_range(start_time, end_time)
+        # The walk ends at ``end_time`` (clamped to ``_init_ts``), so the
+        # cursor does too: after a backfill with ``end_time``, a later run
+        # without it continues from there instead of skipping to now.
+        terminal = {"cursor": end_time}
+        if _parse_iso(start_time) >= _parse_iso(end_time):
             return iter([]), start_offset if start_offset == terminal else terminal
 
-        max_records = parse_max_records(table_options)
+        max_records = _historical_max_records(table_options)
         records: list[dict] = []
         last_window_end = start_time
         cap_hit = False
@@ -588,7 +630,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 )
             )
             last_window_end = win["end"]
-            if max_records is not None and len(records) >= max_records:
+            if len(records) >= max_records:
                 cap_hit = True
                 break
 
@@ -755,6 +797,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # contracts come back as just an address string).
         if rec.get("contract") is None and contract:
             rec["contract"] = {"address": contract}
+        # ``contract_address`` is part of the primary key; never leave it null.
+        if not rec.get("contract_address"):
+            rec["contract_address"] = contract
         return iter([rec]), {}
 
     def _read_nft_contract_metadata(

@@ -16,7 +16,7 @@ from databricks.labs.community_connector.sources.alchemy import alchemy as alche
 from databricks.labs.community_connector.sources.alchemy import alchemy_utils
 from databricks.labs.community_connector.sources.alchemy.alchemy import AlchemyLakeflowConnect
 
-API_KEY = "test-key-abcdef0123456789"
+API_KEY = "simulator-fake-key"
 INIT_TS = "2026-05-20T00:00:00+00:00"
 WALLET = "0x0000000000000000000000000000000000000001"
 MAX_BATCHES = 100

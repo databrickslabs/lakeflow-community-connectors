@@ -482,6 +482,10 @@ TRANSFERS_DEFAULT_PAGE_SIZE = 100
 # A batch must be fully read before its offset is known, so bound it by
 # default; later batches continue from the offset.
 TRANSFERS_DEFAULT_MAX_RECORDS = 10_000
+# Default records per micro-batch for ``token_prices_historical``.  A
+# micro-batch holds whole windows; a multi-year ``start_time`` is read
+# over several micro-batches instead of one.
+HISTORICAL_DEFAULT_MAX_RECORDS = 10_000
 # A 200 response can carry ``error.partialErrors``; ``timeout`` / ``error``
 # states are retried this many times before the read fails.
 TRANSFERS_PARTIAL_ERROR_RETRIES = 3

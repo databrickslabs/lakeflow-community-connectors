@@ -99,7 +99,7 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 | `addresses` | string | `token_prices_by_address` | **Required.** Comma-separated `network:address` pairs. Example: `eth-mainnet:0xA0b...,polygon-mainnet:0xC02...`. Max 25 pairs across 3 networks. |
 | `symbol` | string | `token_prices_historical` | One of two selectors. Provide either `symbol` (cross-chain ticker like `ETH`), or `contract_address` (uses the connection-level network). |
 | `start_time` | string | `token_prices_historical` | ISO 8601 start of range. Defaults to `end_time − max_window` for the chosen interval. |
-| `end_time` | string | `token_prices_historical` | ISO 8601 end of range. Defaults to "now". |
+| `end_time` | string | `token_prices_historical` | ISO 8601 end of range. Defaults to "now". The cursor stops at `end_time`, so a later run without it continues from there. |
 | `interval` | string | `token_prices_historical` | `5m` (max 7-day window), `1h` (max 30-day window), or `1d` (max 365-day window). Default `1d`. |
 | `with_market_data` | string | `token_prices_historical` | `true` or `false`. When `true`, includes `marketCap` and `totalVolume` columns. Default `false`. |
 | `partition_days` | string | `token_prices_historical` | Override the per-partition window size (default = the interval's maximum window). Use smaller values for higher executor parallelism at the cost of more API calls. |
@@ -107,7 +107,7 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 | `direction` | string | `wallet_transfers` | `both` (default), `from`, or `to` the wallet. |
 | `page_size` | string | `nfts_by_wallet` | Page size, max 100, default 100. |
 | `collection_slug` | string | `nft_floor_prices` | Optional OpenSea collection slug to refine the lookup. |
-| `max_records_per_batch` | string | append tables (`wallet_transfers`, `token_prices_historical`) | Admission cap per microbatch. `wallet_transfers` (default 10,000) emits the oldest N new transfers and the next batch continues right after them; `token_prices_historical` (single-driver path) stops after the window that reaches the cap and the next batch reads the remaining windows. |
+| `max_records_per_batch` | string | append tables (`wallet_transfers`, `token_prices_historical`) | Admission cap per microbatch. `wallet_transfers` (default 10,000) emits the oldest N new transfers and the next batch continues right after them; `token_prices_historical` (default 10,000) holds whole windows only: the streaming path ends each micro-batch after as many windows as fit under the cap, and the single-driver path stops after the window that reaches it. Either way the next batch reads the remaining windows, so a multi-year `start_time` is spread over several batches. |
 
 ## Quick start
 

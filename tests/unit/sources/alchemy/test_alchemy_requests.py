@@ -1,0 +1,326 @@
+"""Tests for Alchemy request bodies, paging, streaming batches and errors.
+
+The simulator ignores POST bodies and serves one page per endpoint, so
+these tests patch ``api_call`` (or the HTTP session) with fakes and
+check what the connector sends and how it walks pages, micro-batches
+and retries.  Reuses the fakes from ``test_alchemy_paging``.
+"""
+
+from datetime import datetime, timedelta
+
+import pytest
+import requests
+
+from databricks.labs.community_connector.sources.alchemy import alchemy as alchemy_module
+from databricks.labs.community_connector.sources.alchemy import alchemy_utils
+from databricks.labs.community_connector.sources.alchemy.alchemy import AlchemyLakeflowConnect
+from tests.unit.sources.alchemy.test_alchemy_paging import (
+    API_KEY,
+    INIT_TS,
+    MAX_BATCHES,
+    WALLET,
+    FakeTransfersApi,
+    _drain,
+    _ids,
+    _make_connector,
+    _patch_inclusive_fetch,
+    _transfer,
+)
+
+TABLE = "token_prices_historical"
+URL = f"https://api.g.alchemy.com/prices/v1/{API_KEY}/tokens/by-symbol"
+
+
+class RecordingApi:
+    """Records every ``api_call`` and returns scripted bodies in turn."""
+
+    def __init__(self, bodies: list[dict]) -> None:
+        self._bodies = list(bodies)
+        self.calls: list[dict] = []
+
+    def __call__(self, _session, method, _url, label, *, params=None, json_body=None):
+        self.calls.append({"method": method, "label": label, "params": params, "body": json_body})
+        return self._bodies.pop(0) if len(self._bodies) > 1 else self._bodies[0]
+
+
+def _response(status: int, headers: dict | None = None) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = b"{}"  # pylint: disable=protected-access
+    resp.headers.update(headers or {})
+    return resp
+
+
+def _stream(connector, options: dict) -> tuple[list[dict], list[dict]]:
+    """Drive the partitioned streaming loop until the offset stops moving."""
+    rows: list[dict] = []
+    offsets: list[dict] = []
+    start: dict = {}
+    for _ in range(MAX_BATCHES):
+        end = connector.latest_offset(TABLE, options, start)
+        if end == start:
+            return rows, offsets
+        for part in connector.get_partitions(TABLE, options, start, end):
+            rows.extend(connector.read_partition(TABLE, part, options))
+        offsets.append(end)
+        start = end
+    pytest.fail("streaming did not converge")
+    return rows, offsets
+
+
+# --------------------------------------------------------------------------- #
+# Request bodies
+# --------------------------------------------------------------------------- #
+
+
+def test_historical_request_body_by_symbol(monkeypatch):
+    # Arrange
+    fake = RecordingApi([{"data": []}])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    options = {"symbol": "ETH", "interval": "1h"}
+
+    # Act
+    _make_connector()._fetch_token_prices_historical(  # pylint: disable=protected-access
+        options, start_time="2026-05-01T00:00:00+00:00", end_time="2026-05-02T00:00:00+00:00"
+    )
+
+    # Assert
+    (call,) = fake.calls
+    assert call["method"] == "POST"
+    assert call["body"] == {
+        "startTime": "2026-05-01T00:00:00+00:00",
+        "endTime": "2026-05-02T00:00:00+00:00",
+        "interval": "1h",
+        "withMarketData": False,
+        "symbol": "ETH",
+    }
+
+
+def test_historical_request_body_by_address_uses_connection_network(monkeypatch):
+    # Arrange
+    fake = RecordingApi([{"data": []}])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    options = {"contract_address": "0xA", "with_market_data": "true"}
+
+    # Act
+    _make_connector(network="polygon-mainnet")._fetch_token_prices_historical(  # pylint: disable=protected-access
+        options, start_time="2026-05-01T00:00:00+00:00", end_time="2026-05-02T00:00:00+00:00"
+    )
+
+    # Assert
+    body = fake.calls[0]["body"]
+    assert body["network"] == "polygon-mainnet"
+    assert body["address"] == "0xA"
+    assert body["interval"] == "1d"
+    assert body["withMarketData"] is True
+    assert "symbol" not in body
+
+
+def test_token_prices_by_address_parses_network_address_pairs(monkeypatch):
+    # Arrange
+    fake = RecordingApi([{"data": []}])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    options = {"addresses": "eth-mainnet:0xA, polygon-mainnet:0xB"}
+
+    # Act
+    _make_connector().read_table("token_prices_by_address", {}, options)
+
+    # Assert
+    assert fake.calls[0]["body"] == {
+        "addresses": [
+            {"network": "eth-mainnet", "address": "0xA"},
+            {"network": "polygon-mainnet", "address": "0xB"},
+        ]
+    }
+
+
+def test_token_prices_by_address_rejects_a_pair_without_network(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([{"data": []}]))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="network:address"):
+        _make_connector().read_table("token_prices_by_address", {}, {"addresses": "0xA"})
+
+
+def test_tokens_by_wallet_follows_page_key_to_the_second_page(monkeypatch):
+    # Arrange
+    pages = [
+        {"data": {"tokens": [{"tokenAddress": "0x1"}], "pageKey": "page-2"}},
+        {"data": {"tokens": [{"tokenAddress": "0x2"}], "pageKey": None}},
+    ]
+    fake = RecordingApi(pages)
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    records, _ = _make_connector().read_table("tokens_by_wallet", {}, {"wallet_address": WALLET})
+
+    # Assert
+    assert [r["tokenAddress"] for r in records] == ["0x1", "0x2"]
+    assert "pageKey" not in fake.calls[0]["body"]
+    assert fake.calls[1]["body"]["pageKey"] == "page-2"
+
+
+def test_capped_transfers_page_asks_only_for_the_remaining_rows(monkeypatch):
+    # Arrange: page size 100, cap 3 -> the request asks for 3.
+    fake = FakeTransfersApi([_transfer(s) for s in range(10)])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+    options = {"wallet_address": WALLET, "max_records_per_batch": "3"}
+
+    # Act
+    rows, _ = _drain(_make_connector(), "wallet_transfers", options)
+
+    # Assert: every transfer once, and no request asked for more than the cap.
+    assert len(_ids(rows)) == len(set(_ids(rows))) == 10
+    assert all(call["maxCount"] <= 3 for call in fake.calls)
+
+
+# --------------------------------------------------------------------------- #
+# token_prices_historical: cursors and micro-batches
+# --------------------------------------------------------------------------- #
+
+
+def test_historical_backfill_with_end_time_keeps_end_time_as_cursor(monkeypatch):
+    # Arrange
+    _patch_inclusive_fetch(monkeypatch)
+    backfill = {
+        "symbol": "ETH",
+        "start_time": "2026-05-01T00:00:00+00:00",
+        "end_time": "2026-05-10T00:00:00+00:00",
+    }
+
+    # Act: a backfill run, then a later run without end_time.
+    first, offset = _drain(_make_connector(), TABLE, backfill)
+    later_options = {k: v for k, v in backfill.items() if k != "end_time"}
+    later, _ = _drain(_make_connector(), TABLE, later_options, start_offset=offset)
+
+    # Assert: the cursor stopped at end_time, and nothing after it was skipped.
+    assert offset == {"cursor": "2026-05-10T00:00:00+00:00"}
+    stamps = [r["timestamp"] for r in first + later]
+    assert len(stamps) == len(set(stamps)) == 20
+    assert stamps[-1] == INIT_TS
+
+
+def test_historical_first_streaming_batch_includes_start_time(monkeypatch):
+    # Arrange
+    _patch_inclusive_fetch(monkeypatch)
+    connector = _make_connector()
+    options = {"symbol": "ETH", "start_time": "2026-05-10T00:00:00+00:00"}
+
+    # Act: the first micro-batch has an empty start offset.
+    partitions = connector.get_partitions(TABLE, options, {}, {"cursor": INIT_TS})
+    stamps = [
+        r["timestamp"] for p in partitions for r in connector.read_partition(TABLE, p, options)
+    ]
+
+    # Assert
+    assert partitions[0]["start"] == "2026-05-10T00:00:00+00:00"
+    assert partitions[0]["start_inclusive"] is True
+    assert stamps[0] == "2026-05-10T00:00:00+00:00"
+    assert len(stamps) == len(set(stamps)) == 11
+
+
+def test_historical_streaming_spreads_a_long_range_over_capped_batches(monkeypatch):
+    # Arrange: 1d interval, 1-day windows (1 point each), cap of 5 records
+    # -> 5 windows per micro-batch.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {
+        "symbol": "ETH",
+        "start_time": "2026-04-20T00:00:00+00:00",
+        "partition_days": "1",
+        "max_records_per_batch": "5",
+    }
+
+    # Act
+    rows, offsets = _stream(_make_connector(), options)
+
+    # Assert: several micro-batches, each point once, ending at the cap.
+    stamps = [r["timestamp"] for r in rows]
+    assert len(offsets) > 1
+    assert offsets[-1] == {"cursor": INIT_TS}
+    assert len(stamps) == len(set(stamps)) == 31
+    gaps = [
+        datetime.fromisoformat(b["cursor"]) - datetime.fromisoformat(a["cursor"])
+        for a, b in zip(offsets, offsets[1:])
+    ]
+    assert all(gap <= timedelta(days=5) for gap in gaps)
+
+
+def test_historical_default_cap_bounds_a_multi_year_streaming_batch(monkeypatch):
+    # Arrange: 5m interval -> 7-day windows of 2,016 points; the default
+    # 10,000-record cap allows 4 windows (28 days) per micro-batch.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {"symbol": "ETH", "interval": "5m", "start_time": "2024-01-01T00:00:00+00:00"}
+
+    # Act
+    end = _make_connector().latest_offset(TABLE, options, {})
+
+    # Assert
+    assert end == {"cursor": "2024-01-29T00:00:00+00:00"}
+
+
+@pytest.mark.parametrize("bad", ["2024/01/01", "yesterday"])
+def test_historical_unparseable_start_time_raises_on_the_streaming_path(bad):
+    # Arrange
+    connector = _make_connector()
+    options = {"symbol": "ETH", "start_time": bad}
+
+    # Act / Assert: no silent empty batch that still moves the offset.
+    with pytest.raises(ValueError, match="unparseable"):
+        connector.get_partitions(TABLE, options, {}, {"cursor": INIT_TS})
+    with pytest.raises(ValueError, match="unparseable"):
+        connector.latest_offset(TABLE, options, {})
+
+
+# --------------------------------------------------------------------------- #
+# nft_metadata primary key
+# --------------------------------------------------------------------------- #
+
+
+def test_nft_metadata_without_contract_block_keeps_contract_address(monkeypatch):
+    # Arrange: a response with no ``contract`` block.
+    monkeypatch.setattr(
+        alchemy_module, "api_call", RecordingApi([{"tokenId": "7", "name": "Seven"}])
+    )
+    options = {"contract_address": "0xC", "token_id": "7"}
+
+    # Act
+    (row,) = list(_make_connector().read_table("nft_metadata", {}, options)[0])
+
+    # Assert
+    assert row["contract_address"] == "0xC"
+    assert row["contract"] == {"address": "0xC"}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP errors
+# --------------------------------------------------------------------------- #
+
+
+def test_429_with_retry_after_is_retried_after_the_server_wait(monkeypatch):
+    # Arrange
+    responses = [_response(429, {"Retry-After": "3"}), _response(200)]
+    session = requests.Session()
+    monkeypatch.setattr(session, "get", lambda *a, **k: responses.pop(0))
+    sleeps: list[float] = []
+    monkeypatch.setattr(alchemy_utils.time, "sleep", sleeps.append)
+
+    # Act
+    body = alchemy_utils.api_call(session, "GET", URL, "token_prices_by_symbol")
+
+    # Assert: Retry-After plus up to 1s of jitter.
+    assert body == {}
+    assert not responses
+    assert len(sleeps) == 1 and 3.0 <= sleeps[0] <= 4.0
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_error_names_the_api_key_option(monkeypatch, status):
+    # Arrange
+    response = _response(status)
+    monkeypatch.setattr(alchemy_utils, "request_with_retry", lambda *a, **k: response)
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="api_key") as excinfo:
+        alchemy_utils.api_call(requests.Session(), "GET", URL, "token_prices_by_symbol")
+    assert API_KEY not in str(excinfo.value)
