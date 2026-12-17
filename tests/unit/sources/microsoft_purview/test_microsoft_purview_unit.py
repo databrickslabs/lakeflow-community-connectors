@@ -717,7 +717,7 @@ class TestTableOptionsToQueryParams:
 
 class TestConnectorSpec:
     def test_allowlist_holds_the_table_options_the_code_reads(self):
-        # page_size is read from the connection options only (__init__).
+        # page_size is documented as a connection option, so the spec doesn't declare it.
         spec = yaml.safe_load((Path(mp.__file__).parent / "connector_spec.yaml").read_text())
         allowlist = spec["external_options_allowlist"].split(",")
         assert allowlist == ["domain_id", "parent_id", "keyword", "order_by", "write_only"]
