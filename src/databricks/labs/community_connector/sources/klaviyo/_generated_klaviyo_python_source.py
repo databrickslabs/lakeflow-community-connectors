@@ -889,7 +889,7 @@ def register_lakeflow_source(spark):
     #
     # Per api_doc:
     #   - profiles   cdc       cursor=updated
-    #   - events     append    cursor=datetime
+    #   - events     cdc       cursor=datetime  (time windows + lookback)
     #   - lists      cdc       cursor=updated  (greater-than-only filter)
     #   - campaigns  cdc       cursor=updated_at  (channel fan-out)
     #   - metrics    snapshot  (no time filter available)
@@ -986,14 +986,20 @@ def register_lakeflow_source(spark):
     # so bound it by default; later batches continue from the offset.
     DEFAULT_MAX_RECORDS_PER_BATCH = 10_000
 
+    # The offset keeps every id emitted at the cursor timestamp, so ties are
+    # never lost or repeated.  Above this many ids at one timestamp the
+    # connector logs a warning, because the offset grows with that count.
+    SEEN_IDS_WARN_THRESHOLD = 1_000
+
     # Klaviyo can record events with a back-dated ``datetime``.  ``events``
     # is a CDC table (merged on ``id``), so after a read reaches the init
     # cap the next one re-reads this many seconds before the cursor to pick
     # up late arrivals; re-read rows merge harmlessly.
     EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 
-    # Partitioned ``events`` reads: window size, and the most windows one
-    # microbatch covers (the next microbatch continues where it stopped).
+    # ``events`` reads (both paths): window size, and the most windows one
+    # microbatch covers, counted after the lookback (the next microbatch
+    # continues where it stopped).
     EVENTS_DEFAULT_WINDOW_SECONDS = 86400
     EVENTS_MAX_WINDOWS_PER_BATCH = 500
 
@@ -1182,7 +1188,8 @@ def register_lakeflow_source(spark):
         """Issue a GET request with exponential backoff on retriable errors.
 
         Retries ``RETRIABLE_STATUS_CODES`` and transient network failures
-        (``requests.Timeout`` / ``requests.ConnectionError``) up to
+        (``requests.Timeout`` / ``requests.ConnectionError`` /
+        ``ChunkedEncodingError``) up to
         ``MAX_RETRIES`` times, waiting per :func:`_retry_wait`.  Returns
         the final response (success or failure) for the caller to judge;
         raises ``RuntimeError`` if every attempt failed at the network
@@ -1196,7 +1203,12 @@ def register_lakeflow_source(spark):
             response: requests.Response | None = None
             try:
                 response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            except (requests.Timeout, requests.ConnectionError) as exc:
+            except (
+                requests.Timeout,
+                requests.ConnectionError,
+                # A connection that drops while the body is read.
+                requests.exceptions.ChunkedEncodingError,
+            ) as exc:
                 failure = type(exc).__name__
             else:
                 if response.status_code not in RETRIABLE_STATUS_CODES:
@@ -1446,6 +1458,13 @@ def register_lakeflow_source(spark):
             if cursor is not None and _parse_iso(cursor) == last_dt:
                 at_last |= seen
             cursor, seen = last, frozenset(at_last)
+            if len(seen) > SEEN_IDS_WARN_THRESHOLD:
+                _LOG.warning(
+                    "%d records share cursor timestamp %s; the offset keeps all their ids "
+                    "so none is lost or repeated, but it grows with that count",
+                    len(seen),
+                    cursor,
+                )
         out: dict[str, Any] = {"drained": drained}
         if cursor is not None:
             out["cursor"] = cursor
@@ -1464,7 +1483,8 @@ def register_lakeflow_source(spark):
 
         Per-table options (read from ``table_options`` per call):
             max_records_per_batch — single-driver batch cap (default 10,000);
-                                    partitioned events use window_seconds.
+                                    events stop after the window that
+                                    reaches it.
             page_size             — page size (clamped to the endpoint max).
             lookback_seconds      — events late-arrival re-read window
                                     (default 3600; 0 turns it off).
@@ -1535,7 +1555,7 @@ def register_lakeflow_source(spark):
             if table_name == "campaigns":
                 return self._read_campaigns(start_offset, table_options)
             if table_name == "events":
-                return self._read_events_single(start_offset, table_options)
+                return self._read_events(start_offset, table_options)
             # All remaining tables share the same paginated incremental
             # pattern with a cursor-bearing filter.
             return self._read_incremental(table_name, start_offset, table_options)
@@ -1572,23 +1592,12 @@ def register_lakeflow_source(spark):
         ) -> dict:
             """End offset for the next microbatch.
 
-            ``campaigns``: the init cap.  ``events``: the cap, or the end of
-            ``EVENTS_MAX_WINDOWS_PER_BATCH`` windows after the start if that
-            comes first, so a long backfill spans microbatches instead of
-            stopping early.  ``drained`` marks an offset at the cap.
+            ``campaigns``: the init cap.  ``events``: see
+            :meth:`_events_end_offset`.
             """
             if table_name == "campaigns":
                 return {"cap": self._init_ts}
-            options = table_options or {}
-            start = self._events_start(options, start_offset)
-            end = self._init_ts
-            if start is not None:
-                limit = _add_seconds(
-                    start, self._events_window_seconds(options) * EVENTS_MAX_WINDOWS_PER_BATCH
-                )
-                if _parse_iso(limit) < _parse_iso(end):
-                    end = limit
-            return {"cursor": end, "drained": end == self._init_ts}
+            return self._events_end_offset(table_options or {}, start_offset)
 
         def get_partitions(  # type: ignore[override]
             self,
@@ -1665,51 +1674,43 @@ def register_lakeflow_source(spark):
             state: dict | None,
             max_records: int,
             transform: Callable[[dict], dict],
-            lookback_seconds: int = 0,
         ) -> tuple[list[dict], dict]:
             """Walk pages oldest first; return ``(rows, next_state)``.
 
             Emits rows after the stored cursor (plus rows at the cursor
             timestamp whose ``id`` was not yet emitted) and before the init
-            cap, stopping after ``max_records`` new rows.  When the previous
-            read had drained to the cap and ``lookback_seconds`` is set,
-            rows in the lookback window before the cursor are re-emitted
-            too (merged on ``id``; they don't count toward the cap).
+            cap, stopping after ``max_records`` rows.  Rows come back oldest
+            first, so the walk stops at the first row at or past the cap
+            instead of reading the remaining pages.
             """
-            cursor, seen, was_drained = _cursor_state(state)
+            cursor, seen, _ = _cursor_state(state)
             cursor_dt = _parse_iso(cursor) if cursor else None
-            lookback_dt = (
-                cursor_dt - timedelta(seconds=lookback_seconds)
-                if cursor_dt is not None and was_drained and lookback_seconds > 0
-                else None
-            )
             init_dt = _parse_iso(self._init_ts)
             rows: list[dict] = []
-            new_rows: list[dict] = []
+            skipped = 0
             pacer = make_pacer(label)
+            drained = True
             for raw in paginate_get(self._session, url, params, label, pacer=pacer):
                 row = transform(raw)
                 stamp = _try_parse_iso(row.get(cursor_field))
                 if stamp is None or row.get("id") is None:
-                    _LOG.warning(
-                        "Skipping %s record without %s/id: %s", label, cursor_field, row.get("id")
-                    )
+                    skipped += 1
                     continue
                 if stamp >= init_dt:
-                    continue
+                    break
                 if cursor_dt is not None and stamp < cursor_dt:
-                    if lookback_dt is not None and stamp >= lookback_dt:
-                        rows.append(row)
                     continue
                 if stamp == cursor_dt and row["id"] in seen:
                     continue
-                if new_rows and stamp < _parse_iso(new_rows[-1][cursor_field]):
+                if rows and stamp < _parse_iso(rows[-1][cursor_field]):
                     raise RuntimeError(f"Klaviyo returned {label} out of {cursor_field} order")
                 rows.append(row)
-                new_rows.append(row)
-                if len(new_rows) >= max_records:
-                    return rows, _next_cursor_state(new_rows, cursor_field, state, drained=False)
-            return rows, _next_cursor_state(new_rows, cursor_field, state, drained=True)
+                if len(rows) >= max_records:
+                    drained = False
+                    break
+            if skipped:
+                _LOG.warning("Skipped %d %s records without %s or id", skipped, label, cursor_field)
+            return rows, _next_cursor_state(rows, cursor_field, state, drained=drained)
 
         def _cursor_filter(self, table_name: str, cursor: str | None, lower: str | None) -> list[str]:
             """Server-side filter parts: a superset of the rows still needed.
@@ -1783,11 +1784,8 @@ def register_lakeflow_source(spark):
         def _events_window_seconds(self, table_options: dict[str, str]) -> int:
             return parse_int_option(table_options, "window_seconds", EVENTS_DEFAULT_WINDOW_SECONDS)
 
-        def _events_start(self, table_options: dict[str, str], start_offset: dict | None) -> str | None:
-            """Where an events read starts: offset cursor, ``start_timestamp``, or oldest event."""
-            cursor = (start_offset or {}).get("cursor")
-            if cursor:
-                return cursor
+        def _events_first_start(self, table_options: dict[str, str]) -> str | None:
+            """Where a first events read starts: ``start_timestamp`` or the oldest event."""
             return table_options.get("start_timestamp") or self._oldest_event_datetime()
 
         def _oldest_event_datetime(self) -> str | None:
@@ -1800,64 +1798,97 @@ def register_lakeflow_source(spark):
                 self._oldest_event = flatten_record(first).get("datetime") if first else None
             return self._oldest_event
 
-        def _read_events_single(
-            self, start_offset: dict, table_options: dict[str, str]
-        ) -> tuple[Iterator[dict], dict]:
-            """Single-driver events read (used when partitioning is off)."""
-            cursor, _, drained = _cursor_state(start_offset)
-            lookback = self._events_lookback(table_options)
-            lower = cursor or table_options.get("start_timestamp")
-            if cursor and drained and lookback:
-                lower = _subtract_seconds(cursor, lookback)
-            params = self._initial_params("events", table_options)
-            params["sort"] = SORT_FIELD["events"]
-            filters = self._cursor_filter("events", cursor, lower)
-            filters.append(f"less-than(datetime,{self._init_ts})")
-            params["filter"] = ",".join(filters)
-            rows, end_offset = self._walk_cursor(
-                url=f"{BASE_URL}/events/",
-                params=params,
-                label="events",
-                cursor_field="datetime",
-                state=start_offset if cursor else {"cursor": None},
-                max_records=self._max_records(table_options),
-                transform=self._event_row,
-                lookback_seconds=lookback,
-            )
-            if not cursor and table_options.get("start_timestamp"):
-                rows = [
-                    r
-                    for r in rows
-                    if _parse_iso(r["datetime"]) >= _parse_iso(table_options["start_timestamp"])
-                ]
-            return self._finish(rows, start_offset, end_offset)
+        def _events_read_start(
+            self, table_options: dict[str, str], start_offset: dict | None
+        ) -> str | None:
+            """Start of the events range to read after ``start_offset``.
 
-        def _events_partitions(
-            self, table_options: dict[str, str], start_offset: dict | None, end_offset: dict | None
-        ) -> list[dict]:
-            """Split the events range into ``window_seconds`` windows.
-
-            Streaming: ``[start, end_offset)``, widened back by the lookback
-            when the previous microbatch reached the cap (CDC merge).  Batch
-            (no offsets): the whole history up to the cap.
+            The offset cursor, moved back by ``lookback_seconds`` when the
+            previous read reached the cap (CDC merge on ``id``); with no
+            offset, ``start_timestamp`` or the oldest event.
             """
-            start = self._events_start(table_options, start_offset)
-            if start is None:
-                return []
-            end = (end_offset or {}).get("cursor") or self._init_ts
-            if start_offset is not None and end_offset is not None and start_offset == end_offset:
-                return []
+            cursor = (start_offset or {}).get("cursor")
+            if not cursor:
+                return self._events_first_start(table_options)
             if (start_offset or {}).get("drained"):
-                start = _subtract_seconds(start, self._events_lookback(table_options))
+                return _subtract_seconds(cursor, self._events_lookback(table_options))
+            return cursor
+
+        def _events_end_offset(self, table_options: dict[str, str], start_offset: dict | None) -> dict:
+            """End offset of the next events batch, shared by both read paths.
+
+            The init cap, or the end of ``EVENTS_MAX_WINDOWS_PER_BATCH``
+            windows counted from the read start (after the lookback), so a
+            long backfill spans batches and no batch exceeds 500 windows.
+            ``drained`` marks an offset at the cap.  An offset already at
+            the cap is returned unchanged, so ``Trigger.AvailableNow`` ends.
+            """
+            cursor = (start_offset or {}).get("cursor")
+            if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
+                return {"cursor": cursor, "drained": True}
+            start = self._events_read_start(table_options, start_offset)
+            end = self._init_ts
+            if start is not None:
+                window = self._events_window_seconds(table_options)
+                limit = _add_seconds(start, window * EVENTS_MAX_WINDOWS_PER_BATCH)
+                if cursor and _parse_iso(limit) <= _parse_iso(cursor):
+                    # A lookback longer than the batch: still move forward.
+                    limit = _add_seconds(cursor, window)
+                if _parse_iso(limit) < _parse_iso(end):
+                    end = limit
+            return {"cursor": end, "drained": end == self._init_ts}
+
+        def _events_windows(self, table_options: dict[str, str], start: str, end: str) -> list[dict]:
+            """Split ``[start, end)`` into ``window_seconds`` windows."""
             window = self._events_window_seconds(table_options)
-            partitions: list[dict] = []
+            windows: list[dict] = []
             cur = start
             while _parse_iso(cur) < _parse_iso(end):
                 nxt = _add_seconds(cur, window)
                 nxt = nxt if _parse_iso(nxt) < _parse_iso(end) else end
-                partitions.append({"start": cur, "end": nxt})
+                windows.append({"start": cur, "end": nxt})
                 cur = nxt
-            return partitions
+            return windows
+
+        def _read_events(
+            self, start_offset: dict, table_options: dict[str, str]
+        ) -> tuple[Iterator[dict], dict]:
+            """Single-driver events read: the streaming windows, read in order.
+
+            Uses the same offset and windows as the partitioned path.  Stops
+            after the window that reaches ``max_records_per_batch`` (rows
+            re-read by the lookback count too, so a batch stays bounded) and
+            returns that window's end as the offset.
+            """
+            end_offset = self._events_end_offset(table_options, start_offset)
+            start = self._events_read_start(table_options, start_offset)
+            if end_offset == start_offset or start is None:
+                return iter([]), start_offset
+            max_records = self._max_records(table_options)
+            windows = self._events_windows(table_options, start, end_offset["cursor"])
+            rows: list[dict] = []
+            for index, window in enumerate(windows):
+                rows.extend(self._read_events_partition(window, table_options))
+                if len(rows) >= max_records and index < len(windows) - 1:
+                    return iter(rows), {"cursor": window["end"], "drained": False}
+            return iter(rows), end_offset
+
+        def _events_partitions(
+            self, table_options: dict[str, str], start_offset: dict | None, end_offset: dict | None
+        ) -> list[dict]:
+            """Windows for one events microbatch (or a whole batch read).
+
+            Streaming: the same windows ``read_table`` would read for
+            ``start_offset``, up to ``end_offset``.  Batch (no offsets): the
+            whole history up to the cap.
+            """
+            if start_offset is not None and end_offset is not None and start_offset == end_offset:
+                return []
+            start = self._events_read_start(table_options, start_offset)
+            if start is None:
+                return []
+            end = (end_offset or {}).get("cursor") or self._init_ts
+            return self._events_windows(table_options, start, end)
 
         def _read_events_partition(
             self, partition: dict, table_options: dict[str, str]
@@ -1937,7 +1968,10 @@ def register_lakeflow_source(spark):
             for raw in paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns"):
                 row = {**flatten_record(raw), "channel": channel}
                 stamp = _try_parse_iso(row.get("updated_at"))
-                if stamp is None or stamp >= init_dt or (since_dt is not None and stamp < since_dt):
+                if stamp is not None and stamp >= init_dt:
+                    # Oldest first: every later row is past the cap too.
+                    break
+                if stamp is None or (since_dt is not None and stamp < since_dt):
                     continue
                 yield row
 

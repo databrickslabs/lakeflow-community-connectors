@@ -343,7 +343,7 @@ TABLE_SCHEMAS: dict[str, StructType] = {
 #
 # Per api_doc:
 #   - profiles   cdc       cursor=updated
-#   - events     append    cursor=datetime
+#   - events     cdc       cursor=datetime  (time windows + lookback)
 #   - lists      cdc       cursor=updated  (greater-than-only filter)
 #   - campaigns  cdc       cursor=updated_at  (channel fan-out)
 #   - metrics    snapshot  (no time filter available)
@@ -440,14 +440,20 @@ GTE_FILTER_TABLES: frozenset[str] = frozenset({"events", "campaigns", "flows", "
 # so bound it by default; later batches continue from the offset.
 DEFAULT_MAX_RECORDS_PER_BATCH = 10_000
 
+# The offset keeps every id emitted at the cursor timestamp, so ties are
+# never lost or repeated.  Above this many ids at one timestamp the
+# connector logs a warning, because the offset grows with that count.
+SEEN_IDS_WARN_THRESHOLD = 1_000
+
 # Klaviyo can record events with a back-dated ``datetime``.  ``events``
 # is a CDC table (merged on ``id``), so after a read reaches the init
 # cap the next one re-reads this many seconds before the cursor to pick
 # up late arrivals; re-read rows merge harmlessly.
 EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 
-# Partitioned ``events`` reads: window size, and the most windows one
-# microbatch covers (the next microbatch continues where it stopped).
+# ``events`` reads (both paths): window size, and the most windows one
+# microbatch covers, counted after the lookback (the next microbatch
+# continues where it stopped).
 EVENTS_DEFAULT_WINDOW_SECONDS = 86400
 EVENTS_MAX_WINDOWS_PER_BATCH = 500
 

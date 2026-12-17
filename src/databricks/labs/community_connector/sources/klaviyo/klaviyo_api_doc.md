@@ -177,7 +177,7 @@ Klaviyo uses a **fixed-window algorithm** with two windows: burst (per-second) a
 **429 handling:**
 - When rate-limited, the API returns HTTP 429 with a `Retry-After` header (integer seconds).
 - Do **not** immediately retry — this will always receive another 429.
-- Implement **exponential backoff with jitter**: start at `Retry-After` seconds, double on each retry, add random jitter (±20%).
+- The connector waits `Retry-After` seconds on every retry when the header is present (plus up to 20% jitter, never less than the server asked). Without the header it uses exponential backoff: the wait doubles on each retry, with ±20% jitter.
 
 **Rate limit response headers (on non-429 responses):**
 - `RateLimit-Limit`: total allowance for the period
@@ -1102,9 +1102,9 @@ Mapping from Klaviyo API types to standard types for schema inference:
 | `null` | nullable variant of base type | Most fields are nullable |
 
 **Special behaviors:**
-- `event_properties`: Arbitrary JSON object. Schema varies per event type. Store as JSON string.
-- `properties` (profiles): Arbitrary custom key/value pairs. Store as JSON string.
-- `definition` (segments): Nested condition tree. Store as JSON string.
+- `event_properties`: Arbitrary JSON object. Schema varies per event type. Stored as `VARIANT` (`klaviyo_schemas.py`); the connector sends it as a JSON string and the framework converts it, so nested values stay queryable.
+- `properties` (profiles): Arbitrary custom key/value pairs. Stored as `MapType(StringType, StringType)`.
+- `definition` (segments): Nested condition tree. Stored as `MapType(StringType, StringType)`.
 - Datetime fields: All use ISO 8601 RFC 3339 with UTC offset. Parse to timestamp type.
 - `location.latitude` / `location.longitude`: Typed as string in the API despite being numeric — safe to cast to `double`.
 

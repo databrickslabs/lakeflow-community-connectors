@@ -6,6 +6,7 @@ windowing, and transient-failure retries are exercised here with a
 stubbed ``paginate_get`` (or HTTP session).
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -34,17 +35,45 @@ def _record(rid: str, field: str, value: str, **attrs) -> dict:
     return {"type": "x", "id": rid, "attributes": {field: value, **attrs}}
 
 
+_FILTER = re.compile(r"(greater-or-equal|greater-than|less-than)\((\w+),([^)]+)\)")
+
+
+def _parse(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 class FakePages:
-    """Stand-in for ``paginate_get``: serves ``records`` sorted, records params."""
+    """Stand-in for ``paginate_get``: serves ``records`` sorted, records params.
+
+    Applies the time filters on ``field`` (``greater-or-equal``,
+    ``greater-than``, ``less-than``) like the API, so windowed reads
+    only see their own window.
+    """
 
     def __init__(self, records: list[dict], field: str) -> None:
-        self.records = sorted(records, key=lambda r: datetime.fromisoformat(r["attributes"][field]))
+        self.field = field
+        self.records = sorted(records, key=lambda r: _parse(r["attributes"][field]))
         self.calls: list[dict] = []
 
     def __call__(self, _session, _url, params, _label, pacer=None):
         del pacer
         self.calls.append(dict(params))
-        yield from self.records
+        bounds = [
+            (op, _parse(value))
+            for op, field, value in _FILTER.findall(params.get("filter", ""))
+            if field == self.field
+        ]
+        for rec in self.records:
+            stamp = _parse(rec["attributes"][self.field])
+            if all(_FILTER_OPS[op](stamp, bound) for op, bound in bounds):
+                yield rec
+
+
+_FILTER_OPS = {
+    "greater-or-equal": lambda stamp, bound: stamp >= bound,
+    "greater-than": lambda stamp, bound: stamp > bound,
+    "less-than": lambda stamp, bound: stamp < bound,
+}
 
 
 def _drain(connector, table, options, offset=None):
@@ -122,10 +151,10 @@ def test_events_lookback_reemits_back_dated_events_after_a_drained_read(monkeypa
     # Act
     records, _ = _connector().read_table("events", offset, {})
 
-    # Assert
+    # Assert: windows start one lookback before the cursor and end at the cap.
     assert sorted(r["id"] for r in records) == ["backdated", "new"]
     assert fake.calls[0]["filter"].startswith("greater-or-equal(datetime,2026-05-01T09:00:00Z)")
-    assert f"less-than(datetime,{INIT_TS})" in fake.calls[0]["filter"]
+    assert f"less-than(datetime,{INIT_TS})" in fake.calls[-1]["filter"]
 
 
 def test_events_lookback_is_skipped_mid_backfill_and_when_zero(monkeypatch):

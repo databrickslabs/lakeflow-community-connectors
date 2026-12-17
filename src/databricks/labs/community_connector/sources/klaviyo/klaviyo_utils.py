@@ -181,7 +181,8 @@ def request_with_retry(
     """Issue a GET request with exponential backoff on retriable errors.
 
     Retries ``RETRIABLE_STATUS_CODES`` and transient network failures
-    (``requests.Timeout`` / ``requests.ConnectionError``) up to
+    (``requests.Timeout`` / ``requests.ConnectionError`` /
+    ``ChunkedEncodingError``) up to
     ``MAX_RETRIES`` times, waiting per :func:`_retry_wait`.  Returns
     the final response (success or failure) for the caller to judge;
     raises ``RuntimeError`` if every attempt failed at the network
@@ -195,7 +196,12 @@ def request_with_retry(
         response: requests.Response | None = None
         try:
             response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
-        except (requests.Timeout, requests.ConnectionError) as exc:
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            # A connection that drops while the body is read.
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
             failure = type(exc).__name__
         else:
             if response.status_code not in RETRIABLE_STATUS_CODES:

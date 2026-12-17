@@ -1,0 +1,320 @@
+"""Tests for Klaviyo ties across batches, the unified events path, paging and retries.
+
+Reuses the filter-aware ``FakePages`` from ``test_klaviyo_paging``.
+Covers rows sharing one timestamp across several capped batches, the
+``events`` read path shared by ``read_table`` and the streaming
+partitions (including the drained lookback and the 500-window limit),
+``links.next`` pagination, the stop at the init-time cap, skipped-row
+logging, and HTTP retries on 429 / 503 / dropped connections.
+"""
+
+import logging
+
+import pytest
+import requests
+
+from databricks.labs.community_connector.sources.klaviyo import klaviyo as kmod
+from databricks.labs.community_connector.sources.klaviyo import klaviyo_utils as kutils
+from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (
+    EVENTS_MAX_WINDOWS_PER_BATCH,
+    SEEN_IDS_WARN_THRESHOLD,
+)
+from tests.unit.sources.klaviyo.test_klaviyo_paging import (
+    INIT_TS,
+    FakePages,
+    _connector,
+    _drain,
+    _record,
+    _response,
+    _stamp,
+)
+
+URL = "https://a.klaviyo.com/api/profiles/"
+
+
+# --------------------------------------------------------------------------- #
+# Ties across batches
+# --------------------------------------------------------------------------- #
+
+
+def test_five_rows_at_one_timestamp_are_each_emitted_once_across_batches(monkeypatch):
+    # Arrange: five profiles share one ``updated`` second; a cap of 2
+    # means three batches end inside that second, so ``seen_ids`` must
+    # carry over between batches.
+    tied = _stamp(5)
+    recs = [_record(f"p{i}", "updated", tied) for i in range(5)]
+    recs.append(_record("later", "updated", _stamp(6)))
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+
+    # Act
+    rows, offset = _drain(_connector(), "profiles", {"max_records_per_batch": "2"})
+
+    # Assert
+    ids = [r["id"] for r in rows]
+    assert len(ids) == len(set(ids)) == 6
+    assert offset["cursor"] == _stamp(6)
+
+
+def test_many_ids_at_one_timestamp_log_a_warning(monkeypatch, caplog):
+    # Arrange
+    count = SEEN_IDS_WARN_THRESHOLD + 1
+    recs = [_record(f"p{i}", "updated", _stamp(5)) for i in range(count)]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
+        _connector().read_table("profiles", {}, {"max_records_per_batch": str(count)})
+
+    # Assert
+    assert any("share cursor timestamp" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# Walk stops at the cap; skipped rows logged once
+# --------------------------------------------------------------------------- #
+
+
+def test_walk_stops_at_the_first_row_past_the_init_cap(monkeypatch):
+    # Arrange: count how many records the walk pulls from the pages.
+    pulled: list[str] = []
+    recs = [
+        _record("before", "updated", _stamp(5)),
+        _record("after", "updated", "2026-05-21T00:00:00+00:00"),
+        _record("later", "updated", "2026-05-22T00:00:00+00:00"),
+    ]
+
+    def counting_pages(_session, _url, _params, _label, pacer=None):
+        del pacer
+        for rec in recs:
+            pulled.append(rec["id"])
+            yield rec
+
+    monkeypatch.setattr(kmod, "paginate_get", counting_pages)
+
+    # Act
+    records, _ = _connector().read_table("profiles", {}, {})
+
+    # Assert: the row after INIT_TS is dropped, and nothing after it is read.
+    assert [r["id"] for r in records] == ["before"]
+    assert pulled == ["before", "after"]
+
+
+def test_rows_without_a_cursor_are_counted_in_one_warning(monkeypatch, caplog):
+    # Arrange
+    recs = [{"type": "x", "id": f"n{i}", "attributes": {}} for i in range(3)]
+    recs.append(_record("ok", "updated", _stamp(5)))
+    monkeypatch.setattr(kmod, "paginate_get", lambda *a, **k: iter(recs))
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
+        records, _ = _connector().read_table("profiles", {}, {})
+
+    # Assert
+    assert [r["id"] for r in records] == ["ok"]
+    skipped = [r for r in caplog.records if "Skipped" in r.getMessage()]
+    assert len(skipped) == 1
+    assert "3 profiles" in skipped[0].getMessage()
+
+
+# --------------------------------------------------------------------------- #
+# events: one read path for read_table and the streaming partitions
+# --------------------------------------------------------------------------- #
+
+
+def _events_fake(monkeypatch, days: int) -> FakePages:
+    recs = [
+        _record(f"e{day}", "datetime", f"2026-04-{day:02d}T12:00:00+00:00")
+        for day in range(1, days + 1)
+    ]
+    fake = FakePages(recs, "datetime")
+    monkeypatch.setattr(kmod, "paginate_get", fake)
+    return fake
+
+
+def test_events_read_table_and_partitions_read_the_same_rows_and_offset(monkeypatch):
+    # Arrange
+    _events_fake(monkeypatch, days=10)
+    options = {"start_timestamp": "2026-04-01T00:00:00Z"}
+    start = {"cursor": "2026-04-03T00:00:00Z", "drained": True}
+
+    # Act
+    batch_rows, batch_offset = _connector().read_table("events", start, options)
+    connector = _connector()
+    stream_end = connector.latest_offset("events", options, start)
+    stream_rows = [
+        row
+        for part in connector.get_partitions("events", options, start, stream_end)
+        for row in connector.read_partition("events", part, options)
+    ]
+
+    # Assert
+    assert batch_offset == stream_end == {"cursor": INIT_TS, "drained": True}
+    assert sorted(r["id"] for r in batch_rows) == sorted(r["id"] for r in stream_rows)
+
+
+def test_events_drained_streaming_batch_starts_one_lookback_back(monkeypatch):
+    # Arrange: the previous trigger drained at 2026-04-03; a back-dated
+    # event at 02:30 that day arrived late.
+    fake = FakePages(
+        [
+            _record("late", "datetime", "2026-04-02T23:30:00+00:00"),
+            _record("new", "datetime", "2026-04-05T00:00:00+00:00"),
+        ],
+        "datetime",
+    )
+    monkeypatch.setattr(kmod, "paginate_get", fake)
+    connector = _connector()
+    start = {"cursor": "2026-04-03T00:00:00Z", "drained": True}
+
+    # Act
+    end = connector.latest_offset("events", {}, start)
+    parts = connector.get_partitions("events", {}, start, end)
+    ids = [r["id"] for p in parts for r in connector.read_partition("events", p, {})]
+
+    # Assert
+    assert parts[0]["start"] == "2026-04-02T23:00:00Z"
+    assert sorted(ids) == ["late", "new"]
+
+
+def test_events_drained_lookback_never_makes_a_batch_over_the_window_limit(monkeypatch):
+    # Arrange: a drained offset far behind the cap, so the 500-window
+    # limit applies; the lookback must not add a 501st window.
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    connector = _connector()
+    start = {"cursor": "2024-01-01T00:00:00Z", "drained": True}
+
+    # Act
+    end = connector.latest_offset("events", {}, start)
+    parts = connector.get_partitions("events", {}, start, end)
+
+    # Assert
+    assert len(parts) == EVENTS_MAX_WINDOWS_PER_BATCH
+    assert parts[0]["start"] == "2023-12-31T23:00:00Z"
+    assert parts[-1]["end"] == end["cursor"]
+    assert end["drained"] is False
+
+
+def test_events_read_table_cap_stops_after_a_window_and_resumes(monkeypatch):
+    # Arrange: one event per day, 1-day windows, cap of 3 rows.
+    _events_fake(monkeypatch, days=10)
+    options = {"start_timestamp": "2026-04-01T00:00:00Z", "max_records_per_batch": "3"}
+
+    # Act
+    rows, offset = _drain(_connector(), "events", options)
+
+    # Assert: every event once (no drained lookback mid-backfill), ending at the cap.
+    ids = [r["id"] for r in rows]
+    assert len(ids) == len(set(ids)) == 10
+    assert offset == {"cursor": INIT_TS, "drained": True}
+
+
+def test_events_offset_at_the_cap_does_not_move(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    at_cap = {"cursor": INIT_TS, "drained": True}
+
+    # Act
+    records, offset = _connector().read_table("events", at_cap, {})
+    end = _connector().latest_offset("events", {}, at_cap)
+
+    # Assert
+    assert not list(records)
+    assert offset == end == at_cap
+
+
+# --------------------------------------------------------------------------- #
+# Pagination via links.next
+# --------------------------------------------------------------------------- #
+
+
+def test_paginate_get_follows_links_next_with_page_cursor(monkeypatch):
+    # Arrange
+    pages = [
+        {
+            "data": [{"id": "a"}],
+            "links": {"next": "https://a.klaviyo.com/api/lists/?page%5Bcursor%5D=abc"},
+        },
+        {"data": [{"id": "b"}], "links": {"next": None}},
+    ]
+    sent: list[dict] = []
+
+    def fake_api_get(_session, _url, params, _label, pacer=None):
+        del pacer
+        sent.append(dict(params or {}))
+        return pages.pop(0), None
+
+    monkeypatch.setattr(kutils, "api_get", fake_api_get)
+
+    # Act
+    ids = [
+        r["id"] for r in kutils.paginate_get(requests.Session(), URL, {"page[size]": "10"}, "lists")
+    ]
+
+    # Assert
+    assert ids == ["a", "b"]
+    assert "page[cursor]" not in sent[0]
+    assert sent[1] == {"page[size]": "10", "page[cursor]": "abc"}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP retries
+# --------------------------------------------------------------------------- #
+
+
+def _scripted_session(monkeypatch, outcomes: list) -> requests.Session:
+    def scripted_get(*_a, **_k):
+        item = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    session = requests.Session()
+    monkeypatch.setattr(session, "get", scripted_get)
+    monkeypatch.setattr(kutils.time, "sleep", lambda _s: None)
+    return session
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retriable_status_is_retried_then_succeeds(monkeypatch, status):
+    # Arrange
+    session = _scripted_session(monkeypatch, [_response(status), _response(200)])
+
+    # Act
+    response = kutils.request_with_retry(session, URL)
+
+    # Assert
+    assert response.status_code == 200
+
+
+def test_last_response_is_returned_when_retries_run_out(monkeypatch):
+    # Arrange
+    calls: list[int] = []
+    session = _scripted_session(monkeypatch, [_response(503)])
+    original = session.get
+
+    def counting_get(*a, **k):
+        calls.append(1)
+        return original(*a, **k)
+
+    monkeypatch.setattr(session, "get", counting_get)
+
+    # Act
+    response = kutils.request_with_retry(session, URL)
+
+    # Assert
+    assert response.status_code == 503
+    assert len(calls) == kutils.MAX_RETRIES
+
+
+def test_dropped_body_is_retried(monkeypatch):
+    # Arrange
+    session = _scripted_session(
+        monkeypatch,
+        [requests.exceptions.ChunkedEncodingError("connection broken"), _response(200)],
+    )
+
+    # Act
+    response = kutils.request_with_retry(session, URL)
+
+    # Assert
+    assert response.status_code == 200
