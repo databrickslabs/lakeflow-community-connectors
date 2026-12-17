@@ -1,0 +1,89 @@
+# Sitemap Community Connector Spec
+# This file defines the specification for the connector including
+# connection parameters and allowlist options.
+
+# ============================================================================
+# Connection Parameters
+# These are provided when creating the Unity Catalog connection.
+# Only base_url is conditionally required: it is required with auth_type, token, or
+# extra_headers, because those secrets are sent only to base_url's host.
+# A public website needs no credentials.
+# ============================================================================
+display_name: Sitemap
+connection:
+  parameters:
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        Https URL of the site that the credentials and extra_headers belong to, for example
+        https://www.example.com. Required when auth_type or extra_headers is set. Sitemap
+        tables for that site must use this host. Credentials are never sent to other hosts,
+        including redirect targets and sitemap entries on other hosts.
+    - name: auth_type
+      type: string
+      required: false
+      description: >
+        How to authenticate to the website: none (default, public sites),
+        basic (username and password) or bearer (token).
+    - name: username
+      type: string
+      required: false
+      description: >
+        Username for HTTP basic authentication. Used when auth_type is basic.
+    - name: password
+      type: string
+      required: false
+      secret: true
+      description: >
+        Password for HTTP basic authentication. Used when auth_type is basic.
+    - name: token
+      type: string
+      required: false
+      secret: true
+      description: >
+        Bearer token sent in the Authorization header. Used when auth_type is bearer.
+    - name: user_agent
+      type: string
+      required: false
+      description: >
+        User-Agent header sent with every request. Defaults to a value that
+        identifies the connector. Set it to a contact-friendly value if the site asks for one.
+    - name: timeout_seconds
+      type: string
+      required: false
+      description: >
+        Per-request timeout in seconds. Default 30.
+    - name: max_retries
+      type: string
+      required: false
+      description: >
+        Retries for 429, 5xx and network errors, with exponential backoff
+        and Retry-After honored. Default 3.
+    - name: extra_headers
+      type: string
+      required: false
+      secret: true
+      description: >
+        Additional request headers as a JSON object of string to string,
+        for example {"Accept-Language": "en"}.
+    - name: respect_robots_txt
+      type: string
+      required: false
+      description: >
+        When true (default), robots.txt is read and URLs it disallows are not fetched.
+        Set to false only where the site owner has given permission.
+    - name: request_delay_seconds
+      type: string
+      required: false
+      description: >
+        Pause between requests to the same site, in seconds. Default 0.5.
+        A larger robots.txt Crawl-delay is honored instead.
+
+# ============================================================================
+# External Options Allowlist
+# These table-specific options must be included in the externalOptionsAllowList
+# parameter of the UC connection to allow them to be passed through.
+# Use a comma-separated string of option names.
+# ============================================================================
+external_options_allowlist: "sitemap_url,site_url,include_patterns,exclude_patterns,max_urls,max_page_bytes,same_host_only,max_records_per_batch"
