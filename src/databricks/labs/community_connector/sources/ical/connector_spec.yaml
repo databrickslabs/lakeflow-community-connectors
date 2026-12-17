@@ -1,0 +1,77 @@
+# iCalendar Community Connector Spec
+# This file defines the specification for the connector including
+# connection parameters and allowlist options.
+
+# ============================================================================
+# Connection Parameters
+# These are provided when creating the Unity Catalog connection.
+# All are optional: a public calendar needs no connection parameters at all.
+# base_url is required when auth_type or extra_headers is set, because those secrets
+# are sent only to base_url's origin. The calendar URL itself is a table option
+# (calendar_url), because each table reads one calendar.
+# ============================================================================
+display_name: iCalendar
+connection:
+  parameters:
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        Https URL of the calendar host that the credentials and extra_headers belong to, for
+        example https://calendar.example.com. Required when auth_type or extra_headers is set.
+        Each table's calendar_url must have the same origin (scheme, host and port). Credentials
+        are never sent to other origins, including redirect targets.
+    - name: auth_type
+      type: string
+      required: false
+      description: >
+        How to authenticate to the calendar host: none (default), basic (username and
+        password) or bearer (token sent as an Authorization: Bearer header). Credentials
+        are sent only to base_url, never to a redirect target on another origin.
+    - name: username
+      type: string
+      required: false
+      description: >
+        Username for basic authentication. Used only when auth_type is basic.
+    - name: password
+      type: string
+      required: false
+      secret: true
+      description: >
+        Password for basic authentication. Used only when auth_type is basic.
+    - name: token
+      type: string
+      required: false
+      secret: true
+      description: >
+        Bearer token. Used only when auth_type is bearer.
+    - name: user_agent
+      type: string
+      required: false
+      description: >
+        User-Agent header sent with every request. Defaults to lakeflow-ical-connector/0.1.
+    - name: timeout_seconds
+      type: string
+      required: false
+      description: >
+        Per-request timeout in seconds. Defaults to 30.
+    - name: max_retries
+      type: string
+      required: false
+      description: >
+        Retries for 429, 500, 502, 503, 504 and connection errors. Defaults to 3, at most 10.
+    - name: extra_headers
+      type: string
+      required: false
+      secret: true
+      description: >
+        JSON object of extra request headers, for example {"X-Api-Version": "2"}.
+        Use it for header-based credentials; it is treated as secret.
+
+# ============================================================================
+# External Options Allowlist
+# These table-specific options must be included in the externalOptionsAllowList
+# parameter of the UC connection to allow them to be passed through.
+# Use a comma-separated string of option names.
+# ============================================================================
+external_options_allowlist: "calendar_url,max_calendar_bytes,expand_past_days,expand_future_days,max_occurrences_per_event"
