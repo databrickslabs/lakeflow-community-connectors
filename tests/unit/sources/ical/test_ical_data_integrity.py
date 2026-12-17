@@ -1042,3 +1042,39 @@ def test_read_table_refuses_duplicate_primary_keys_from_the_expander(mock_http, 
     monkeypatch.setattr(ical_module, "occurrence_rows", expand_with_a_repeated_row)
     with pytest.raises(ValueError, match="primary key"):
         _rows("occurrences", now=UTC_MAR_1)
+
+
+@pytest.mark.parametrize("table", ["events", "occurrences"])
+def test_floating_end_overflowing_in_the_series_zone_rejects_only_its_event(mock_http, table):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("bad@t", "DTSTART;TZID=America/Los_Angeles:99991231T100000",
+                 "DTEND:99991231T235900", "RRULE:FREQ=DAILY;COUNT=1"),
+        *_vevent("good@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="could not be read"):
+        _rows(table, now=UTC_MAR_1)
+    rows = _rows(table, now=UTC_MAR_1, allow_partial_calendar="true")
+    assert "bad@t" not in {row["uid"] for row in rows}
+
+
+@pytest.mark.parametrize("table", ["events", "occurrences"])
+def test_override_start_overflowing_in_the_series_zone_leaves_the_master_intact(mock_http, table):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("ser@t", "DTSTART;TZID=America/Los_Angeles:20250101T100000",
+                 "DTEND;TZID=America/Los_Angeles:20250101T110000", "RRULE:FREQ=DAILY;COUNT=3"),
+        *_vevent("ser@t", "RECURRENCE-ID;TZID=America/Los_Angeles:20250102T100000",
+                 "DTSTART:99991231T233000", "DTEND:99991231T235900"),
+        *_vevent("good@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="could not be read"):
+        _rows(table, now=UTC_MAR_1)
+    rows = _rows(table, now=UTC_MAR_1, allow_partial_calendar="true")
+    assert not any((row["start_at"] or "").startswith("9999") for row in rows)
+    if table == "events":
+        assert "good@t" in {row["uid"] for row in rows}
