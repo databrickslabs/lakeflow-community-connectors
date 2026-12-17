@@ -341,6 +341,18 @@ class TestSkipTopPaginate:
         assert [r["id"] for r in out] == ["a", "b"]
         assert [p["skip"] for _, p in session.calls] == ["0", "2"]
 
+    def test_pages_with_the_same_ids_but_other_data_are_read_on(self):
+        # Equal-length pages with equal IDs: only identical records mean the
+        # server ignored skip.
+        pages = [
+            {"value": [{"id": "f", "v": 1}], "count": 3},
+            {"value": [{"id": "f", "v": 2}], "count": 3},
+            {"value": [{"id": "f", "v": 3}], "count": 3},
+        ]
+        session = _Session([_Resp(json_body=b) for b in pages])
+        out = list(skip_top_paginate(session, "https://x/t", {"top": "1"}, "terms"))
+        assert [r["v"] for r in out] == [1, 2, 3]
+
     def test_pages_that_only_start_with_the_same_id_are_read_on(self):
         # The simulator's synthesized future records reuse one ID, so two pages
         # can start with it without the server ignoring skip.
@@ -1385,6 +1397,30 @@ class TestDataQualityThroughSimulator:
         assert self._read_all(table, domain_id="hotel-93-pk1") == {
             k for k in expected if k[0] == "hotel-93-pk1"
         }
+
+
+class TestCatalogThroughSimulator:
+    @pytest.mark.parametrize("table", ["data_products", "terms"])
+    def test_page_size_one_reads_every_row(self, table):
+        # The simulator's synthesized future records share one ID, so one-record
+        # pages can carry equal IDs with different data. The init-time cap
+        # keeps those future records out of the six rows.
+        from databricks.labs.community_connector.source_simulator.simulator import Simulator
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview import (
+            handlers,
+        )
+
+        spec = Path(handlers.__file__).resolve().parents[1]
+        with Simulator(
+            mode="simulate", spec_path=spec / "endpoints.yaml", corpus_dir=spec / "corpus"
+        ):
+            conn = MicrosoftPurviewLakeflowConnect(
+                {"tenant_id": "tenant-abc", "access_token": "fake-token", "page_size": "1"}
+            )
+            records, _ = conn.read_table(table, {}, {})
+            rows = list(records)
+        assert len(rows) == 6
+        assert len({r["id"] for r in rows}) == 6
 
 
 class TestDataQualitySimulator:
