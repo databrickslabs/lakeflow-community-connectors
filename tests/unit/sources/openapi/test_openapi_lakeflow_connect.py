@@ -2358,6 +2358,32 @@ def test_digest_exclude_applies_to_cdc_and_keyless_append_only(options, refused)
         connector.get_table_schema("listItems", options)
 
 
+def test_digest_exclude_is_accepted_for_an_append_table_without_a_primary_key():
+    item = {
+        "type": "object",
+        "properties": {
+            "updated_at": {"type": "string", "format": "date-time"},
+            "url": {"type": "string"},
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    options = {
+        "pagination": "none",
+        "cursor_field": "updated_at",
+        "cursor_param": "since",
+        "ingestion_type": "append",
+        "digest_exclude": "url",
+    }
+    connector.get_table_schema("listItems", options)
+
+
+@pytest.mark.parametrize("column", ["nope", "url.x"])
+def test_digest_exclude_names_must_be_top_level_columns(column):
+    connector = _versioned_connector()
+    with pytest.raises(ValueError, match="not top-level columns"):
+        connector.get_table_schema("listItems", {**_VERSIONED_CDC, "digest_exclude": column})
+
+
 def test_the_connector_spec_allowlist_passes_every_table_option_through():
     import pathlib  # pylint: disable=import-outside-toplevel
     from databricks.labs.community_connector.sources.openapi import (  # pylint: disable=import-outside-toplevel
@@ -2417,7 +2443,11 @@ def test_generated_bundle_registers_and_connector_survives_cloudpickle_after_a_r
     assert clone_class.__name__ == source_cls.__name__
     clone = cloudpickle.loads(cloudpickle.dumps(connector))
     assert type(clone).__name__ == "OpenApiLakeflowConnect"
-    assert clone._conn.spec_url == connector._conn.spec_url
+    # Executors read through the unpickled instance, so it must still reach the API.
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, API + "/items", json=[{"id": 2, "updated_at": _T2, "total": 1.0, "url": "y"}])
+        records, _ = clone.read_table("listItems", None, _VERSIONED_CDC)
+        assert [r["id"] for r in list(records)] == [2]
 
 
 def test_a_lookback_re_read_of_a_row_changed_mid_read_replaces_the_batch_record():
@@ -2444,3 +2474,26 @@ def test_a_lookback_re_read_of_a_row_changed_mid_read_replaces_the_batch_record(
         batch = [(r["id"], r["total"]) for r in list(records)]
     assert sorted(i for i, _ in batch) == [1, 2, 3]
     assert dict(batch)[1] == 2.0
+
+
+def test_a_restart_that_replaces_a_row_keeps_one_entry_per_row_in_the_offset():
+    def rows(n):
+        row2_total = 6.0 if n == 1 else 7.0
+        return [
+            {"id": 1, "updated_at": _T1, "total": 5.0, "url": "x"},
+            {"id": 2, "updated_at": _T2, "total": row2_total, "url": "x"},
+            {"id": 3, "updated_at": _T2, "total": 7.0, "url": "x"},
+        ]
+
+    connector = _versioned_connector()
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET, API + "/items", callback=_rows_server(rows, honour_paging=True)
+        )
+        records, end = connector.read_table("listItems", {"cursor": _T1, "seen": []}, _OFFSET_CDC)
+        batch = [(r["id"], r["total"]) for r in list(records)]
+        again, end_two = connector.read_table("listItems", end, _OFFSET_CDC)
+        assert list(again) == []
+    assert batch == [(1, 5.0), (2, 7.0), (3, 7.0)]
+    assert end_two == end
+    assert len(end["seen"]) == 2
