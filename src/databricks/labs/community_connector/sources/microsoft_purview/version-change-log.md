@@ -11,6 +11,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - A 401 or 403 error names the URL that failed, without its query string, and says that the token may have expired or may lack a Data Quality role.
 - `connector_spec.yaml` no longer declares `page_size` in `external_options_allowlist`. The connection option is the documented place for it.
 - The `dq_*` tables read a 404 as "not found" only when its body has an `error.code` ending in `NotFoundError`, as the live API sends for an asset with no run yet or a deleted catalog asset. Any other 404, such as a wrong route's empty body, fails the read instead of emptying the snapshot.
+- A 200 whose JSON body is `null` now fails the read with an error naming the call and the URL without its query string. Before, a `dq_*` rules or snapshots call answering `null` read as "not found" and emptied the snapshot, and a catalog lookup cleared `fqn`.
 - Each `dq_*` read logs one INFO line with the `domain_id` it used and its counts of domains, data products, assets, 404s and rows.
 - The docs now record that Purview's `orderBy` can't sort `data_products` or `terms` by `lastModifiedAt` (live on 2026-12-17), and which values `order_by` accepts.
 - On the `dq_*` tables, `domain_id` takes one domain ID or a comma-separated list, so one read can cover every domain the principal has Data Quality roles on. Each root is read with its subdomains, in the order given, and each domain once. An unknown root fails the read.

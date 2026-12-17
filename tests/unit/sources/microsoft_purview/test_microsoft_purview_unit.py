@@ -906,6 +906,20 @@ def _wrong_route(url, params):
     return _EmptyResp(404)
 
 
+class _NullResp(_Resp):
+    """A 200 whose JSON body is ``null``."""
+
+    def __init__(self):
+        super().__init__(status=200, text="null")
+
+    def json(self):
+        return None
+
+
+def _null_200(url, params):
+    return _NullResp()
+
+
 def _routes(**overrides):
     """One domain with subdomain ``sub-1``; data product ``prod-1`` lives in the
     subdomain with one catalog asset. The domain asset list is the live empty
@@ -1270,6 +1284,41 @@ class TestDataQualityTables:
         session = _Session([_Resp(status=404, json_body=body)])
         with pytest.raises(RuntimeError, match="404 from https://x/a/rules"):
             api_get(session, "https://x/a/rules?x=1", None, "dq_rules", missing_ok=True)
+
+    @pytest.mark.parametrize(
+        "table,route,label",
+        [
+            ("dq_rules", "data-products/[^/]+/data-assets/[^/]+/rules$", "dq_rules"),
+            ("dq_rule_results", "data-products/[^/]+/data-assets/[^/]+/snapshots$", "dq_snapshots"),
+            ("dq_assets", "dataAssets/", "data_asset"),
+        ],
+    )
+    def test_a_200_with_a_null_body_raises(self, table, route, label):
+        # A null body read as "missing" would empty the snapshot, or clear fqn.
+        with pytest.raises(RuntimeError, match=rf"null body for {label} from https://\S+\.$"):
+            _read(_dq(_routes(**{route: _null_200})), table)
+
+    def test_a_null_body_error_names_the_url_without_its_query(self):
+        session = _Session([_NullResp()])
+        with pytest.raises(RuntimeError) as err:
+            api_get(session, "https://x/a/rules?skipToken=t", None, "dq_rules", missing_ok=True)
+        assert str(err.value) == (
+            "Microsoft Purview API returned a null body for dq_rules from https://x/a/rules."
+        )
+
+    @pytest.mark.parametrize(
+        "table,route,code",
+        [
+            ("dq_rule_results", "data-products/[^/]+/data-assets/[^/]+/snapshots$", "DataQualityNotFoundError"),
+            ("dq_assets", "dataAssets/", "DataCatalogNotFoundError"),
+        ],
+    )
+    def test_a_not_found_404_still_means_missing(self, table, route, code):
+        rows = _read(_dq(_routes(**{route: lambda u, p: _not_found(code)})), table)
+        if table == "dq_assets":
+            assert [r["fqn"] for r in rows] == [None]
+        else:
+            assert rows == []
 
     @pytest.mark.parametrize("code", ["DataQualityNotFoundError", "DataCatalogNotFoundError"])
     def test_missing_ok_returns_none_for_a_not_found_error(self, code):
