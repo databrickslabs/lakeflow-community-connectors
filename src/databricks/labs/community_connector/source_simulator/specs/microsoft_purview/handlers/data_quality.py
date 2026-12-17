@@ -1,13 +1,17 @@
-"""Custom handlers for the Purview Data Quality endpoints the dq_* tables read.
+"""Custom handlers for the Purview endpoints the declarative spec can't model.
 
 These endpoints are scoped by path parameters (and, on the domain path, the
 ``dataProductId`` query parameter), which the declarative params can't
 express, so the handlers read the ids from the URL and filter the corpus.
 Pages hold ``PAGE_SIZE`` records.
 
+* ``GET /datagovernance/catalog/dataProducts`` and ``.../terms`` ->
+  ``{"value": [...], "count": N}``: the spec's ``skip``/``top`` paging,
+  ``domainId`` filter and sort, plus ``count``, the total of matching records,
+  as the live API sends it. The declarative spec can only add fixed fields.
 * ``GET /datagovernance/catalog/dataProducts/{p}/relationships`` ->
   ``{"value": [...], "nextLink"?}``: the ``data_product_relationships`` rows
-  of product ``p``, paged by an absolute ``nextLink``.
+  of product ``p``, paged by an absolute ``nextLink``, with the total ``count``.
 * ``GET /datagovernance/catalog/dataAssets/{a}`` -> the ``data_assets`` record,
   or a 404 with the live ``DataCatalogNotFoundError`` body.
 * ``GET .../business-domains/{d}/assets`` -> ``{"continuationToken": ...,
@@ -31,7 +35,13 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from requests.models import PreparedRequest, Response
 
 from databricks.labs.community_connector.source_simulator.cassette import ResponseRecord
+from databricks.labs.community_connector.source_simulator.corpus import (
+    apply_filters,
+    apply_sort,
+    slice_page,
+)
 from databricks.labs.community_connector.source_simulator.interceptor import response_from_record
+from databricks.labs.community_connector.source_simulator.pagination import get_style
 
 PAGE_SIZE = 2
 ZERO = "00000000-0000-0000-0000-000000000000"
@@ -52,7 +62,8 @@ def _respond(prep: PreparedRequest, body: Any, status: int = 200) -> Response:
 
 def _not_found(prep: PreparedRequest, code: str, message: str) -> Response:
     """A 404 with the live "not found" body: ``error.code`` ends in NotFoundError."""
-    return _respond(prep, {"error": {"code": code, "message": message}}, 404)
+    error = {"code": code, "message": message, "details": None, "target": None}
+    return _respond(prep, {"error": dict(error, innererror=None)}, 404)
 
 
 def _query(prep: PreparedRequest) -> dict[str, str]:
@@ -70,6 +81,16 @@ def _scope(prep: PreparedRequest) -> tuple[str, str, str]:
     return domain, product or _query(prep).get("dataProductId") or ZERO, asset
 
 
+def serve_counted(prep: PreparedRequest, spec, corpus) -> Response:
+    """The spec's filter, sort and ``skip``/``top`` page, plus the live ``count``."""
+    query = _query(prep)
+    rows = apply_filters(corpus.get(spec.corpus) or [], spec.filters, query)
+    sort_field, sort_order = spec.response.default_sort or (None, "asc")
+    rows = apply_sort(rows, sort_field=sort_field, sort_order=sort_order)
+    offset, limit = get_style(spec.response.pagination_style).parse_request(query, {}, spec)
+    return _respond(prep, {"value": slice_page(rows, offset, limit), "count": len(rows)})
+
+
 def serve_relationships(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
     product = _segment(prep, "dataProducts")
     rows = [
@@ -79,7 +100,7 @@ def serve_relationships(prep: PreparedRequest, spec, corpus) -> Response:  # noq
     ]
     query = _query(prep)
     start = int(query.get("continuationToken") or 0)
-    body: dict[str, Any] = {"value": rows[start : start + PAGE_SIZE]}
+    body: dict[str, Any] = {"value": rows[start : start + PAGE_SIZE], "count": len(rows)}
     if start + PAGE_SIZE < len(rows):
         next_query = urlencode(dict(query, continuationToken=start + PAGE_SIZE))
         body["nextLink"] = urlunsplit(urlsplit(prep.url or "")._replace(query=next_query))

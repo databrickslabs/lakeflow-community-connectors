@@ -55,7 +55,8 @@
       "expiredBy": "sierra-609",
       "provisioningState": "delta-227"
     },
-    "purview_tenant_id": "bravo-835"
+    "purview_tenant_id": "bravo-835",
+    "isStagingDomain": false
   },
   {
     "id": "hotel-93-pk1",
@@ -90,7 +91,8 @@
       "expiredBy": "oscar-100",
       "provisioningState": "victor-214"
     },
-    "purview_tenant_id": "sierra-849"
+    "purview_tenant_id": "sierra-849",
+    "isStagingDomain": false
   },
   {
     "id": "oscar-72-pk2",
@@ -125,7 +127,8 @@
       "expiredBy": "echo-745",
       "provisioningState": "uniform-772"
     },
-    "purview_tenant_id": "charlie-488"
+    "purview_tenant_id": "charlie-488",
+    "isStagingDomain": false
   },
   {
     "id": "alpha-47-pk3",
@@ -170,7 +173,8 @@
       "expiredBy": "zulu-280",
       "provisioningState": "tango-631"
     },
-    "purview_tenant_id": "foxtrot-228"
+    "purview_tenant_id": "foxtrot-228",
+    "isStagingDomain": false
   },
   {
     "id": "foxtrot--pk4",
@@ -194,7 +198,8 @@
       "expiredBy": "oscar-961",
       "provisioningState": "india-114"
     },
-    "purview_tenant_id": "yankee-475"
+    "purview_tenant_id": "yankee-475",
+    "isStagingDomain": false
   },
   {
     "id": "alpha-52-pk5",
@@ -252,6 +257,7 @@
       "expiredBy": "november-307",
       "provisioningState": "oscar-500"
     },
-    "purview_tenant_id": "victor-598"
+    "purview_tenant_id": "victor-598",
+    "isStagingDomain": false
   }
 ]

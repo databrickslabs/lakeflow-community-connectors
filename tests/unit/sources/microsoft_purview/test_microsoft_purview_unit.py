@@ -1426,3 +1426,82 @@ class TestDataQualitySimulator:
             )
         assert len(pages) == 3 and sum(len(p["response"]) for p in pages) == 5
         assert all(set(p) == {"continuationToken", "response"} for p in pages)
+
+
+class TestSimulatorMatchesLiveShapes:
+    """Shapes from the 2026-12-17 live run that the spec validator compares."""
+
+    _BASE = "https://api.purview-service.microsoft.com/datagovernance/catalog"
+
+    @staticmethod
+    def _simulator():
+        from databricks.labs.community_connector.source_simulator.simulator import Simulator
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview import (
+            handlers,
+        )
+
+        spec = Path(handlers.__file__).resolve().parents[1]
+        return Simulator(
+            mode="simulate", spec_path=spec / "endpoints.yaml", corpus_dir=spec / "corpus"
+        )
+
+    def _pages(self, url, page_size):
+        import requests
+
+        pages, skip = [], 0
+        while True:
+            body = requests.get(url, params={"top": page_size, "skip": skip}, timeout=5).json()
+            pages.append(body)
+            skip += len(body["value"])
+            if not body["value"]:
+                return pages
+
+    # 6 corpus records plus 3 synthesized future ones; one product in the subdomain.
+    @pytest.mark.parametrize(
+        "path,total",
+        [("dataProducts", 9), ("dataProducts?domainId=hotel-93-pk1", 1), ("terms", 9)],
+    )
+    def test_paged_lists_send_the_total_count_on_every_page(self, path, total):
+        with self._simulator():
+            pages = self._pages(f"{self._BASE}/{path}", 2)
+        assert sum(len(p["value"]) for p in pages) == total
+        assert [p["count"] for p in pages] == [total] * len(pages)
+
+    def test_relationships_send_the_total_count_on_every_page(self):
+        import requests
+
+        url = f"{self._BASE}/dataProducts/alpha-30-pk0/relationships?entityType=DATAASSET"
+        with self._simulator():
+            pages = [requests.get(url, timeout=5).json()]
+            while "nextLink" in pages[-1]:
+                pages.append(requests.get(pages[-1]["nextLink"], timeout=5).json())
+        assert [p["count"] for p in pages] == [5, 5, 5]
+
+    def test_records_carry_the_live_keys(self):
+        import requests
+
+        with self._simulator():
+            domains = requests.get(f"{self._BASE}/businessdomains", timeout=5).json()["value"]
+            asset = requests.get(f"{self._BASE}/dataAssets/{_cat(1)}", timeout=5).json()
+        assert all(isinstance(d["isStagingDomain"], bool) for d in domains)
+        assert set(asset) >= {"id", "isMigrated", "name", "source", "systemData"}
+
+    def test_not_found_bodies_carry_the_live_error_keys(self):
+        import requests
+
+        quality = "https://api.purview-service.microsoft.com/datagovernance/quality"
+        snapshots = (
+            f"{quality}/business-domains/bravo-78-pk0/data-products/yankee-1-pk1"
+            "/data-assets/no-such-asset/snapshots"
+        )
+        with self._simulator():
+            responses = [
+                requests.get(f"{self._BASE}/dataAssets/no-such-asset", timeout=5),
+                requests.get(snapshots, timeout=5),
+            ]
+        for resp in responses:
+            assert resp.status_code == 404
+            assert set(resp.json()["error"]) == {
+                "code", "message", "details", "target", "innererror"
+            }
+
