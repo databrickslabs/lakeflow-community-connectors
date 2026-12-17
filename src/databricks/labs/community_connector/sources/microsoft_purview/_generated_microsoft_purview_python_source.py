@@ -1041,8 +1041,9 @@ def register_lakeflow_source(spark):
         ``DataQualityNotFoundError`` for an asset with no run yet, and the catalog
         ``DataCatalogNotFoundError`` for a deleted data asset. Any other 404 (live,
         a wrong route answers with an empty body) raises, because reading it as
-        empty would delete a snapshot's rows. A 401, a 403 and that 404 name the
-        URL, without its query string, and the likely cause.
+        empty would delete a snapshot's rows. A 200 whose JSON body is ``null``
+        raises too, so ``None`` always means a recognized "not found". A 401, a 403
+        and those errors name the URL, without its query string.
         """
         response = request_with_retry(session, url, params, timeout=timeout)
         if missing_ok and response.status_code == 404:
@@ -1064,7 +1065,14 @@ def register_lakeflow_source(spark):
                 f"Microsoft Purview API error for {label}: "
                 f"{response.status_code} {response.text}"
             )
-        return response.json()
+        body = response.json()
+        if body is None:
+            # None is reserved for a recognized "not found" 404; a null body read
+            # the same way would empty a snapshot.
+            raise RuntimeError(
+                f"Microsoft Purview API returned a null body for {label} from {_without_query(url)}."
+            )
+        return body
 
 
     def _without_query(url: str) -> str:
