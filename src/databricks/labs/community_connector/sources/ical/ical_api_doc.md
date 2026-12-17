@@ -67,8 +67,17 @@ Property-to-column mapping for `events`:
 | `raw_properties` | any `X-` property | JSON object of name to value |
 
 Property-to-column mapping for `calendars`: `X-WR-CALNAME` or RFC 7986 `NAME` (`name`),
-`X-WR-CALDESC` or `DESCRIPTION` (`description`), `X-WR-TIMEZONE` (`timezone`), PRODID, VERSION,
-METHOD, RFC 7986 REFRESH-INTERVAL (`refresh_interval`, raw duration string).
+`X-WR-CALDESC` or `DESCRIPTION` (`description`), `X-WR-TIMEZONE` (`timezone`), PRODID (`prodid`),
+VERSION (`version`), METHOD (`method`), RFC 7986 REFRESH-INTERVAL (`refresh_interval`, raw duration
+string).
+
+Derived `calendars` columns, computed from the document rather than copied from a property:
+`calendar_key`, `event_count`, `content_sha256`, `charset`, `charset_fallback`, `rejected_events`,
+`damaged_components`, `skipped_lines`, `duplicate_events`, `unresolved_timezones`.
+
+Derived `occurrences` columns: `is_override` (true for a RECURRENCE-ID component, false for an
+instance expanded from a master), `is_cancelled` (STATUS CANCELLED) and `expansion_error`. The
+README's Column notes and calendars columns sections define each one.
 
 ## **Get Object Primary Keys**
 

@@ -74,6 +74,33 @@ Every column is a function of the feed content. No row records when the feed was
 - `raw_properties` holds unknown `X-` properties as a JSON object. Consumers can parse it with `from_json`.
 - `expansion_error` (in `occurrences`) is set when the connector could not expand a rule. The row is then the master's own first instance only. It is also set on every row of a series that hit `max_occurrences_per_event`.
 - `is_cancelled` is true for instances whose status is `CANCELLED`. These rows are kept so consumers can see cancellations.
+- `is_override` (in `occurrences`) is true for rows that come from a `RECURRENCE-ID` component, and false for instances expanded from a master's rule.
+
+### calendars columns
+
+`calendars` has one row per feed. Its columns:
+
+| Column | Source |
+|---|---|
+| `calendar_key` | Identifies the feed (see above). |
+| `name` | `X-WR-CALNAME`, or RFC 7986 `NAME`. |
+| `description` | `X-WR-CALDESC`, or `DESCRIPTION`. |
+| `timezone` | `X-WR-TIMEZONE`. |
+| `prodid` | `PRODID`. |
+| `version` | `VERSION`. |
+| `method` | `METHOD`. |
+| `refresh_interval` | RFC 7986 `REFRESH-INTERVAL`, as published. |
+| `event_count` | Number of `VEVENT` components in the feed. |
+| `content_sha256` | SHA-256 of the body as downloaded. |
+| `charset` | Text encoding used to decode the body. |
+| `charset_fallback` | True when the body was decoded by fallback (see Text encoding). |
+| `rejected_events` | Events the read could not use. The default read fails when this is non-zero. |
+| `damaged_components` | Components with no matching END, or an END with no BEGIN. The default read fails when this is non-zero. |
+| `skipped_lines` | Malformed property lines that were skipped. |
+| `duplicate_events` | Copies of an event that were not kept (see Best Practices). |
+| `unresolved_timezones` | `TZID` values that did not resolve (see Time zones). |
+
+Each counter is zero for a clean feed. `rejected_events` and `damaged_components` are non-zero only in reads that set `allow_partial_calendar`. The other counters can be non-zero in a default read, which succeeds and logs a WARNING.
 
 ### Time zones
 
