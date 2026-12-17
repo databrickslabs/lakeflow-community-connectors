@@ -194,6 +194,7 @@ def request_with_retry(
     """
     backoff = INITIAL_BACKOFF_SECONDS
     failure = ""
+    last_exc: Exception | None = None
     for attempt in range(1, MAX_RETRIES + 1):
         if pacer is not None:
             pacer.acquire()
@@ -207,6 +208,7 @@ def request_with_retry(
             requests.exceptions.ChunkedEncodingError,
         ) as exc:
             failure = type(exc).__name__
+            last_exc = exc
         else:
             if response.status_code not in RETRIABLE_STATUS_CODES:
                 return response
@@ -226,7 +228,9 @@ def request_with_retry(
         )
         time.sleep(max(0.0, wait))
         backoff *= 2.0
-    raise RuntimeError(f"Klaviyo request to {url} failed after {MAX_RETRIES} attempts ({failure})")
+    raise RuntimeError(
+        f"Klaviyo request to {url} failed after {MAX_RETRIES} attempts ({failure})"
+    ) from last_exc
 
 
 def api_get(

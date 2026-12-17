@@ -1103,8 +1103,8 @@ Mapping from Klaviyo API types to standard types for schema inference:
 
 **Special behaviors:**
 - `event_properties`: Arbitrary JSON object. Schema varies per event type. Stored as `VARIANT` (`klaviyo_schemas.py`); the connector sends it as a JSON string and the framework converts it, so nested values stay queryable.
-- `properties` (profiles): Arbitrary custom key/value pairs. Stored as `MapType(StringType, StringType)`.
-- `definition` (segments): Nested condition tree. Stored as `MapType(StringType, StringType)`.
+- `properties` (profiles): Arbitrary custom key/value pairs (values can be nested, lists or booleans). Stored as `VARIANT`, sent as a JSON string.
+- `definition` (segments): Nested condition tree. Stored as `VARIANT`, sent as a JSON string.
 - Datetime fields: All use ISO 8601 RFC 3339 with UTC offset. Parse to timestamp type.
 - `location.latitude` / `location.longitude`: Typed as string in the API despite being numeric — safe to cast to `double`.
 

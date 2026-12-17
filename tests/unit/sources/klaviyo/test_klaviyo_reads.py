@@ -357,3 +357,177 @@ def test_page_size_above_the_endpoint_maximum_is_reduced_with_a_warning(monkeypa
     # Assert
     assert fake.calls[0]["page[size]"] == "10"
     assert "page_size=50" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Round 4
+# --------------------------------------------------------------------------- #
+
+
+def _drain_batches(connector, table, options, offset=None):
+    """Like ``_drain`` but returns each batch's rows separately."""
+    batches, offset = [], offset or {}
+    for _ in range(100):
+        records, nxt = connector.read_table(table, offset, options)
+        batches.append(list(records))
+        if nxt == offset:
+            return batches, offset
+        offset = nxt
+    pytest.fail("read_table did not converge")
+    return batches, offset
+
+
+def test_capped_batches_each_stay_within_the_cap(monkeypatch):
+    # Arrange
+    recs = [_record(f"p{i}", "updated", _stamp(i)) for i in range(7)]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+
+    # Act
+    batches, _ = _drain_batches(_connector(), "profiles", {"max_records_per_batch": "3"})
+
+    # Assert: the cap really splits the read, not just the total.
+    non_empty = [b for b in batches if b]
+    assert len(non_empty) > 1
+    assert all(len(b) <= 3 for b in batches)
+    ids = [r["id"] for b in batches for r in b]
+    assert len(ids) == len(set(ids)) == 7
+
+
+def test_campaign_partition_reads_only_since_up_to_the_cap(monkeypatch):
+    # Arrange: rows before ``since``, inside, at the cap and after it.
+    recs = [
+        _record("before", "updated_at", "2026-05-01T00:00:00+00:00"),
+        _record("inside", "updated_at", "2026-05-10T00:00:00+00:00"),
+        _record("at_cap", "updated_at", INIT_TS.replace("Z", "+00:00")),
+        _record("after", "updated_at", "2026-05-21T00:00:00+00:00"),
+    ]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
+    partition = {"channel": "email", "since": "2026-05-05T00:00:00Z"}
+
+    # Act
+    rows = list(_connector().read_partition("campaigns", partition, {}))
+
+    # Assert
+    assert [r["id"] for r in rows] == ["inside"]
+    assert rows[0]["channel"] == "email"
+
+
+def test_retry_backoff_grows_on_repeated_503(monkeypatch):
+    # Arrange
+    session = requests.Session()
+    monkeypatch.setattr(session, "get", lambda *a, **k: _response(503))
+    waits: list[float] = []
+    monkeypatch.setattr(kutils.time, "sleep", waits.append)
+
+    # Act
+    kutils.request_with_retry(session, URL)
+
+    # Assert: each wait is longer than the one before (±20% jitter).
+    assert len(waits) == kutils.MAX_RETRIES - 1
+    assert all(later > earlier for earlier, later in zip(waits, waits[1:]))
+
+
+@pytest.mark.parametrize(
+    ("table", "column"), [("profiles", "properties"), ("segments", "definition")]
+)
+def test_free_form_columns_are_sent_as_json(monkeypatch, table, column):
+    # Arrange: nested values, lists and booleans.
+    value = {"condition_groups": [{"conditions": [{"negate": False, "value": 500}]}], "tags": ["a"]}
+    recs = [_record("x1", "updated", _stamp(1), **{column: value})]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+
+    # Act
+    (row,) = list(_connector().read_table(table, {}, {})[0])
+
+    # Assert: valid JSON, not Python str() text.
+    import json  # pylint: disable=import-outside-toplevel
+
+    assert json.loads(row[column]) == value
+    schema = _connector().get_table_schema(table, {})
+    assert schema[column].dataType.typeName() == "variant"
+
+
+def test_events_partition_skips_rows_outside_its_window(monkeypatch):
+    # Arrange: a fake that ignores filters entirely, like the simulator.
+    recs = [
+        _record("early", "datetime", "2026-05-01T00:00:00+00:00"),
+        _record("inside", "datetime", "2026-05-02T12:00:00+00:00"),
+        _record("late", "datetime", "2026-05-03T00:00:00+00:00"),
+    ]
+    monkeypatch.setattr(kmod, "paginate_get", lambda *a, **k: iter(recs))
+    window = {"start": "2026-05-02T00:00:00Z", "end": "2026-05-03T00:00:00Z"}
+
+    # Act
+    rows = list(_connector().read_partition("events", window, {}))
+
+    # Assert
+    assert [r["id"] for r in rows] == ["inside"]
+
+
+def test_lookback_of_500_windows_or_more_is_rejected(monkeypatch):
+    # Arrange: 1-second windows and the default 3600 s lookback.
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    options = {"window_seconds": "1"}
+    start = {"cursor": "2026-05-10T00:00:00Z", "drained": True}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="lookback_seconds"):
+        _connector().latest_offset("events", options, start)
+    with pytest.raises(ValueError, match="lookback_seconds"):
+        _connector().get_partitions("events", options, start, {"cursor": INIT_TS})
+
+
+@pytest.mark.parametrize("bad", ["not-a-date", "2024/01/01"])
+def test_bad_start_timestamp_raises_naming_it(monkeypatch, bad):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_timestamp"):
+        _connector().read_table("events", {}, {"start_timestamp": bad})
+
+
+def test_start_timestamp_is_sent_normalised_and_bounds_the_lookback(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    options = {"start_timestamp": "2026-05-10"}
+    connector = _connector()
+
+    # Act: a first read, and a drained read whose lookback would go before it.
+    first = connector.get_partitions("events", options, {}, {"cursor": INIT_TS})
+    drained = connector.get_partitions(
+        "events",
+        options,
+        {"cursor": "2026-05-10T00:30:00Z", "drained": True},
+        {"cursor": INIT_TS},
+    )
+
+    # Assert
+    assert first[0]["start"] == "2026-05-10T00:00:00Z"
+    assert drained[0]["start"] == "2026-05-10T00:00:00Z"
+
+
+@pytest.mark.parametrize("table", ["profiles", "metrics"])
+def test_batch_read_of_a_non_partitioned_table_is_one_whole_table_partition(monkeypatch, table):
+    # Arrange: more rows than one batch.
+    recs = [_record(f"r{i}", "updated", _stamp(i)) for i in range(5)]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+    connector = _connector()
+    options = {"max_records_per_batch": "2"}
+
+    # Act: what the batch reader does (no offsets).
+    parts = connector.get_partitions(table, options)
+    rows = [r for p in parts for r in connector.read_partition(table, p, options)]
+
+    # Assert: no fallback needed, and the whole table is read.
+    assert parts == [{"whole_table": table}]
+    assert sorted(r["id"] for r in rows) == [f"r{i}" for i in range(5)]
+
+
+def test_batch_reads_follow_offsets_for_cursor_walk_tables():
+    # Act / Assert
+    connector = _connector()
+    for table in ("profiles", "lists", "flows", "segments", "templates"):
+        assert connector.batch_read_follows_offsets(table, {})
+    for table in ("events", "campaigns", "metrics"):
+        assert not connector.batch_read_follows_offsets(table, {})

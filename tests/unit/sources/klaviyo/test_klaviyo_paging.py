@@ -217,20 +217,22 @@ def test_events_default_start_is_the_oldest_event(monkeypatch):
     assert parts[0]["start"] == "2026-01-08T14:36:10+00:00"
 
 
-def test_campaigns_cap_resumes_per_channel(monkeypatch):
+def test_campaigns_read_table_uses_the_streaming_offset_and_partitions(monkeypatch):
     # Arrange: the fake ignores the channel filter, so both channels see
-    # the same rows; each channel's walk must still cover all of them.
+    # the same rows; each channel's read must still cover all of them.
     recs = [_record(f"c{i}", "updated_at", _stamp(i)) for i in range(3)]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
+    connector = _connector()
 
     # Act
-    rows, offset = _drain(_connector(), "campaigns", {"max_records_per_batch": "2"})
+    rows, offset = _drain(connector, "campaigns", {})
+    stream_end = connector.latest_offset("campaigns", {}, None)
 
-    # Assert
+    # Assert: one offset shape for both paths, every (channel, id) once.
     assert sorted((r["channel"], r["id"]) for r in rows) == sorted(
         (ch, f"c{i}") for ch in ("email", "sms") for i in range(3)
     )
-    assert set(offset["channels"]) == {"email", "sms"}
+    assert offset == stream_end == {"cap": INIT_TS}
 
 
 # --------------------------------------------------------------------------- #

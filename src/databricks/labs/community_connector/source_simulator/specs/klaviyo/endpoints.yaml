@@ -13,8 +13,9 @@
 #     ``greater-or-equal(updated,2024-01-01T00:00:00Z)``).  The
 #     simulator's flat ``role: filter`` model can't express the DSL,
 #     so every ``filter`` param is declared ``role: ignore``; the
-#     connector itself caps and filters client-side against
-#     ``_init_ts``, so a superset response from the simulator is fine.
+#     connector caps at ``_init_ts`` on the client and checks each
+#     events window on the client too, so a superset response from
+#     the simulator is fine.
 #   * Corpus records are stored in real JSON:API shape (``{type, id,
 #     attributes: {...}, relationships, links}``) for the tables whose
 #     corpus was reseeded from the live cassette, with every Klaviyo id
@@ -38,10 +39,10 @@
 #
 # Connector flow:
 #   GET /api/profiles/   (cdc)
-#   GET /api/events/     (append; supports range query)
+#   GET /api/events/     (cdc; time windows + lookback)
 #   GET /api/lists/      (cdc; greater-than only, lookback applied)
 #   GET /api/campaigns/  (cdc; required messages.channel filter; one
-#                         entry below covers all three channels)
+#                         entry below covers both channels, email and sms)
 #   GET /api/metrics/    (snapshot; no cursor filter)
 #   GET /api/flows/      (cdc; S-tier 3/s, 60/m — pacing in connector)
 #   GET /api/segments/   (cdc; greater-than only, lookback applied)
@@ -60,11 +61,12 @@ endpoints:
         extras:
           links: {next: null}
     params:
-      # The connector sends `filter=greater-or-equal(updated,...)`.
+      # The connector sends `filter=greater-than(updated,...)` (one
+      # second below the cursor; profiles is greater-than only).
       # The simulator's flat-param model can't express a DSL; we
-      # accept the param and ignore it (the connector itself caps and
-      # filters client-side at _init_ts, so the simulator returning a
-      # superset is fine).
+      # accept the param and ignore it (the connector caps at _init_ts
+      # and skips rows at or below the cursor on the client, so the
+      # simulator returning a superset is fine).
       filter:    {role: ignore}
       sort:      {role: ignore}
       "page[size]":   {role: per_page, default: 20, max: 100}
@@ -73,7 +75,7 @@ endpoints:
       cursor_field: attributes.updated
       count: 3
 
-  # ---- events (append, cursor=attributes.datetime; partitioned) ----
+  # ---- events (cdc, cursor=attributes.datetime; time windows) ----
   - path: "/api/events/"
     method: GET
     corpus: events
@@ -115,10 +117,10 @@ endpoints:
 
   # ---- campaigns (cdc, cursor=attributes.updated_at; channel fan-out) ----
   #
-  # Klaviyo requires ``filter=equals(messages.channel,'email'|'sms'|
-  # 'mobile_push')`` on every request.  The connector issues three
+  # Klaviyo requires ``filter=equals(messages.channel,'email'|'sms')``
+  # on every request (revision 2024-10-15).  The connector issues two
   # independent paginated requests (one per channel) per refresh; from
-  # the simulator's perspective these are three calls against the same
+  # the simulator's perspective these are two calls against the same
   # URL with different filter strings.  We model them as a single
   # endpoint with the full filter (and channel selection) opaque to
   # the simulator and let the connector's own dedup-by-id keep the

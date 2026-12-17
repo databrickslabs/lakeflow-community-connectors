@@ -19,15 +19,13 @@ Schema design choices
   campaigns, and ``integration`` on metrics have a documented closed
   set of fields and merit explicit ``StructType``.
 
-* **``MapType(StringType, StringType)``** for genuinely open-ended
-  free-form objects.  Klaviyo's ``properties`` on profiles and
-  ``definition`` on segments are arbitrary user-supplied JSON whose
-  schema cannot be pinned.
-
-* **``VariantType``** for ``event_properties`` on events: arbitrary,
-  often nested, per-event payloads.  A string map would turn nested
-  values into Python text (``{'a': 1}``); a variant keeps them
-  queryable (``event_properties:$value::double``).
+* **``VariantType``** for the free-form JSON objects whose schema
+  cannot be pinned: ``event_properties`` on events, ``properties`` on
+  profiles and ``definition`` (a nested condition tree) on segments.
+  A string map would turn nested values, lists and booleans into
+  Python text (``{'a': 1}``, ``True``), which is not JSON; a variant
+  keeps them queryable (``event_properties:$value::double``).  The
+  connector sends them as JSON strings and the framework converts them.
 
 * **No dotted PKs.**  All primary keys are flat top-level columns.
 
@@ -44,7 +42,6 @@ from pyspark.sql.types import (
     ArrayType,
     BooleanType,
     LongType,
-    MapType,
     StringType,
     StructField,
     StructType,
@@ -223,8 +220,9 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("updated", StringType(), True),
             StructField("last_event_date", StringType(), True),
             StructField("location", PROFILE_LOCATION_STRUCT, True),
-            # ``properties`` is an open-ended user-defined object — Map.
-            StructField("properties", MapType(StringType(), StringType()), True),
+            # ``properties`` is an open-ended user-defined object (values
+            # can be nested, lists or booleans) — a variant keeps it JSON.
+            StructField("properties", VariantType(), True),
         ]
     ),
     # ----- events ------------------------------------------------------- #
@@ -311,8 +309,8 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("type", StringType(), True),
             StructField("name", StringType(), True),
             # ``definition`` is a nested condition tree of arbitrary
-            # shape — open-ended Map.
-            StructField("definition", MapType(StringType(), StringType()), True),
+            # shape — a variant keeps the tree queryable.
+            StructField("definition", VariantType(), True),
             StructField("created", StringType(), True),
             StructField("updated", StringType(), True),
             StructField("is_active", BooleanType(), True),
@@ -434,7 +432,6 @@ MAX_PAGE_SIZE: dict[str, int] = {
 # filters exactly client-side, skipping ids already emitted at the
 # cursor timestamp.
 GREATER_THAN_ONLY_TABLES: frozenset[str] = frozenset({"profiles", "lists", "segments"})
-GTE_FILTER_TABLES: frozenset[str] = frozenset({"events", "campaigns", "flows", "templates"})
 
 # A single-driver batch must be read in full before its offset is known,
 # so bound it by default; later batches continue from the offset.

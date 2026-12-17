@@ -60,7 +60,7 @@ The Klaviyo connector exposes **8 tables**:
 
 | Table | Description | Primary key | Cursor field | Ingestion type | Notes |
 |-------|-------------|-------------|--------------|----------------|-------|
-| `profiles` | Customer contact records — the central identity object in Klaviyo (one per identifiable person). | `id` | `updated` | `cdc` | Open-ended `properties` map for custom attributes. |
+| `profiles` | Customer contact records — the central identity object in Klaviyo (one per identifiable person). | `id` | `updated` | `cdc` | Open-ended `properties` (custom attributes) stored as `VARIANT`. |
 | `events` | Event log — every action a profile took (Placed Order, Opened Email, …). High-volume. | `id` | `datetime` | `cdc` | Merged on `id` so the late-arrival lookback is safe: after a read reaches the current time, the next read re-reads `lookback_seconds` (default 3600) before the cursor to pick up events Klaviyo recorded late with a back-dated `datetime`. `event_properties` is a `VARIANT` (nested values stay queryable). |
 | `lists` | Static subscriber list definitions. | `id` | `updated` | `cdc` | Server filter is `greater-than`-only; the connector asks for one second below the cursor and skips ids it already emitted at the cursor timestamp. |
 | `campaigns` | Email / SMS marketing campaign objects, with audience, scheduling, and tracking settings. | `id` | `updated_at` (per channel) | `cdc` | **Channel fan-out**: Klaviyo *requires* a `messages.channel` filter on every request, so the connector issues one paginated walk per channel (`email`, `sms`) and unions results. The cursor is a **per-channel bag** (not a single timestamp). A `channel` column is stamped onto each record. Partitioned by channel across executors. Klaviyo's general docs list `mobile_push` as a campaign channel, but on revision `2024-10-15` the `messages.channel` filter rejects it (HTTP 400) — see `CAMPAIGN_CHANNELS` in `klaviyo_schemas.py` for the active set, and expand the tuple + re-record cassettes if a future revision adds support. |
@@ -78,7 +78,7 @@ Klaviyo wraps each record as `{type, id, attributes: {...}, relationships: {...}
 - For `events`, the `profile` and `metric` relationship IDs are hoisted to `profile_id` and `metric_id`.
 - For `campaigns`, the queried channel is stamped onto every row as a `channel` column so downstream queries don't have to re-parse the nested `messages` block.
 
-Free-form Klaviyo objects have user-defined schemas that cannot be pinned. `profiles.properties` and `segments.definition` are typed as `MapType(StringType, StringType)`; `events.event_properties` is a `VARIANT`, so nested values stay queryable (the connector sends it as a JSON string and the framework converts it). Datetimes are stored as ISO 8601 strings (cast downstream as needed). See `klaviyo_schemas.py` for the full Spark schemas.
+Free-form Klaviyo objects have user-defined schemas that cannot be pinned. `profiles.properties`, `segments.definition` and `events.event_properties` are stored as `VARIANT`, so nested values, lists and booleans stay valid, queryable JSON (the connector sends them as JSON strings and the framework converts them). Datetimes are stored as ISO 8601 strings (cast downstream as needed). See `klaviyo_schemas.py` for the full Spark schemas.
 
 ### Table options
 
@@ -86,9 +86,9 @@ These are forwarded per-call when the option name appears in `externalOptionsAll
 
 | Option | Applies to | Default | Description |
 |--------|------------|---------|-------------|
-| `max_records_per_batch` | single-driver reads of all incremental tables | 10,000 | Admission-control cap per microbatch. For every table except `events`, a batch can stop anywhere — even inside a group of rows sharing one timestamp — and the next batch continues exactly after the last row emitted. `events` is read in `window_seconds` windows on both paths: a single-driver batch stops after the window that reaches the cap (rows re-read by the lookback count too), and a streaming microbatch covers at most 500 windows. |
+| `max_records_per_batch` | single-driver reads of all incremental tables | 10,000 | Admission-control cap per microbatch. For the cursor-walk tables (`profiles`, `lists`, `flows`, `segments`, `templates`), a batch can stop anywhere — even inside a group of rows sharing one timestamp — and the next batch continues exactly after the last row emitted. `events` is read in `window_seconds` windows on both paths: a single-driver batch stops after the window that reaches the cap (rows re-read by the lookback count too), and a streaming microbatch covers at most 500 windows. `campaigns` reads each channel from the previous cap to the current one, so the cap does not apply to it. A direct batch `spark.read` follows the offsets to the end. |
 | `page_size` | `profiles`, `events`, `lists`, `flows`, `segments`, `templates` | per-endpoint max (`profiles` 100, `events` 1000, `lists` 10, `flows` 50, `segments` 10, `templates` 10) | Value sent as `page[size]`; a value above the endpoint's documented maximum is reduced to it, with a warning. Ignored for `campaigns` and `metrics` — revision `2024-10-15` rejects `page[size]` on those endpoints with HTTP 400, so the connector omits the parameter and lets the server choose its default page size (cursor pagination still works). |
-| `lookback_seconds` | `events` | 3600 | Late-arrival re-read window, applied after a read reaches the current time (not during a capped backfill). `0` turns it off. |
+| `lookback_seconds` | `events` | 3600 | Late-arrival re-read window, applied after a read reaches the current time (not during a capped backfill). `0` turns it off. Each run that has caught up re-reads this window, so with frequent triggers (e.g. every 5 minutes) most reads are repeats; lower it if late events are rare. It must be less than 500 windows of `window_seconds`, and never reaches before `start_timestamp`. |
 | `window_seconds` | `events` | 86400 (one day) | Time-window size when splitting `events` across executors. One day is a good balance — small accounts get one cheap partition per window; large accounts get parallelism on multi-day backfills. |
 | `start_timestamp` | `events` | the account's oldest event | Backfill start for the first `events` sync (ISO 8601, e.g. `2024-01-01T00:00:00Z`). Without it the connector looks up the oldest event and backfills from there; long backfills are split into microbatches of at most 500 windows. |
 
@@ -144,7 +144,7 @@ To override per-table options (for example, to backfill events from a specific d
 
 ### Step 3: Run the pipeline
 
-The first run does a full backfill across all tables. `metrics` is a snapshot table and reloads fully on every run. CDC and append tables resume from the last committed cursor on subsequent runs. For `campaigns`, the saved cursor is a per-channel bag — each channel resumes independently.
+The first run does a full backfill across all tables. `metrics` is a snapshot table and reloads fully on every run. Incremental (CDC) tables resume from the last committed cursor on subsequent runs. For `campaigns`, the saved offset is the time up to which both channels were read (`{"cap": …}`); the next run reads each channel from there.
 
 ## Authentication notes
 
@@ -208,9 +208,9 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 ### `campaigns` table has fewer records than expected
 
-**Cause:** the channel cursor bag tracks each channel independently. If one channel hasn't drained yet (e.g. due to `max_records_per_batch`), the others may also pause to keep the per-channel watermarks correct.
+**Cause:** each run reads every channel (`email`, `sms`) from the previous cap up to the moment the run starts, so a campaign updated after the run started appears in the next run. Channels outside `CAMPAIGN_CHANNELS` (e.g. `mobile_push`) are not read on revision `2024-10-15`.
 
-**Fix:** rerun the pipeline — subsequent microbatches will resume each channel from its own saved cursor. The bag converges across batches.
+**Fix:** rerun the pipeline; the next run picks up campaigns updated since the previous one.
 
 ### `events` looks like it's missing very recent records
 
@@ -228,7 +228,7 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 - **Invalid options fail fast** — a non-integer or out-of-range `max_records_per_batch`, `page_size`, `window_seconds` or `lookback_seconds` (for example `10k`, `0`, or a negative lookback) raises an error naming the option instead of falling back to a default.
 
-- **`campaigns` offsets depend on the read path.** A single-driver batch saves `{"channels": {"email": <state>, "sms": <state>}}`, where each channel's state is `{cursor, seen_ids, drained}` and advances independently. A streaming read (one partition per channel) saves `{"cap": <init time>}`, the time up to which both channels were read. Neither is a single wall-clock checkpoint. If `CAMPAIGN_CHANNELS` is widened in a future revision (e.g. to add `mobile_push`), a batch offset gains a slot for that channel.
+- **`campaigns` offset is a time, not a per-channel cursor.** Both read paths save `{"cap": <time>}`: every channel was read up to that time. An offset saved by an earlier connector version (`{"channels": …}`) is treated as no offset, so the next run re-reads `campaigns` once and rows merge on `id`.
 - **`metrics` is snapshot-only.** Klaviyo's metrics endpoint exposes no timestamp filter, so every sync re-fetches all metric definitions. The table is small (typically < 200 records) so this is cheap, but it means you cannot do incremental ingestion of metrics.
 - **`profiles`, `lists` and `segments` server filter is `greater-than`-only** (verified live: `greater-or-equal` returns HTTP 400). The connector requests from one second below the cursor and skips ids it already emitted at the cursor timestamp, so records sharing the watermark are neither lost nor repeated. With heavy concurrent writes you may see the same record returned twice across microbatches; the framework's CDC merge dedupes by primary key.
 - **No write-back.** Connector is read-only.
