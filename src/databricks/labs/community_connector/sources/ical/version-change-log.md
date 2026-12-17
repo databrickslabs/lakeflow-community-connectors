@@ -23,4 +23,4 @@ Newest releases first. Versions match `version` in `sources/ical/pyproject.toml`
 - Not applicable.
 
 ### References
-- PR: <link>
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/391
