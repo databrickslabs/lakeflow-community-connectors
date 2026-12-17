@@ -928,18 +928,29 @@ def test_malformed_base_url_errors_do_not_echo_credentials(base_url):
     assert "SECRET-QS" not in str(info.value)
 
 
+@pytest.mark.usefixtures("sleeps")
 @pytest.mark.parametrize(
-    "feed_url",
-    [
-        "http://h x/f?token=SECRET-QS",
-        "http://h\u00a0x/f?token=SECRET-QS",
-        "https://feeds.example.com:abc/f?token=SECRET-QS",
-    ],
+    "feed_url", ["http://h x/f?token=SECRET-QS", "http://h\u00a0x/f?token=SECRET-QS"]
 )
-def test_malformed_feed_url_errors_do_not_echo_the_query_string(feed_url):
-    with pytest.raises((ValueError, RuntimeError)) as info:
-        RssLakeflowConnect({}).read_table("items", None, _opts(feed_url=feed_url))
+def test_malformed_feed_url_errors_do_not_echo_the_query_string(mock_http, feed_url):
+    with pytest.raises(RuntimeError) as info:
+        RssLakeflowConnect({"max_retries": "1"}).read_table("items", None, _opts(feed_url=feed_url))
     assert "SECRET-QS" not in str(info.value)
+
+
+def test_feed_url_with_a_bad_port_names_the_option():
+    with pytest.raises(ValueError, match="feed_url.*valid port") as info:
+        RssLakeflowConnect({}).read_table(
+            "items", None, _opts(feed_url="https://feeds.example.com:abc/f?token=SECRET-QS")
+        )
+    assert "SECRET-QS" not in str(info.value)
+
+
+def test_redirect_to_a_non_http_location_is_refused(mock_http):
+    mock_http.add(responses.GET, FEED_URL, status=302, headers={"Location": "file:///etc/passwd"})
+    with pytest.raises(RuntimeError, match="non-http"):
+        RssLakeflowConnect({}).read_table("items", None, _opts())
+    assert len(mock_http.calls) == 1
 
 
 def test_redirect_loop_is_bounded(mock_http):
