@@ -1,0 +1,134 @@
+[
+  {
+    "dimensionValues": [
+      {
+        "dateValue": {
+          "year": 2026,
+          "month": 12,
+          "day": 1
+        }
+      },
+      {
+        "stringValue": "789"
+      },
+      {
+        "stringValue": "Q4 Campaign"
+      },
+      {
+        "stringValue": "111"
+      },
+      {
+        "stringValue": "Line item 111"
+      }
+    ],
+    "metricValueGroups": [
+      {
+        "primaryValues": [
+          {
+            "intValue": "1000"
+          },
+          {
+            "intValue": "20"
+          },
+          {
+            "doubleValue": 0.02
+          },
+          {
+            "intValue": "500"
+          },
+          {
+            "intValue": "1500000"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "dimensionValues": [
+      {
+        "dateValue": {
+          "year": 2026,
+          "month": 12,
+          "day": 1
+        }
+      },
+      {
+        "stringValue": "789"
+      },
+      {
+        "stringValue": "Q4 Campaign"
+      },
+      {
+        "stringValue": "112"
+      },
+      {
+        "stringValue": "Line item 112"
+      }
+    ],
+    "metricValueGroups": [
+      {
+        "primaryValues": [
+          {
+            "intValue": "2000"
+          },
+          {
+            "intValue": "40"
+          },
+          {
+            "doubleValue": 0.02
+          },
+          {
+            "intValue": "1000"
+          },
+          {
+            "intValue": "3000000"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "dimensionValues": [
+      {
+        "dateValue": {
+          "year": 2026,
+          "month": 12,
+          "day": 2
+        }
+      },
+      {
+        "stringValue": "789"
+      },
+      {
+        "stringValue": "Q4 Campaign"
+      },
+      {
+        "stringValue": "111"
+      },
+      {
+        "stringValue": "Line item 111"
+      }
+    ],
+    "metricValueGroups": [
+      {
+        "primaryValues": [
+          {
+            "intValue": "1500"
+          },
+          {
+            "intValue": "30"
+          },
+          {
+            "doubleValue": 0.02
+          },
+          {
+            "intValue": "750"
+          },
+          {
+            "intValue": "2250000"
+          }
+        ]
+      }
+    ]
+  }
+]
