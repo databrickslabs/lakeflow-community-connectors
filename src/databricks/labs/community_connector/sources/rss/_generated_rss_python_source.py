@@ -6,6 +6,7 @@
 # ==============================================================================
 
 from abc import ABC, abstractmethod
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -50,8 +51,10 @@ from pyspark.sql.types import (
     VariantVal,
 )
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from xml.parsers import expat
 from xml.sax.saxutils import escape as xml_escape
 import base64
+import codecs
 import hashlib
 import logging
 import math
@@ -695,16 +698,38 @@ def register_lakeflow_source(spark):
     FEED_FORMAT_RSS1 = "rss1"
     FEED_FORMAT_ATOM = "atom"
 
-    # Checked per encoding: a UTF-16 or UTF-32 body has no ASCII "<!ENTITY" byte run.
-    _ENTITY_MARKERS = tuple(
-        "<!ENTITY".encode(encoding)
-        for encoding in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+    # UTF-32 marks come first: the UTF-32 LE mark starts with the UTF-16 LE mark.
+    _BYTE_ORDER_MARKS = (
+        (codecs.BOM_UTF32_LE, "utf-32"),
+        (codecs.BOM_UTF32_BE, "utf-32"),
+        (codecs.BOM_UTF8, "utf-8-sig"),
+        (codecs.BOM_UTF16_LE, "utf-16"),
+        (codecs.BOM_UTF16_BE, "utf-16"),
     )
     _XML_DECLARATION_ENCODING = re.compile(
         rb"^\s*(?:\xef\xbb\xbf)?<\?xml[^>]*encoding\s*=", re.IGNORECASE
     )
     _CHARSET_PARAM = re.compile(r"charset\s*=\s*\"?([^\";\s]+)", re.IGNORECASE)
     _NUMERIC_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
+    _ISO_FRACTION = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
+    _TRAILING_COMMENT = re.compile(r"\s*\([^()]*\)\s*$")
+    _TRAILING_ZONE = re.compile(r"\s+([A-Za-z]+)$")
+
+    # Zones that RFC 822 defines, which email.utils maps itself.
+    _RFC822_ZONES = frozenset(
+        {"UT", "UTC", "GMT", "Z", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT"}
+    )
+    # Abbreviations with one meaning in feeds, as minutes east of UTC. Abbreviations that
+    # name different zones in different countries (IST, BST, AST) are left out on purpose:
+    # a date carrying one of them is refused rather than guessed.
+    _ZONE_OFFSETS_MINUTES = {
+        "WET": 0, "WEST": 60, "CET": 60, "CEST": 120, "WAT": 60, "EET": 120, "EEST": 180,
+        "CAT": 120, "SAST": 120, "EAT": 180, "MSK": 180, "IDT": 180, "PKT": 300,
+        "HKT": 480, "SGT": 480, "AWST": 480, "KST": 540, "JST": 540, "ACST": 570,
+        "ACDT": 630, "AEST": 600, "AEDT": 660, "NZST": 720, "NZDT": 780,
+        "HST": -600, "AKST": -540, "AKDT": -480, "ADT": -180,
+    }
+    _KNOWN_ZONES = _RFC822_ZONES | frozenset(_ZONE_OFFSETS_MINUTES)
 
 
     @dataclass
@@ -727,32 +752,32 @@ def register_lakeflow_source(spark):
     def decode_document(
         raw: bytes, http_charset: Optional[str], max_bytes: int
     ) -> Union[bytes, str]:
-        """Undo transport encodings and reject documents that declare entities.
+        """Undo transport encodings so the XML parser sees the document's own text.
 
         * A body that is gzip-compressed without a Content-Encoding header is inflated,
           with the output capped at ``max_bytes`` to stop decompression bombs.
-        * A document with ``<!ENTITY`` declarations is refused. Expanding them is the
-          entity-expansion attack path, and no supported feed format needs them.
-        * When the XML prolog has no encoding and HTTP declares a charset, the bytes are
-          decoded with that charset. Otherwise ElementTree reads the prolog encoding itself.
+        * A byte order mark picks the encoding and beats the HTTP charset, which often
+          labels a body the wrong way.
+        * Without a mark, when the XML prolog has no encoding and HTTP declares a charset,
+          the bytes are decoded with that charset. Otherwise ElementTree reads the prolog.
         """
         if raw[:2] == b"\x1f\x8b":
             raw = _gunzip_bounded(raw, max_bytes)
 
-        if any(marker in raw for marker in _ENTITY_MARKERS):
-            raise ValueError(
-                "Feed declares XML entities (<!ENTITY>), which are refused to prevent "
-                "entity-expansion attacks."
-            )
+        for mark, codec in _BYTE_ORDER_MARKS:
+            if raw.startswith(mark):
+                try:
+                    return raw.decode(codec)
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"Feed bytes are not valid {codec} text.") from exc
 
         if http_charset and not _XML_DECLARATION_ENCODING.search(raw):
             try:
-                text = raw.decode(http_charset)
+                return raw.decode(http_charset)
             except (LookupError, UnicodeDecodeError) as exc:
                 raise ValueError(
                     f"Feed bytes are not valid for the declared charset {http_charset!r}."
                 ) from exc
-            return text.lstrip("﻿")
         return raw
 
 
@@ -772,48 +797,65 @@ def register_lakeflow_source(spark):
     def parse_datetime(text: Optional[str]) -> Optional[datetime]:
         """Parse an RFC 822 or ISO 8601 date into an aware UTC datetime.
 
-        Dates without an offset are read as UTC. Unparseable values return None and
-        log a warning, so one bad date does not fail the whole feed.
+        A date with no zone at all is read as UTC. A zone abbreviation is mapped when it is
+        an RFC 822 zone or in ``_ZONE_OFFSETS_MINUTES``. Any other abbreviation makes the
+        date unparseable, because a guessed offset would move the entry by hours.
+        Unparseable values return None and log a warning, so one bad date does not fail
+        the whole feed.
         """
         if text is None:
             return None
-        value = text.strip()
+        value = _TRAILING_COMMENT.sub("", text.strip())
         if not value:
             return None
 
-        parsed: Optional[datetime] = None
-        try:
-            parsed = parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError):
-            parsed = None
+        zone_match = _TRAILING_ZONE.search(value)
+        zone = zone_match.group(1).upper() if zone_match else None
+        if zone in _ZONE_OFFSETS_MINUTES:
+            value = value[: zone_match.start()] + " " + _format_offset(_ZONE_OFFSETS_MINUTES[zone])
 
-        if parsed is None:
-            iso = value
-            if iso[-1:] in ("Z", "z"):
-                iso = iso[:-1] + "+00:00"
-            iso = _NUMERIC_OFFSET.sub(r"\1:\2", iso)
-            try:
-                parsed = datetime.fromisoformat(iso)
-            except ValueError:
-                logger.warning("Ignoring unparseable feed date %r", value[:64])
-                return None
-
+        parsed = _parse_rfc822(value) or _parse_iso(value)
+        if parsed is None or (zone is not None and zone not in _KNOWN_ZONES):
+            logger.warning("Ignoring unparseable feed date %r", text.strip()[:64])
+            return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
 
+    def _parse_rfc822(value: str) -> Optional[datetime]:
+        try:
+            return parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return None
+
+
+    def _parse_iso(value: str) -> Optional[datetime]:
+        iso = value
+        if iso[-1:] in ("Z", "z"):
+            iso = iso[:-1] + "+00:00"
+        iso = _NUMERIC_OFFSET.sub(r"\1:\2", iso)
+        # Python 3.10 accepts only 3 or 6 fraction digits. Extra digits are truncated.
+        iso = _ISO_FRACTION.sub(lambda m: f"{m.group(1)}.{(m.group(2) + '000000')[:6]}", iso)
+        try:
+            return datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+
+
+    def _format_offset(minutes: int) -> str:
+        sign = "+" if minutes >= 0 else "-"
+        hours, rest = divmod(abs(minutes), 60)
+        return f"{sign}{hours:02d}{rest:02d}"
+
+
     def parse_feed(document: Union[bytes, str], base_url: str) -> ParsedFeed:
-        """Parse an RSS 2.0, RSS 1.0 or Atom 1.0 document.
+        """Parse an RSS 2.0, RSS 1.0 (RDF) or Atom 1.0 document.
 
         ``base_url`` is the final URL of the fetch (after redirects). Relative links
         resolve against it, or against an ``xml:base`` in scope.
         """
-        try:
-            root = ET.fromstring(document)
-        except ET.ParseError as exc:
-            raise ValueError(f"Feed is not well-formed XML: {exc}") from None
-
+        root = _parse_xml(document)
         parents = {child: parent for parent in root.iter() for child in parent}
 
         if root.tag == "rss":
@@ -826,6 +868,37 @@ def register_lakeflow_source(spark):
             f"Unsupported feed root element <{_local_name(root.tag)}>; expected RSS 2.0, "
             "RSS 1.0 (RDF) or Atom 1.0."
         )
+
+
+    def _parse_xml(document: Union[bytes, str]) -> ET.Element:
+        _refuse_entity_declarations(document)
+        try:
+            return ET.fromstring(document)
+        except ET.ParseError as exc:
+            raise ValueError(f"Feed is not well-formed XML: {exc}") from None
+
+
+    def _refuse_entity_declarations(document: Union[bytes, str]) -> None:
+        """Refuse a document whose DTD declares entities.
+
+        Expanding entities is the attack path, and no supported feed format needs them.
+        Expat reports declarations only from the DTD, so the text ``<!ENTITY`` inside CDATA,
+        a comment or element content is accepted. Syntax errors are left to the
+        ElementTree parse, which reports them.
+        """
+        parser = expat.ParserCreate()
+
+        def refuse(*_declaration: Any) -> None:
+            raise ValueError(
+                "Feed declares XML entities (<!ENTITY>), which are refused to prevent "
+                "entity-expansion attacks."
+            )
+
+        parser.EntityDeclHandler = refuse
+        try:
+            parser.Parse(document, True)
+        except expat.ExpatError:
+            pass  # Left to the ElementTree parse, which reports the syntax error.
 
 
     # --------------------------------------------------------------------------
@@ -857,9 +930,7 @@ def register_lakeflow_source(spark):
             guid = _text(element.find("guid"))
             link = _resolve(base, _text(element.find("link")))
             title = _text(element.find("title"))
-            published = parse_datetime(_text(element.find("pubDate"))) or parse_datetime(
-                _text(element.find(_q(DC_NS, "date")))
-            )
+            published, published_raw = _rss2_published(element)
             authors = []
             author_email = _text(element.find("author"))
             if author_email:
@@ -921,10 +992,18 @@ def register_lakeflow_source(spark):
                     links=[{"href": link, "rel": "alternate", "type": None, "title": None}]
                     if link
                     else [],
+                    published_raw=published_raw,
                 )
             )
 
-        return ParsedFeed(FEED_FORMAT_RSS2, feed, _dedupe_by_id(items))
+        return ParsedFeed(FEED_FORMAT_RSS2, feed, _resolve_identities(items))
+
+
+    def _rss2_published(element: ET.Element) -> tuple[Optional[datetime], Optional[str]]:
+        """An RSS 2.0 item's date: ``pubDate``, else ``dc:date``. Returns the value and its raw text."""
+        pub_raw = _text(element.find("pubDate"))
+        dc_raw = _text(element.find(_q(DC_NS, "date")))
+        return parse_datetime(pub_raw) or parse_datetime(dc_raw), pub_raw or dc_raw
 
 
     def _rss_image(image: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -992,10 +1071,11 @@ def register_lakeflow_source(spark):
                     links=[{"href": link, "rel": "alternate", "type": None, "title": None}]
                     if link
                     else [],
+                    published_raw=_text(element.find(_q(DC_NS, "date"))),
                 )
             )
 
-        return ParsedFeed(FEED_FORMAT_RSS1, feed, _dedupe_by_id(items))
+        return ParsedFeed(FEED_FORMAT_RSS1, feed, _resolve_identities(items))
 
 
     def _rss_image_ns(image: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -1016,7 +1096,10 @@ def register_lakeflow_source(spark):
     def _parse_atom(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
         feed_base = _base_of(root, parents, base_url)
         alternate = _atom_link(root, "alternate")
-        logo = root.find(_q(ATOM_NS, "logo")) or root.find(_q(ATOM_NS, "icon"))
+        # ElementTree elements without children are falsy, so compare with None instead.
+        logo = root.find(_q(ATOM_NS, "logo"))
+        if logo is None:
+            logo = root.find(_q(ATOM_NS, "icon"))
 
         feed = {
             "title": _text(root.find(_q(ATOM_NS, "title"))),
@@ -1115,7 +1198,7 @@ def register_lakeflow_source(spark):
                 )
             )
 
-        return ParsedFeed(FEED_FORMAT_ATOM, feed, _dedupe_by_id(items))
+        return ParsedFeed(FEED_FORMAT_ATOM, feed, _resolve_identities(items))
 
 
     def _atom_content(element: Optional[ET.Element], base: str) -> Optional[dict]:
@@ -1206,40 +1289,46 @@ def register_lakeflow_source(spark):
         published_at: Optional[datetime],
         published_raw: Optional[str],
     ) -> str:
-        """Stable identity for an entry that has no guid or id.
+        """Stable identity for an entry that has no guid, rdf:about or id.
 
-        The hash covers (link, title, published). Only the normalised date is used, so
-        re-serialising the same date does not change the id.
+        The identity is the entry's link and published date. The title is used only when
+        the entry has no link: an edited title would otherwise create a second row for the
+        same entry. A date is compared as its normalised instant, so re-serialising the same
+        date does not change the id, and a date that cannot be parsed is compared as text.
         """
         if published_at is not None:
             published = published_at.isoformat()
         else:
             published = published_raw or ""
-        material = "\x1f".join([link or "", title or "", published])
+        anchor = ("link", link) if link else ("title", title or "")
+        material = "\x1f".join([*anchor, published])
         return "sha256:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-    def _dedupe_by_id(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Keep one row per item_id within a document.
+    def _resolve_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Make item ids unique within one document, keeping document order.
 
-        When two entries share an id, keep the one with the latest date. Duplicate
-        primary keys in one batch would make the merge result depend on row order.
+        An explicit id that repeats keeps its first entry. The later copy cannot be told
+        apart from the first, and dates are not compared because a mistyped date would win.
+        A derived id that repeats gets an ordinal (``#2``, ``#3``), so entries that share
+        every identity field are all kept.
         """
-        chosen: dict[str, dict[str, Any]] = {}
+        seen_explicit: set[str] = set()
+        derived_counts: Counter = Counter()
+        kept = []
         for item in items:
-            existing = chosen.get(item["item_id"])
-            if existing is None:
-                chosen[item["item_id"]] = item
-                continue
-            logger.warning("Feed contains duplicate item id; keeping the most recent entry.")
-            new_date, old_date = _dated(item), _dated(existing)
-            if new_date is not None and (old_date is None or new_date > old_date):
-                chosen[item["item_id"]] = item
-        return list(chosen.values())
-
-
-    def _dated(item: dict[str, Any]) -> Optional[datetime]:
-        return item.get("updated_at") or item.get("published_at")
+            if item["raw_guid"] is not None:
+                if item["item_id"] in seen_explicit:
+                    logger.warning("Feed repeats an item id; keeping the first entry for it.")
+                    continue
+                seen_explicit.add(item["item_id"])
+            else:
+                base = item["item_id"]
+                derived_counts[base] += 1
+                if derived_counts[base] > 1:
+                    item["item_id"] = f"{base}#{derived_counts[base]}"
+            kept.append(item)
+        return kept
 
 
     def _base_of(element: ET.Element, parents: dict, feed_base: str) -> str:
@@ -1361,7 +1450,6 @@ def register_lakeflow_source(spark):
             StructField("categories", ArrayType(StringType(), True), True),
             StructField("published_at", TimestampType(), True),
             StructField("updated_at", TimestampType(), True),
-            StructField("effective_at", TimestampType(), False),
             StructField("comments_url", StringType(), True),
             StructField("enclosures", ArrayType(ENCLOSURE_STRUCT, True), True),
             StructField("source", SOURCE_STRUCT, True),
@@ -1414,8 +1502,6 @@ def register_lakeflow_source(spark):
     AUTH_TYPES = frozenset({"none", "basic", "bearer"})
 
     _READ_CHUNK_BYTES = 64 * 1024
-    # Allows for clock skew between the feed server and this host.
-    _FUTURE_DATE_TOLERANCE = timedelta(days=1)
 
 
     class _FetchResult:
@@ -1486,7 +1572,7 @@ def register_lakeflow_source(spark):
             if table_name == TABLE_ITEMS:
                 return {
                     "primary_keys": ["feed_url", "item_id"],
-                    "cursor_field": "effective_at",
+                    "cursor_field": "fetched_at",
                     "ingestion_type": "cdc",
                 }
             return {"primary_keys": ["feed_url"], "ingestion_type": "snapshot"}
@@ -1549,17 +1635,23 @@ def register_lakeflow_source(spark):
                 return iter([]), start_offset or {}
 
             parsed = self._parse(result, max_feed_bytes)
-            fetched_at = datetime.now(timezone.utc)
-            _drop_future_dates(parsed.items, fetched_at)
+            changed = [item for item in parsed.items if state.is_changed(item)]
+            if not changed:
+                if not state.partial:
+                    # Nothing new. Returning the offset unchanged lets the framework see
+                    # convergence even when ETag or Last-Modified change on every response.
+                    return iter([]), start_offset or {}
+                # The entries still pending from the last batch have left the feed, so
+                # nothing is owed and the validators can be stored again.
+                cleared = state.advance(parsed.items, [], result, False, state.sequence)
+                return iter([]), cleared.to_offset()
 
-            batch, has_more = _select_batch(parsed.items, state, max_records)
-            if not batch and not has_more and not state.partial:
-                # Nothing new. Returning the offset unchanged lets the framework see
-                # convergence even when ETag or Last-Modified change on every response.
-                return iter([]), start_offset or {}
-            new_state = state.advance(batch, parsed.items, result, has_more)
-
-            records = [_item_record(item, feed_url, fetched_at) for item in batch]
+            batch = changed[:max_records]
+            sequence = _next_sequence(state.sequence)
+            new_state = state.advance(
+                parsed.items, batch, result, len(changed) > max_records, sequence
+            )
+            records = [_item_record(item, feed_url, sequence) for item in batch]
             return iter(records), new_state.to_offset()
 
         # ------------------------------------------------------------------
@@ -1722,173 +1814,114 @@ def register_lakeflow_source(spark):
     class _ItemsState:
         """The items offset, decoded.
 
-        * ``watermark``/``tie_ids``: the newest dated item emitted, and the ids already
-          emitted at exactly that timestamp. Items older than the watermark are not
-          re-emitted.
-        * ``undated``: for each undated item emitted, a digest of its content. An
-          undated item is emitted again only when its own content changes, so unrelated
-          feed-level churn (a rebuild timestamp, say) does not re-emit it.
-        * ``etag``/``last_modified``: validators from the last read that emitted rows.
-          Reads that emit nothing return the offset unchanged, so they are not stored.
-        * ``partial``: the last batch stopped before the document was drained. While
-          partial, no validators are sent and the document is treated as unfinished, so
-          the next call continues where this one stopped.
+        * ``digests``: for each entry in the feed window, a digest of the content last
+          emitted for it, keyed by a hash of its item_id. An entry is emitted when its
+          content differs from that digest or it has no digest yet. Entries that have left
+          the feed are dropped from the map the next time a batch is emitted.
+        * ``sequence``: the cursor of the last batch. Every batch of a feed takes a
+          sequence later than the batch before it, so a later version of an entry always
+          sorts after the version it replaces, whatever the entry's own dates say.
+        * ``etag``/``last_modified``: validators from the last read that left nothing
+          pending. Reads that emit nothing return the offset unchanged, so they are not
+          stored.
+        * ``partial``: entries are still pending from the last batch. While partial, no
+          validators are sent, so the next read continues instead of getting a 304.
         """
 
         def __init__(
             self,
             feed_key: str,
-            watermark: Optional[datetime],
-            tie_ids: list[str],
+            sequence: Optional[datetime],
+            digests: dict[str, str],
             etag: Optional[str],
             last_modified: Optional[str],
-            undated: dict[str, str],
             partial: bool,
         ) -> None:
             self.feed_key = feed_key
-            self.watermark = watermark
-            self.tie_ids = tie_ids
+            self.sequence = sequence
+            self.digests = digests
             self.etag = etag
             self.last_modified = last_modified
-            self.undated = undated
             self.partial = partial
 
         @classmethod
         def from_offset(cls, offset: Optional[dict], feed_key: str) -> "_ItemsState":
             # An offset recorded for a different feed_url belongs to another table config.
             if not offset or offset.get("feed_key") != feed_key:
-                return cls(feed_key, None, [], None, None, {}, False)
-            watermark = offset.get("watermark")
+                return cls(feed_key, None, {}, None, None, False)
+            sequence = offset.get("sequence")
             return cls(
                 feed_key=feed_key,
-                watermark=datetime.fromisoformat(watermark) if watermark else None,
-                tie_ids=list(offset.get("tie_ids") or []),
+                sequence=datetime.fromisoformat(sequence) if sequence else None,
+                digests=dict(offset.get("digests") or {}),
                 etag=offset.get("etag"),
                 last_modified=offset.get("last_modified"),
-                undated=dict(offset.get("undated") or {}),
                 partial=bool(offset.get("partial")),
             )
 
+        def is_changed(self, item: dict[str, Any]) -> bool:
+            return self.digests.get(_entry_key(item["item_id"])) != _item_digest(item)
+
         def advance(
             self,
-            batch: list[dict[str, Any]],
             document_items: list[dict[str, Any]],
-            result: _FetchResult,
+            batch: list[dict[str, Any]],
+            result: "_FetchResult",
             has_more: bool,
+            sequence: Optional[datetime],
         ) -> "_ItemsState":
-            watermark, tie_ids = self.watermark, list(self.tie_ids)
-            dated = [item for item in batch if _dated_at(item) is not None]
-            if dated:
-                newest = max(_dated_at(item) for item in dated)
-                at_newest = sorted(item["item_id"] for item in dated if _dated_at(item) == newest)
-                if watermark is None or newest > watermark:
-                    watermark, tie_ids = newest, at_newest
-                elif newest == watermark:
-                    tie_ids = sorted(set(tie_ids) | set(at_newest))
-
-            # Keep a digest for every undated item that is already emitted and still in
-            # the document; items no longer present drop out of the map.
-            emitted_ids = {item["item_id"] for item in batch}
-            undated = {}
+            emitted = {item["item_id"] for item in batch}
+            digests: dict[str, str] = {}
             for item in document_items:
-                if _dated_at(item) is not None:
-                    continue
-                digest = _item_digest(item)
-                if item["item_id"] in emitted_ids or self.undated.get(item["item_id"]) == digest:
-                    undated[item["item_id"]] = digest
-
+                key = _entry_key(item["item_id"])
+                if item["item_id"] in emitted:
+                    digests[key] = _item_digest(item)
+                elif key in self.digests:
+                    # Not emitted in this batch: keep what was last emitted, so a change
+                    # that is still pending stays pending.
+                    digests[key] = self.digests[key]
             if has_more:
-                return _ItemsState(
-                    feed_key=self.feed_key,
-                    watermark=watermark,
-                    tie_ids=tie_ids,
-                    etag=None,
-                    last_modified=None,
-                    undated=undated,
-                    partial=True,
-                )
+                return _ItemsState(self.feed_key, sequence, digests, None, None, True)
             return _ItemsState(
-                feed_key=self.feed_key,
-                watermark=watermark,
-                tie_ids=tie_ids,
-                etag=result.etag,
-                last_modified=result.last_modified,
-                undated=undated,
-                partial=False,
+                self.feed_key, sequence, digests, result.etag, result.last_modified, False
             )
 
         def to_offset(self) -> dict:
             return {
                 "feed_key": self.feed_key,
-                "watermark": _iso(self.watermark),
-                "tie_ids": self.tie_ids,
+                "sequence": _iso(self.sequence),
+                "digests": self.digests,
                 "etag": self.etag,
                 "last_modified": self.last_modified,
-                "undated": self.undated,
                 "partial": self.partial,
             }
 
 
-    def _select_batch(
-        items: list[dict[str, Any]],
-        state: _ItemsState,
-        max_records: int,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Pick the next batch of items to emit, oldest dated first, then undated.
-
-        Dated items qualify when newer than the watermark, or at the watermark but not
-        yet emitted. Undated items qualify when their content digest differs from the
-        one recorded when they were last emitted.
-        """
-        dated_candidates = []
-        undated_candidates = []
-        for item in items:
-            dated = _dated_at(item)
-            if dated is None:
-                if state.undated.get(item["item_id"]) != _item_digest(item):
-                    undated_candidates.append(item)
-                continue
-            if state.watermark is None or dated > state.watermark:
-                dated_candidates.append(item)
-            elif dated == state.watermark and item["item_id"] not in state.tie_ids:
-                dated_candidates.append(item)
-
-        dated_candidates.sort(key=lambda item: (_dated_at(item), item["item_id"]))
-        ordered = dated_candidates + undated_candidates
-        batch = ordered[:max_records]
-        return batch, len(ordered) > max_records
+    def _next_sequence(previous: Optional[datetime]) -> datetime:
+        """The cursor for a new batch: the clock, moved forward if it has not passed the last batch."""
+        now = datetime.now(timezone.utc)
+        if previous is not None and now <= previous:
+            return previous + timedelta(microseconds=1)
+        return now
 
 
-    def _dated_at(item: dict[str, Any]) -> Optional[datetime]:
-        return item.get("updated_at") or item.get("published_at")
-
-
-    def _drop_future_dates(items: list[dict[str, Any]], now: datetime) -> None:
-        """Clear dates well ahead of the fetch time.
-
-        The watermark only moves forward, so one mistyped future date would hide every
-        real item dated before it. Such entries fall back to the undated path instead.
-        """
-        horizon = now + _FUTURE_DATE_TOLERANCE
-        cleared = 0
-        for item in items:
-            for key in ("updated_at", "published_at"):
-                if item.get(key) is not None and item[key] > horizon:
-                    item[key] = None
-                    cleared += 1
-        if cleared:
-            logger.warning("Ignoring %d feed date(s) more than a day in the future.", cleared)
+    def _entry_key(item_id: str) -> str:
+        # A hash keeps the offset small and free of the feed's own identifiers.
+        return _short_hash(item_id)
 
 
     def _item_digest(item: dict[str, Any]) -> str:
         # default=str keeps datetimes stable across runs; sort_keys makes the digest
-        # independent of dict construction order.
-        material = json.dumps(item, sort_keys=True, default=str)
-        return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+        # independent of dict construction order. Position in the feed is not included,
+        # so an unchanged entry does not look changed when an entry above it is added.
+        return _short_hash(json.dumps(item, sort_keys=True, default=str))
 
 
-    def _item_record(item: dict[str, Any], feed_url: str, fetched_at: datetime) -> dict[str, Any]:
-        dated = _dated_at(item)
+    def _short_hash(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+    def _item_record(item: dict[str, Any], feed_url: str, sequence: datetime) -> dict[str, Any]:
         return {
             "feed_url": feed_url,
             "item_id": item["item_id"],
@@ -1902,13 +1935,12 @@ def register_lakeflow_source(spark):
             "categories": item["categories"],
             "published_at": _iso(item["published_at"]),
             "updated_at": _iso(item["updated_at"]),
-            # Cursor for CDC sequencing. Dated items use their own date, so a re-seen item
-            # keeps its cursor. Undated items fall back to fetched_at, which is non-null.
-            "effective_at": _iso(dated or fetched_at),
             "comments_url": item["comments_url"],
             "enclosures": item["enclosures"],
             "source": item["source"],
-            "fetched_at": _iso(fetched_at),
+            # The cursor. It is this batch's sequence, not a date from the feed, so it is
+            # monotonic per entry whatever the entry's own dates are.
+            "fetched_at": _iso(sequence),
         }
 
 
