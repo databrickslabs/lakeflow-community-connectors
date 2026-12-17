@@ -32,9 +32,11 @@ from databricks.labs.community_connector.sources.git._git_cli import (
     GitAuth,
     GitCommandError,
     GitRepo,
+    LOCAL_REPOS_TEST_ENV,
     base_endpoint_of,
     endpoint_of,
     is_local_repo,
+    local_repos_allowed,
     same_endpoint,
     validate_repo_url,
 )
@@ -111,9 +113,16 @@ def _url(repo: Path) -> str:
     return f"file://{repo}"
 
 
+@pytest.fixture(autouse=True)
+def _local_repos_switch(monkeypatch):
+    # The file:// fixtures are local repositories, which the connector refuses unless the
+    # test-only switch is set. Tests of the refusal clear it with monkeypatch.delenv.
+    monkeypatch.setenv(LOCAL_REPOS_TEST_ENV, "1")
+
+
 def _local_connector() -> GitLakeflowConnect:
-    """A connector that may read the local file:// fixtures, which the default refuses."""
-    return GitLakeflowConnect({"allow_local_repos": "true"})
+    """A connector for the local file:// fixtures; the module's autouse fixture sets the switch."""
+    return GitLakeflowConnect({})
 
 
 def _drain(connector, table, options, start=None, max_calls=500):
@@ -159,8 +168,8 @@ def _build_fixture_repo(root: Path) -> Path:
 
 class TestGitConnector(LakeflowConnectTests):
     connector_class = GitLakeflowConnect
-    # The fixture repository is a file:// URL, so the connection has to allow local repositories.
-    replay_config: dict = {"allow_local_repos": "true"}
+    # The fixture repository is a file:// URL, which the module's test switch allows.
+    replay_config: dict = {}
     sample_records = 50
 
     @classmethod
@@ -1027,11 +1036,9 @@ def test_merged_single_file_source_pickles_after_a_read(tmp_path):
         SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
     )
     source_cls = registered[0]
-    # The Spark path builds the connector from this same dict, so the connection flag goes here.
     options = {
         "tableName": "commits",
         "repo_url": _url(_build_fixture_repo(tmp_path)),
-        "allow_local_repos": "true",
     }
     instance = source_cls(options)
     first_records, _ = _drain(instance.lakeflow_connect, "commits", options)
@@ -1884,48 +1891,60 @@ def test_transient_git_failure_while_peeling_a_tag_is_an_error_not_unpeelable(tm
 
 
 @pytest.mark.parametrize("table", ["commits", "file_changes", "refs", "tags", "files"])
-def test_file_url_is_refused_by_default(tmp_path, table):
+def test_file_url_is_refused_without_the_test_switch(tmp_path, monkeypatch, table):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     connector = GitLakeflowConnect({})
 
-    with pytest.raises(ValueError, match="allow_local_repos"):
+    with pytest.raises(ValueError, match="names a repository on this machine"):
         connector.read_table(table, {}, {"repo_url": _url(repo)})
     assert connector._repos == {}  # pylint: disable=protected-access
 
 
-def test_table_option_cannot_enable_local_repos(tmp_path):
+def test_allow_local_repos_option_has_no_effect(tmp_path, monkeypatch):
+    # The option is gone. Any value set under that name, on the connection or in a table,
+    # leaves local repositories refused: only the process environment can allow them.
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     options = {"repo_url": _url(repo), "allow_local_repos": "true"}
 
-    for connection in ({}, {"allow_local_repos": "false"}):
-        with pytest.raises(ValueError, match="allow_local_repos"):
+    for connection in (
+        {},
+        {"allow_local_repos": "true"},
+        {"allow_local_repos": "false"},
+        {"allow_local_repos": "maybe"},
+    ):
+        with pytest.raises(ValueError, match="names a repository on this machine"):
             GitLakeflowConnect(connection).read_table("commits", {}, options)
 
 
-def test_connection_option_allows_local_repos(tmp_path):
+def test_local_repos_switch_allows_local_repos(tmp_path):
     repo = _init_repo(tmp_path / "r")
     shas = [_commit(repo, "c1", files={"a": "1"}), _commit(repo, "c2", files={"b": "2"})]
 
-    records, _ = _drain(
-        GitLakeflowConnect({"allow_local_repos": "true"}), "commits", {"repo_url": _url(repo)}
-    )
+    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
 
     assert sorted(r["sha"] for r in records) == sorted(shas)
 
 
-@pytest.mark.parametrize("value", ["yes", "1", "on", "maybe"])
-def test_allow_local_repos_accepts_only_true_or_false(value):
-    with pytest.raises(ValueError, match="'allow_local_repos' must be 'true' or 'false'"):
-        GitLakeflowConnect({"allow_local_repos": value})
+@pytest.mark.parametrize(
+    "value, allowed", [("1", True), ("", False), ("0", False), ("true", False)]
+)
+def test_local_repos_switch_is_on_only_for_one(monkeypatch, value, allowed):
+    monkeypatch.setenv(LOCAL_REPOS_TEST_ENV, value)
+    assert local_repos_allowed() is allowed
 
 
-def test_allow_local_repos_is_off_when_unset():
-    assert GitLakeflowConnect({})._allow_local_repos is False  # pylint: disable=protected-access
+def test_local_repos_switch_is_off_when_unset(monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
+    assert local_repos_allowed() is False
 
 
-def test_default_connector_is_refused_after_a_local_connector_read_the_same_repo(tmp_path):
+def test_default_connector_is_refused_after_a_local_connector_read_the_same_repo(
+    tmp_path, monkeypatch
+):
     # The mirrors are shared by every connector in the process, so the refusal must come
     # before a cached mirror is reused.
     repo = _init_repo(tmp_path / "r")
@@ -1933,8 +1952,9 @@ def test_default_connector_is_refused_after_a_local_connector_read_the_same_repo
     options = {"repo_url": _url(repo)}
     _drain(_local_connector(), "commits", options)
 
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
     refused = GitLakeflowConnect({})
-    with pytest.raises(ValueError, match="allow_local_repos"):
+    with pytest.raises(ValueError, match="names a repository on this machine"):
         refused.read_table("commits", {}, options)
     assert refused._repos == {}  # pylint: disable=protected-access
 
@@ -1968,8 +1988,9 @@ def test_remote_urls_are_not_local(repo_url):
     assert not is_local_repo(repo_url)
 
 
-def test_loopback_host_is_refused_by_default_and_names_the_option():
-    with pytest.raises(ValueError, match="allow_local_repos"):
+def test_loopback_host_is_refused_without_the_test_switch(monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
+    with pytest.raises(ValueError, match="names a repository on this machine"):
         GitLakeflowConnect({}).read_table(
             "commits", {}, {"repo_url": "ssh://git@localhost/org/repo.git"}
         )
@@ -1997,25 +2018,35 @@ def test_loopback_host_is_refused_by_default_and_names_the_option():
         ),
     ],
 )
-def test_local_refusal_does_not_echo_secrets(options, repo_url):
+def test_local_refusal_does_not_echo_secrets(options, repo_url, monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
     connector = GitLakeflowConnect(options)
 
-    with pytest.raises(ValueError, match="allow_local_repos") as exc:
+    with pytest.raises(ValueError, match="names a repository on this machine") as exc:
         connector.read_table("commits", {}, {"repo_url": repo_url})
 
     for secret in ("TOKEN-SECRET", "SSH-SECRET-KEY", "KNOWN-HOSTS-SECRET", "PATH-SECRET"):
         assert secret not in str(exc.value)
 
 
-def test_allow_local_repos_is_a_connection_parameter_and_not_allowlisted():
+def test_spec_has_no_local_repos_option_and_requires_base_url_with_credentials():
     spec_path = Path(_git_cli.__file__).parent / "connector_spec.yaml"
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
 
-    parameters = {p["name"] for p in spec["connection"]["parameters"]}
     allowlist = {item.strip() for item in spec["external_options_allowlist"].split(",")}
-    assert "allow_local_repos" in parameters
-    # A pipeline table option only reaches the connector when it is allowlisted.
+    common = {p["name"] for p in spec["connection"].get("parameters", [])}
+    assert "allow_local_repos" not in common
     assert "allow_local_repos" not in allowlist
+    methods = {
+        m["name"]: {p["name"]: p for p in m["parameters"]}
+        for m in spec["connection"]["auth_methods"]
+    }
+    for params in methods.values():
+        assert "allow_local_repos" not in params
+    # Credentials go only to base_url, so a method that sends one must require it.
+    assert methods["none"]["base_url"]["required"] is False
+    for credential_method in ("https_token", "ssh_key"):
+        assert methods[credential_method]["base_url"]["required"] is True
 
 
 def test_empty_tags_and_empty_tree_are_empty_results_not_errors(tmp_path):

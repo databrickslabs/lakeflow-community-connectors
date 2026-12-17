@@ -24,6 +24,7 @@ from databricks.labs.community_connector.sources.git._git_cli import (
     describe_endpoint,
     endpoint_of,
     is_local_repo,
+    local_repos_allowed,
     parse_bool_option,
     same_endpoint,
     tip_digest,
@@ -216,11 +217,6 @@ class GitLakeflowConnect(LakeflowConnect):
         self._auth = GitAuth.from_options(options)
         # Credentials are sent only to this endpoint, so a table cannot name another host.
         self._base_endpoint = _base_endpoint_option(options, self._auth)
-        # Read from the connection options only. A table option of the same name must not
-        # enable local repositories (see _check_local_repo).
-        self._allow_local_repos = parse_bool_option(
-            options.get("allow_local_repos"), "allow_local_repos", default=False
-        )
         # The mirrors this instance has used. The mirrors are shared by every instance in
         # the process (see _MIRRORS), so instances do not clone the same repository twice.
         self._repos: dict[str, GitRepo] = {}
@@ -239,12 +235,12 @@ class GitLakeflowConnect(LakeflowConnect):
 
     def _check_local_repo(self, repo_url: str) -> None:
         # The message names the endpoint's kind, not the URL, so no path or credential is echoed.
-        if self._allow_local_repos or not is_local_repo(repo_url):
+        # No option enables this: a pipeline spec can set options but not process environment.
+        if local_repos_allowed() or not is_local_repo(repo_url):
             return
         raise ValueError(
             "table option 'repo_url' names a repository on this machine (a file:// URL or a "
-            "loopback host), which is refused by default. To read it, set the connection "
-            "option 'allow_local_repos' to 'true'. A table option cannot enable it."
+            "loopback host), which is refused. Local repositories are not read in production."
         )
 
     def _use(self, repo: GitRepo) -> GitRepo:

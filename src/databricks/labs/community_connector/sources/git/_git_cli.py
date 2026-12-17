@@ -193,6 +193,16 @@ def endpoint_of(url: str) -> tuple:
     return scheme, parts.hostname, parts.port
 
 
+# Test-only switch for the local-repository guard. A pipeline cannot set process environment
+# variables, so no connection or table option can turn the guard off. It is read at call time
+# so a test can set and clear it.
+LOCAL_REPOS_TEST_ENV = "LAKEFLOW_GIT_ALLOW_LOCAL_REPOS"
+
+
+def local_repos_allowed() -> bool:
+    return os.environ.get(LOCAL_REPOS_TEST_ENV) == "1"
+
+
 def is_local_repo(repo_url: str) -> bool:
     """True when git reads the repository from this machine.
 

@@ -8,8 +8,13 @@ connection:
     - name: none
       description: >
         No credentials. Use for public repositories that anyone can clone over
-        https, git:// or file://.
-      parameters: []
+        https or git://. Local file:// repositories are not read.
+      parameters:
+        - name: base_url
+          type: string
+          required: false
+          description: >
+            Not used with none. Leave it unset.
 
     - name: https_token
       description: >
@@ -18,6 +23,14 @@ connection:
         that accept a token as the password (GitHub, GitLab, Bitbucket, Azure
         DevOps and similar).
       parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Host that receives the token, as an https origin such as https://github.com.
+            Every table's repo_url must name this host, and redirects are refused. Set it on
+            the connection, in the same connection as the token: a pipeline option cannot
+            override a connection option.
         - name: username
           type: string
           required: false
@@ -35,6 +48,14 @@ connection:
         SSH private key for ssh:// and scp-style (user@host:path) repository URLs.
         Host key checking is on by default and needs the host's known_hosts line.
       parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Host that receives the key, as an ssh:// URL or an ssh host such as git@github.com,
+            matched by host and port. Every table's repo_url must name this host. Set it on
+            the connection, in the same connection as the key: a pipeline option cannot
+            override a connection option.
         - name: ssh_private_key
           type: string
           required: true
@@ -57,30 +78,12 @@ connection:
             attacks; use it only for hosts you cannot key-scan.
 
   parameters:
-    - name: base_url
-      type: string
-      required: false
-      description: >
-        Host that receives the credentials. Required when auth_type is https_token or
-        ssh_key. For https_token, an https origin such as https://github.com. For ssh_key,
-        an ssh:// URL or an ssh host such as git@github.com, matched by host and port. Every
-        table's repo_url must name this host; credentials are never sent to any other host,
-        and redirects are refused for https_token.
     - name: auth_type
       type: string
       required: false
       description: >
         Authentication method. Set to "none", "https_token" or "ssh_key" to match
         the selected authentication method. Defaults to "none".
-    - name: allow_local_repos
-      type: string
-      required: false
-      description: >
-        "true" lets a table's repo_url name a repository on this machine: a file://
-        URL or a loopback host (localhost, 127.0.0.0/8, ::1). Defaults to "false",
-        which refuses them. Set it for test fixtures or for a repository mounted on
-        the compute on purpose. It is a connection option, so a table option cannot
-        enable it, and it is not listed in external_options_allowlist.
 
 # ============================================================================
 # External Options Allowlist
