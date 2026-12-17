@@ -11,9 +11,11 @@ contract for the parts that matter to this connector.
 """
 
 import gzip
+import importlib
 import json
 import pickle
 import time
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -1432,3 +1434,19 @@ def test_options_reject_values_that_would_disable_a_guard(rsps):
     with pytest.raises(ValueError, match="skip_missing_child_sitemaps"):
         conn.read_table("urls", None,
                         {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "maybe"})
+
+
+def test_merged_single_file_source_pickles():
+    """Spark ships the merged single-file build by value, so everything it reaches must pickle."""
+    from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
+
+    merged = importlib.import_module(
+        "databricks.labs.community_connector.sources.sitemap._generated_sitemap_python_source"
+    )
+    registered = []
+    merged.register_lakeflow_source(
+        SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
+    )
+    source_cls = registered[0]
+    restored = pickle.loads(cloudpickle.dumps(source_cls))
+    assert restored is not None

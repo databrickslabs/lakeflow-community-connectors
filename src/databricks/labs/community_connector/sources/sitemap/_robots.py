@@ -9,7 +9,6 @@ pattern, with ``Allow`` winning a tie. ``*`` matches any run of characters and a
 import math
 import re
 from dataclasses import dataclass, field
-from functools import lru_cache
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -21,8 +20,9 @@ class _Group:
     crawl_delay: Optional[float] = None
 
 
-@lru_cache(maxsize=4096)
 def _compile(pattern: str):
+    # Not cached with lru_cache: the merged single-file build nests this function, and Spark
+    # must pickle it. re.compile keeps its own cache.
     anchored = pattern.endswith("$")
     body = pattern[:-1] if anchored else pattern
     regex = ".*".join(re.escape(part) for part in body.split("*"))

@@ -10,7 +10,6 @@ from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 from typing import (
     Any,
     Callable,
@@ -1357,8 +1356,9 @@ def register_lakeflow_source(spark):
         crawl_delay: Optional[float] = None
 
 
-    @lru_cache(maxsize=4096)
     def _compile(pattern: str):
+        # Not cached with lru_cache: the merged single-file build nests this function, and Spark
+        # must pickle it. re.compile keeps its own cache.
         anchored = pattern.endswith("$")
         body = pattern[:-1] if anchored else pattern
         regex = ".*".join(re.escape(part) for part in body.split("*"))
