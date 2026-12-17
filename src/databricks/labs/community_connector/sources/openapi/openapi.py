@@ -66,6 +66,10 @@ DEFAULT_MAX_RETRIES = 5
 # Pages that only repeat records already read are allowed this many times max_pages per
 # read. Advancing pages are what max_pages bounds, because a read stops after them.
 _TIE_PAGE_FACTOR = 10
+# A row that changes again at the same cursor value is re-emitted by this many reads in a
+# row; the next read treats the change as seen and warns.
+_CHANGE_REEMITS = 2
+_CHANGE_SUPPRESSED = 3
 INGESTION_TYPES = ("snapshot", "cdc", "append")
 # Primary key of a snapshot table that has none of its own. See _row_key.
 ROW_KEY_COLUMN = "_row_key"
@@ -424,33 +428,74 @@ def _row_key(record: Any, seen_counts: dict[str, int]) -> str:
     return f"{digest}:{ordinal}"
 
 
-def _identity(table: "_Table", record: dict) -> str:
-    """What makes two records the same row at one cursor value.
-
-    A primary key identifies a row, so a field that changes on every request cannot
-    make the boundary grow. Without one, the declared columns identify it, less the
-    fields listed in digest_exclude. Undeclared fields are not stored, so they are
-    left out of the identity as well.
-    """
+def _content(table: "_Table", record: dict) -> dict:
+    """The declared columns that take part in a record's content, less digest_exclude.
+    Undeclared fields are not stored, so they are left out as well."""
     projected = project_record(table.node, record)
+    return {k: v for k, v in projected.items() if k not in table.digest_exclude}
+
+
+def _identity(table: "_Table", record: dict) -> str:
+    """Which row a record is. A primary key identifies a row, so a field that changes on
+    every request cannot make the boundary grow. Without one, the record's content
+    identifies it."""
     if table.primary_keys:
+        projected = project_record(table.node, record)
         return _digest([projected.get(k) for k in table.primary_keys])
-    return _digest({k: v for k, v in projected.items() if k not in table.digest_exclude})
+    return _digest(_content(table, record))
+
+
+def _entry(table: "_Table", record: dict) -> str:
+    """One boundary entry. A cdc entry is ``<row>:<content>``: the same row with changed
+    content is a different entry, so the connector can tell it is a new version. Other
+    tables keep the identity alone, because they cannot update a row."""
+    if table.ingestion_type == "cdc":
+        return f"{_identity(table, record)}:{_digest(_content(table, record))}"
+    return _identity(table, record)
+
+
+def _field_digests(table: "_Table", record: dict) -> dict[str, str]:
+    """A short digest per content field. Stored only while a row keeps changing, so the
+    warning can name the fields that differ."""
+    return {k: _digest(v)[:12] for k, v in _content(table, record).items()}
+
+
+def _differing_fields(previous: Optional[dict], current: dict) -> set[str]:
+    if previous is None:
+        return set()
+    return {k for k in current if previous.get(k) != current[k]} | (set(previous) - set(current))
 
 
 class _Walk:
     """One incremental read: where the cursor stands and what the read has emitted.
 
-    ``boundary`` counts the identities of the records emitted at ``best_key``, the
-    same counts the stored offset keeps, so a record is emitted only as often as it
-    has been seen. ``seen_here`` counts what this read has observed at that value.
+    ``boundary`` counts the entries of the records emitted at ``best_key``, the same
+    counts the stored offset keeps, so a record is emitted only as often as it has been
+    seen. ``seen_here`` counts what this read has observed at that value.
+
+    ``rechecks_in`` is how many reads in a row at this cursor value re-emitted a changed
+    row (0 to 3). The first two may re-emit; the third suppresses and the connector
+    warns. ``fields_in`` holds the per-field digests of rows that keep changing, so the
+    warning can name the fields.
     """
 
-    def __init__(self, table: "_Table", raw: Any, key: Optional[tuple], stored: list, cap: tuple):
+    def __init__(
+        self,
+        table: "_Table",
+        raw: Any,
+        key: Optional[tuple],
+        stored: list,
+        cap: tuple,
+        rechecks: int = 0,
+        fields: Optional[dict] = None,
+    ):
         self.table = table
         self.best_raw = raw
         self.best_key = key
         self.boundary = Counter(stored)
+        self.idents = (
+            {entry.split(":", 1)[0] for entry in stored} if table.ingestion_type == "cdc" else set()
+        )
         self.seen_here: Counter = Counter()
         self.cap = cap
         self.kind = key[0] if key is not None else None
@@ -463,12 +508,37 @@ class _Walk:
         self.tie_requests = 0
         self.finished = False
         self.limit_hit = False
+        self.rechecks_in = rechecks
+        self.fields_in = dict(fields or {})
+        self.fields_now: dict[str, dict] = {}
+        self.replaced: set[str] = set()
+        self.reemitted = 0
+        self.suppressed = 0
+        self.named_fields: set[str] = set()
 
 
 def _emit(walk: _Walk, record: dict) -> None:
     walk.batch.append(record)
     walk.advancing += 1
     walk.emitted.add(_digest(record))
+
+
+def _admit_changed(walk: _Walk, record: dict, ident: str) -> bool:
+    """Whether a changed version of a row already at the boundary is emitted.
+
+    At most two reads in a row re-emit changed rows at one cursor value. After that the
+    row counts as seen, so a field that changes on every request cannot keep the table
+    from converging. The stored entries are left alone, so the offset stops moving.
+    """
+    fresh = _field_digests(walk.table, record)
+    if walk.rechecks_in >= _CHANGE_REEMITS:
+        walk.suppressed += 1
+        walk.named_fields |= _differing_fields(walk.fields_in.get(ident), fresh)
+        return False
+    walk.reemitted += 1
+    walk.replaced.add(ident)
+    walk.fields_now[ident] = fresh
+    return True
 
 
 def _take(walk: _Walk, record: dict) -> None:
@@ -504,32 +574,86 @@ def _take(walk: _Walk, record: dict) -> None:
     if walk.best_key is None or ckey > walk.best_key:
         walk.best_raw, walk.best_key = value, ckey
         walk.boundary, walk.seen_here = Counter(), Counter()
+        walk.idents, walk.replaced = set(), set()
         walk.moves += 1
-    identity = _identity(table, record)
-    walk.seen_here[identity] += 1
-    if walk.seen_here[identity] <= walk.boundary[identity]:
+    entry = _entry(table, record)
+    walk.seen_here[entry] += 1
+    if walk.seen_here[entry] <= walk.boundary[entry]:
         return
-    walk.boundary[identity] = walk.seen_here[identity]
+    if table.ingestion_type == "cdc":
+        ident = entry.split(":", 1)[0]
+        if ident in walk.idents and not _admit_changed(walk, record, ident):
+            return
+        walk.idents.add(ident)
+    walk.boundary[entry] = walk.seen_here[entry]
     _emit(walk, record)
+
+
+def _pruned_boundary(walk: _Walk) -> Counter:
+    """Drop the stored version of a row that was re-emitted as a newer version. A primary
+    key has one version per cursor value, so the old entry is stale once the new one is
+    read."""
+    if not walk.replaced:
+        return walk.boundary
+    return Counter(
+        {
+            entry: count
+            for entry, count in walk.boundary.items()
+            if entry.split(":", 1)[0] not in walk.replaced or entry in walk.seen_here
+        }
+    )
+
+
+def _rechecks_out(walk: _Walk) -> int:
+    if walk.moves:
+        return 0
+    if walk.suppressed:
+        return _CHANGE_SUPPRESSED
+    if walk.reemitted:
+        return walk.rechecks_in + 1
+    return 0
+
+
+def _tracked_fields(walk: _Walk, boundary: Counter) -> dict:
+    """Field digests of the rows still at the boundary, and only those."""
+    idents = {entry.split(":", 1)[0] for entry in boundary}
+    merged = {**walk.fields_in, **walk.fields_now}
+    return {ident: merged[ident] for ident in sorted(idents) if ident in merged}
 
 
 def _batch_result(walk: _Walk, empty_end: dict) -> tuple[Iterator[dict], Optional[dict]]:
     """The records and the new offset of one incremental batch.
 
-    A batch that moves nothing is empty, with the stored offset unchanged. Late records
-    are sent only with a batch that moves the cursor, because the framework rejects a
-    batch whose offset did not advance. If the page walk stopped with nothing moved, the
-    cursor value has more records than the walk may pass, which is an error.
+    A batch that moves nothing is empty, and its offset is the stored one unless the
+    recheck state changed. Late records are sent only with a batch that moves the cursor,
+    because the framework rejects a batch whose offset did not advance. If the page walk
+    stopped with nothing moved, the cursor value has more records than the walk may pass,
+    which is an error.
     """
-    if walk.advancing == 0:
-        if walk.limit_hit:
-            raise RuntimeError(
-                f"{walk.table.name}: {walk.tie_requests} pages held only records already read "
-                f"at cursor {walk.best_raw!r}; raise max_pages or narrow the query with "
-                "query_params"
-            )
+    if walk.advancing == 0 and walk.limit_hit:
+        raise RuntimeError(
+            f"{walk.table.name}: {walk.tie_requests} pages held only records already read "
+            f"at cursor {walk.best_raw!r}; raise max_pages or narrow the query with "
+            "query_params"
+        )
+    if walk.suppressed and walk.rechecks_in == _CHANGE_REEMITS:
+        _LOG.warning(
+            "%s: a row at cursor %r changed again on every read, so the connector stopped "
+            "re-reading changed rows at this cursor value after %d reads. Changing fields: %s. "
+            "Add the changing fields to digest_exclude so the table converges.",
+            walk.table.name,
+            walk.best_raw,
+            _CHANGE_REEMITS,
+            ", ".join(sorted(walk.named_fields)) or "not identified",
+        )
+    rechecks = _rechecks_out(walk)
+    if walk.advancing == 0 and rechecks == walk.rechecks_in:
         return iter(()), empty_end
-    end = {"cursor": walk.best_raw, "seen": sorted(walk.boundary.elements())}
+    boundary = _pruned_boundary(walk)
+    end: dict = {"cursor": walk.best_raw, "seen": sorted(boundary.elements())}
+    if rechecks:
+        end["rechecks"] = rechecks
+        end["fields"] = _tracked_fields(walk, boundary)
     return iter([normalize_record(walk.table.node, r) for r in walk.batch]), end
 
 
@@ -865,7 +989,15 @@ class OpenApiLakeflowConnect(LakeflowConnect):
         if key is not None and key[0] == 1 and key[1] >= self._init_ts:
             return iter(()), empty_end
 
-        walk = _Walk(table, raw, key, stored, (1, self._init_ts))
+        walk = _Walk(
+            table,
+            raw,
+            key,
+            stored,
+            (1, self._init_ts),
+            rechecks=int(offset.get("rechecks") or 0),
+            fields=offset.get("fields"),
+        )
         anchor = _since_value(raw, table.lookback_seconds)
         while self._walk_anchor(walk, anchor):
             # Restart at the new boundary rather than follow the page offset or token: rows
@@ -1057,10 +1189,11 @@ def _check_next_paths(table_name: str, overrides: PaginationOverrides, body_type
 def _check_digest_exclude(
     table_name: str, fields: tuple, ingestion: str, keys: tuple, node: SchemaNode
 ) -> None:
-    if ingestion != "append" or keys:
+    if ingestion == "snapshot" or (ingestion == "append" and keys):
         raise ValueError(
-            f"{table_name}: digest_exclude applies only to ingestion_type=append tables without "
-            "a primary key; a primary key already identifies each record"
+            f"{table_name}: digest_exclude applies to cdc tables and to ingestion_type=append "
+            "tables without a primary key; a primary key already identifies each record of an "
+            "append table"
         )
     names = {name for name, _ in node.fields}
     unknown = [name for name in fields if name not in names]

@@ -1959,21 +1959,17 @@ def test_identical_rows_without_a_key_are_all_read_across_batch_cuts():
 
 def test_a_tie_group_needing_more_pages_than_the_budget_fails_with_a_clear_error():
     rows = [{"id": i, "updated_at": "2026-03-01T10:00:00Z"} for i in range(1, 13)]
+    options = {**_CDC, "page_size": "1", "max_records_per_batch": "100"}
+    # The offset comes from a read with the default page budget, so it holds the entries
+    # the connector really stores for this group.
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows))
+        _, start = _connector(PETSTORE_OPENAPI3).read_table("list_orders", None, options)
     connector = _connector(PETSTORE_OPENAPI3, max_pages="1")
-    seen = [_digest_of_id(i) for i in range(1, 13)]
-    start = {"cursor": "2026-03-01T10:00:00Z", "seen": seen}
     with responses.RequestsMock() as rsps:
         rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows))
         with pytest.raises(RuntimeError, match="pages held only records"):
-            connector.read_table(
-                "list_orders", start, {**_CDC, "page_size": "1", "max_records_per_batch": "100"}
-            )
-
-
-def _digest_of_id(identifier):
-    """The digest the connector stores for a primary-key record with this id."""
-    encoded = json.dumps([identifier], sort_keys=True, default=str).encode()
-    return hashlib.sha256(encoded).hexdigest()[:32]
+            connector.read_table("list_orders", start, options)
 
 
 def test_row_keys_ignore_undeclared_fields_inside_declared_nested_objects_and_arrays():
@@ -1994,3 +1990,197 @@ def test_row_keys_ignore_undeclared_fields_inside_declared_nested_objects_and_ar
     before = [r[ROW_KEY] for r in _read_terms(connector, [first])]
     after = [r[ROW_KEY] for r in _read_terms(connector, [second])]
     assert before == after
+
+
+# ---------------------------------------------------------------------------
+# cdc boundary: a row that changes again at its stored cursor value. The entry is
+# primary key plus content digest, so a new version is emitted, a field that
+# changes on every request converges within two re-emits, and digest_exclude
+# removes the field from the content.
+# ---------------------------------------------------------------------------
+
+_VERSIONED_ITEM = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "integer"},
+        "updated_at": {"type": "string", "format": "date-time"},
+        "total": {"type": "number"},
+        "url": {"type": "string"},
+    },
+}
+_VERSIONED_CDC = {
+    "cursor_field": "updated_at",
+    "cursor_param": "since",
+    "primary_keys": "id",
+    "pagination": "none",
+}
+_T1 = "2026-03-01T10:00:00Z"
+_T2 = "2026-03-01T11:00:00Z"
+
+
+def _versioned_connector():
+    return _connector(_op(list_path="/items", op_id="listItems", items=_VERSIONED_ITEM))
+
+
+def _rows_server(rows_for_call):
+    """Serves ``rows_for_call(n)`` (n counts requests from 1) as the JSON array body."""
+    calls = []
+
+    def callback(request):
+        calls.append(request.url)
+        rows = rows_for_call(len(calls))
+        return (200, {"Content-Type": "application/json"}, json.dumps(rows))
+
+    return callback
+
+
+def _boundary_warnings(caplog):
+    return [r.getMessage() for r in caplog.records if "digest_exclude" in r.getMessage()]
+
+
+def test_a_second_version_of_a_row_at_the_same_cursor_value_is_emitted():
+    v1 = {"id": 1, "updated_at": _T1, "total": 5.0, "url": "a"}
+    v2 = {**v1, "total": 7.0}
+    versions = {1: [v1], 2: [v2], 3: [v2]}
+    connector = _versioned_connector()
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET, API + "/items", callback=_rows_server(lambda n: versions[min(n, 3)])
+        )
+        first, end = connector.read_table("listItems", None, _VERSIONED_CDC)
+        second, end_two = connector.read_table("listItems", end, _VERSIONED_CDC)
+        third, end_three = connector.read_table("listItems", end_two, _VERSIONED_CDC)
+        fourth, end_four = connector.read_table("listItems", end_three, _VERSIONED_CDC)
+        assert [r["total"] for r in list(first)] == [5.0]
+        assert [r["total"] for r in list(second)] == [7.0]
+        assert list(third) == []
+        assert list(fourth) == []
+    # A clean read clears the recheck count, so the offset settles one read later.
+    assert end_four == end_three
+
+
+def test_a_declared_field_that_changes_on_every_read_converges_within_two_reemits_and_warns(
+    caplog,
+):
+    def signed(n):
+        return [{"id": 1, "updated_at": _T1, "total": 5.0, "url": f"https://cdn.test/x?s={n}"}]
+
+    connector = _versioned_connector()
+    ends, emitted = [], []
+    offset = None
+    with caplog.at_level("WARNING"), responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=_rows_server(signed))
+        for _ in range(6):
+            records, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
+            emitted.extend(list(records))
+            ends.append(offset)
+    # The first version, then two re-emits; the third change is treated as seen.
+    assert len(emitted) == 3
+    assert ends[3] == ends[4] == ends[5]
+    assert all(len(end["seen"]) == 1 for end in ends)
+    assert all(len(end.get("fields", {})) <= 1 for end in ends)
+    warnings = _boundary_warnings(caplog)
+    assert len(warnings) == 1
+    assert "listItems" in warnings[0] and "url" in warnings[0]
+    assert "digest_exclude" in warnings[0]
+
+
+def test_digest_exclude_lets_a_per_request_field_converge_without_re_emits(caplog):
+    def signed(n):
+        return [{"id": 1, "updated_at": _T1, "total": 5.0, "url": f"https://cdn.test/x?s={n}"}]
+
+    connector = _versioned_connector()
+    options = {**_VERSIONED_CDC, "digest_exclude": "url"}
+    emitted = []
+    offset = None
+    with caplog.at_level("WARNING"), responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=_rows_server(signed))
+        for _ in range(4):
+            records, end = connector.read_table("listItems", offset, options)
+            emitted.extend(list(records))
+            offset = end
+    assert len(emitted) == 1
+    assert _boundary_warnings(caplog) == []
+
+
+def test_the_recheck_count_resets_when_the_cursor_advances():
+    def rows(n):
+        signed = f"https://cdn.test/x?s={n}"
+        if n <= 5:
+            return [{"id": 1, "updated_at": _T1, "total": 5.0, "url": signed}]
+        # A newer row moves the cursor on the sixth request.
+        return [
+            {"id": 1, "updated_at": _T1, "total": 5.0, "url": signed},
+            {"id": 2, "updated_at": _T2, "total": 9.0, "url": signed},
+        ]
+
+    def since_filtered(request):
+        since = parse_qs(urlsplit(request.url).query).get("since", [None])[0]
+        body = rows(len(served))
+        if since is not None:
+            floor = _cursor_key(since)
+            body = [r for r in body if _cursor_key(r["updated_at"]) >= floor]
+        return (200, {"Content-Type": "application/json"}, json.dumps(body))
+
+    served = []
+
+    def callback(request):
+        served.append(request.url)
+        return since_filtered(request)
+
+    connector = _versioned_connector()
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=callback)
+        offset = None
+        for _ in range(5):
+            _, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
+        assert offset["rechecks"] == 3
+        advanced, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
+        assert [r["id"] for r in list(advanced)] == [2]
+        assert "rechecks" not in offset
+        changed, _ = connector.read_table("listItems", offset, _VERSIONED_CDC)
+        assert [r["id"] for r in list(changed)] == [2]
+
+
+def test_a_changed_row_replays_to_the_same_records_and_offsets():
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        LakeflowStreamReader,
+    )
+
+    version = {"total": 5.0}
+
+    def rows(_n):
+        return [{"id": 1, "updated_at": _T1, "total": version["total"], "url": "x"}]
+
+    connector = _versioned_connector()
+    options = {"tableName": "listItems", **_VERSIONED_CDC}
+    schema = connector.get_table_schema("listItems", _VERSIONED_CDC)
+    reader = LakeflowStreamReader(options, schema, connector)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=_rows_server(rows))
+        _, start = connector.read_table("listItems", None, _VERSIONED_CDC)
+        version["total"] = 7.0
+        first = connector.read_table("listItems", start, _VERSIONED_CDC)
+        again = connector.read_table("listItems", start, _VERSIONED_CDC)
+        replayed = list(reader.readBetweenOffsets(start, first[1]))
+    assert [r["total"] for r in list(first[0])] == [7.0]
+    assert again[1] == first[1]
+    assert [row[schema.fieldNames().index("total")] for row in replayed] == [7.0]
+
+
+def test_the_boundary_offset_of_a_stable_row_does_not_grow_across_versions():
+    version = {"n": 0}
+
+    def rows(_n):
+        version["n"] += 1
+        return [{"id": 1, "updated_at": _T1, "total": float(version["n"]), "url": "x"}]
+
+    connector = _versioned_connector()
+    sizes = []
+    offset = None
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=_rows_server(rows))
+        for _ in range(8):
+            _, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
+            sizes.append(len(offset["seen"]))
+    assert max(sizes) == 1

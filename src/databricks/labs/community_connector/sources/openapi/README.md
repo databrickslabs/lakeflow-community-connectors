@@ -139,7 +139,7 @@ These options are set on each table. Include them in `externalOptionsAllowList`.
 | `cursor_field` | none | Top-level column used as the incremental cursor, for example `updated_at` |
 | `cursor_param` | none | Query parameter the API uses to filter by the cursor, for example `updated_since`. Required with `cursor_field`. |
 | `cursor_lookback_seconds` | `0` | Seconds to step back from the stored cursor on each request, to catch records committed late. Timestamp cursors with `cdc` only; `append` refuses it. |
-| `digest_exclude` | none | Comma-separated top-level columns to leave out of the record identity of an `append` table without a primary key, for example `url,fetched_at`. Use it for fields that change on every request. |
+| `digest_exclude` | none | Comma-separated top-level columns to leave out of the record content of a `cdc` table, or of an `append` table without a primary key, for example `url,fetched_at`. Use it for fields that change on every request. |
 | `start_cursor` | none | The first cursor value to read from when no previous run has stored one. A value without a time zone is read as UTC. A timestamp is sent to the server in ISO 8601 with an explicit offset, for example `2024-01-01T00:00:00+00:00`. |
 | `max_records_per_batch` | `10000` | Maximum records returned by one read. Must be at least 1. |
 
@@ -174,10 +174,18 @@ duplicated, even when several records share a cursor value. Timestamps are compa
 instants, so offsets such as `+05:30` are ordered correctly.
 
 A record is identified at the stored cursor value by its primary key when it has one.
-An `append` table without a primary key identifies it by its declared columns, less the
-`digest_exclude` columns. Fields the document does not declare are not stored, so they
-do not take part in a record's identity either. Two identical rows in one read are both kept, and a record
-that changes only in an excluded column is not read again. Records with a cursor value
+A `cdc` record is also compared by its content: its declared columns, less the
+`digest_exclude` columns. A changed version of a `cdc` row at the stored cursor value is
+read again. A row that changes on every request, such as one with a signed URL, is read
+again at most twice in a row at one cursor value. After that the connector stops
+re-reading changed rows at that value, logs a warning that names the table and the
+changing fields, and the table converges. List those fields in `digest_exclude` to stop
+the re-reads altogether.
+
+An `append` table without a primary key identifies a record by its declared columns, less
+the `digest_exclude` columns. Fields the document does not declare are not stored, so they
+do not take part in a record's identity either. Two identical rows in one read are both
+kept, and a record that changes only in an excluded column is not read again. Records with a cursor value
 later than the moment the read started are not read yet. The cursor stays before them,
 and a later run reads them.
 
@@ -307,10 +315,10 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
 - An `append` table without a primary key keeps one row per distinct record. If a
   declared field changes on every request (a signed URL, a fetch time), list it in
   `digest_exclude`. Without that, the same record is appended again on each read.
-- A second version of a row that arrives with the same cursor value as its first
-  version is not read. The cursor compares whole seconds, or whatever precision the API
-  uses, so an update within the same value is missed until the row's cursor changes
-  again. Use a cursor with finer precision, or accept that the row can lag.
+- A `cdc` row that changes again at the same cursor value is read again, but only for two
+  reads in a row. If a declared field changes on every request, the connector then stops
+  re-reading changed rows at that cursor value and logs a warning. Until the cursor moves,
+  later changes to that row are not read. Put the changing field in `digest_exclude`.
 - Within one cursor value, an `append` table that uses offset or page pagination can
   read a record twice when a new record with that cursor value is inserted ahead of the
   current position during the walk. Cursor, next-link and next-URL walks are not
