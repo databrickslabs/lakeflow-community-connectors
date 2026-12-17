@@ -1,0 +1,1473 @@
+"""Tests for the OpenAPI LakeflowConnect connector.
+
+Two layers:
+
+* ``TestOpenApiConnector`` runs the shared ``LakeflowConnectTests`` contract
+  suite against the simulator at ``source_simulator/specs/openapi/``, serving
+  the Petstore fixture. This is what CI runs.
+
+* The module-level tests mock HTTP with ``responses`` and check behaviour the
+  contract suite does not cover: schema mapping per spec dialect, table
+  naming, each pagination mode, the cross-host guard, incremental offsets
+  under ties and out-of-order data, credential placement, retries and option
+  validation.
+"""
+
+import json
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import requests
+import responses
+import yaml
+from pyspark.sql.types import (
+    ArrayType,
+    DateType,
+    DoubleType,
+    LongType,
+    StringType,
+    StructType,
+    TimestampType,
+)
+
+from databricks.labs.community_connector.libs.utils import parse_value
+from databricks.labs.community_connector.sources.openapi import OpenApiLakeflowConnect
+from databricks.labs.community_connector.sources.openapi._paging import link_next
+from databricks.labs.community_connector.sources.openapi.openapi import _cursor_key, _row_key
+from tests.unit.sources.openapi._openapi_fixtures import (
+    PETSTORE_OPENAPI3,
+    PETSTORE_SWAGGER2,
+    RICHER_OPENAPI31,
+    dump,
+)
+from tests.unit.sources.test_suite import LakeflowConnectTests
+
+PETS_URL = "https://petstore.fixture.test/v1/pets"
+ROW_KEY = "_row_key"
+TOYS_URL = "https://petstore.fixture.test/v1/stores/s1/toys"
+ORDERS_URL = "https://petstore.fixture.test/v1/orders"
+EVENTS_URL = "https://richer.fixture.test/api/v2/events"
+API = "https://api.fixture.test/v1"
+
+
+class TestOpenApiConnector(LakeflowConnectTests):
+    """Contract suite against the simulator (Petstore fixture, base path /v1)."""
+
+    connector_class = OpenApiLakeflowConnect
+    simulator_source = "openapi"
+    sample_records = 50
+    # The document is inline, so no spec request is made. The simulator never
+    # checks these credentials.
+    replay_config = {"spec_json": dump(PETSTORE_OPENAPI3), "max_retries": "0"}
+    table_configs = {
+        "list_orders": {
+            "cursor_field": "updated_at",
+            "cursor_param": "updated_since",
+            "max_records_per_batch": "5",
+        },
+        "get_stores_storeId_toys": {"path_params": '{"storeId": "s1"}'},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    """Record backoff sleeps instead of waiting. Returns the list of sleeps."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda seconds: sleeps.append(seconds))
+    return sleeps
+
+
+def _connector(document, **options):
+    base = {"spec_json": dump(document), "max_retries": "0"}
+    base.update(options)
+    return OpenApiLakeflowConnect(base)
+
+
+def _op(list_path="/items", op_id="listItems", items=None, extra_schema=None):
+    """A minimal OpenAPI 3.0 document with one collection GET."""
+    schema = {
+        "type": "array",
+        "items": items or {"type": "object", "properties": {"id": {"type": "integer"}}},
+    }
+    operation = {
+        "operationId": op_id,
+        "responses": {
+            "200": {"description": "ok", "content": {"application/json": {"schema": schema}}}
+        },
+    }
+    if extra_schema:
+        operation.update(extra_schema)
+    return {
+        "openapi": "3.0.3",
+        "info": {"title": "t", "version": "1"},
+        "servers": [{"url": API}],
+        "paths": {list_path: {"get": operation}},
+    }
+
+
+# A single mocked response, read as one page. The offset mocks override this.
+NO_PAGING = {"pagination": "none"}
+
+
+def _ids(records):
+    return [r["id"] for r in records]
+
+
+def _drain(connector, table, options, rounds=25):
+    """Run incremental reads the way the framework does, until the offset stops moving."""
+    offset = None
+    records = []
+    for _ in range(rounds):
+        iterator, end = connector.read_table(table, offset, options)
+        batch = list(iterator)
+        records.extend(batch)
+        if end == (offset if offset is not None else {}) or (offset is not None and end == offset):
+            return records, end
+        offset = end
+    raise AssertionError(f"read did not converge after {rounds} rounds")
+
+
+# ---------------------------------------------------------------------------
+# Documents: dialects, base URLs and table discovery
+# ---------------------------------------------------------------------------
+
+
+def test_swagger2_lists_tables_and_builds_base_url_from_host():
+    connector = _connector(PETSTORE_SWAGGER2)
+    assert connector.list_tables() == ["listPets"]
+    assert connector._load().base_url == "https://petstore.fixture.test/v2"
+    schema = connector.get_table_schema("listPets", {})
+    fields = {f.name: f.dataType for f in schema.fields}
+    assert isinstance(fields["id"], LongType)
+    assert isinstance(fields["price"], DoubleType)
+    assert fields["tags"] == ArrayType(StringType(), True)
+    owner = fields["owner"]
+    assert isinstance(owner, StructType)
+    # Owner.pets refers back to Pet, which is already being mapped: JSON text.
+    assert {f.name: f.dataType for f in owner.fields}["pets"] == ArrayType(StringType(), True)
+
+
+def test_openapi31_maps_type_arrays_const_oneof_and_free_form_objects():
+    connector = _connector(RICHER_OPENAPI31)
+    schema = {f.name: f.dataType for f in connector.get_table_schema("listEvents", {}).fields}
+    assert isinstance(schema["id"], LongType)
+    assert isinstance(schema["kind"], StringType)  # const string
+    assert isinstance(schema["note"], StringType)  # ["string", "null"] -> string
+    assert isinstance(schema["amount"], DoubleType)  # oneOf number | null -> double
+    assert isinstance(schema["happened_on"], DateType)
+    assert isinstance(schema["payload"], StringType)  # additionalProperties only -> JSON text
+    assert isinstance(schema["extra"], StringType)  # ["integer", "string"] -> JSON text
+    target = schema["target"]
+    assert isinstance(target, StructType)  # oneOf of two objects merges their properties
+    assert {f.name for f in target.fields} == {"user_id", "name", "group_id"}
+
+
+def test_openapi31_server_variables_resolve_to_default():
+    connector = _connector(RICHER_OPENAPI31)
+    assert connector._load().base_url == "https://richer.fixture.test/api/v2"
+
+
+def test_recursive_references_become_json_text():
+    connector = _connector(RICHER_OPENAPI31)
+    node = {f.name: f.dataType for f in connector.get_table_schema("listNodes", {}).fields}
+    assert node["children"] == ArrayType(StringType(), True)
+    assert isinstance(node["parent"], StringType)
+
+
+def test_allof_members_are_merged_into_one_struct():
+    connector = _connector(PETSTORE_OPENAPI3)
+    fields = {f.name: f.dataType for f in connector.get_table_schema("list_orders", {}).fields}
+    assert isinstance(fields["id"], LongType)
+    assert isinstance(fields["updated_at"], TimestampType)
+    assert isinstance(fields["total"], DoubleType)
+    assert isinstance(fields["lines"], ArrayType)
+
+
+def _collection_op(op_id=None):
+    operation = {
+        "responses": {
+            "200": {
+                "description": "ok",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if op_id is not None:
+        operation["operationId"] = op_id
+    return {"get": operation}
+
+
+def test_table_names_use_sanitized_operation_ids_and_path_fallback():
+    doc = _op(list_path="/a", op_id="list-things")
+    doc["paths"]["/b"] = _collection_op()  # no operationId: method and path
+    doc["paths"]["/c"] = _collection_op(op_id="list things")  # collides with /a after sanitizing
+    assert _connector(doc).list_tables() == ["list_things", "get_b", "get_c"]
+
+
+def test_names_are_unique_case_insensitively():
+    doc = _op(list_path="/a", op_id="Items")
+    doc["paths"]["/b"] = _collection_op(op_id="items")
+    assert _connector(doc).list_tables() == ["Items", "get_b"]
+
+
+def test_only_collection_gets_are_listed():
+    tables = _connector(PETSTORE_OPENAPI3).list_tables()
+    assert sorted(tables) == sorted(["listPets", "list_orders", "get_stores_storeId_toys"])
+    for not_listed in ("getStatus", "listTags", "getPet", "createPet"):
+        assert not_listed not in tables
+
+
+def test_records_path_auto_detects_envelope_and_overrides_it():
+    connector = _connector(RICHER_OPENAPI31)
+    # listReports has no primary key, so its snapshot schema also carries the row key.
+    auto = {f.name for f in connector.get_table_schema("listReports", {}).fields}
+    assert auto == {"report_id", "title", ROW_KEY}  # "data" is preferred over "items"
+    overridden = {
+        f.name for f in connector.get_table_schema("listReports", {"records_path": "items"}).fields
+    }
+    assert overridden == {"ref", ROW_KEY}
+
+
+def test_nested_envelope_is_listed_and_read_with_records_path():
+    connector = _connector(RICHER_OPENAPI31)
+    assert "listNodes" in connector.list_tables()
+    assert connector._collections()["listNodes"].records_path == "result.elements"
+
+
+def test_path_params_are_required_and_substituted_encoded():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="path_params"):
+        connector.get_table_schema("get_stores_storeId_toys", {})
+    with pytest.raises(ValueError, match="does not contain"):
+        connector.get_table_schema(
+            "get_stores_storeId_toys", {"path_params": '{"storeId": "s1", "x": "1"}'}
+        )
+    table = connector._table("get_stores_storeId_toys", {"path_params": '{"storeId": "a/b c"}'})
+    assert table.url == "https://petstore.fixture.test/v1/stores/a%2Fb%20c/toys"
+
+
+def test_inline_document_with_relative_server_requires_base_url():
+    doc = _op()
+    doc["servers"] = [{"url": "/v1"}]
+    with pytest.raises(ValueError, match="base_url"):
+        _connector(doc).list_tables()
+    assert _connector(doc, base_url="https://override.test/root/").list_tables() == ["listItems"]
+
+
+def test_unknown_document_version_is_rejected():
+    with pytest.raises(ValueError, match="neither OpenAPI 3.0/3.1"):
+        _connector({"openapi": "2.5", "paths": {}}).list_tables()
+
+
+def test_yaml_spec_json_is_accepted():
+    connector = OpenApiLakeflowConnect(
+        {"spec_json": yaml.safe_dump(PETSTORE_OPENAPI3), "max_retries": "0"}
+    )
+    assert "listPets" in connector.list_tables()
+
+
+def test_external_references_are_fetched_without_credentials():
+    spec_url = "https://docs.fixture.test/openapi.json"
+    document = _op()
+    document["components"] = {"schemas": {"Ext": {"$ref": "pets.json#/Pet"}}}
+    document["paths"]["/items"]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ] = {"type": "array", "items": {"$ref": "#/components/schemas/Ext"}}
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=document)
+        rsps.add(
+            responses.GET,
+            "https://docs.fixture.test/pets.json",
+            json={
+                "Pet": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}, "label": {"type": "string"}},
+                }
+            },
+        )
+        # The document's server is on another host than spec_url, so the API host is
+        # confirmed explicitly before the bearer token is attached.
+        connector = OpenApiLakeflowConnect(
+            {
+                "spec_url": spec_url,
+                "base_url": "https://api.fixture.test/v1",
+                "auth_type": "bearer",
+                "token": "secret-token",
+                "max_retries": "0",
+            }
+        )
+        fields = {f.name for f in connector.get_table_schema("listItems", {}).fields}
+        assert fields == {"id", "label"}
+        assert all(call.request.headers.get("Authorization") is None for call in rsps.calls)
+
+
+# ---------------------------------------------------------------------------
+# Records: type rules at read time
+# ---------------------------------------------------------------------------
+
+
+def test_records_follow_the_framework_rules_for_json_text_empty_objects_and_absent_structs():
+    connector = _connector(PETSTORE_OPENAPI3)
+    pet_payload = [
+        {
+            "id": 1,
+            "name": "rex",
+            "attributes": {"k": "v"},
+            "category": {},
+            "parent": {"id": 9, "name": "old"},
+            "tags": ["a"],
+        },
+        {"id": 2, "name": "absent-struct"},
+    ]
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=pet_payload)
+        records, _ = connector.read_table("listPets", None, NO_PAGING)
+        rows = list(records)
+    first = rows[0]
+    assert first["attributes"] == '{"k": "v"}'  # JSON text, not Python repr
+    assert first["category"] is None  # empty object -> None
+    assert first["parent"] == '{"id": 9, "name": "old"}'
+    schema = connector.get_table_schema("listPets", {})
+    parsed = parse_value(rows[1], schema)  # the framework parses the raw record
+    assert parsed.category is None
+    assert parsed.attributes is None
+
+
+# ---------------------------------------------------------------------------
+# Pagination
+# ---------------------------------------------------------------------------
+
+
+def _offset_callback(rows, page_default=2):
+    def callback(request):
+        query = parse_qs(urlsplit(request.url).query)
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query.get("limit", [str(page_default)])[0])
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(rows[offset : offset + limit]),
+        )
+
+    return callback
+
+
+def test_offset_pagination_is_detected_and_walks_every_page():
+    rows = [{"id": i, "name": f"p{i}"} for i in range(5)]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, PETS_URL, callback=_offset_callback(rows))
+        iterator, offset = connector.read_table(
+            "listPets", None, {"page_size": "2", "limit_param": "limit"}
+        )
+        assert _ids(iterator) == [0, 1, 2, 3, 4]
+        assert offset is None
+        urls = [c.request.url for c in rsps.calls]
+    assert urls == [
+        f"{PETS_URL}?offset=0&limit=2",
+        f"{PETS_URL}?offset=2&limit=2",
+        f"{PETS_URL}?offset=4&limit=2",
+        f"{PETS_URL}?offset=5&limit=2",
+    ]
+
+
+def test_page_pagination_uses_the_spec_default_start_page_and_stops_on_empty_page():
+    toys = [{"id": i, "kind": "ball"} for i in range(3)]
+
+    def callback(request):
+        query = parse_qs(urlsplit(request.url).query)
+        page = int(query["page"][0])
+        per_page = int(query.get("per_page", ["2"])[0])
+        rows = toys[(page - 1) * per_page : page * per_page]
+        return (200, {"Content-Type": "application/json"}, json.dumps({"data": rows}))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, TOYS_URL, callback=callback)
+        iterator, _ = connector.read_table(
+            "get_stores_storeId_toys",
+            None,
+            {"path_params": '{"storeId": "s1"}', "page_size": "2", "page_size_param": "per_page"},
+        )
+        assert _ids(iterator) == [0, 1, 2]
+        assert [c.request.url for c in rsps.calls][0] == f"{TOYS_URL}?page=1&per_page=2"
+        assert len(rsps.calls) == 3
+
+
+def test_cursor_pagination_follows_the_next_token_in_the_body():
+    pages = {
+        None: {"items": [{"id": 1, "updated_at": "2026-01-01T00:00:00Z"}], "next_cursor": "c2"},
+        "c2": {"items": [{"id": 2, "updated_at": "2026-01-02T00:00:00Z"}], "next_cursor": None},
+    }
+
+    def callback(request):
+        token = parse_qs(urlsplit(request.url).query).get("cursor", [None])[0]
+        return (200, {"Content-Type": "application/json"}, json.dumps(pages[token]))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {
+        "pagination": "cursor",
+        "pagination_cursor_param": "cursor",
+        "next_cursor_path": "next_cursor",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        iterator, _ = connector.read_table("list_orders", None, options)
+        assert _ids(iterator) == [1, 2]
+        assert [c.request.url for c in rsps.calls] == [ORDERS_URL, f"{ORDERS_URL}?cursor=c2"]
+
+
+def test_orders_auto_detect_offset_even_with_a_cursor_in_the_body():
+    connector = _connector(PETSTORE_OPENAPI3)
+    assert connector._table("list_orders", {}).plan.style == "offset"
+
+
+def test_link_header_pagination_is_followed_and_resolved_against_the_request_url():
+    def callback(request):
+        query = parse_qs(urlsplit(request.url).query)
+        if "page" not in query:
+            headers = {
+                "Content-Type": "application/json",
+                "Link": '<events?page=2>; rel="next", <events?page=9>; rel="last"',
+            }
+            return (200, headers, json.dumps([{"id": 1}]))
+        return (200, {"Content-Type": "application/json"}, json.dumps([{"id": 2}]))
+
+    connector = _connector(RICHER_OPENAPI31)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, EVENTS_URL, callback=callback)
+        iterator, _ = connector.read_table("listEvents", None, {})
+        assert _ids(iterator) == [1, 2]
+        assert rsps.calls[1].request.url == "https://richer.fixture.test/api/v2/events?page=2"
+
+
+def test_next_url_in_the_body_is_detected_and_followed():
+    doc = _op(list_path="/items", op_id="listItems")
+    doc["paths"]["/items"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] = {
+        "type": "object",
+        "properties": {
+            "events": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            },
+            "next": {"type": "string", "format": "uri"},
+        },
+    }
+    connector = _connector(doc)
+    assert connector._table("listItems", {}).plan.style == "next_url"
+
+    def callback(request):
+        if "page=2" in request.url:
+            return (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps({"events": [{"id": 2}], "next": None}),
+            )
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"events": [{"id": 1}], "next": f"{API}/items?page=2"}),
+        )
+
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, f"{API}/items", callback=callback)
+        iterator, _ = connector.read_table("listItems", None, {})
+        assert _ids(iterator) == [1, 2]
+
+
+def test_next_link_to_another_host_is_refused_and_never_requested():
+    doc = _op()
+    doc["paths"]["/items"]["get"]["responses"]["200"]["content"]["application/json"]["schema"] = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            },
+            "next": {"type": "string"},
+        },
+    }
+    connector = _connector(doc)
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            f"{API}/items",
+            json={"items": [{"id": 1}], "next": "https://evil.test/steal?page=2"},
+        )
+        with pytest.raises(ValueError, match="another host"):
+            list(connector.read_table("listItems", None, {})[0])
+        assert all("evil.test" not in c.request.url for c in rsps.calls)
+
+
+def test_server_ignoring_the_page_parameter_is_detected():
+    rows = [{"id": 1}, {"id": 2}]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=rows)  # ignores offset
+        iterator, _ = connector.read_table(
+            "listPets", None, {"page_size": "2", "limit_param": "limit"}
+        )
+        with pytest.raises(ValueError, match="same page twice"):
+            list(iterator)
+
+
+def test_ambiguous_pagination_parameters_must_be_set_explicitly():
+    doc = _op()
+    doc["paths"]["/items"]["get"]["parameters"] = [
+        {"name": "page", "in": "query", "schema": {"type": "integer"}},
+        {"name": "offset", "in": "query", "schema": {"type": "integer"}},
+    ]
+    with pytest.raises(ValueError, match="pagination option explicitly"):
+        _connector(doc)._table("listItems", {})
+    table = _connector(doc)._table("listItems", {"pagination": "offset"})
+    assert table.plan.style == "offset"
+
+
+def test_snapshot_reads_fail_instead_of_returning_a_partial_table_at_max_pages():
+    rows = [{"id": i} for i in range(6)]
+    connector = _connector(PETSTORE_OPENAPI3, max_pages="2")
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, PETS_URL, callback=_offset_callback(rows, page_default=2))
+        iterator, _ = connector.read_table(
+            "listPets", None, {"page_size": "2", "limit_param": "limit"}
+        )
+        with pytest.raises(RuntimeError, match="partial"):
+            list(iterator)
+
+
+# ---------------------------------------------------------------------------
+# Incremental (cdc) reads
+# ---------------------------------------------------------------------------
+
+_CDC = {"cursor_field": "updated_at", "cursor_param": "updated_since", "primary_keys": "id"}
+
+
+def _orders_server(rows):
+    """Serves ``rows`` (ascending by updated_at), honouring updated_since and offset/limit."""
+
+    def callback(request):
+        query = parse_qs(urlsplit(request.url).query)
+        since = query.get("updated_since", [None])[0]
+        selected = rows
+        if since is not None:
+            floor = _instant(since)
+            selected = [r for r in rows if _instant(r["updated_at"]) >= floor]
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query.get("limit", ["2"])[0])
+        page = selected[offset : offset + limit]
+        return (200, {"Content-Type": "application/json"}, json.dumps({"items": page}))
+
+    return callback
+
+
+def _since_param(url):
+    return parse_qs(urlsplit(url).query)["updated_since"][0]
+
+
+def _instant(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def test_cdc_second_run_sends_the_cursor_and_converges_to_the_same_offset():
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T09:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T10:00:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {**_CDC, "max_records_per_batch": "10"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, first_end = _drain(connector, "list_orders", options)
+        assert _ids(records) == [1, 2]
+        second = OpenApiLakeflowConnect({"spec_json": dump(PETSTORE_OPENAPI3), "max_retries": "0"})
+        it, end = second.read_table("list_orders", first_end, options)
+        assert list(it) == []
+        assert end == first_end
+        assert _since_param(rsps.calls[-1].request.url) == "2026-03-01T10:00:00Z"
+
+
+def test_cdc_ties_at_the_batch_cut_are_neither_lost_nor_duplicated():
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T09:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 3, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 4, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 5, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 6, "updated_at": "2026-03-01T11:00:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {**_CDC, "max_records_per_batch": "3"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, _ = _drain(connector, "list_orders", options)
+    assert sorted(_ids(records)) == [1, 2, 3, 4, 5, 6]
+    assert len(records) == 6
+
+
+def test_a_tie_group_larger_than_the_batch_still_makes_progress():
+    rows = [{"id": i, "updated_at": "2026-03-01T10:00:00Z"} for i in range(1, 8)]
+    rows.append({"id": 99, "updated_at": "2026-03-01T11:00:00Z"})
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {**_CDC, "max_records_per_batch": "2"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, _ = _drain(connector, "list_orders", options)
+    assert sorted(_ids(records)) == [1, 2, 3, 4, 5, 6, 7, 99]
+
+
+def test_timestamps_with_offsets_compare_as_instants_not_strings():
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T06:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T11:30:00+05:30"},  # 06:00Z, the same instant as id 1
+        {"id": 3, "updated_at": "2026-03-01T06:30:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, end = _drain(connector, "list_orders", {**_CDC, "max_records_per_batch": "10"})
+    assert _ids(records) == [1, 2, 3]
+    assert end["cursor"] == "2026-03-01T06:30:00Z"
+
+
+def test_out_of_order_server_results_fail_instead_of_losing_records():
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T09:00:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, ORDERS_URL, json={"items": rows})
+        with pytest.raises(ValueError, match="ascending"):
+            connector.read_table("list_orders", None, {**_CDC, "max_records_per_batch": "10"})
+
+
+def test_lookback_is_applied_to_the_request_and_not_stored_in_the_offset():
+    rows = [{"id": 1, "updated_at": "2026-03-01T10:00:00Z"}]
+    connector = _connector(PETSTORE_OPENAPI3)
+    start = {"cursor": "2026-03-01T10:00:00Z", "seen": []}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        _, end = connector.read_table(
+            "list_orders", start, {**_CDC, "cursor_lookback_seconds": "120"}
+        )
+        assert _since_param(rsps.calls[0].request.url) == "2026-03-01T09:58:00Z"
+    assert end["cursor"] == "2026-03-01T10:00:00Z"
+
+
+def test_a_cursor_at_or_after_init_time_returns_immediately_without_requests():
+    connector = _connector(PETSTORE_OPENAPI3)
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    with responses.RequestsMock() as rsps:
+        iterator, end = connector.read_table(
+            "list_orders", {"cursor": future, "seen": []}, {**_CDC}
+        )
+        assert list(iterator) == []
+        assert end == {"cursor": future, "seen": []}
+        assert len(rsps.calls) == 0
+
+
+def test_start_cursor_is_used_only_on_the_first_run_and_is_made_timezone_aware():
+    rows = [{"id": 1, "updated_at": "2026-03-01T10:00:00Z"}]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        connector.read_table("list_orders", None, {**_CDC, "start_cursor": "2026-03-01T08:00:00"})
+        assert _since_param(rsps.calls[0].request.url) == "2026-03-01T08:00:00+00:00"
+
+
+def test_cursor_field_without_cursor_param_is_rejected():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="requires cursor_param"):
+        connector.read_table_metadata(
+            "list_orders", {"cursor_field": "updated_at", "primary_keys": "id"}
+        )
+
+
+def test_cursor_field_must_be_a_top_level_column():
+    connector = _connector(PETSTORE_OPENAPI3)
+    # "sku" exists only inside the nested lines array, so it is not a column.
+    with pytest.raises(ValueError, match="not a top-level column"):
+        connector.read_table_metadata(
+            "list_orders", {"cursor_field": "sku", "cursor_param": "since"}
+        )
+
+
+def test_cdc_without_a_primary_key_is_rejected_when_requested_explicitly():
+    connector = _connector(RICHER_OPENAPI31)
+    with pytest.raises(ValueError, match="primary key"):
+        connector.read_table_metadata(
+            "listReports",
+            {"ingestion_type": "cdc", "cursor_field": "title", "cursor_param": "since"},
+        )
+
+
+def test_auto_cursor_without_a_primary_key_reads_a_snapshot():
+    connector = _connector(RICHER_OPENAPI31)
+    meta = connector.read_table_metadata(
+        "listReports", {"cursor_field": "title", "cursor_param": "since"}
+    )
+    assert meta == {"primary_keys": [ROW_KEY], "cursor_field": None, "ingestion_type": "snapshot"}
+
+
+def test_append_requires_a_cursor_and_is_reported_as_append():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="append needs cursor_field"):
+        connector.read_table_metadata("listPets", {"ingestion_type": "append"})
+    meta = connector.read_table_metadata("list_orders", {**_CDC, "ingestion_type": "append"})
+    assert meta["ingestion_type"] == "append"
+
+
+def test_snapshot_metadata_has_no_cursor_and_the_primary_key_defaults_to_id():
+    connector = _connector(PETSTORE_OPENAPI3)
+    assert connector.read_table_metadata("listPets", {}) == {
+        "primary_keys": ["id"],
+        "cursor_field": None,
+        "ingestion_type": "snapshot",
+    }
+
+
+def test_append_keeps_records_at_the_boundary_without_duplicates():
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 3, "updated_at": "2026-03-01T11:00:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, _ = _drain(
+            connector,
+            "list_orders",
+            {**_CDC, "ingestion_type": "append", "max_records_per_batch": "1"},
+        )
+    assert _ids(records) == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# Authentication, credentials and retries
+# ---------------------------------------------------------------------------
+
+
+def test_bearer_token_is_sent_in_the_header_only():
+    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-123")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        request = rsps.calls[0].request
+    assert request.headers["Authorization"] == "Bearer tok-123"
+    assert "tok-123" not in request.url
+
+
+def test_basic_auth_uses_an_authorization_header():
+    connector = _connector(PETSTORE_OPENAPI3, auth_type="basic", username="u", password="p")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert rsps.calls[0].request.headers["Authorization"].startswith("Basic ")
+
+
+def test_api_key_in_a_header_or_a_query_parameter():
+    connector = _connector(
+        PETSTORE_OPENAPI3, auth_type="api_key", api_key="k-1", api_key_name="X-Token"
+    )
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert rsps.calls[0].request.headers["X-Token"] == "k-1"
+        assert "k-1" not in rsps.calls[0].request.url
+
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        auth_type="api_key",
+        api_key="k-2",
+        api_key_name="api_key",
+        api_key_in="query",
+    )
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert "api_key=k-2" in rsps.calls[0].request.url
+
+
+def test_api_key_in_the_query_never_appears_in_an_error_message():
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        auth_type="api_key",
+        api_key="secret-key-value",
+        api_key_name="api_key",
+        api_key_in="query",
+    )
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=500)
+        with pytest.raises(RuntimeError) as excinfo:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert "secret-key-value" not in str(excinfo.value)
+    assert "api_key" not in str(excinfo.value)
+
+
+def test_too_many_429_responses_back_off_honouring_retry_after(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="2")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=429, headers={"Retry-After": "3"})
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        assert _ids(connector.read_table("listPets", None, NO_PAGING)[0]) == [1]
+    assert no_sleep == [3.0]
+
+
+def test_503_without_retry_after_uses_exponential_backoff(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="3")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=503)
+        rsps.add(responses.GET, PETS_URL, status=503)
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 7}])
+        assert _ids(connector.read_table("listPets", None, NO_PAGING)[0]) == [7]
+    assert no_sleep == [1.0, 2.0]
+
+
+def test_connection_errors_are_retried(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="1")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, body=requests.exceptions.ConnectionError("reset"))
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 3}])
+        assert _ids(connector.read_table("listPets", None, NO_PAGING)[0]) == [3]
+    assert no_sleep == [1.0]
+
+
+def test_retries_are_exhausted_with_an_error_not_empty_data():
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="1")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=502)
+        rsps.add(responses.GET, PETS_URL, status=502)
+        with pytest.raises(RuntimeError, match="502 after 2 attempts"):
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+
+
+def test_a_client_error_is_not_retried_and_raises(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="5")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=403)
+        with pytest.raises(RuntimeError, match="HTTP 403"):
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert len(rsps.calls) == 1
+    assert no_sleep == []
+
+
+def test_redirects_to_another_host_are_refused_and_credentials_stay_home():
+    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-x")
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET, PETS_URL, status=302, headers={"Location": "https://evil.test/collect"}
+        )
+        with pytest.raises(RuntimeError, match="another host"):
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert all("evil.test" not in c.request.url for c in rsps.calls)
+
+
+def test_non_json_bodies_raise_with_the_endpoint():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, body="<html>oops</html>", content_type="text/html")
+        with pytest.raises(RuntimeError, match="did not return a JSON body"):
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+
+
+def test_a_response_without_the_records_array_raises():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, ORDERS_URL, json={"unexpected": True})
+        with pytest.raises(ValueError, match="no array of records"):
+            connector.read_table("list_orders", None, {**_CDC})
+
+
+def test_extra_headers_are_sent_and_cannot_break_out_of_the_header_form():
+    connector = _connector(PETSTORE_OPENAPI3, extra_headers='{"X-Tenant": "acme"}')
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert rsps.calls[0].request.headers["X-Tenant"] == "acme"
+    with pytest.raises(ValueError, match="extra_headers"):
+        _connector(PETSTORE_OPENAPI3, extra_headers='{"X-Bad": "a\\nb"}').list_tables()
+
+
+# ---------------------------------------------------------------------------
+# Option validation: a bad value raises and names the option
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "options, option_name",
+    [
+        ({"timeout_seconds": "abc"}, "timeout_seconds"),
+        ({"max_retries": "-1"}, "max_retries"),
+        ({"max_pages": "0"}, "max_pages"),
+        ({"auth_type": "oauth"}, "auth_type"),
+        ({"auth_type": "bearer"}, "token"),
+        ({"auth_type": "api_key", "api_key": "x", "api_key_in": "cookie"}, "api_key_in"),
+        ({"extra_headers": "not json"}, "extra_headers"),
+        ({"base_url": "ftp://x.test"}, "base_url"),
+    ],
+)
+def test_bad_connection_options_raise_naming_the_option(options, option_name):
+    with pytest.raises(ValueError, match=option_name):
+        OpenApiLakeflowConnect({"spec_json": dump(PETSTORE_OPENAPI3), **options})
+
+
+def test_a_document_source_is_required():
+    with pytest.raises(ValueError, match="spec_url"):
+        OpenApiLakeflowConnect({})
+
+
+@pytest.mark.parametrize(
+    "table_options, option_name",
+    [
+        ({"page_size": "0"}, "page_size"),
+        ({"start_page": "-1"}, "start_page"),
+        ({"ingestion_type": "bogus"}, "ingestion_type"),
+        ({"max_records_per_batch": "0"}, "max_records_per_batch"),
+        (
+            {"cursor_lookback_seconds": "-5", "cursor_field": "updated_at", "cursor_param": "u"},
+            "cursor_lookback_seconds",
+        ),
+        ({"pagination": "sideways"}, "pagination"),
+        ({"query_params": "[1]"}, "query_params"),
+    ],
+)
+def test_bad_table_options_raise_naming_the_option(table_options, option_name):
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match=option_name):
+        connector.read_table(
+            "list_orders" if "cursor_field" in table_options else "listPets", None, table_options
+        )
+
+
+def test_page_size_needs_a_size_parameter_on_the_operation():
+    doc = _op()  # the operation declares no paging parameters
+    with pytest.raises(ValueError, match="page_size does not apply"):
+        _connector(doc)._table("listItems", {"page_size": "10"})
+
+
+def test_single_object_with_object_fields_is_not_listed_as_a_collection():
+    doc = _op(list_path="/pets/{id}", op_id="getPet", items=None)
+    doc["paths"]["/pets/{id}"]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ] = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "category": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "tags": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"label": {"type": "string"}}},
+            },
+        },
+    }
+    assert _connector(doc).list_tables() == []
+
+
+def test_query_params_cannot_override_what_the_connector_manages():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="sends itself"):
+        connector._table("listPets", {"query_params": '{"offset": "3"}'})
+
+
+def test_query_params_are_sent_on_every_page():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[])
+        list(connector.read_table("listPets", None, {"query_params": '{"status": "sold"}'})[0])
+        assert "status=sold" in rsps.calls[0].request.url
+
+
+def test_unknown_table_names_list_the_supported_tables():
+    with pytest.raises(ValueError, match="not supported"):
+        _connector(PETSTORE_OPENAPI3).read_table_metadata("nope", {})
+
+
+def test_snapshot_read_does_not_return_an_offset():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        iterator, offset = connector.read_table("listPets", None, NO_PAGING)
+        assert _ids(iterator) == [1]
+    assert offset is None
+
+
+# ---------------------------------------------------------------------------
+# Guards for incremental batches, page walks,
+# reference and credential scope, retries, error bodies, path parameters,
+# timestamps and schema size.
+# ---------------------------------------------------------------------------
+
+_CDC_LOOKBACK = {**_CDC, "cursor_lookback_seconds": "120"}
+_CDC_START = {"cursor": "2026-03-01T10:00:00Z", "seen": []}
+
+
+def test_cdc_batch_of_only_late_rows_returns_no_rows_and_keeps_the_offset():
+    # A late row moves nothing, and the framework rejects a batch whose offset
+    # did not advance, so the late row is held back until a new row arrives.
+    connector = _connector(PETSTORE_OPENAPI3)
+    rows = [{"id": 1, "updated_at": "2026-03-01T09:59:00Z"}]
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        iterator, end = connector.read_table("list_orders", _CDC_START, _CDC_LOOKBACK)
+        assert _ids(iterator) == []
+    assert end == _CDC_START
+
+
+def test_cdc_late_rows_ride_along_with_new_rows_and_the_offset_advances():
+    connector = _connector(PETSTORE_OPENAPI3)
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T09:59:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T10:05:00Z"},
+    ]
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        iterator, end = connector.read_table("list_orders", _CDC_START, _CDC_LOOKBACK)
+        assert _ids(iterator) == [1, 2]
+    assert end["cursor"] == "2026-03-01T10:05:00Z"
+
+
+def test_late_rows_do_not_use_up_the_batch_cap():
+    connector = _connector(PETSTORE_OPENAPI3)
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T09:58:30Z"},
+        {"id": 2, "updated_at": "2026-03-01T09:59:00Z"},
+        {"id": 3, "updated_at": "2026-03-01T09:59:30Z"},
+        {"id": 4, "updated_at": "2026-03-01T10:05:00Z"},
+    ]
+    options = {**_CDC_LOOKBACK, "max_records_per_batch": "1"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        iterator, end = connector.read_table("list_orders", _CDC_START, options)
+        assert _ids(iterator) == [1, 2, 3, 4]
+    assert end["cursor"] == "2026-03-01T10:05:00Z"
+
+
+def test_cursor_walk_continues_past_an_empty_page_that_has_a_next_token():
+    pages = {
+        None: {"items": [], "next_cursor": "c2"},
+        "c2": {"items": [{"id": 2, "updated_at": "2026-01-02T00:00:00Z"}], "next_cursor": None},
+    }
+
+    def callback(request):
+        token = parse_qs(urlsplit(request.url).query).get("cursor", [None])[0]
+        return (200, {"Content-Type": "application/json"}, json.dumps(pages[token]))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {
+        "pagination": "cursor",
+        "pagination_cursor_param": "cursor",
+        "next_cursor_path": "next_cursor",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        iterator, _ = connector.read_table("list_orders", None, options)
+        assert _ids(iterator) == [2]
+        assert len(rsps.calls) == 2
+
+
+def test_link_header_with_an_unquoted_rel_next_before_another_link_is_followed():
+    header = '<https://x.test/items?page=2>; rel=next, <https://x.test/items?page=9>; rel=last'
+    assert link_next(header, "https://x.test/items") == "https://x.test/items?page=2"
+    quoted = '<https://x.test/items?page=2>; rel="next", <https://x.test/items?page=9>; rel="last"'
+    assert link_next(quoted, "https://x.test/items") == "https://x.test/items?page=2"
+
+
+def test_external_references_to_another_host_are_refused_without_a_request():
+    spec_url = "https://docs.fixture.test/openapi.json"
+    document = _op(
+        items={"$ref": "#/components/schemas/Ext"},
+    )
+    document["components"] = {
+        "schemas": {"Ext": {"$ref": "http://169.254.169.254/latest/meta.json#/Pet"}}
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=document)
+        connector = OpenApiLakeflowConnect({"spec_url": spec_url, "max_retries": "0"})
+        with pytest.raises(ValueError, match="another host"):
+            connector.get_table_schema("listItems", {})
+        assert [c.request.url for c in rsps.calls] == [spec_url]
+
+
+def test_credentials_are_not_sent_to_a_document_server_on_another_host_without_base_url():
+    spec_url = "https://docs.fixture.test/openapi.json"
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=_op())
+        connector = OpenApiLakeflowConnect(
+            {"spec_url": spec_url, "auth_type": "bearer", "token": "tok", "max_retries": "0"}
+        )
+        with pytest.raises(ValueError, match="Set base_url"):
+            connector.get_table_schema("listItems", {})
+        assert all("api.fixture.test" not in c.request.url for c in rsps.calls)
+
+
+def test_a_connection_reset_while_reading_the_body_is_retried(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="2")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, body=requests.exceptions.ChunkedEncodingError("reset"))
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        rows = list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert _ids(rows) == [1]
+    assert no_sleep == [1.0]
+
+
+def test_retry_after_longer_than_the_cap_fails_without_waiting(no_sleep):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="5")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=429, headers={"Retry-After": "3600"})
+        with pytest.raises(RuntimeError, match="asked to wait 3600s"):
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert len(rsps.calls) == 1
+    assert no_sleep == []
+
+
+def test_error_bodies_are_shown_without_the_credential():
+    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-secret-9")
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            PETS_URL,
+            status=403,
+            body="token tok-secret-9 is not allowed for scope pets",
+        )
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    message = str(failure.value)
+    assert "HTTP 403: token *** is not allowed for scope pets" in message
+    assert "tok-secret-9" not in message
+
+
+@pytest.mark.parametrize("value", ["..", "."])
+def test_dot_segments_in_path_params_are_rejected(value):
+    with pytest.raises(ValueError, match="must not be"):
+        OpenApiLakeflowConnect._path_values("/pets/{id}", {"id": value})
+
+
+def test_a_path_item_that_is_a_reference_is_read():
+    document = _op()
+    item = document["paths"]["/items"]
+    document["components"] = {"pathItems": {"Items": item}}
+    document["paths"]["/items"] = {"$ref": "#/components/pathItems/Items"}
+    connector = _connector(document)
+    assert "listItems" in connector.list_tables()
+
+
+def test_timestamps_with_seven_digit_fractions_and_compact_offsets_are_ordered():
+    assert _cursor_key("2026-03-01T10:00:00.1234567Z")[0] == 1
+    assert _cursor_key("2026-03-01T10:00:00.5+0530") > _cursor_key("2026-03-01T04:30:00Z")
+
+
+def test_start_cursor_alone_names_the_missing_cursor_options():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="start_cursor requires cursor_field and cursor_param"):
+        connector.read_table_metadata("list_orders", {"start_cursor": "2026-01-01T00:00:00Z"})
+
+
+def test_schema_with_shared_references_is_bounded_and_warns(caplog):
+    # Six references per level over seven levels (each level costs two depth units,
+    # so the twelve-level cap allows six) expand to more objects than the
+    # per-table budget, so the deeper ones must fall back to JSON text.
+    levels = 7
+    fanout = [f"f{k}" for k in range(6)]
+    schemas = {}
+    for i in range(levels):
+        schemas[f"L{i}"] = {
+            "type": "object",
+            "properties": {
+                name: {"$ref": f"#/components/schemas/L{i + 1}"} for name in fanout
+            },
+        }
+    schemas[f"L{levels}"] = {"type": "object", "properties": {"id": {"type": "integer"}}}
+    document = _op(items={"$ref": "#/components/schemas/L0"})
+    document["components"] = {"schemas": schemas}
+    connector = _connector(document)
+    with caplog.at_level("WARNING"):
+        schema = connector.get_table_schema("listItems", {})
+    assert isinstance(schema, StructType)
+    assert any("object nodes" in r.getMessage() for r in caplog.records)
+
+
+def test_a_cursor_that_repeats_stops_the_walk_with_an_error():
+    def callback(request):
+        body = {"items": [{"id": 1, "updated_at": "2026-01-01T00:00:00Z"}], "next_cursor": "c1"}
+        return (200, {"Content-Type": "application/json"}, json.dumps(body))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {
+        "pagination": "cursor",
+        "pagination_cursor_param": "cursor",
+        "next_cursor_path": "next_cursor",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        with pytest.raises(ValueError, match="same cursor twice"):
+            list(connector.read_table("list_orders", None, options)[0])
+        assert len(rsps.calls) == 2
+
+
+def test_a_next_link_that_repeats_the_current_request_stops_the_walk_with_an_error():
+    def callback(request):
+        body = {"items": [{"id": 1}], "next": ORDERS_URL}
+        return (200, {"Content-Type": "application/json"}, json.dumps(body))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {"pagination": "next_url", "next_url_path": "next"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        with pytest.raises(ValueError, match="repeats the current request"):
+            list(connector.read_table("list_orders", None, options)[0])
+
+
+@pytest.mark.parametrize(
+    "auth, secrets",
+    [
+        ({"auth_type": "bearer", "token": "tok-redact-1"}, ["tok-redact-1"]),
+        (
+            {"auth_type": "basic", "username": "usr-redact", "password": "pw-redact-2"},
+            ["pw-redact-2"],
+        ),
+        (
+            {"auth_type": "api_key", "api_key": "key-redact-3", "api_key_in": "query"},
+            ["key-redact-3"],
+        ),
+        (
+            {"auth_type": "api_key", "api_key": "key-redact-4", "api_key_name": "X-K"},
+            ["key-redact-4"],
+        ),
+    ],
+)
+def test_secrets_are_redacted_from_a_server_error_body_that_echoes_them(auth, secrets):
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="0", **auth)
+    echo = "request rejected for " + " and ".join(secrets)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=500, body=echo)
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    message = str(failure.value)
+    assert "***" in message
+    for secret in secrets:
+        assert secret not in message
+
+
+def test_a_secret_straddling_the_excerpt_cut_is_still_redacted():
+    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-straddle-5")
+    body = "x" * 290 + "tok-straddle-5" + "y" * 50
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=403, body=body)
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert "tok-straddle" not in str(failure.value)
+
+
+def test_a_composed_allof_chain_is_bounded_by_the_same_budget(caplog):
+    # Each level is reached through allOf instead of a direct $ref, which used to
+    # bypass the object budget and grow without limit.
+    levels = 7
+    fanout = [f"f{k}" for k in range(6)]
+    schemas = {}
+    for i in range(levels):
+        schemas[f"L{i}"] = {
+            "type": "object",
+            "properties": {
+                name: {"allOf": [{"$ref": f"#/components/schemas/L{i + 1}"}]} for name in fanout
+            },
+        }
+    schemas[f"L{levels}"] = {"type": "object", "properties": {"id": {"type": "integer"}}}
+    document = _op(items={"$ref": "#/components/schemas/L0"})
+    document["components"] = {"schemas": schemas}
+    connector = _connector(document)
+    with caplog.at_level("WARNING"):
+        schema = connector.get_table_schema("listItems", {})
+    assert isinstance(schema, StructType)
+    warnings = [r for r in caplog.records if "object nodes" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_a_path_item_in_another_file_resolves_its_own_references(no_sleep):
+    spec_url = "https://docs.fixture.test/openapi.json"
+    document = _op()
+    document["paths"] = {"/items": {"$ref": "paths/items.json"}}
+    item_file = {
+        "get": {
+            "operationId": "listItems",
+            "responses": {
+                "200": {
+                    "description": "ok",
+                    "content": {
+                        "application/json": {
+                            "schema": {"type": "array", "items": {"$ref": "#/Item"}}
+                        }
+                    },
+                }
+            },
+        },
+        "Item": {"type": "object", "properties": {"id": {"type": "integer"}, "tag": {"type": "string"}}},
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=document)
+        rsps.add(responses.GET, "https://docs.fixture.test/paths/items.json", json=item_file)
+        connector = OpenApiLakeflowConnect({"spec_url": spec_url, "max_retries": "0"})
+        assert "listItems" in connector.list_tables()
+        fields = {f.name for f in connector.get_table_schema("listItems", {}).fields}
+    assert fields == {"id", "tag"}
+
+
+def test_cdc_cursor_values_of_mixed_kinds_are_refused():
+    connector = _connector(PETSTORE_OPENAPI3)
+    rows = [{"id": 1, "updated_at": 1700000000}, {"id": 2, "updated_at": "2026-03-01T10:05:00Z"}]
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, ORDERS_URL, json={"items": rows})
+        with pytest.raises(ValueError, match="mixes timestamps and numbers"):
+            list(connector.read_table("list_orders", _CDC_START, _CDC_LOOKBACK)[0])
+
+
+def test_numeric_string_cursors_are_not_read_as_dates():
+    assert _cursor_key("20251231")[0] == 0
+    assert _cursor_key("20251231") < _cursor_key("20251232")
+
+
+@pytest.mark.parametrize("value", ["", ".", ".."])
+def test_empty_or_dot_path_params_are_rejected(value):
+    with pytest.raises(ValueError, match="must not be empty"):
+        OpenApiLakeflowConnect._path_values("/pets/{id}", {"id": value})
+
+
+# ---------------------------------------------------------------------------
+# Row key for snapshot tables with no primary key
+# ---------------------------------------------------------------------------
+
+TERMS_URL = API + "/items"
+_TERM_ITEM = {"type": "object", "properties": {"term": {"type": "string"}}}
+
+
+def _terms_connector(**options):
+    return _connector(_op(list_path="/items", items=_TERM_ITEM), **options)
+
+
+def _read_terms(connector, rows, table_options=None):
+    """Read the keyless table once from a single mocked page."""
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, TERMS_URL, json=rows)
+        iterator, offset = connector.read_table("listItems", None, table_options or NO_PAGING)
+        records = list(iterator)
+    assert offset is None
+    return records
+
+
+def test_keyless_snapshot_gets_a_row_key_column_and_metadata_names_it():
+    connector = _terms_connector()
+    meta = connector.read_table_metadata("listItems", {})
+    assert meta == {"primary_keys": [ROW_KEY], "cursor_field": None, "ingestion_type": "snapshot"}
+    fields = {f.name: f for f in connector.get_table_schema("listItems", {}).fields}
+    assert isinstance(fields[ROW_KEY].dataType, StringType)
+    records = _read_terms(connector, [{"term": "Rain"}])
+    assert records[0]["term"] == "Rain"
+    assert re.fullmatch(r"[0-9a-f]{64}:0", records[0][ROW_KEY])
+
+
+def test_identical_rows_get_distinct_ordinals_and_distinct_rows_distinct_digests():
+    connector = _terms_connector()
+    records = _read_terms(connector, [{"term": "Outlook"}, {"term": "Outlook"}, {"term": "Rain"}])
+    keys = [r[ROW_KEY] for r in records]
+    assert len(set(keys)) == 3
+    outlook_digest = keys[0].split(":")[0]
+    assert keys[:2] == [f"{outlook_digest}:0", f"{outlook_digest}:1"]
+    assert keys[2].endswith(":0") and keys[2].split(":")[0] != outlook_digest
+
+
+def test_row_keys_are_stable_across_reads_and_change_with_any_field():
+    connector = _terms_connector()
+    rows = [{"term": "Outlook", "rank": 1}, {"term": "Outlook", "rank": 1}, {"term": "Rain"}]
+    first = [r[ROW_KEY] for r in _read_terms(connector, rows)]
+    second = [r[ROW_KEY] for r in _read_terms(connector, rows)]
+    assert first == second
+    changed = [r[ROW_KEY] for r in _read_terms(connector, [{"term": "Outlook", "rank": 2}])]
+    assert changed[0] not in first
+
+
+def test_ordinals_continue_across_pages_of_one_snapshot_read_and_restart_on_the_next():
+    rows = [{"term": "A"}, {"term": "B"}, {"term": "A"}, {"term": "C"}]
+    connector = _terms_connector()
+    options = {"pagination": "offset", "page_size": "2", "limit_param": "limit"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, TERMS_URL, callback=_offset_callback(rows))
+        iterator, _ = connector.read_table("listItems", None, options)
+        first = [r[ROW_KEY] for r in iterator]
+        assert len(rsps.calls) == 3  # two full pages, then the empty page that ends the walk
+    digest_a = _row_key({"term": "A"}, {})[:64]
+    digest_b = _row_key({"term": "B"}, {})[:64]
+    digest_c = _row_key({"term": "C"}, {})[:64]
+    assert first == [f"{digest_a}:0", f"{digest_b}:0", f"{digest_a}:1", f"{digest_c}:0"]
+
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, TERMS_URL, callback=_offset_callback(rows))
+        iterator, _ = connector.read_table("listItems", None, options)
+        assert [r[ROW_KEY] for r in iterator] == first
+
+
+def test_row_key_ignores_key_order_and_integral_float_versus_int():
+    assert _row_key({"a": 1, "b": None}, {}) == _row_key({"b": None, "a": 1.0}, {})
+    assert _row_key({"a": 1.5}, {}) != _row_key({"a": 1}, {})
+    # NaN cannot be JSON, but it must still give a stable key rather than raise.
+    assert _row_key({"a": float("nan")}, {}) == _row_key({"a": float("nan")}, {})
+
+
+def test_a_table_with_a_primary_key_gets_no_row_key_column():
+    connector = _connector(PETSTORE_OPENAPI3)
+    assert connector.read_table_metadata("listPets", {})["primary_keys"] == ["id"]
+    assert ROW_KEY not in {f.name for f in connector.get_table_schema("listPets", {}).fields}
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        records = list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert records == [{"id": 1}]
+
+
+def test_user_primary_keys_disable_the_row_key_column():
+    connector = _terms_connector(primary_keys="term")
+    options = {"primary_keys": "term"}
+    assert connector.read_table_metadata("listItems", options)["primary_keys"] == ["term"]
+    assert ROW_KEY not in {f.name for f in connector.get_table_schema("listItems", options).fields}
+    assert _read_terms(connector, [{"term": "Rain"}], options) == [{"term": "Rain"}]
+
+
+def test_cdc_and_append_tables_get_no_row_key_column():
+    connector = _connector(
+        _op(
+            list_path="/items",
+            items={
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "updated_at": {"type": "string"}},
+            },
+        )
+    )
+    cdc = {"ingestion_type": "cdc", "cursor_field": "updated_at", "cursor_param": "since"}
+    append = {"ingestion_type": "append", "cursor_field": "updated_at", "cursor_param": "since"}
+    assert connector.read_table_metadata("listItems", cdc)["primary_keys"] == ["id"]
+    assert ROW_KEY not in {f.name for f in connector.get_table_schema("listItems", cdc).fields}
+    # An append table keeps the id it has; only snapshots get the row key.
+    assert connector.read_table_metadata("listItems", append)["primary_keys"] == ["id"]
+    assert ROW_KEY not in {f.name for f in connector.get_table_schema("listItems", append).fields}
+
+
+def test_a_record_field_named_row_key_is_refused_when_the_key_is_needed():
+    item = {"type": "object", "properties": {"_row_key": {"type": "string"}}}
+    connector = _connector(_op(list_path="/items", items=item))
+    with pytest.raises(ValueError, match="already have a '_row_key' field"):
+        connector.get_table_schema("listItems", {})
+    # With a primary key of its own there is no synthetic column, so no clash.
+    assert connector.get_table_schema("listItems", {"primary_keys": "_row_key"})

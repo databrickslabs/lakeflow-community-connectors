@@ -1,0 +1,994 @@
+"""OpenAPI community connector.
+
+Reads any REST API described by an OpenAPI 3.0 / 3.1 or Swagger 2.0 document.
+Each GET operation that returns a collection becomes a table. The schema comes
+from the response item schema in the document. Pagination and incremental
+options are declared per table, and the document is used to detect them where
+it is unambiguous.
+
+Offsets for incremental tables are ``{"cursor": <raw value>, "seen": [...]}``.
+``seen`` holds digests of the records already emitted at ``cursor``. A batch
+can then be cut at any record without duplicating records on the next read,
+even when several records share the cursor value.
+"""
+
+import hashlib
+import json
+import logging
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterator, Optional
+from urllib.parse import quote, urljoin, urlsplit
+
+import requests
+from pyspark.sql.types import StructType
+
+from databricks.labs.community_connector.interface import LakeflowConnect
+from databricks.labs.community_connector.sources.openapi._http import (
+    AuthConfig,
+    HttpClient,
+    fetch_document,
+    origin_of,
+    redacted_url,
+    validate_header_name,
+)
+from databricks.labs.community_connector.sources.openapi._paging import (
+    PagePlan,
+    PaginationOverrides,
+    dig,
+    link_next,
+    records_at,
+    resolve_plan,
+)
+from databricks.labs.community_connector.sources.openapi._refs import parse_document
+from databricks.labs.community_connector.sources.openapi._schema import (
+    SchemaNode,
+    add_string_column,
+    normalize_record,
+)
+from databricks.labs.community_connector.sources.openapi._spec import (
+    ApiSpec,
+    Collection,
+    path_placeholders,
+)
+
+_LOG = logging.getLogger(__name__)
+
+DEFAULT_MAX_RECORDS_PER_BATCH = 10000
+DEFAULT_MAX_PAGES = 1000
+DEFAULT_TIMEOUT_SECONDS = 60
+DEFAULT_MAX_RETRIES = 5
+INGESTION_TYPES = ("snapshot", "cdc", "append")
+# Primary key of a snapshot table that has none of its own. See _row_key.
+ROW_KEY_COLUMN = "_row_key"
+_AUTH_TYPES = ("none", "bearer", "basic", "api_key")
+_TABLE_OPTION_KEYS = frozenset(
+    {
+        "path_params",
+        "query_params",
+        "records_path",
+        "pagination",
+        "page_param",
+        "page_size_param",
+        "page_size",
+        "start_page",
+        "offset_param",
+        "limit_param",
+        "pagination_cursor_param",
+        "next_cursor_path",
+        "next_url_path",
+        "ingestion_type",
+        "primary_keys",
+        "cursor_field",
+        "cursor_param",
+        "cursor_lookback_seconds",
+        "start_cursor",
+        "max_records_per_batch",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Option parsing. Every value is validated once, and a bad value raises
+# ValueError naming the option. Nothing is clamped or defaulted silently.
+# ---------------------------------------------------------------------------
+
+
+def _text(options: dict, key: str) -> str:
+    value = options.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _int(options: dict, key: str, default: Optional[int], minimum: int) -> Optional[int]:
+    raw = options.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise ValueError(f"Invalid {key}={raw!r}: expected an integer.") from None
+    if value < minimum:
+        raise ValueError(f"Invalid {key}={raw!r}: must be >= {minimum}.")
+    return value
+
+
+def _choice(options: dict, key: str, choices: tuple, default: str) -> str:
+    value = _text(options, key) or default
+    if value not in choices:
+        raise ValueError(f"Invalid {key}={value!r}: expected one of {', '.join(choices)}.")
+    return value
+
+
+def _json_object(options: dict, key: str) -> dict:
+    raw = _text(options, key)
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"Invalid {key}: expected a JSON object.") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid {key}: expected a JSON object.")
+    return value
+
+
+def _stringify(key: str, name: str, value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    raise ValueError(f"Invalid {key}: the value of {name!r} must be a string, number or boolean.")
+
+
+@dataclass(frozen=True)
+class _Connection:
+    spec_url: str
+    spec_json: str
+    base_url: str
+    auth: AuthConfig
+    timeout: int
+    max_retries: int
+    extra_headers: dict
+    max_pages: int
+
+
+def _parse_connection(options: dict) -> _Connection:
+    spec_url = _text(options, "spec_url")
+    spec_json = options.get("spec_json") if isinstance(options.get("spec_json"), str) else ""
+    if not spec_url and not spec_json.strip():
+        raise ValueError(
+            "Set spec_url (the URL of the OpenAPI or Swagger document) or spec_json "
+            "(the document inline)."
+        )
+    base_url = _text(options, "base_url").rstrip("/")
+    if base_url:
+        parts = urlsplit(base_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"Invalid base_url={base_url!r}: expected an absolute http(s) URL.")
+
+    auth_type = _choice(options, "auth_type", _AUTH_TYPES, "none")
+    auth = _parse_auth(options, auth_type)
+
+    extra = _json_object(options, "extra_headers")
+    extra_headers: dict[str, str] = {}
+    for name, value in extra.items():
+        if not validate_header_name(str(name)):
+            raise ValueError(f"Invalid extra_headers: {name!r} is not a valid HTTP header name.")
+        text = _stringify("extra_headers", str(name), value)
+        if "\r" in text or "\n" in text:
+            raise ValueError(f"Invalid extra_headers: the value of {name!r} contains a line break.")
+        extra_headers[str(name)] = text
+
+    return _Connection(
+        spec_url=spec_url,
+        spec_json=spec_json,
+        base_url=base_url,
+        auth=auth,
+        timeout=_int(options, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS, 1),
+        max_retries=_int(options, "max_retries", DEFAULT_MAX_RETRIES, 0),
+        extra_headers=extra_headers,
+        max_pages=_int(options, "max_pages", DEFAULT_MAX_PAGES, 1),
+    )
+
+
+def _parse_auth(options: dict, auth_type: str) -> AuthConfig:
+    if auth_type == "bearer":
+        return AuthConfig(auth_type=auth_type, token=_required(options, "token", auth_type))
+    if auth_type == "basic":
+        return AuthConfig(
+            auth_type=auth_type,
+            username=_required(options, "username", auth_type),
+            password=_required(options, "password", auth_type, strip=False),
+        )
+    if auth_type == "api_key":
+        name = _text(options, "api_key_name") or "X-API-Key"
+        location = _choice(options, "api_key_in", ("header", "query"), "header")
+        if location == "header" and not validate_header_name(name):
+            raise ValueError(f"Invalid api_key_name={name!r}: not a valid HTTP header name.")
+        return AuthConfig(
+            auth_type=auth_type,
+            api_key=_required(options, "api_key", auth_type),
+            api_key_name=name,
+            api_key_in=location,
+        )
+    return AuthConfig(auth_type="none")
+
+
+def _required(options: dict, key: str, auth_type: str, strip: bool = True) -> str:
+    value = options.get(key)
+    text = value.strip() if strip and isinstance(value, str) else value
+    if not isinstance(text, str) or not text:
+        raise ValueError(f"{key} is required when auth_type is {auth_type}.")
+    return text
+
+
+@dataclass(frozen=True)
+class _TableOptions:
+    path_params: dict
+    query_params: dict
+    records_path: str
+    pagination: PaginationOverrides
+    ingestion_type: str
+    primary_keys: Optional[tuple]
+    cursor_field: str
+    cursor_param: str
+    lookback_seconds: int
+    start_cursor: str
+    max_records: int
+
+
+# The framework passes the connection options and its own keys in the table
+# options dict too, so these names are expected there and are not reported.
+_NOT_TABLE_OPTION_KEYS = frozenset(
+    {
+        "spec_url",
+        "spec_json",
+        "base_url",
+        "auth_type",
+        "token",
+        "username",
+        "password",
+        "api_key",
+        "api_key_name",
+        "api_key_in",
+        "extra_headers",
+        "timeout_seconds",
+        "max_retries",
+        "max_pages",
+        "tableName",
+        "tableNameList",
+        "tableConfigs",
+        "isDeleteFlow",
+        "namespacePrefix",
+    }
+)
+
+
+def _parse_table_options(options: dict) -> _TableOptions:
+    unknown = sorted(set(options) - _TABLE_OPTION_KEYS - _NOT_TABLE_OPTION_KEYS)
+    if unknown:
+        _LOG.warning("Ignoring unknown table option(s): %s", ", ".join(unknown))
+    pagination = PaginationOverrides(
+        style=_text(options, "pagination"),
+        page_param=_text(options, "page_param"),
+        page_size_param=_text(options, "page_size_param"),
+        page_size=_int(options, "page_size", None, 1),
+        start_page=_int(options, "start_page", None, 0),
+        offset_param=_text(options, "offset_param"),
+        limit_param=_text(options, "limit_param"),
+        cursor_param=_text(options, "pagination_cursor_param"),
+        next_cursor_path=_text(options, "next_cursor_path"),
+        next_url_path=_text(options, "next_url_path"),
+    )
+    ingestion = _text(options, "ingestion_type")
+    if ingestion and ingestion not in INGESTION_TYPES:
+        raise ValueError(
+            f"Invalid ingestion_type={ingestion!r}: expected one of {', '.join(INGESTION_TYPES)}."
+        )
+    keys_text = _text(options, "primary_keys")
+    primary_keys = (
+        tuple(k.strip() for k in keys_text.split(",") if k.strip()) if keys_text else None
+    )
+    start_cursor = _text(options, "start_cursor")
+    return _TableOptions(
+        path_params={
+            str(k): _stringify("path_params", str(k), v)
+            for k, v in _json_object(options, "path_params").items()
+        },
+        query_params={
+            str(k): _stringify("query_params", str(k), v)
+            for k, v in _json_object(options, "query_params").items()
+        },
+        records_path=_text(options, "records_path"),
+        pagination=pagination,
+        ingestion_type=ingestion,
+        primary_keys=primary_keys,
+        cursor_field=_text(options, "cursor_field"),
+        cursor_param=_text(options, "cursor_param"),
+        lookback_seconds=_int(options, "cursor_lookback_seconds", 0, 0),
+        start_cursor=start_cursor,
+        max_records=_int(options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH, 1),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cursor values. Timestamps compare as timezone-aware datetimes, never as
+# strings, so "+05:30" and "Z" offsets order correctly.
+# ---------------------------------------------------------------------------
+
+
+_FRACTION_AFTER_TIME = re.compile(r"(?<=\d{2}:\d{2}:\d{2})\.(\d+)")
+_COMPACT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def _parse_timestamp(text: str) -> Optional[datetime]:
+    # Python 3.11+ also accepts basic format ("20251231"), which would read a numeric
+    # string as a date. Requiring the extended form keeps numbers numbers.
+    if "-" not in text:
+        return None
+    candidate = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
+    # Python 3.10's fromisoformat accepts only 3 or 6 fraction digits and a colon
+    # in the offset, but many APIs send 7-digit fractions and "+0000" offsets.
+    candidate = _FRACTION_AFTER_TIME.sub(lambda m: "." + (m.group(1) + "000000")[:6], candidate)
+    candidate = _COMPACT_OFFSET.sub(r"\1:\2", candidate)
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _cursor_key(value: Any) -> tuple:
+    """Sort key for a cursor value. Numbers sort before timestamps across kinds.
+
+    Callers must not compare keys of different kinds: the kind tag decides the
+    order, not the value, so a mixed read would silently treat every record as late.
+    """
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"cursor value {value!r} is not usable")
+    if isinstance(value, (int, float)):
+        return (0, float(value))
+    if isinstance(value, str):
+        parsed = _parse_timestamp(value.strip())
+        if parsed is not None:
+            return (1, parsed)
+        try:
+            return (0, float(value))
+        except ValueError:
+            pass
+    raise ValueError(f"cursor value {value!r} is neither an ISO 8601 timestamp nor a number")
+
+
+def _batch_result(
+    table: "_Table",
+    batch: list[dict],
+    advancing: int,
+    limit_hit: bool,
+    max_pages: int,
+    best_raw: Any,
+    best_digests: set,
+    empty_end: dict,
+) -> tuple[Iterator[dict], Optional[dict]]:
+    """The records and the new offset of one incremental batch.
+
+    A batch that moves nothing is empty, with the stored offset unchanged. If the page
+    limit was hit and nothing moved, the table cannot make progress, which is an error.
+    """
+    if advancing == 0:
+        if limit_hit:
+            raise RuntimeError(
+                f"{table.name}: no new records within max_pages={max_pages}; "
+                "raise max_pages or narrow the query with query_params"
+            )
+        return iter(()), empty_end
+    end = {"cursor": best_raw, "seen": sorted(best_digests)}
+    return iter([normalize_record(table.node, r) for r in batch]), end
+
+
+def _single_cursor_kind(table: "_Table", kind: Optional[int], ckey: tuple) -> int:
+    """The one cursor kind every record must have. Keys of different kinds order by
+    kind, not value, so mixing them would classify every record as late or new
+    without any error."""
+    if kind is None:
+        return ckey[0]
+    if ckey[0] != kind:
+        raise ValueError(
+            f"{table.name}: cursor_field {table.cursor_field!r} mixes timestamps and numbers, "
+            "which cannot be compared; the cursor must be one kind"
+        )
+    return kind
+
+
+def _since_value(raw: Any, lookback_seconds: int) -> Any:
+    """The cursor sent to the server. Lookback is applied to the request, never stored."""
+    if raw is None or lookback_seconds == 0:
+        return raw
+    key = _cursor_key(raw)
+    if key[0] != 1:
+        raise ValueError("cursor_lookback_seconds applies only to timestamp cursors")
+    moment = key[1] - timedelta(seconds=lookback_seconds)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _digest(record: Any) -> str:
+    encoded = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def _canonical(value: Any) -> Any:
+    """Make equal values serialize equally: integral floats become ints (the schema
+    maps both to the same column type), and NaN and infinities become strings,
+    since JSON cannot carry them."""
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return str(value)
+        return int(value) if value.is_integer() else value
+    if isinstance(value, dict):
+        return {str(k): _canonical(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_canonical(v) for v in value]
+    return value
+
+
+def _row_key(record: Any, seen_counts: dict[str, int]) -> str:
+    """Whole-row identity: a sha256 of the record, then ``:<n>`` for the n-th identical
+    record of the same read. Duplicates stay distinct, and the key is stable while the
+    source keeps the same multiset of rows."""
+    if not isinstance(record, dict):
+        raise ValueError(f"expected a JSON object record, got {type(record).__name__}")
+    encoded = json.dumps(_canonical(record), sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    ordinal = seen_counts.get(digest, 0)
+    seen_counts[digest] = ordinal + 1
+    return f"{digest}:{ordinal}"
+
+
+# ---------------------------------------------------------------------------
+# Per-table resolution
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Table:
+    name: str
+    url: str
+    node: SchemaNode
+    records_path: str
+    plan: PagePlan
+    query_params: dict = field(default_factory=dict)
+    ingestion_type: str = "snapshot"
+    primary_keys: tuple = ()
+    row_key: bool = False
+    cursor_field: str = ""
+    cursor_param: str = ""
+    lookback_seconds: int = 0
+    start_cursor: str = ""
+    max_records: int = DEFAULT_MAX_RECORDS_PER_BATCH
+
+
+@dataclass
+class _PageWalk:
+    """Controls what a page walk does at ``max_pages``.
+
+    Incremental reads stop and checkpoint. Snapshot reads raise, because a
+    partial snapshot would delete every row that was not fetched.
+    """
+
+    stop_at_limit: bool
+    limit_hit: bool = False
+
+
+class _Loaded:
+    """Everything derived from the document, created on first use."""
+
+    def __init__(self, spec: ApiSpec, base_url: str, http: HttpClient) -> None:
+        self.spec = spec
+        self.base_url = base_url
+        self.http = http
+        self.collections: Optional[dict[str, Collection]] = None
+        self.nodes: dict[tuple[str, str], tuple[str, SchemaNode]] = {}
+
+
+class OpenApiLakeflowConnect(LakeflowConnect):
+    """LakeflowConnect implementation for any OpenAPI 3.x or Swagger 2.0 API."""
+
+    def __init__(self, options: dict[str, str]) -> None:
+        super().__init__(options)
+        self._conn = _parse_connection(options)
+        self._loaded: Optional[_Loaded] = None
+        # Incremental reads stop at this instant, so a trigger never chases data
+        # that keeps arriving while it runs.
+        self._init_ts = datetime.now(timezone.utc)
+
+    # -- document ----------------------------------------------------------
+
+    def _load(self) -> _Loaded:
+        if self._loaded is not None:
+            return self._loaded
+        conn = self._conn
+        document_url = conn.spec_url
+        if conn.spec_json.strip():
+            document = parse_document(conn.spec_json, "spec_json")
+        else:
+            document = fetch_document(conn.spec_url, conn.timeout, conn.max_retries)
+        spec = ApiSpec(
+            document,
+            document_url,
+            loader=lambda url: fetch_document(url, conn.timeout, conn.max_retries),
+        )
+        base_url = conn.base_url or spec.default_base_url()
+        # The document is fetched without credentials and its server list is not
+        # trusted to name where credentials go. A server on another host must be
+        # confirmed by setting base_url.
+        if (
+            not conn.base_url
+            and conn.auth.auth_type != "none"
+            and conn.spec_url
+            and origin_of(base_url) != origin_of(conn.spec_url)
+        ):
+            raise ValueError(
+                f"the document's server URL {redacted_url(base_url)} is on another origin "
+                f"(scheme, host or port) than spec_url ({redacted_url(conn.spec_url)}). Set "
+                "base_url to the API's URL to confirm that the credentials may be sent there."
+            )
+        http = HttpClient(base_url, conn.auth, conn.extra_headers, conn.timeout, conn.max_retries)
+        self._loaded = _Loaded(spec, base_url, http)
+        return self._loaded
+
+    def _collections(self) -> dict[str, Collection]:
+        loaded = self._load()
+        if loaded.collections is None:
+            loaded.collections = {c.name: c for c in loaded.spec.collections()}
+        return loaded.collections
+
+    # -- LakeflowConnect ---------------------------------------------------
+
+    def list_tables(self) -> list[str]:
+        return list(self._collections())
+
+    def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
+        return self._table(table_name, table_options).node.spark_type
+
+    def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
+        table = self._table(table_name, table_options)
+        return {
+            "primary_keys": list(table.primary_keys),
+            "cursor_field": table.cursor_field or None,
+            "ingestion_type": table.ingestion_type,
+        }
+
+    def read_table(
+        self, table_name: str, start_offset: dict, table_options: dict[str, str]
+    ) -> tuple[Iterator[dict], Optional[dict]]:
+        table = self._table(table_name, table_options)
+        if table.ingestion_type == "snapshot":
+            return self._snapshot(table), None
+        return self._incremental(table, start_offset)
+
+    # -- table resolution --------------------------------------------------
+
+    def _table(self, table_name: str, table_options: dict[str, str]) -> _Table:
+        collections = self._collections()
+        if table_name not in collections:
+            raise ValueError(
+                f"Table '{table_name}' is not supported. Supported tables: {sorted(collections)}"
+            )
+        collection = collections[table_name]
+        operation = collection.operation
+        opts = _parse_table_options(table_options or {})
+
+        records_path, node = self._record_node(collection, opts.records_path)
+        path_values = self._path_values(operation.path, opts.path_params)
+        url = self._load().base_url + operation.path
+        for placeholder, value in path_values.items():
+            url = url.replace("{" + placeholder + "}", quote(value, safe=""))
+
+        query_defaults = _query_defaults(operation.parameters)
+        body_types = {
+            name: self._load().spec.declared_type(sub, base)
+            for name, (sub, base) in self._load().spec.response_properties(operation).items()
+        }
+        plan = resolve_plan(opts.pagination, query_defaults, operation.response_headers, body_types)
+        ingestion, keys, cursor_field, cursor_param, start_cursor = self._incremental_settings(
+            table_name, opts, node
+        )
+        row_key = ingestion == "snapshot" and not keys
+        if row_key:
+            node = self._with_row_key(table_name, node)
+            keys = (ROW_KEY_COLUMN,)
+        managed = {plan.request_param, plan.size_param, cursor_param} - {""}
+        for name in opts.query_params:
+            if name in managed:
+                raise ValueError(
+                    f"query_params sets {name!r}, which the connector sends itself for this table"
+                )
+        for name, required in _required_query_names(operation.parameters):
+            if required and name not in opts.query_params and name not in managed:
+                raise ValueError(
+                    f"{operation.method} {operation.path} requires the query parameter {name!r}; "
+                    "set it in query_params"
+                )
+
+        return _Table(
+            name=table_name,
+            url=url,
+            node=node,
+            records_path=records_path,
+            plan=plan,
+            query_params=dict(opts.query_params),
+            ingestion_type=ingestion,
+            primary_keys=keys,
+            row_key=row_key,
+            cursor_field=cursor_field,
+            cursor_param=cursor_param,
+            lookback_seconds=opts.lookback_seconds,
+            start_cursor=start_cursor,
+            max_records=opts.max_records,
+        )
+
+    @staticmethod
+    def _with_row_key(table_name: str, node: SchemaNode) -> SchemaNode:
+        """Add the synthetic key a snapshot without a primary key is merged by.
+
+        The SDP snapshot apply needs a key, and an API's rows often have none.
+        Records are identified by their whole content, so a field change reads as a
+        delete plus an insert in SCD type 1.
+        """
+        if node.kind != "object":
+            raise ValueError(
+                f"{table_name}: the records are not JSON objects, so no primary key can be "
+                "derived; set primary_keys"
+            )
+        if any(name == ROW_KEY_COLUMN for name, _ in node.fields):
+            raise ValueError(
+                f"{table_name}: the records already have a {ROW_KEY_COLUMN!r} field, which the "
+                "connector needs for the row key of a table with no primary key; set "
+                "primary_keys to a field that identifies a row"
+            )
+        return add_string_column(node, ROW_KEY_COLUMN)
+
+    def _record_node(self, collection: Collection, records_path: str) -> tuple[str, SchemaNode]:
+        if not records_path:
+            # Listing already built this node; rebuilding it per table read is wasted work.
+            return collection.records_path, collection.node
+        loaded = self._load()
+        key = (collection.name, records_path)
+        if key not in loaded.nodes:
+            loaded.nodes[key] = loaded.spec.record_node(collection.operation, records_path)
+        return loaded.nodes[key]
+
+    @staticmethod
+    def _path_values(path: str, provided: dict) -> dict:
+        placeholders = path_placeholders(path)
+        missing = [p for p in placeholders if p not in provided]
+        if missing:
+            raise ValueError(
+                f"the path {path} needs {missing}; set them in the path_params table option "
+                "as a JSON object"
+            )
+        extra = [name for name in provided if name not in placeholders]
+        if extra:
+            raise ValueError(f"path_params has {extra}, which {path} does not contain")
+        # quote() leaves dot segments alone, and an empty value gives "//". A server that
+        # normalises either would reach an operation the spec does not list.
+        unsafe = [p for p in placeholders if provided[p] in ("", ".", "..")]
+        if unsafe:
+            raise ValueError(f"path_params {unsafe} must not be empty, '.' or '..'")
+        return {p: provided[p] for p in placeholders}
+
+    def _incremental_settings(
+        self, table_name: str, opts: _TableOptions, node: SchemaNode
+    ) -> tuple[str, tuple, str, str, str]:
+        cursor_field, cursor_param = opts.cursor_field, opts.cursor_param
+        if cursor_param and not cursor_field:
+            raise ValueError(f"{table_name}: cursor_param requires cursor_field")
+        if cursor_field and not cursor_param:
+            raise ValueError(
+                f"{table_name}: cursor_field requires cursor_param, the query parameter the "
+                "server uses to filter by the cursor; without it every run re-reads the table"
+            )
+        if opts.lookback_seconds and not cursor_field:
+            raise ValueError(f"{table_name}: cursor_lookback_seconds requires cursor_field")
+        names = [name for name, _ in node.fields]
+        if cursor_field and cursor_field not in names:
+            raise ValueError(
+                f"{table_name}: cursor_field {cursor_field!r} is not a top-level column"
+            )
+        keys = (
+            opts.primary_keys
+            if opts.primary_keys is not None
+            else (("id",) if "id" in names else ())
+        )
+        missing_keys = [k for k in keys if k not in names]
+        if missing_keys:
+            raise ValueError(
+                f"{table_name}: primary key(s) {missing_keys} are not top-level columns"
+            )
+        start_cursor = (
+            _normalize_start_cursor(table_name, opts.start_cursor) if opts.start_cursor else ""
+        )
+
+        explicit = opts.ingestion_type
+        if not explicit and start_cursor and not cursor_field:
+            raise ValueError(f"{table_name}: start_cursor requires cursor_field and cursor_param")
+        if explicit == "snapshot" or (not explicit and not cursor_field):
+            if cursor_field or opts.lookback_seconds or start_cursor:
+                raise ValueError(
+                    f"{table_name}: cursor options cannot be combined with ingestion_type=snapshot"
+                )
+            return "snapshot", tuple(keys), "", "", ""
+        if explicit == "cdc" or (not explicit and keys):
+            if not cursor_field or not keys:
+                raise ValueError(
+                    f"{table_name}: incremental (cdc) reads need cursor_field, cursor_param and "
+                    "a primary key (set primary_keys)"
+                )
+            return "cdc", tuple(keys), cursor_field, cursor_param, start_cursor
+        if explicit == "append":
+            if not cursor_field:
+                raise ValueError(
+                    f"{table_name}: ingestion_type=append needs cursor_field and cursor_param"
+                )
+            return "append", tuple(keys), cursor_field, cursor_param, start_cursor
+        # Auto with a cursor but no primary key: snapshot, as documented.
+        _LOG.warning(
+            "%s: cursor options ignored because the table has no primary key; "
+            "it is read as a snapshot. Set primary_keys or ingestion_type to change this.",
+            table_name,
+        )
+        return "snapshot", tuple(keys), "", "", ""
+
+    # -- snapshot reads ----------------------------------------------------
+
+    def _snapshot(self, table: _Table) -> Iterator[dict]:
+        # One generator per read, so the row-key ordinals count across every page of it.
+        walk = _PageWalk(stop_at_limit=False)
+        seen_counts: dict[str, int] = {}
+        for page in self._pages(table, None, walk):
+            for record in page:
+                # Before normalize_record, which rewrites the record in place.
+                if table.row_key:
+                    record[ROW_KEY_COLUMN] = _row_key(record, seen_counts)
+                yield normalize_record(table.node, record)
+
+    # -- incremental reads -------------------------------------------------
+
+    def _incremental(
+        self, table: _Table, start_offset: Optional[dict]
+    ) -> tuple[Iterator[dict], Optional[dict]]:
+        empty_end = start_offset if start_offset else {}
+        offset = start_offset or {}
+        raw = offset.get("cursor")
+        seen = set(offset.get("seen") or [])
+        if raw is None and table.start_cursor:
+            raw = table.start_cursor
+            seen = set()
+        key = _cursor_key(raw) if raw is not None else None
+        if key is not None and key[0] == 1 and key[1] >= self._init_ts:
+            return iter(()), empty_end
+
+        since = _since_value(raw, table.lookback_seconds)
+        walk = _PageWalk(stop_at_limit=True)
+        batch: list[dict] = []
+        # Records that move the cursor. Late records (inside the lookback window)
+        # are sent only alongside these: a batch that moves nothing would return
+        # rows with an unchanged offset, which the framework rejects.
+        advancing = 0
+        best_raw, best_key = raw, key
+        best_digests = set(seen)
+        previous_key = None
+        kind = key[0] if key is not None else None
+        stop = False
+        for page in self._pages(table, since, walk):
+            for record in page:
+                value = _cursor_value(table, record)
+                ckey = _cursor_key_for(table, value)
+                kind = _single_cursor_kind(table, kind, ckey)
+                if previous_key is not None and ckey < previous_key:
+                    raise ValueError(
+                        f"{table.name}: the server returned records out of ascending "
+                        f"{table.cursor_field!r} order, so the read cannot be checkpointed safely. "
+                        "Incremental tables need a server that sorts by the cursor."
+                    )
+                previous_key = ckey
+                digest = _digest(record)
+                if key is not None and ckey < key:
+                    if table.ingestion_type == "append":
+                        continue
+                    decision = "late"  # inside cursor_lookback_seconds; cdc upserts it
+                elif best_key is not None and ckey == best_key:
+                    if digest in best_digests:
+                        continue
+                    decision = "tie"
+                else:
+                    decision = "new"
+                if decision != "late":
+                    if advancing >= table.max_records:
+                        stop = True
+                        break
+                    advancing += 1
+                batch.append(record)
+                if decision == "new":
+                    best_raw, best_key, best_digests = value, ckey, set()
+                if decision != "late":
+                    best_digests.add(digest)
+            if stop:
+                break
+
+        return _batch_result(
+            table,
+            batch,
+            advancing,
+            walk.limit_hit,
+            self._conn.max_pages,
+            best_raw,
+            best_digests,
+            empty_end,
+        )
+
+    # -- HTTP paging -------------------------------------------------------
+
+    def _pages(self, table: _Table, since: Any, walk: _PageWalk) -> Iterator[list]:
+        http = self._load().http
+        plan = table.plan
+        url = table.url
+        params = self._initial_params(table, since)
+        previous_marker: Optional[str] = None
+        pages_fetched = 0
+        while True:
+            response = http.get(url, params)
+            try:
+                body = response.json()
+            except ValueError:
+                raise RuntimeError(f"GET {redacted_url(url)} did not return a JSON body") from None
+            pages_fetched += 1
+            records = records_at(body, table.records_path)
+            # An empty page ends a page-number or offset walk. A cursor or next link
+            # on an empty page still leads on: some APIs return empty pages while
+            # filtering, and stopping there would silently return a partial table.
+            if not records and plan.style in ("page", "offset", "none"):
+                return
+            if records and plan.style in ("page", "offset"):
+                # The whole page, not its first record: pages may start with the same row
+                # when the source has duplicates.
+                marker = _digest(records)
+                if marker == previous_marker:
+                    raise ValueError(
+                        f"{table.name}: the server returned the same page twice; the "
+                        f"{plan.request_param!r} parameter appears to be ignored"
+                    )
+                previous_marker = marker
+            yield records
+
+            step = self._advance(table, body, response, url, params, records)
+            if step is None:
+                return
+            if pages_fetched >= self._conn.max_pages:
+                if walk.stop_at_limit:
+                    walk.limit_hit = True
+                    return
+                raise RuntimeError(
+                    f"{table.name}: more than max_pages={self._conn.max_pages} pages; a snapshot "
+                    "read would be partial, and a partial snapshot deletes the missing rows. "
+                    "Raise max_pages if the table is really this large."
+                )
+            url, params = step
+
+    def _initial_params(self, table: _Table, since: Any) -> dict:
+        plan = table.plan
+        params = dict(table.query_params)
+        if plan.style == "page":
+            params[plan.request_param] = str(plan.start_page)
+        elif plan.style == "offset":
+            params[plan.request_param] = "0"
+        if plan.size_param and plan.page_size is not None:
+            params[plan.size_param] = str(plan.page_size)
+        if since is not None:
+            params[table.cursor_param] = str(since)
+        return params
+
+    def _advance(
+        self,
+        table: _Table,
+        body: Any,
+        response: requests.Response,
+        url: str,
+        params: dict,
+        records: list,
+    ) -> Optional[tuple[str, dict]]:
+        """The next request for ``table``, or ``None`` when the last page was reached."""
+        plan = table.plan
+        if plan.style == "none":
+            return None
+        if plan.style in ("page", "offset"):
+            current = int(params[plan.request_param])
+            step = 1 if plan.style == "page" else len(records)
+            return url, {**params, plan.request_param: str(current + step)}
+        if plan.style == "cursor":
+            token = dig(body, plan.next_path)
+            if token is None or token == "":
+                return None
+            if isinstance(token, bool) or not isinstance(token, (str, int)):
+                raise ValueError(
+                    f"{table.name}: the next cursor at {plan.next_path!r} is not a string or number"
+                )
+            token = str(token)
+            if token == params.get(plan.request_param):
+                raise ValueError(f"{table.name}: the server returned the same cursor twice")
+            return url, {**params, plan.request_param: token}
+        if plan.style == "next_url":
+            raw = dig(body, plan.next_path)
+            if not raw:
+                return None
+            if not isinstance(raw, str):
+                raise ValueError(
+                    f"{table.name}: the next URL at {plan.next_path!r} is not a string"
+                )
+            return self._next_url(table, url, raw)
+        raw = response.headers.get("Link")
+        if not raw:
+            return None
+        next_link = link_next(raw, url)
+        return self._next_url(table, url, next_link) if next_link else None
+
+    def _next_url(self, table: _Table, current: str, raw: str) -> tuple[str, dict]:
+        target = urljoin(current, raw)
+        if origin_of(target) != origin_of(self._load().base_url):
+            raise ValueError(
+                f"{table.name}: the server's next-page link points to another host "
+                f"({redacted_url(target)}); refusing to send credentials there"
+            )
+        if target == current:
+            raise ValueError(
+                f"{table.name}: the server's next-page link repeats the current request"
+            )
+        return target, {}
+
+
+def _query_defaults(parameters: tuple) -> dict[str, Any]:
+    defaults: dict[str, Any] = {}
+    for param in parameters:
+        if param.get("in") != "query":
+            continue
+        schema = param.get("schema") if isinstance(param.get("schema"), dict) else {}
+        default = param.get("default", schema.get("default"))
+        defaults[str(param["name"])] = default
+    return defaults
+
+
+def _required_query_names(parameters: tuple) -> list[tuple[str, bool]]:
+    return [
+        (str(param["name"]), bool(param.get("required")))
+        for param in parameters
+        if param.get("in") == "query"
+    ]
+
+
+def _cursor_value(table: _Table, record: Any) -> Any:
+    value = record.get(table.cursor_field) if isinstance(record, dict) else None
+    if value is None:
+        raise ValueError(
+            f"{table.name}: a record has no value for cursor_field {table.cursor_field!r}; "
+            "incremental reads need one on every record"
+        )
+    return value
+
+
+def _cursor_key_for(table: _Table, value: Any) -> tuple:
+    try:
+        return _cursor_key(value)
+    except ValueError as exc:
+        raise ValueError(f"{table.name}: cursor_field {table.cursor_field!r}: {exc}") from None
+
+
+def _normalize_start_cursor(table_name: str, text: str) -> str:
+    try:
+        key = _cursor_key(text)
+    except ValueError as exc:
+        raise ValueError(f"{table_name}: invalid start_cursor: {exc}") from None
+    return key[1].isoformat() if key[0] == 1 else text
+
+
+__all__ = ["OpenApiLakeflowConnect"]

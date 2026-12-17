@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lakeflow-community-connectors-openapi"
+version = "0.1.0"
+description = "OpenAPI 3.x and Swagger 2.0 connector for Lakeflow Community Connectors"
+requires-python = ">=3.10"
+dependencies = [
+    # PySpark is provided by the Databricks runtime, as in the odata connector.
+    "requests>=2.31.0,<3.0",
+    # Pinned in requirements/sources.txt. Parses YAML OpenAPI documents.
+    "pyyaml>=6.0,<7.0",
+    "lakeflow-community-connectors>=0.1.0,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyspark>=4.2.0.dev0",
+    "pytest>=7.0.0,<9.0",
+    "responses>=0.25.0",
+]
+
+[tool.setuptools]
+packages = ["databricks.labs.community_connector.sources.openapi"]
+
+[tool.setuptools.package-dir]
+"databricks.labs.community_connector.sources.openapi" = "."
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.md", "*.yaml"]
+
+[tool.pylint.main]
+# _generated_openapi_python_source.py is built by tools/scripts/merge_python_source.py
+# and is linted at its source modules instead.
+ignore-patterns = ["_generated_.*\\.py"]

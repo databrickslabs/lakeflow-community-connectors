@@ -1,0 +1,99 @@
+# openapi Community Connector Spec
+# Connection-level options live here; table-level options must appear in
+# external_options_allowlist so the pipeline can pass them through.
+
+display_name: OpenAPI
+connection:
+  parameters:
+    - name: spec_url
+      type: string
+      required: false
+      description: >
+        URL of the OpenAPI 3.0/3.1 or Swagger 2.0 document, as JSON or YAML.
+        Required unless spec_json is set. The document is downloaded without
+        credentials.
+
+    - name: spec_json
+      type: string
+      required: false
+      description: >
+        The OpenAPI or Swagger document inline, as JSON or YAML text. Use it for
+        a private document. When both are set, this value is used, and spec_url
+        serves the document's $ref links to other files and sets the origin that
+        the server check compares against.
+
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        Overrides the API base URL. By default the URL comes from the first entry
+        of the document's servers (OpenAPI 3) or from host, schemes and basePath
+        (Swagger 2). Must be an absolute http or https URL.
+
+    - name: auth_type
+      type: string
+      required: false
+      description: >
+        How to authenticate: none (default), bearer, basic or api_key. Credentials
+        are sent only to the API's own host.
+
+    - name: token
+      type: string
+      required: false
+      secret: true
+      description: Bearer token. Required when auth_type is bearer.
+
+    - name: username
+      type: string
+      required: false
+      description: Username. Required when auth_type is basic.
+
+    - name: password
+      type: string
+      required: false
+      secret: true
+      description: Password. Required when auth_type is basic.
+
+    - name: api_key
+      type: string
+      required: false
+      secret: true
+      description: API key. Required when auth_type is api_key.
+
+    - name: api_key_name
+      type: string
+      required: false
+      description: >
+        Name of the API key header or query parameter. Defaults to X-API-Key.
+
+    - name: api_key_in
+      type: string
+      required: false
+      description: "Where the API key is sent: header (default) or query."
+
+    - name: extra_headers
+      type: string
+      required: false
+      description: >
+        JSON object of extra request headers, for example {"X-Tenant": "acme"}.
+
+    - name: timeout_seconds
+      type: string
+      required: false
+      description: Per-request timeout in seconds. Defaults to 60.
+
+    - name: max_retries
+      type: string
+      required: false
+      description: >
+        Retries for transient failures (HTTP 408, 429, 500, 502, 503, 504 and
+        connection errors or timeouts). Defaults to 5.
+
+    - name: max_pages
+      type: string
+      required: false
+      description: >
+        Safety cap on pages fetched per read. Defaults to 1000. A snapshot that
+        hits the cap fails, because a partial snapshot would delete rows.
+
+external_options_allowlist: "path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch"
