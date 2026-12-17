@@ -709,6 +709,22 @@ class TestTableOptionsToQueryParams:
         for key in ("domainId", "parentId", "keyword", "orderBy"):
             assert key not in params
 
+    @pytest.mark.parametrize("table", ["data_products", "terms"])
+    @pytest.mark.parametrize("value", ["dom-1,dom-2", "dom-1,", " , "])
+    def test_a_comma_in_domain_id_raises_on_catalog_tables(self, monkeypatch, table, value):
+        # The API's domainId filter takes one value; only the dq_* tables take a list.
+        calls = self._capture(monkeypatch)
+        with pytest.raises(ValueError, match=r"domain_id.*only the dq_\* tables"):
+            _drain(_connector().read_table(table, {}, {"domain_id": value}))
+        assert calls == []
+
+    @pytest.mark.parametrize("table", ["data_products", "terms"])
+    @pytest.mark.parametrize("value", ["dom-1", " dom-1 "])
+    def test_a_single_domain_id_is_sent_as_given(self, monkeypatch, table, value):
+        calls = self._capture(monkeypatch)
+        _drain(_connector().read_table(table, {}, {"domain_id": value}))
+        assert calls[0]["params"]["domainId"] == value
+
 
 # --------------------------------------------------------------------------- #
 # Connector version reporting

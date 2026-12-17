@@ -133,6 +133,17 @@ def _domain_roots(value: Any) -> list[str]:
     return roots
 
 
+def _single_domain(value: str) -> str:
+    """``domain_id`` of ``data_products`` or ``terms``, sent as is: the API's
+    ``domainId`` filter takes one value, so a comma raises."""
+    if "," in value:
+        raise ValueError(
+            f"{_DQ_OPTION_DOMAIN} takes one domain ID on data_products and terms, got "
+            f"{value!r}; only the dq_* tables accept a comma-separated list"
+        )
+    return value
+
+
 def _json(value: Any) -> str | None:
     return None if value is None else json.dumps(value, sort_keys=True)
 
@@ -290,7 +301,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         """
         params = {"api-version": API_VERSION, "top": str(self._page_size)}
         if table_options.get("domain_id"):
-            params["domainId"] = table_options["domain_id"]
+            params["domainId"] = _single_domain(table_options["domain_id"])
         if table_options.get("order_by"):
             params["orderBy"] = table_options["order_by"]
 
@@ -311,7 +322,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         """
         params = {"api-version": API_VERSION, "top": str(self._page_size)}
         if table_options.get("domain_id"):
-            params["domainId"] = table_options["domain_id"]
+            params["domainId"] = _single_domain(table_options["domain_id"])
         if table_options.get("parent_id"):
             params["parentId"] = table_options["parent_id"]
         if table_options.get("keyword"):
