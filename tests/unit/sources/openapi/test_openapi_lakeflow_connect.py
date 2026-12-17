@@ -128,8 +128,13 @@ def _drain(connector, table, options, rounds=25):
     for _ in range(rounds):
         iterator, end = connector.read_table(table, offset, options)
         batch = list(iterator)
+        start = offset if offset is not None else {}
+        # The framework rejects a batch whose offset did not move, so a test that sees one
+        # has a connector bug rather than a convergence result.
+        if batch and end == start:
+            raise AssertionError(f"records returned at an unchanged offset {start!r}")
         records.extend(batch)
-        if end == (offset if offset is not None else {}) or (offset is not None and end == offset):
+        if end == start:
             return records, end
         offset = end
     raise AssertionError(f"read did not converge after {rounds} rounds")
@@ -1471,3 +1476,372 @@ def test_a_record_field_named_row_key_is_refused_when_the_key_is_needed():
         connector.get_table_schema("listItems", {})
     # With a primary key of its own there is no synthetic column, so no clash.
     assert connector.get_table_schema("listItems", {"primary_keys": "_row_key"})
+
+
+# ---------------------------------------------------------------------------
+# Data-integrity regressions from the PR review: undeclared pagination, boundary
+# digests, offset shifts, future cursors, append rules, timestamp and JSON
+# coercion, and budgets for wide tie groups.
+# ---------------------------------------------------------------------------
+
+
+def _sorted_orders_server(rows, on_call=None):
+    """Serves ``rows`` sorted by updated_at, as a server that sorts by its cursor does.
+
+    ``on_call(n)`` runs before the n-th request is answered, so a test can change the rows
+    in the middle of a walk.
+    """
+    calls = []
+
+    def callback(request):
+        calls.append(request.url)
+        if on_call is not None:
+            on_call(len(calls))
+        query = parse_qs(urlsplit(request.url).query)
+        ordered = sorted(rows, key=lambda r: _instant(r["updated_at"]))
+        since = query.get("updated_since", [None])[0]
+        if since is not None:
+            floor = _instant(since)
+            ordered = [r for r in ordered if _instant(r["updated_at"]) >= floor]
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query.get("limit", ["2"])[0])
+        page = ordered[offset : offset + limit]
+        return (200, {"Content-Type": "application/json"}, json.dumps({"items": page}))
+
+    return callback
+
+
+def test_an_undeclared_link_header_is_refused_instead_of_reading_page_one_as_the_snapshot():
+    connector = _connector(_op(list_path="/items", op_id="listItems"))
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            API + "/items",
+            json=[{"id": 1}, {"id": 2}],
+            headers={"Link": f'<{API}/items?page=2>; rel="next"'},
+        )
+        with pytest.raises(ValueError, match="pagination"):
+            list(connector.read_table("listItems", None, {})[0])
+
+
+def test_an_explicit_no_paging_read_refuses_a_body_that_names_another_page():
+    connector = _connector(
+        _body_envelope_op(next_cursor=True)
+    )
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            API + "/items",
+            json={"data": [{"id": 1}], "nextCursor": "page-2"},
+        )
+        with pytest.raises(ValueError, match="nextCursor"):
+            list(connector.read_table("listItems", None, NO_PAGING_DATA)[0])
+
+
+def test_an_explicit_no_paging_read_accepts_a_null_next_cursor():
+    connector = _connector(_body_envelope_op(next_cursor=True))
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            API + "/items",
+            json={"data": [{"id": 1}], "nextCursor": None},
+        )
+        records = list(
+            connector.read_table("listItems", None, NO_PAGING_DATA)[0]
+        )
+    assert _ids(records) == [1]
+
+
+NO_PAGING_DATA = {"pagination": "none", "records_path": "data"}
+
+
+def _body_envelope_op(next_cursor):
+    schema = {
+        "type": "object",
+        "properties": {
+            "data": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            },
+            "nextCursor": {"type": "string"},
+        },
+    }
+    doc = _op(list_path="/items", op_id="listItems")
+    content = doc["paths"]["/items"]["get"]["responses"]["200"]["content"]
+    content["application/json"]["schema"] = schema
+    return doc
+
+
+def test_a_per_request_field_on_the_cdc_boundary_record_converges():
+    served = []
+
+    def callback(request):
+        served.append(1)
+        body = {
+            "id": 1,
+            "updated_at": "2026-03-01T10:00:00Z",
+            "url": f"https://cdn.fixture.test/x?sig={len(served)}",
+        }
+        return (200, {"Content-Type": "application/json"}, json.dumps({"items": [body]}))
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        records, end = connector.read_table("list_orders", None, {**_CDC, "pagination": "none"})
+        assert _ids(records) == [1]
+        again, same_end = connector.read_table("list_orders", end, {**_CDC, "pagination": "none"})
+        assert list(again) == []
+    assert same_end == end
+
+
+def test_an_append_digest_scoped_to_stable_fields_converges_when_a_field_is_per_request():
+    served = []
+
+    def callback(request):
+        served.append(1)
+        body = {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0, "url": f"sig={len(served)}"}
+        return (200, {"Content-Type": "application/json"}, json.dumps([body]))
+
+    item = {
+        "type": "object",
+        "properties": {
+            "updated_at": {"type": "string", "format": "date-time"},
+            "total": {"type": "number"},
+            "url": {"type": "string"},
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    options = {
+        "cursor_field": "updated_at",
+        "cursor_param": "since",
+        "ingestion_type": "append",
+        "pagination": "none",
+        "digest_exclude": "url",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=callback)
+        first, end = connector.read_table("listItems", None, options)
+        assert len(list(first)) == 1
+        second, again = connector.read_table("listItems", end, options)
+        assert list(second) == []
+    assert again == end
+
+
+def test_a_server_that_shifts_rows_during_an_offset_walk_does_not_skip_any_row():
+    rows = [{"id": i, "updated_at": f"2026-03-01T0{i}:00:00Z"} for i in range(1, 6)]
+
+    def update_first_row(call):
+        if call == 2:
+            rows[0]["updated_at"] = "2026-03-01T09:00:00Z"
+
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows, update_first_row)
+        )
+        records, _ = _drain(connector, "list_orders", {**_CDC, "max_records_per_batch": "100"})
+    assert {r["id"] for r in records} == {1, 2, 3, 4, 5}
+
+
+def test_a_tie_group_wider_than_max_pages_is_walked_without_stalling():
+    rows = [{"id": i, "updated_at": "2026-03-01T10:00:00Z"} for i in range(1, 7)]
+    rows.append({"id": 7, "updated_at": "2026-03-01T11:00:00Z"})
+    connector = _connector(PETSTORE_OPENAPI3, max_pages="2")
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows))
+        records, _ = _drain(connector, "list_orders", {**_CDC, "max_records_per_batch": "100"})
+    assert sorted(_ids(records)) == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_empty_cursor_pages_do_not_use_up_max_pages():
+    pages = {
+        None: {"items": [], "next_cursor": "a"},
+        "a": {"items": [], "next_cursor": "b"},
+        "b": {"items": [{"id": 1, "updated_at": "2026-03-01T10:00:00Z"}], "next_cursor": None},
+    }
+
+    def callback(request):
+        token = parse_qs(urlsplit(request.url).query).get("cursor", [None])[0]
+        return (200, {"Content-Type": "application/json"}, json.dumps(pages[token]))
+
+    connector = _connector(PETSTORE_OPENAPI3, max_pages="2")
+    options = {
+        **_CDC,
+        "pagination": "cursor",
+        "pagination_cursor_param": "cursor",
+        "next_cursor_path": "next_cursor",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=callback)
+        records, _ = connector.read_table("list_orders", None, options)
+        assert _ids(records) == [1]
+
+
+def test_a_future_dated_record_does_not_freeze_the_cursor_for_later_real_updates():
+    init = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    skewed = [
+        {"id": 1, "updated_at": "2026-03-01T10:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T15:00:00Z"},  # three hours past the trigger
+    ]
+    first = _connector(PETSTORE_OPENAPI3)
+    first._init_ts = init
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(skewed))
+        records, end = _drain(first, "list_orders", {**_CDC, "max_records_per_batch": "10"})
+    assert _ids(records) == [1]
+
+    later = skewed + [{"id": 3, "updated_at": "2026-03-01T12:01:00Z"}]
+    second = _connector(PETSTORE_OPENAPI3)
+    second._init_ts = datetime(2026, 3, 1, 12, 2, tzinfo=timezone.utc)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(later))
+        iterator, _ = second.read_table("list_orders", end, {**_CDC, "max_records_per_batch": "10"})
+        assert _ids(iterator) == [3]
+
+
+def test_append_with_a_lookback_is_refused_because_late_records_cannot_be_told_apart():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with pytest.raises(ValueError, match="cursor_lookback_seconds"):
+        connector.read_table_metadata(
+            "list_orders",
+            {**_CDC, "ingestion_type": "append", "cursor_lookback_seconds": "3600"},
+        )
+
+
+def test_identical_rows_in_one_append_read_are_all_emitted():
+    rows = [
+        {"id": 7, "updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
+        {"id": 7, "updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
+        {"id": 8, "updated_at": "2026-03-01T11:00:00Z", "total": 1.0},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, ORDERS_URL, json={"items": rows})
+        iterator, _ = connector.read_table(
+            "list_orders", None, {**_CDC, "ingestion_type": "append", "pagination": "none"}
+        )
+        assert _ids(iterator) == [7, 7, 8]
+
+
+def test_date_time_values_with_compact_offsets_or_long_fractions_convert():
+    item = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "created_at": {"type": "string", "format": "date-time"},
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    rows = [
+        {"id": 1, "created_at": "2024-01-01T00:00:00+0000"},
+        {"id": 2, "created_at": "2024-01-01T00:00:00.1234567Z"},
+        {"id": 3, "created_at": "2024-01-01T00:00:00.12Z"},
+    ]
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, TERMS_URL, json=rows)
+        records = list(connector.read_table("listItems", None, NO_PAGING)[0])
+    schema = connector.get_table_schema("listItems", {})
+    parsed = {r["id"]: parse_value(r, schema)["created_at"] for r in records}
+    assert parsed[1] == datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert parsed[2] == datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc)
+    assert parsed[3] == datetime(2024, 1, 1, 0, 0, 0, 120000, tzinfo=timezone.utc)
+
+
+def test_a_naive_date_time_value_is_read_as_utc():
+    item = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "created_at": {"type": "string", "format": "date-time"},
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, TERMS_URL, json=[{"id": 1, "created_at": "2024-01-01T00:00:00"}])
+        records = list(connector.read_table("listItems", None, NO_PAGING)[0])
+    schema = connector.get_table_schema("listItems", {})
+    value = parse_value(records[0], schema)["created_at"]
+    assert value == datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+
+def test_string_typed_fields_store_json_for_boolean_and_object_values():
+    item = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "tags": {"type": "string"}},
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    records = _read_terms(connector, [{"name": True, "tags": {"a": 1}}])
+    assert records[0]["name"] == "true"
+    assert records[0]["tags"] == '{"a": 1}'
+
+
+def test_free_form_json_columns_store_valid_json_that_keeps_the_original_type():
+    item = {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}, "meta": {"type": "object"}},
+    }
+    values = ["abc", "true", True, 5, "5", [1], {"a": 1}]
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    with responses.RequestsMock() as rsps:
+        rows = [{"id": i, "meta": v} for i, v in enumerate(values)]
+        rsps.add(responses.GET, TERMS_URL, json=rows)
+        records = list(connector.read_table("listItems", None, NO_PAGING)[0])
+    stored = [json.loads(r["meta"]) for r in sorted(records, key=lambda r: r["id"])]
+    assert stored == values
+
+
+def test_a_misspelt_next_cursor_path_fails_instead_of_ending_the_walk_on_page_one():
+    connector = _connector(_body_envelope_op(next_cursor=True))
+    options = {
+        "pagination": "cursor",
+        "pagination_cursor_param": "cursor",
+        "next_cursor_path": "nextCursr",
+        "records_path": "data",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.GET,
+            API + "/items",
+            json={"data": [{"id": 1}], "nextCursor": "page-2"},
+        )
+        with pytest.raises(ValueError, match="nextCursor"):
+            list(connector.read_table("listItems", None, options)[0])
+
+
+def test_a_next_cursor_path_the_document_does_not_declare_is_logged_not_refused(caplog):
+    connector = _connector(_body_envelope_op(next_cursor=True))
+    with caplog.at_level("WARNING"):
+        connector.get_table_schema(
+            "listItems",
+            {
+                "pagination": "cursor",
+                "pagination_cursor_param": "cursor",
+                "next_cursor_path": "nextCursr",
+                "records_path": "data",
+            },
+        )
+    assert "nextCursr" in caplog.text
+
+
+def test_a_nan_value_and_the_string_nan_have_different_row_keys():
+    assert _row_key({"a": float("nan")}, {}) != _row_key({"a": "nan"}, {})
+
+
+def test_integer_cursors_above_2_to_the_53_keep_their_order():
+    assert _cursor_key(2**53) < _cursor_key(2**53 + 1)
+    assert _cursor_key("9007199254740993") > _cursor_key("9007199254740992")
+
+
+def test_row_key_digest_is_pinned_to_a_literal_value():
+    # Stored in the destination as the primary key, so the digest must not change between versions.
+    digest = "c7cfe0dc9c388b4b8391cb4fd75562eea5695b988367f66874cf0244cf6ca8a9"
+    assert _row_key({"term": "Rain"}, {}) == f"{digest}:0"
+
+
+def test_drain_rejects_records_returned_at_an_unchanged_offset():
+    class Stuck:
+        def read_table(self, table, offset, options):
+            return iter([{"id": 1}]), offset or {}
+
+    with pytest.raises(AssertionError):
+        _drain(Stuck(), "t", {})

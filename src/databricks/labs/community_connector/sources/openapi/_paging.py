@@ -232,6 +232,28 @@ def dig(body: Any, dotted: str) -> Any:
     return current
 
 
+def shows_next_page(body: Any, records_path: str, link_header: str, url: str) -> str:
+    """What in a response points to another page, as text for an error, or ``""``.
+
+    Checks the ``Link`` header and the body properties that hold a next cursor or
+    URL, at the top level and beside the records array. Used when pagination is
+    ``none``, so a page the connector would not follow is never dropped silently.
+    """
+    if link_header and link_next(link_header, url):
+        return "a Link header with rel=\"next\""
+    containers = [body]
+    if "." in records_path:
+        containers.append(dig(body, records_path.rsplit(".", 1)[0]))
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for name, value in container.items():
+            known = _norm(name) in _NEXT_CURSOR_BODY_NAMES | _NEXT_URL_BODY_NAMES
+            if known and value not in (None, "", [], {}) and not isinstance(value, bool):
+                return f"the body property {name!r}"
+    return ""
+
+
 def records_at(body: Any, records_path: str) -> list:
     """The records array of a response body. A missing or non-array value is an error."""
     target = body if not records_path else dig(body, records_path)

@@ -16,7 +16,7 @@ import hashlib
 import json
 import logging
 import math
-import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Optional
@@ -41,12 +41,14 @@ from databricks.labs.community_connector.sources.openapi._paging import (
     link_next,
     records_at,
     resolve_plan,
+    shows_next_page,
 )
 from databricks.labs.community_connector.sources.openapi._refs import parse_document
 from databricks.labs.community_connector.sources.openapi._schema import (
     SchemaNode,
     add_string_column,
     normalize_record,
+    parse_timestamp,
 )
 from databricks.labs.community_connector.sources.openapi._spec import (
     ApiSpec,
@@ -60,6 +62,9 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 10000
 DEFAULT_MAX_PAGES = 1000
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_MAX_RETRIES = 5
+# Pages that only repeat records already read are allowed this many times max_pages per
+# read. Advancing pages are what max_pages bounds, because a read stops after them.
+_TIE_PAGE_FACTOR = 10
 INGESTION_TYPES = ("snapshot", "cdc", "append")
 # Primary key of a snapshot table that has none of its own. See _row_key.
 ROW_KEY_COLUMN = "_row_key"
@@ -86,6 +91,7 @@ _TABLE_OPTION_KEYS = frozenset(
         "cursor_lookback_seconds",
         "start_cursor",
         "max_records_per_batch",
+        "digest_exclude",
     }
 )
 
@@ -237,6 +243,7 @@ class _TableOptions:
     lookback_seconds: int
     start_cursor: str
     max_records: int
+    digest_exclude: tuple
 
 
 # The framework passes the connection options and its own keys in the table
@@ -310,34 +317,17 @@ def _parse_table_options(options: dict) -> _TableOptions:
         lookback_seconds=_int(options, "cursor_lookback_seconds", 0, 0),
         start_cursor=start_cursor,
         max_records=_int(options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH, 1),
+        digest_exclude=tuple(
+            name.strip() for name in _text(options, "digest_exclude").split(",") if name.strip()
+        ),
     )
 
 
 # ---------------------------------------------------------------------------
 # Cursor values. Timestamps compare as timezone-aware datetimes, never as
-# strings, so "+05:30" and "Z" offsets order correctly.
+# strings, so "+05:30" and "Z" offsets order correctly. Numbers compare exactly,
+# so integer ids above 2**53 keep their order.
 # ---------------------------------------------------------------------------
-
-
-_FRACTION_AFTER_TIME = re.compile(r"(?<=\d{2}:\d{2}:\d{2})\.(\d+)")
-_COMPACT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
-
-
-def _parse_timestamp(text: str) -> Optional[datetime]:
-    # Python 3.11+ also accepts basic format ("20251231"), which would read a numeric
-    # string as a date. Requiring the extended form keeps numbers numbers.
-    if "-" not in text:
-        return None
-    candidate = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
-    # Python 3.10's fromisoformat accepts only 3 or 6 fraction digits and a colon
-    # in the offset, but many APIs send 7-digit fractions and "+0000" offsets.
-    candidate = _FRACTION_AFTER_TIME.sub(lambda m: "." + (m.group(1) + "000000")[:6], candidate)
-    candidate = _COMPACT_OFFSET.sub(r"\1:\2", candidate)
-    try:
-        parsed = datetime.fromisoformat(candidate)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _cursor_key(value: Any) -> tuple:
@@ -349,42 +339,32 @@ def _cursor_key(value: Any) -> tuple:
     if value is None or isinstance(value, bool):
         raise ValueError(f"cursor value {value!r} is not usable")
     if isinstance(value, (int, float)):
-        return (0, float(value))
+        return (0, _finite(value))
     if isinstance(value, str):
-        parsed = _parse_timestamp(value.strip())
+        parsed = parse_timestamp(value)
         if parsed is not None:
             return (1, parsed)
-        try:
-            return (0, float(value))
-        except ValueError:
-            pass
+        number = _numeric_text(value.strip())
+        if number is not None:
+            return (0, number)
     raise ValueError(f"cursor value {value!r} is neither an ISO 8601 timestamp nor a number")
 
 
-def _batch_result(
-    table: "_Table",
-    batch: list[dict],
-    advancing: int,
-    limit_hit: bool,
-    max_pages: int,
-    best_raw: Any,
-    best_digests: set,
-    empty_end: dict,
-) -> tuple[Iterator[dict], Optional[dict]]:
-    """The records and the new offset of one incremental batch.
+def _finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"cursor value {value!r} is not a finite number")
+    return value
 
-    A batch that moves nothing is empty, with the stored offset unchanged. If the page
-    limit was hit and nothing moved, the table cannot make progress, which is an error.
-    """
-    if advancing == 0:
-        if limit_hit:
-            raise RuntimeError(
-                f"{table.name}: no new records within max_pages={max_pages}; "
-                "raise max_pages or narrow the query with query_params"
-            )
-        return iter(()), empty_end
-    end = {"cursor": best_raw, "seen": sorted(best_digests)}
-    return iter([normalize_record(table.node, r) for r in batch]), end
+
+def _numeric_text(text: str) -> Any:
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return _finite(float(text))
+    except ValueError:
+        return None
 
 
 def _single_cursor_kind(table: "_Table", kind: Optional[int], ckey: tuple) -> int:
@@ -413,18 +393,16 @@ def _since_value(raw: Any, lookback_seconds: int) -> Any:
 
 
 def _digest(record: Any) -> str:
-    encoded = json.dumps(record, sort_keys=True, default=str).encode("utf-8")
+    encoded = json.dumps(_canonical(record), sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
 
 
 def _canonical(value: Any) -> Any:
     """Make equal values serialize equally: integral floats become ints (the schema
-    maps both to the same column type), and NaN and infinities become strings,
-    since JSON cannot carry them."""
+    maps both to the same column type). Non-finite floats stay floats, which JSON
+    writes as NaN and Infinity, so they cannot collide with the strings "nan" or "inf"."""
     if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
-            return str(value)
-        return int(value) if value.is_integer() else value
+        return int(value) if math.isfinite(value) and value.is_integer() else value
     if isinstance(value, dict):
         return {str(k): _canonical(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -443,6 +421,113 @@ def _row_key(record: Any, seen_counts: dict[str, int]) -> str:
     ordinal = seen_counts.get(digest, 0)
     seen_counts[digest] = ordinal + 1
     return f"{digest}:{ordinal}"
+
+
+def _identity(table: "_Table", record: dict) -> str:
+    """What makes two records the same row at one cursor value.
+
+    A primary key identifies a row, so a field that changes on every request cannot
+    make the boundary grow. Without one, the whole record identifies it, less the
+    fields listed in digest_exclude.
+    """
+    if table.primary_keys:
+        return _digest([record.get(k) for k in table.primary_keys])
+    return _digest({k: v for k, v in record.items() if k not in table.digest_exclude})
+
+
+class _Walk:
+    """One incremental read: where the cursor stands and what the read has emitted.
+
+    ``boundary`` counts the identities of the records emitted at ``best_key``, the
+    same counts the stored offset keeps, so a record is emitted only as often as it
+    has been seen. ``seen_here`` counts what this read has observed at that value.
+    """
+
+    def __init__(self, table: "_Table", raw: Any, key: Optional[tuple], stored: list, cap: tuple):
+        self.table = table
+        self.best_raw = raw
+        self.best_key = key
+        self.boundary = Counter(stored)
+        self.seen_here: Counter = Counter()
+        self.cap = cap
+        self.kind = key[0] if key is not None else None
+        self.previous_key: Optional[tuple] = None
+        self.batch: list[dict] = []
+        self.emitted: set[str] = set()
+        self.advancing = 0
+        self.moves = 0
+        self.move_requests = 0
+        self.tie_requests = 0
+        self.finished = False
+        self.limit_hit = False
+
+
+def _emit(walk: _Walk, record: dict) -> None:
+    walk.batch.append(record)
+    walk.advancing += 1
+    walk.emitted.add(_digest(record))
+
+
+def _take(walk: _Walk, record: dict) -> None:
+    """Decide whether one record of the walk is emitted, and move the boundary."""
+    table = walk.table
+    value = _cursor_value(table, record)
+    ckey = _cursor_key_for(table, value)
+    walk.kind = _single_cursor_kind(table, walk.kind, ckey)
+    if walk.previous_key is not None and ckey < walk.previous_key:
+        raise ValueError(
+            f"{table.name}: the server returned records out of ascending "
+            f"{table.cursor_field!r} order, so the read cannot be checkpointed safely. "
+            "Incremental tables need a server that sorts by the cursor."
+        )
+    walk.previous_key = ckey
+    if ckey > walk.cap:
+        # Sorted ascending, so every later record is later still. Holding these back keeps
+        # a future-dated value (clock skew, a sentinel) from moving the cursor past real data.
+        walk.finished = True
+        return
+    if walk.best_key is not None and ckey < walk.best_key:
+        # Behind the stored cursor. A lookback window brings these back. cdc upserts them;
+        # append cannot tell them from records it already appended, so it skips them.
+        if table.ingestion_type == "cdc":
+            digest = _digest(record)
+            if digest not in walk.emitted:
+                walk.emitted.add(digest)
+                walk.batch.append(record)
+        return
+    if walk.advancing >= table.max_records:
+        walk.finished = True
+        return
+    if walk.best_key is None or ckey > walk.best_key:
+        walk.best_raw, walk.best_key = value, ckey
+        walk.boundary, walk.seen_here = Counter(), Counter()
+        walk.moves += 1
+    identity = _identity(table, record)
+    walk.seen_here[identity] += 1
+    if walk.seen_here[identity] <= walk.boundary[identity]:
+        return
+    walk.boundary[identity] = walk.seen_here[identity]
+    _emit(walk, record)
+
+
+def _batch_result(walk: _Walk, empty_end: dict) -> tuple[Iterator[dict], Optional[dict]]:
+    """The records and the new offset of one incremental batch.
+
+    A batch that moves nothing is empty, with the stored offset unchanged. Late records
+    are sent only with a batch that moves the cursor, because the framework rejects a
+    batch whose offset did not advance. If the page walk stopped with nothing moved, the
+    cursor value has more records than the walk may pass, which is an error.
+    """
+    if walk.advancing == 0:
+        if walk.limit_hit:
+            raise RuntimeError(
+                f"{walk.table.name}: {walk.tie_requests} pages held only records already read "
+                f"at cursor {walk.best_raw!r}; raise max_pages or narrow the query with "
+                "query_params"
+            )
+        return iter(()), empty_end
+    end = {"cursor": walk.best_raw, "seen": sorted(walk.boundary.elements())}
+    return iter([normalize_record(walk.table.node, r) for r in walk.batch]), end
 
 
 # ---------------------------------------------------------------------------
@@ -466,18 +551,7 @@ class _Table:
     lookback_seconds: int = 0
     start_cursor: str = ""
     max_records: int = DEFAULT_MAX_RECORDS_PER_BATCH
-
-
-@dataclass
-class _PageWalk:
-    """Controls what a page walk does at ``max_pages``.
-
-    Incremental reads stop and checkpoint. Snapshot reads raise, because a
-    partial snapshot would delete every row that was not fetched.
-    """
-
-    stop_at_limit: bool
-    limit_hit: bool = False
+    digest_exclude: frozenset = frozenset()
 
 
 class _Loaded:
@@ -591,9 +665,12 @@ class OpenApiLakeflowConnect(LakeflowConnect):
             for name, (sub, base) in self._load().spec.response_properties(operation).items()
         }
         plan = resolve_plan(opts.pagination, query_defaults, operation.response_headers, body_types)
+        _check_next_paths(table_name, opts.pagination, body_types)
         ingestion, keys, cursor_field, cursor_param, start_cursor = self._incremental_settings(
             table_name, opts, node
         )
+        if opts.digest_exclude:
+            _check_digest_exclude(table_name, opts.digest_exclude, ingestion, keys, node)
         row_key = ingestion == "snapshot" and not keys
         if row_key:
             node = self._with_row_key(table_name, node)
@@ -626,6 +703,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
             lookback_seconds=opts.lookback_seconds,
             start_cursor=start_cursor,
             max_records=opts.max_records,
+            digest_exclude=frozenset(opts.digest_exclude),
         )
 
     @staticmethod
@@ -731,6 +809,12 @@ class OpenApiLakeflowConnect(LakeflowConnect):
                 raise ValueError(
                     f"{table_name}: ingestion_type=append needs cursor_field and cursor_param"
                 )
+            if opts.lookback_seconds:
+                raise ValueError(
+                    f"{table_name}: cursor_lookback_seconds cannot be combined with "
+                    "ingestion_type=append. A late record inside the window could not be told "
+                    "apart from one already appended; use ingestion_type=cdc with primary_keys."
+                )
             return "append", tuple(keys), cursor_field, cursor_param, start_cursor
         # Auto with a cursor but no primary key: snapshot, as documented.
         _LOG.warning(
@@ -744,14 +828,21 @@ class OpenApiLakeflowConnect(LakeflowConnect):
 
     def _snapshot(self, table: _Table) -> Iterator[dict]:
         # One generator per read, so the row-key ordinals count across every page of it.
-        walk = _PageWalk(stop_at_limit=False)
         seen_counts: dict[str, int] = {}
-        for page in self._pages(table, None, walk):
-            for record in page:
+        pages = 0
+        for records, step in self._request_pages(table, None):
+            for record in records:
                 # Before normalize_record, which rewrites the record in place.
                 if table.row_key:
                     record[ROW_KEY_COLUMN] = _row_key(record, seen_counts)
                 yield normalize_record(table.node, record)
+            pages += 1
+            if step is not None and pages >= self._conn.max_pages:
+                raise RuntimeError(
+                    f"{table.name}: more than max_pages={self._conn.max_pages} pages; a snapshot "
+                    "read would be partial, and a partial snapshot deletes the missing rows. "
+                    "Raise max_pages if the table is really this large."
+                )
 
     # -- incremental reads -------------------------------------------------
 
@@ -761,90 +852,82 @@ class OpenApiLakeflowConnect(LakeflowConnect):
         empty_end = start_offset if start_offset else {}
         offset = start_offset or {}
         raw = offset.get("cursor")
-        seen = set(offset.get("seen") or [])
+        stored = list(offset.get("seen") or [])
         if raw is None and table.start_cursor:
             raw = table.start_cursor
-            seen = set()
+            stored = []
         key = _cursor_key(raw) if raw is not None else None
         if key is not None and key[0] == 1 and key[1] >= self._init_ts:
             return iter(()), empty_end
 
-        since = _since_value(raw, table.lookback_seconds)
-        walk = _PageWalk(stop_at_limit=True)
-        batch: list[dict] = []
-        # Records that move the cursor. Late records (inside the lookback window)
-        # are sent only alongside these: a batch that moves nothing would return
-        # rows with an unchanged offset, which the framework rejects.
-        advancing = 0
-        best_raw, best_key = raw, key
-        best_digests = set(seen)
-        previous_key = None
-        kind = key[0] if key is not None else None
-        stop = False
-        for page in self._pages(table, since, walk):
-            for record in page:
-                value = _cursor_value(table, record)
-                ckey = _cursor_key_for(table, value)
-                kind = _single_cursor_kind(table, kind, ckey)
-                if previous_key is not None and ckey < previous_key:
-                    raise ValueError(
-                        f"{table.name}: the server returned records out of ascending "
-                        f"{table.cursor_field!r} order, so the read cannot be checkpointed safely. "
-                        "Incremental tables need a server that sorts by the cursor."
-                    )
-                previous_key = ckey
-                digest = _digest(record)
-                if key is not None and ckey < key:
-                    if table.ingestion_type == "append":
-                        continue
-                    decision = "late"  # inside cursor_lookback_seconds; cdc upserts it
-                elif best_key is not None and ckey == best_key:
-                    if digest in best_digests:
-                        continue
-                    decision = "tie"
-                else:
-                    decision = "new"
-                if decision != "late":
-                    if advancing >= table.max_records:
-                        stop = True
-                        break
-                    advancing += 1
-                batch.append(record)
-                if decision == "new":
-                    best_raw, best_key, best_digests = value, ckey, set()
-                if decision != "late":
-                    best_digests.add(digest)
-            if stop:
-                break
+        walk = _Walk(table, raw, key, stored, (1, self._init_ts))
+        anchor = _since_value(raw, table.lookback_seconds)
+        while self._walk_anchor(walk, anchor):
+            # Restart at the new boundary rather than follow the page offset or token: rows
+            # that moved while the walk ran would otherwise shift past the offset and be skipped.
+            anchor = _since_value(walk.best_raw, table.lookback_seconds)
+        return _batch_result(walk, empty_end)
 
-        return _batch_result(
-            table,
-            batch,
-            advancing,
-            walk.limit_hit,
-            self._conn.max_pages,
-            best_raw,
-            best_digests,
-            empty_end,
-        )
+    def _walk_anchor(self, walk: _Walk, anchor: Any) -> bool:
+        """Read the pages from ``anchor``. True when the walk must restart at a new boundary.
+
+        A page that moves the boundary ends the walk from this anchor, because the rest of
+        the anchor's pages would be offsets into a list that has just changed. A page that
+        only repeats the boundary's records is followed by its next page, which is the
+        tie-group walk. The server lists the boundary's records first, so the occurrence
+        counts start again at each anchor.
+        """
+        walk.previous_key = None
+        walk.seen_here = Counter()
+        max_pages = self._conn.max_pages
+        for records, step in self._request_pages(walk.table, anchor):
+            moves_before = walk.moves
+            for record in records:
+                _take(walk, record)
+                if walk.finished:
+                    return False
+            if step is None:
+                return False
+            if walk.moves > moves_before:
+                walk.move_requests += 1
+                if walk.move_requests >= max_pages:
+                    walk.limit_hit = True
+                    return False
+                return True
+            walk.tie_requests += 1
+            if walk.tie_requests >= max_pages * _TIE_PAGE_FACTOR:
+                walk.limit_hit = True
+                return False
+        return False
 
     # -- HTTP paging -------------------------------------------------------
 
-    def _pages(self, table: _Table, since: Any, walk: _PageWalk) -> Iterator[list]:
+    def _request_pages(self, table: _Table, since: Any) -> Iterator[tuple[list, Optional[tuple]]]:
+        """Each page of one walk as ``(records, next_request)``, following the server's
+        next-page links. ``next_request`` is ``None`` on the last page. Callers may stop
+        early, which abandons the walk."""
         http = self._load().http
         plan = table.plan
         url = table.url
         params = self._initial_params(table, since)
         previous_marker: Optional[str] = None
-        pages_fetched = 0
         while True:
             response = http.get(url, params)
             try:
                 body = response.json()
             except ValueError:
                 raise RuntimeError(f"GET {redacted_url(url)} did not return a JSON body") from None
-            pages_fetched += 1
             records = records_at(body, table.records_path)
+            if plan.style == "none":
+                found = shows_next_page(
+                    body, table.records_path, response.headers.get("Link", ""), url
+                )
+                if found:
+                    raise ValueError(
+                        f"{table.name}: the response has {found}, which points to another page, "
+                        "but pagination is none, so the rest of the table would be dropped. Set "
+                        "pagination, and next_cursor_path or next_url_path, so every page is read."
+                    )
             # An empty page ends a page-number or offset walk. A cursor or next link
             # on an empty page still leads on: some APIs return empty pages while
             # filtering, and stopping there would silently return a partial table.
@@ -860,20 +943,19 @@ class OpenApiLakeflowConnect(LakeflowConnect):
                         f"{plan.request_param!r} parameter appears to be ignored"
                     )
                 previous_marker = marker
-            yield records
-
             step = self._advance(table, body, response, url, params, records)
+            if step is None and plan.style in ("cursor", "next_url"):
+                found = shows_next_page(body, table.records_path, "", url)
+                if found:
+                    raise ValueError(
+                        f"{table.name}: the response has {found}, which points to another page, "
+                        f"but the next-page location {plan.next_path!r} is empty or missing, so "
+                        "the walk would end here. Set next_cursor_path or next_url_path to the "
+                        "property that holds the next page."
+                    )
+            yield records, step
             if step is None:
                 return
-            if pages_fetched >= self._conn.max_pages:
-                if walk.stop_at_limit:
-                    walk.limit_hit = True
-                    return
-                raise RuntimeError(
-                    f"{table.name}: more than max_pages={self._conn.max_pages} pages; a snapshot "
-                    "read would be partial, and a partial snapshot deletes the missing rows. "
-                    "Raise max_pages if the table is really this large."
-                )
             url, params = step
 
     def _initial_params(self, table: _Table, since: Any) -> dict:
@@ -945,6 +1027,40 @@ class OpenApiLakeflowConnect(LakeflowConnect):
                 f"{table.name}: the server's next-page link repeats the current request"
             )
         return target, {}
+
+
+def _check_next_paths(table_name: str, overrides: PaginationOverrides, body_types: dict) -> None:
+    """Warn when a next-page path is not a property the document declares.
+
+    Not an error: a document often omits properties the server sends. A misspelt path is
+    caught at read time instead, when the response shows a next page under another name.
+    """
+    for option, path in (
+        ("next_cursor_path", overrides.next_cursor_path),
+        ("next_url_path", overrides.next_url_path),
+    ):
+        if path and body_types and path not in body_types and path.split(".")[0] not in body_types:
+            _LOG.warning(
+                "%s: %s %r is not a property the document declares for this response (%s)",
+                table_name,
+                option,
+                path,
+                ", ".join(sorted(body_types)),
+            )
+
+
+def _check_digest_exclude(
+    table_name: str, fields: tuple, ingestion: str, keys: tuple, node: SchemaNode
+) -> None:
+    if ingestion != "append" or keys:
+        raise ValueError(
+            f"{table_name}: digest_exclude applies only to ingestion_type=append tables without "
+            "a primary key; a primary key already identifies each record"
+        )
+    names = {name for name, _ in node.fields}
+    unknown = [name for name in fields if name not in names]
+    if unknown:
+        raise ValueError(f"{table_name}: digest_exclude names {unknown}, which are not columns")
 
 
 def _query_defaults(parameters: tuple) -> dict[str, Any]:

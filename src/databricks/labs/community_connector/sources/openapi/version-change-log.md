@@ -9,8 +9,10 @@ Newest releases first. Versions match `version` in `sources/openapi/pyproject.to
 - **Source:** any REST API described by an OpenAPI 3.0, OpenAPI 3.1 or Swagger 2.0 document, given by URL or inline.
 - **Connection:** none, bearer token, HTTP basic auth or API key (header or query). Retries on 408, 429, 500, 502, 503 and 504, honouring `Retry-After`.
 - **Tables:** one per GET operation whose success response is a JSON collection. Table names come from the sanitized `operationId`, else the method and path.
-- **Pagination:** offset, page, cursor, `Link` header and next-URL in the body, detected from the document or set per table. Next links to another host are refused.
-- **Ingestion types used:** `snapshot`, `cdc` (when a cursor and a primary key are set), `append` (only when requested).
+- **Pagination:** offset, page, cursor, `Link` header and next-URL in the body, detected from the document or set per table. Next links to another host are refused. A response that shows another page the chosen style does not follow fails the read; it is never returned as a complete table.
+- **Ingestion types used:** `snapshot`, `cdc` (when a cursor and a primary key are set), `append` (only when requested). `append` refuses `cursor_lookback_seconds`, because late records could not be told apart from appended ones.
+- **Incremental reads:** a record is identified at the stored cursor value by its primary key (or, for `append` without one, by the whole record less `digest_exclude`). Identical rows in one read are kept. A page that moves the cursor restarts at the new cursor value. Records later than the read's start time are read by a later run, so a future-dated cursor value does not stop later updates.
+- **Values:** `date-time` values with `+0000` offsets or 7-digit fractions convert, and naive values are UTC. A JSON column holds every value as JSON. A string column holds the JSON text of a non-string value.
 
 ### Compatibility
 - Requires framework `lakeflow-community-connectors>=0.1.0`.

@@ -36,7 +36,7 @@ required for a particular `auth_type`.
 | `extra_headers` | string | No | JSON object of extra headers, for example `{"X-Tenant": "acme"}` |
 | `timeout_seconds` | string | No | Per-request timeout in seconds. Default `60`. |
 | `max_retries` | string | No | Retries for transient failures. Default `5`. |
-| `max_pages` | string | No | Safety cap on pages fetched in one read. Default `1000`. |
+| `max_pages` | string | No | Safety cap on pages in one read. For incremental reads it counts pages that move the cursor, and a snapshot read fails above it. Default `1000`. |
 
 Connection values are validated when the connector starts, and table options when a
 table is used. A bad value fails with a message that names the option.
@@ -91,7 +91,8 @@ column when there is one. The ingestion type depends on the options you set:
 - **cdc**: incremental, when `cursor_field` and `cursor_param` are set and the
   table has a primary key. Only records newer than the last run are read, and
   they are merged by primary key.
-- **append**: incremental without a primary key. Set `ingestion_type=append`.
+- **append**: incremental, with or without a primary key. Set `ingestion_type=append`.
+  Append never reads late records (see `cursor_lookback_seconds`).
 
 A table with cursor options but no primary key (no `id` column and no
 `primary_keys`) is read as a snapshot, and the connector logs a warning. To read it
@@ -110,6 +111,9 @@ For incremental reads, `cursor_param` must be a query parameter the API uses to
 return only records at or after a given value (for example `updated_since`). The
 API must also return records in ascending order by the cursor field. The
 connector checks the order on each read and fails if it is wrong.
+
+Timestamps in a `format: date-time` column are converted whether they carry `Z`, a
+`+hhmm` offset or 7 fraction digits. A value with no offset is read as UTC.
 
 ## Table Configurations
 
@@ -134,7 +138,8 @@ These options are set on each table. Include them in `externalOptionsAllowList`.
 | `primary_keys` | `id` if present, else `_row_key` for a snapshot | Comma-separated top-level column names, for example `id,line_no` |
 | `cursor_field` | none | Top-level column used as the incremental cursor, for example `updated_at` |
 | `cursor_param` | none | Query parameter the API uses to filter by the cursor, for example `updated_since`. Required with `cursor_field`. |
-| `cursor_lookback_seconds` | `0` | Seconds to step back from the stored cursor on each request, to catch records committed late. Timestamp cursors only. |
+| `cursor_lookback_seconds` | `0` | Seconds to step back from the stored cursor on each request, to catch records committed late. Timestamp cursors with `cdc` only; `append` refuses it. |
+| `digest_exclude` | none | Comma-separated top-level columns to leave out of the record identity of an `append` table without a primary key, for example `url,fetched_at`. Use it for fields that change on every request. |
 | `start_cursor` | none | The first cursor value to read from when no previous run has stored one. A value without a time zone is read as UTC. A timestamp is sent to the server in ISO 8601 with an explicit offset, for example `2024-01-01T00:00:00+00:00`. |
 | `max_records_per_batch` | `10000` | Maximum records returned by one read. Must be at least 1. |
 
@@ -154,15 +159,31 @@ Detection refuses an ambiguous match and asks for the `pagination` option instea
 Reading stops on an empty page or when there is no next page. A server that keeps
 returning the same page raises an error.
 
+A read never returns only the first page of a table it could not finish. If the
+response shows another page that the chosen style does not follow, the read fails and
+names the property or header. That covers `pagination=none` with a `Link` header that
+has `rel="next"`, or a next cursor or URL in the body, and a cursor or next-URL walk
+whose next-page property is empty or missing while another next-page property has a
+value. Set `pagination` and `next_cursor_path` or `next_url_path` to match the API.
+
 ### How incremental reads work
 
-Each run stores the greatest cursor value it read, and the digests of the records
-already read at that value. The next run starts from there, so records are neither
-lost nor duplicated, even when several records share a cursor value. Timestamps
-are compared as instants, so offsets such as `+05:30` are ordered correctly.
+Each run stores the greatest cursor value it read, and which records it has already
+read at that value. The next run starts from there, so records are neither lost nor
+duplicated, even when several records share a cursor value. Timestamps are compared as
+instants, so offsets such as `+05:30` are ordered correctly.
 
-Reads stop after `max_records_per_batch` records. The next batch continues from the
-stored position.
+A record is identified at the stored cursor value by its primary key when it has one.
+An `append` table without a primary key identifies it by the whole record, less the
+`digest_exclude` columns. Two identical rows in one read are both kept, and a record
+that changes only in an excluded column is not read again. Records with a cursor value
+later than the moment the read started are not read yet. The cursor stays before them,
+and a later run reads them.
+
+When a page moves the cursor, the next page request starts again at the new cursor
+value, not at a numeric offset. Rows that move while a read runs therefore cannot make
+the read skip a row. Reads stop after `max_records_per_batch` records. The next batch
+continues from the stored position.
 
 A snapshot read that hits `max_pages` fails rather than returning part of the
 table, because a partial snapshot would delete the rows it did not return.
@@ -178,6 +199,8 @@ table, because a partial snapshot would delete the rows it did not return.
   replaced by `***`.
 - Exhausted retries fail. A failed request never produces an empty table.
 - A response that is not JSON, or that lacks the records array, fails.
+- A response that shows another page the connector does not follow fails (see
+  "How pagination works").
 
 ## Data Type Mapping
 
@@ -187,7 +210,7 @@ table, because a partial snapshot would delete the rows it did not return.
 | `number` | `DOUBLE` |
 | `boolean` | `BOOLEAN` |
 | `string` | `STRING` |
-| `string` with `format: date-time` | `TIMESTAMP` |
+| `string` with `format: date-time` | `TIMESTAMP` (naive values are UTC) |
 | `string` with `format: date` | `DATE` |
 | `object` with declared properties | `STRUCT` (nested fields are kept) |
 | `array` | `ARRAY` |
@@ -195,8 +218,10 @@ table, because a partial snapshot would delete the rows it did not return.
 
 Every column is nullable. An empty object in the response is stored as `NULL`.
 `allOf` properties are merged into one struct. `oneOf` and `anyOf` of objects merge
-their properties. A JSON text column holds the value as JSON, not as a Python
-representation, so it can be parsed later.
+their properties. A JSON text column holds every value as JSON, so a string is stored
+quoted (`"abc"`) and `"true"` and `true` stay different. A `string` column that
+receives a boolean, number or object stores that value's JSON text (`true`,
+`{"a": 1}`), not a Python representation.
 
 ## How to Run
 
@@ -271,6 +296,20 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   server, or `base_url`, sets the base URL.
 - Incremental reads need an API that filters by the cursor and returns records in
   ascending cursor order.
+- Within one cursor value that spans more than a page, an offset or page walk pages
+  through the records by position. If a record with that same cursor value is updated
+  or deleted while the walk is on that group, the next record of the group can be
+  skipped. Cursor, next-link and next-URL walks follow the API's own position and are
+  not affected by the connector.
+- `append` tables cannot see a record written with a cursor value earlier than the
+  stored cursor. Only `cdc` reads late records, through `cursor_lookback_seconds`.
+- An `append` table without a primary key keeps one row per distinct record. If a
+  field changes on every request (a signed URL, a fetch time), list it in
+  `digest_exclude`. Without that, the same record is appended again on each read.
+- A next-page property that the document does not declare is used as written, and a
+  warning is logged. If the API omits its next cursor on the last page, the walk ends
+  there. A misspelt `next_cursor_path` is caught when the response shows the real
+  property, but not when the response shows no next page at all.
 
 ## References
 

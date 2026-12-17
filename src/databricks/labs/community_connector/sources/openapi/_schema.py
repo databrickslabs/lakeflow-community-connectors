@@ -21,11 +21,18 @@ Mapping decisions:
   the properties of object alternatives, or collapse to one node when every
   alternative maps to the same node. Anything else becomes JSON text.
 * Every field is nullable.
+
+Values are rewritten before the framework parses them. Timestamps are parsed
+here, because the framework accepts only the ISO 8601 forms Python 3.10 knows,
+and a naive timestamp is read as UTC. A string column holds a JSON value's text
+form, and a JSON column always holds JSON, so distinct values never share text.
 """
 
 import json
 import logging
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from pyspark.sql.types import (
@@ -44,6 +51,9 @@ from pyspark.sql.types import (
 from databricks.labs.community_connector.sources.openapi._refs import RefResolver
 
 _LOG = logging.getLogger(__name__)
+
+_FRACTION_AFTER_TIME = re.compile(r"(?<=\d{2}:\d{2}:\d{2})\.(\d+)")
+_COMPACT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})$")
 
 MAX_SCHEMA_DEPTH = 12
 # Shared $ref subgraphs are expanded once per path through them, so the tree can
@@ -70,10 +80,13 @@ class SchemaNode:
         """Whether values of this node must be visited before they are returned.
 
         Objects are always visited because an empty dict in a struct field is
-        rejected by the framework; it has to become ``None``.
+        rejected by the framework; it has to become ``None``. String and timestamp
+        scalars are visited because their raw values need converting.
         """
         if self.kind in ("json", "object"):
             return True
+        if self.kind == "scalar":
+            return isinstance(self.spark_type, (StringType, TimestampType))
         return self.kind == "array" and self.item is not None and self.item.needs_rewrite
 
 
@@ -283,10 +296,46 @@ class SchemaBuilder:
         return True
 
 
+def parse_timestamp(text: str) -> Optional[datetime]:
+    """An ISO 8601 timestamp as an aware datetime, or ``None`` if it is not one.
+
+    Python 3.10's ``fromisoformat`` takes only 3 or 6 fraction digits and a colon in
+    the offset, but many APIs send 7-digit fractions and ``+0000``. A value without
+    an offset is UTC. Python 3.11+ also accepts basic format (``20251231``), which
+    would read a numeric string as a date, so the extended form is required.
+    """
+    text = text.strip()
+    if "-" not in text:
+        return None
+    candidate = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
+    candidate = _FRACTION_AFTER_TIME.sub(lambda m: "." + (m.group(1) + "000000")[:6], candidate)
+    candidate = _COMPACT_OFFSET.sub(r"\1:\2", candidate)
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _normalize_scalar(spark_type: DataType, value: Any) -> Any:
+    if isinstance(spark_type, TimestampType):
+        if isinstance(value, str):
+            parsed = parse_timestamp(value)
+            # Unparseable text is left for the framework, which raises with the value.
+            return value if parsed is None else parsed
+        return value
+    if isinstance(spark_type, StringType) and not isinstance(value, str):
+        # str() would give Python repr (True, {'a': 1}), which is not the API's text.
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return value
+
+
 def normalize_record(node: SchemaNode, value: Any) -> Any:
     """Rewrite one raw value so the framework can store it under ``node``.
 
-    * JSON-text nodes: a dict or list becomes JSON text. A string is kept as is.
+    * JSON-text nodes: every value becomes JSON text, strings included, so the
+      column is valid JSON and ``"true"`` and ``true`` stay distinct.
+    * String and timestamp scalars: see ``_normalize_scalar``.
     * Objects: an empty dict becomes ``None`` (the framework rejects ``{}``).
     * Everything else is returned unchanged, so raw parsed JSON reaches the
       framework and its type coercion applies.
@@ -294,9 +343,9 @@ def normalize_record(node: SchemaNode, value: Any) -> Any:
     if value is None:
         return None
     if node.kind == "json":
-        if isinstance(value, str):
-            return value
         return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if node.kind == "scalar":
+        return _normalize_scalar(node.spark_type, value)
     if node.kind == "object":
         if not isinstance(value, dict):
             return value
@@ -317,4 +366,5 @@ __all__ = [
     "SchemaNode",
     "add_string_column",
     "normalize_record",
+    "parse_timestamp",
 ]
