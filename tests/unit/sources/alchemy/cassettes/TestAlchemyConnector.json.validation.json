@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generated_at": "2026-12-15T10:29:16.995409Z",
+  "generated_at": "2026-12-17T08:45:33.141257Z",
   "endpoints": [
     {
       "method": "POST",
       "spec_path": "/data/v1/{api_key}/assets/nfts/contracts/by-address",
       "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/nfts/contracts/by-address",
       "status": "validated",
-      "calls": 12,
-      "matched": 12,
+      "calls": 16,
+      "matched": 16,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -18,8 +18,8 @@
       "spec_path": "/data/v1/{api_key}/assets/tokens/balances/by-address",
       "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/balances/by-address",
       "status": "validated",
-      "calls": 123,
-      "matched": 123,
+      "calls": 164,
+      "matched": 164,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -29,8 +29,8 @@
       "spec_path": "/data/v1/{api_key}/assets/tokens/by-address",
       "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/by-address",
       "status": "validated",
-      "calls": 123,
-      "matched": 123,
+      "calls": 164,
+      "matched": 164,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -51,8 +51,8 @@
       "spec_path": "/nft/v3/{api_key}/getContractMetadata",
       "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getContractMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -62,8 +62,8 @@
       "spec_path": "/nft/v3/{api_key}/getFloorPrice",
       "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getFloorPrice?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -73,8 +73,8 @@
       "spec_path": "/nft/v3/{api_key}/getNFTMetadata",
       "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D&tokenId=1",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -84,8 +84,8 @@
       "spec_path": "/nft/v3/{api_key}/getNFTsForOwner",
       "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTsForOwner?owner=0x28C6c06298d514Db089934071355E5743bf21d60&withMetadata=true&pageSize=100",
       "status": "validated",
-      "calls": 6,
-      "matched": 6,
+      "calls": 11,
+      "matched": 11,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -95,8 +95,8 @@
       "spec_path": "/prices/v1/{api_key}/tokens/by-address",
       "sample_url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-address",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -106,8 +106,8 @@
       "spec_path": "/prices/v1/{api_key}/tokens/by-symbol",
       "sample_url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-symbol?symbols=ETH&symbols=BTC",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
