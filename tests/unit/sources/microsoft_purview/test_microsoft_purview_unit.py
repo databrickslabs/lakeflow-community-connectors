@@ -1071,6 +1071,31 @@ class TestDataQualityTables:
         rows = {r["assetId"]: r["fqn"] for r in _read(conn, "dq_assets")}
         assert rows == {_CAT: _FQN, "cat-gone": None}
 
+    def _dq_log(self, caplog, conn, table, **table_options):
+        with caplog.at_level("INFO", logger=mp.__name__):
+            _read(conn, table, **table_options)
+        return [r.getMessage() for r in caplog.records if "Microsoft Purview dq_" in r.getMessage()]
+
+    def test_each_read_logs_its_counts(self, caplog):
+        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/snapshots$": _missing})
+        assert self._dq_log(caplog, _dq(routes), "dq_rule_results", domain_id=_DOM) == [
+            f"Microsoft Purview dq_rule_results: domain_id={_DOM} domains=2 "
+            "data_products=1 assets=1 not_found=1 rows=0"
+        ]
+
+    def test_the_log_counts_catalog_404s_and_says_all_without_domain_id(self, caplog):
+        def data_asset(url, params):
+            if url.endswith("/cat-gone"):
+                return _Resp(status=404, text="not found")
+            return _Resp(json_body={"id": _CAT, "source": {"fqn": _FQN}})
+
+        relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-gone"}]}
+        conn = _dq(_routes(**{"relationships$": _ok(relationships), "dataAssets/": data_asset}))
+        assert self._dq_log(caplog, conn, "dq_assets") == [
+            "Microsoft Purview dq_assets: domain_id=all domains=2 "
+            "data_products=1 assets=2 not_found=1 rows=2"
+        ]
+
     def test_domain_path_reads_rules_of_assets_outside_products(self):
         routes = _routes(
             **{

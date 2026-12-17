@@ -64,6 +64,7 @@ API ``2026-01-12-preview``):
 
 import json
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import quote
@@ -322,24 +323,41 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         rows: dict[tuple, dict[str, Any]] = {}
         seen: set[tuple] = set()
         fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
-        for scope in self._dq_scopes(table_options):
+        counts: Counter = Counter()
+        for scope in self._dq_scopes(table_options, counts):
             scope_key = tuple(scope[k] for k in _DQ_SCOPE)
             if scope_key in seen:
                 continue
             seen.add(scope_key)
-            for rec in self._dq_rows(table_name, scope, fqns):
+            counts["assets"] += 1
+            for rec in self._dq_rows(table_name, scope, fqns, counts):
                 rows.setdefault(tuple(rec[k] for k in keys), rec)
+        _LOG.info(
+            "Microsoft Purview %s: domain_id=%s domains=%d data_products=%d assets=%d "
+            "not_found=%d rows=%d",
+            table_name,
+            table_options.get("domain_id") or "all",
+            counts["domains"],
+            counts["products"],
+            counts["assets"],
+            counts["not_found"],
+            len(rows),
+        )
         return iter(list(rows.values())), {}
 
     def _dq_rows(
-        self, table_name: str, scope: dict[str, Any], fqns: dict[str, str | None]
+        self,
+        table_name: str,
+        scope: dict[str, Any],
+        fqns: dict[str, str | None],
+        counts: Counter,
     ) -> Iterator[dict[str, Any]]:
         ids = {k: scope[k] for k in _DQ_SCOPE}
         if table_name == "dq_assets":
             # Only a product scope's assetId is a catalog asset ID. Several data
             # products can link the same asset, so each is looked up once.
             if "fqn" not in scope and scope["assetId"] not in fqns:
-                fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"])
+                fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"], counts)
             yield {
                 **ids,
                 "fqn": scope["fqn"] if "fqn" in scope else fqns[scope["assetId"]],
@@ -351,6 +369,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             self._session, f"{scope['url']}/{leaf}", scope["params"], f"dq_{leaf}", missing_ok=True
         )
         if body is None:  # 404: no rules, or no run yet
+            counts["not_found"] += 1
             return
         if table_name == "dq_rules":
             for raw in page_records(body, None, "dq_rules"):
@@ -374,12 +393,16 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 "purview_tenant_id": self.tenant_id,
             }
 
-    def _dq_scopes(self, table_options: dict[str, str]) -> Iterator[dict[str, Any]]:
+    def _dq_scopes(
+        self, table_options: dict[str, str], counts: Counter
+    ) -> Iterator[dict[str, Any]]:
         """Yield one scope per data asset: each domain's data products first, then
-        the domain's assets outside any data product."""
+        the domain's assets outside any data product. Counts domains and products."""
         seen_products: set[str] = set()
         dq_params = {"api-version": DQ_API_VERSION}
-        for domain in self._dq_domains(table_options):
+        domains = self._dq_domains(table_options)
+        counts["domains"] = len(domains)
+        for domain in domains:
             params = {"api-version": API_VERSION, "top": str(self._page_size), "domainId": domain}
             url = f"{self.endpoint}{_CATALOG_BASE}/dataProducts"
             for product in skip_top_paginate(self._session, url, params, "data_products"):
@@ -387,6 +410,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 if not pid or pid in seen_products:
                     continue
                 seen_products.add(pid)
+                counts["products"] += 1
                 rel_url = f"{url}/{quote(pid, safe='')}/relationships"
                 rel_params = {"api-version": API_VERSION, "entityType": "DATAASSET"}
                 for rel in next_link_paginate(
@@ -435,7 +459,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             ]
         return ordered
 
-    def _catalog_fqn(self, asset_id: str) -> str | None:
+    def _catalog_fqn(self, asset_id: str, counts: Counter) -> str | None:
         """The catalog asset's ``fqn``; None on a 404, where a stale data product
         relationship points at a data asset deleted from the catalog."""
         url = f"{self.endpoint}{_CATALOG_BASE}/dataAssets/{quote(asset_id, safe='')}"
@@ -445,6 +469,8 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             "includeLineage": "false",
         }
         body = api_get(self._session, url, params, "data_asset", missing_ok=True)
+        if body is None:
+            counts["not_found"] += 1
         return ((body or {}).get("source") or {}).get("fqn")
 
     # ------------------------------------------------------------------ #
