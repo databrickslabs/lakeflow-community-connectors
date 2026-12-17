@@ -35,11 +35,14 @@ GIT_TIMEOUT_SECONDS = 900
 MIN_GIT_VERSION = (2, 44)
 
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
+# scp-style "[user@]host:path". git takes the host to be the text before the first colon, so
+# the path after it may not hold another "@" or ":". Such a URL would name one host to this
+# check and another to git.
 _SCP_LIKE_URL = re.compile(
-    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*:(?!:)\S+$"
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*:[^@:\s]+$"
 )
+_SCP_HOST_ONLY = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PLAIN_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-_SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,7 +129,8 @@ def validate_repo_url(repo_url: str) -> str:
             return repo_url
         raise ValueError(
             "repo_url must be an https://, http://, ssh://, git:// or file:// URL, "
-            "or an ssh form such as git@host:org/repo.git"
+            "or an ssh form such as git@host:org/repo.git (the path after the colon may not "
+            "contain '@' or ':'; use an ssh:// URL for those)"
         )
 
     parts = urlsplit(repo_url)
@@ -153,6 +157,11 @@ def validate_repo_url(repo_url: str) -> str:
     return repo_url
 
 
+def _scp_host(url: str) -> str:
+    """The host of an scp-style URL as git reads it: after the user, before the first colon."""
+    return url.partition(":")[0].rpartition("@")[2]
+
+
 def endpoint_of(url: str) -> tuple:
     """(scheme, host, port) that a repository or base URL names.
 
@@ -160,7 +169,7 @@ def endpoint_of(url: str) -> tuple:
     port is given.
     """
     if "://" not in url:
-        return ("ssh", url.rpartition("@")[2].partition(":")[0].lower(), 22)
+        return ("ssh", _scp_host(url).lower(), 22)
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme == "ssh":
@@ -179,13 +188,15 @@ def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
                 "auth_type is https_token"
             )
         return endpoint_of(text)
-    if "://" in text and urlsplit(text).scheme.lower() != "ssh":
+    if ("://" in text and urlsplit(text).scheme.lower() != "ssh") or (
+        "://" not in text and not _SCP_HOST_ONLY.match(text)
+    ):
         raise ValueError(
             "base_url must be an ssh:// URL or an ssh host such as git@github.com when "
             "auth_type is ssh_key"
         )
     endpoint = endpoint_of(text)
-    if not endpoint[1] or ("://" not in text and not _SSH_HOST.match(endpoint[1])):
+    if not endpoint[1]:
         raise ValueError("base_url does not name a host when auth_type is ssh_key")
     return endpoint
 
@@ -289,14 +300,30 @@ _LAZY_FETCH_VAR = "GIT_NO_LAZY_FETCH"
 
 
 def tip_value(ref: dict) -> str:
-    """The object a ref names once annotated tags are peeled (one level in a mirror, full on the wire)."""
+    """The commit a ref names with annotated tags peeled.
+
+    ``peeled_sha`` is the wire's fully peeled object, or a mirror's object one level down,
+    which :meth:`GitRepo.peel` completes for nested tags.
+    """
     return ref["peeled_sha"] or ref["target_sha"]
+
+
+def _digest(pairs) -> str:
+    return hashlib.sha256(json.dumps(sorted(pairs)).encode("utf-8")).hexdigest()
 
 
 def tip_digest(refs) -> str:
     """Digest of the ``ref_name -> tip`` map. Equal digests mean equal tips, whether the map came from ls-remote or a mirror."""
-    pairs = sorted((ref["ref_name"], tip_value(ref)) for ref in refs)
-    return hashlib.sha256(json.dumps(pairs).encode("utf-8")).hexdigest()
+    return _digest((ref["ref_name"], tip_value(ref)) for ref in refs)
+
+
+def object_digest(refs) -> str:
+    """Digest of the ``ref_name -> target`` map, each target being the object the ref names.
+
+    An annotated tag names its tag object, so re-creating it on the same commit changes this
+    digest. :func:`tip_digest` peels to the commit and does not change.
+    """
+    return _digest((ref["ref_name"], ref["target_sha"]) for ref in refs)
 
 
 def parse_ls_remote(text: str) -> tuple:
@@ -365,7 +392,7 @@ class GitRepo:
         self._mirror = root / f"{kind}-{key.hexdigest()[:24]}"
         self._env = self._build_env(root)
         self._env_lazy = {k: v for k, v in self._env.items() if k != _LAZY_FETCH_VAR}
-        # Digest of the remote tips the mirror was last fetched to.
+        # object_digest of the refs the mirror was last fetched to.
         self._synced: Optional[str] = None
         # Snapshot commits whose tree and blobs are in the mirror.
         self._complete: set = set()
@@ -624,7 +651,7 @@ class GitRepo:
         with _FETCH_LOCK:
             self._ensure_mirror()
             refs, head_target, _ = remote if remote is not None else self.remote_refs()
-            if not force and tip_digest(refs) == self._synced:
+            if not force and object_digest(refs) == self._synced:
                 return
             started = time.monotonic()
             _LOGGER.info("git fetch starting for %s (%s mirror)", self.url, self.kind)
@@ -638,7 +665,7 @@ class GitRepo:
             if head_target and head_target.startswith("refs/heads/"):
                 if self._ref_exists(head_target):
                     self._run(["symbolic-ref", "HEAD", head_target])
-            self._synced = tip_digest(self.local_refs())
+            self._synced = object_digest(self.local_refs())
             _LOGGER.info(
                 "git fetch finished for %s in %.1fs", self.url, time.monotonic() - started
             )

@@ -6,6 +6,7 @@ the last field and is split off with a bounded ``split``. Git never writes a NUL
 into a commit message, so NUL is a safe record terminator.
 """
 
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -28,15 +29,26 @@ CHANGE_ARGS = [
     "--no-textconv",
 ]
 
+_LOGGER = logging.getLogger(__name__)
 _NUMSTAT_RE = re.compile(rb"^(\d+|-)\t(\d+|-)\t(.*)$", re.DOTALL)
 _TREE_RE = re.compile(rb"^(\d{6}) (\w+) ([0-9a-f]+)\s+(-|\d+)\t(.*)$", re.DOTALL)
 
 
 def epoch_to_iso(value: str) -> Optional[str]:
-    """Git's unix timestamps as UTC ISO 8601, or None when git printed nothing."""
+    """Git's unix timestamps as UTC ISO 8601, or None when git printed nothing.
+
+    Git accepts dates before year 1 and after year 9999. Those are stored as None
+    rather than failing every read that reaches the commit: the row is kept, and it
+    can be found with ``IS NULL``.
+    """
     if value is None or value.strip() == "":
         return None
-    return datetime.fromtimestamp(int(value), tz=timezone.utc).isoformat()
+    seconds = int(value)
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        _LOGGER.warning("git timestamp %s is outside years 1 to 9999; stored as NULL", value)
+        return None
 
 
 def _text(raw: bytes) -> str:
@@ -44,9 +56,10 @@ def _text(raw: bytes) -> str:
 
 
 def _path(raw: bytes) -> str:
-    # Paths are not required to be UTF-8. Escaping keeps two distinct byte paths
-    # from collapsing into one primary key.
-    return raw.decode("utf-8", "backslashreplace")
+    # Paths are not required to be UTF-8. A literal backslash is doubled before the
+    # invalid bytes are written as \xNN, so no two byte strings share one escaped
+    # text, and two paths cannot collapse into one primary key.
+    return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
 
 
 def parse_commit_records(raw: bytes, repo_url: str) -> list:
@@ -116,6 +129,8 @@ def parse_change_records(raw: bytes, repo_url: str) -> tuple:
             else:
                 old_path, new_path = None, _path(tokens[i + 1])
                 i += 2
+            if new_path in rows:
+                raise ValueError(f"git change output lists {new_path!r} more than once")
             rows[new_path] = {
                 "old_path": old_path,
                 "change_type": status[:1],

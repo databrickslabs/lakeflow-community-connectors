@@ -30,8 +30,14 @@ from databricks.labs.community_connector.sources.git._git_cli import (
     GitCommandError,
     GitRepo,
     base_endpoint_of,
+    endpoint_of,
     same_endpoint,
     validate_repo_url,
+)
+from databricks.labs.community_connector.sources.git._parsing import (
+    _path,
+    epoch_to_iso,
+    parse_change_records,
 )
 from databricks.labs.community_connector.sources.git.git import GitLakeflowConnect
 from tests.unit.sources.test_suite import LakeflowConnectTests
@@ -880,6 +886,8 @@ def test_ssh_key_connector_refuses_a_table_on_another_host():
         ("ssh://git@github.com:22/org/repo.git", "ssh://github.com", True),
         ("ssh://git@github.com:2222/org/repo.git", "ssh://github.com", False),
         ("git@evil.example.net:org/repo.git", "ssh://github.com", False),
+        # git connects to the text before the first colon, so this is evil.example.
+        ("git@evil.example:x@github.com:org/repo.git", "git@github.com", False),
     ],
 )
 def test_ssh_key_endpoint_is_host_and_port(repo_url, base_url, expected):
@@ -1307,4 +1315,207 @@ def test_bad_file_content_options_name_the_option(tmp_path, table_options, optio
     with pytest.raises(ValueError, match=option):
         GitLakeflowConnect({}).read_table(
             "files", {}, {"repo_url": _url(repo), **table_options}
+        )
+
+
+# ----------------------------------------------------------------------
+# Data-integrity regressions
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("table", ["commits", "file_changes"])
+def test_widening_since_after_a_run_reads_the_older_commits(tmp_path, table):
+    repo = _init_repo(tmp_path / "r")
+    old = _commit(repo, "old", files={"a": "1"}, when=1_577_836_800)  # 2020-01-01
+    new = _commit(repo, "new", files={"b": "2"}, when=1_735_689_600)  # 2025-01-01
+    narrow = {"repo_url": _url(repo), "since": "2024-01-01"}
+    first, offset = _drain(GitLakeflowConnect({}), table, narrow)
+    assert {r["sha"] for r in first} == {new}
+
+    wide = {"repo_url": _url(repo), "since": "2019-01-01"}
+    second, _ = _drain(GitLakeflowConnect({}), table, wide, start=offset)
+
+    assert {old, new} <= {r["sha"] for r in second}
+
+
+@pytest.mark.parametrize("table", ["commits", "file_changes"])
+def test_since_does_not_stop_at_an_older_commit_behind_a_skewed_date(tmp_path, table):
+    repo = _init_repo(tmp_path / "r")
+    # Linear history: the root is 2022, its child is dated 2018 (clock skew), the tip is 2023.
+    in_range_root = _commit(repo, "c2022", files={"a": "1"}, when=1_654_041_600)
+    skewed = _commit(repo, "c2018", files={"b": "2"}, when=1_514_764_800)
+    tip = _commit(repo, "c2023", files={"c": "3"}, when=1_672_531_200)
+    options = {"repo_url": _url(repo), "since": "2021-01-01", "max_records_per_batch": "1"}
+
+    records, _ = _drain(GitLakeflowConnect({}), table, options)
+
+    shas = {r["sha"] for r in records}
+    assert in_range_root in shas
+    assert tip in shas
+    assert skewed not in shas
+
+
+def test_widening_branches_and_tags_after_a_run_reads_the_new_history(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    main = _commit(repo, "main", files={"m": "1"})
+    _git(repo, "checkout", "-q", "-b", "feature")
+    feature = _commit(repo, "feature", files={"f": "2"})
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "tag", "-a", "t1", "-m", "tag", feature)
+    _git(repo, "branch", "-D", "feature")
+
+    first, offset = _drain(
+        GitLakeflowConnect({}),
+        "commits",
+        {"repo_url": _url(repo), "branches": "main", "include_tags": "false"},
+    )
+    assert {r["sha"] for r in first} == {main}
+
+    second, _ = _drain(
+        GitLakeflowConnect({}),
+        "commits",
+        {"repo_url": _url(repo), "branches": "main", "include_tags": "true"},
+        start=offset,
+    )
+    assert feature in {r["sha"] for r in second}
+
+
+def test_file_changes_page_over_commits_that_have_no_file_changes(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    first = _commit(repo, "files", files={"a": "1"})
+    _commit(repo, "empty 1")
+    _commit(repo, "empty 2")
+    last = _commit(repo, "files again", files={"b": "2"})
+
+    records, _ = _drain(
+        GitLakeflowConnect({}),
+        "file_changes",
+        {"repo_url": _url(repo), "max_records_per_batch": "1"},
+    )
+
+    assert {(r["sha"], r["path"]) for r in records} == {(first, "a"), (last, "b")}
+
+
+def test_file_at_max_file_bytes_is_read_and_one_byte_more_is_skipped(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "sizes", files={"at.txt": "x" * 10, "over.txt": "x" * 11})
+
+    by_path = {
+        r["path"]: r
+        for r in _files(_url(repo), include_content="true", max_file_bytes="10")
+    }
+
+    assert by_path["at.txt"]["content"] == "x" * 10
+    assert by_path["over.txt"]["content"] is None
+    assert by_path["over.txt"]["content_skipped_reason"] == "too_large"
+
+
+def test_path_escape_keeps_a_literal_backslash_apart_from_an_invalid_byte():
+    byte_path = b"x\xff"
+    backslash_path = b"x\\xff"
+
+    assert _path(byte_path) == "x\\xff"
+    assert _path(backslash_path) == "x\\\\xff"
+    assert _path(byte_path) != _path(backslash_path)
+
+
+def test_two_paths_that_escape_alike_in_one_commit_are_both_kept(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "seed", files={"seed.txt": "s"})
+    # A file whose name is the invalid byte 0xff, and one whose name is a literal backslash.
+    (repo / os.fsdecode(b"x\xff")).write_bytes(b"A\n")
+    second = _commit(repo, "two files", files={"x\\xff": "B\n"})
+
+    records, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": _url(repo)})
+    paths = [r["path"] for r in records if r["sha"] == second]
+    files = {r["path"] for r in _files(_url(repo))}
+
+    assert len(paths) == 2
+    assert set(paths) == {"x\\xff", "x\\\\xff"}
+    assert len(files) == 3  # seed.txt and the two names
+
+
+def test_a_path_listed_twice_in_one_commit_is_an_error_not_a_dropped_row():
+    sha = "a" * 40
+    header = b"\x1e" + f"{sha}\x1f\x1f1700000000".encode("ascii")
+    entry = b":100644 100644 " + b"b" * 40 + b" " + b"c" * 40 + b" M"
+    raw = header + b"\0" + entry + b"\0a\0" + entry + b"\0a\0"
+
+    with pytest.raises(ValueError, match="more than once"):
+        parse_change_records(raw, "repo")
+
+
+@pytest.mark.parametrize("seconds", ["253402300800", "-62135596801"])
+def test_timestamps_outside_years_1_to_9999_are_null(seconds):
+    assert epoch_to_iso(seconds) is None
+
+
+def test_timestamps_at_the_edges_of_years_1_to_9999_are_kept():
+    assert epoch_to_iso("-62135596800") == "0001-01-01T00:00:00+00:00"
+    assert epoch_to_iso("253402300799") == "9999-12-31T23:59:59+00:00"
+
+
+@pytest.mark.parametrize("table", ["commits", "file_changes"])
+def test_commit_dated_after_year_9999_is_read_with_null_committer_at(tmp_path, table):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "ok", files={"a": "1"}, when=1_577_836_800)
+    future = _commit(repo, "future", files={"b": "2"}, when=253_402_300_800)
+
+    records, _ = _drain(GitLakeflowConnect({}), table, {"repo_url": _url(repo)})
+
+    dated = {r["sha"]: r["committer_at"] for r in records if r["sha"] == future}
+    assert dated == {future: None}
+    assert {r["committer_at"] for r in records if r["sha"] != future} == {
+        "2020-01-01T00:00:00+00:00"
+    }
+
+
+def test_annotated_tag_recreated_on_the_same_commit_refreshes_tags(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    _git(repo, "tag", "-a", "v1", "-m", "first message")
+    connector = GitLakeflowConnect({})
+    first, _ = connector.read_table("tags", {}, {"repo_url": _url(repo)})
+    assert [t["message"].strip() for t in first] == ["first message"]
+
+    _git(repo, "tag", "-f", "-a", "v1", "-m", "second message", "HEAD")
+    second, _ = GitLakeflowConnect({}).read_table("tags", {}, {"repo_url": _url(repo)})
+    tags = list(second)
+
+    assert [t["message"].strip() for t in tags] == ["second message"]
+    assert tags[0]["target_sha"] == _git(repo, "rev-parse", "v1")
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "git@evil.example:x@github.com:org/repo.git",
+        "git@github.com:org@evil.example/repo.git",
+        "git@github.com:org/repo:name.git",
+        "git@x@github.com:org/repo.git",
+    ],
+)
+def test_scp_url_with_an_extra_at_or_colon_is_rejected(repo_url):
+    with pytest.raises(ValueError):
+        validate_repo_url(repo_url)
+
+
+def test_scp_endpoint_is_the_host_git_connects_to():
+    # git reads the host as the text before the first colon, after the user.
+    assert endpoint_of("git@evil.example:x@github.com:org/repo.git") == (
+        "ssh",
+        "evil.example",
+        22,
+    )
+
+
+def test_scp_base_url_cannot_name_a_host_past_an_at_sign():
+    with pytest.raises(ValueError):
+        GitLakeflowConnect(
+            {
+                "auth_type": "ssh_key",
+                "ssh_private_key": "KEY",
+                "ssh_known_hosts": "github.com ssh-ed25519 AAAA",
+                "base_url": "git@evil.example:x@github.com",
+            }
         )

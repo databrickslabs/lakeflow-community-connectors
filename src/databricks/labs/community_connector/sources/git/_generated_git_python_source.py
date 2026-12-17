@@ -702,15 +702,26 @@ def register_lakeflow_source(spark):
         "--no-textconv",
     ]
 
+    _LOGGER = logging.getLogger(__name__)
     _NUMSTAT_RE = re.compile(rb"^(\d+|-)\t(\d+|-)\t(.*)$", re.DOTALL)
     _TREE_RE = re.compile(rb"^(\d{6}) (\w+) ([0-9a-f]+)\s+(-|\d+)\t(.*)$", re.DOTALL)
 
 
     def epoch_to_iso(value: str) -> Optional[str]:
-        """Git's unix timestamps as UTC ISO 8601, or None when git printed nothing."""
+        """Git's unix timestamps as UTC ISO 8601, or None when git printed nothing.
+
+        Git accepts dates before year 1 and after year 9999. Those are stored as None
+        rather than failing every read that reaches the commit: the row is kept, and it
+        can be found with ``IS NULL``.
+        """
         if value is None or value.strip() == "":
             return None
-        return datetime.fromtimestamp(int(value), tz=timezone.utc).isoformat()
+        seconds = int(value)
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            _LOGGER.warning("git timestamp %s is outside years 1 to 9999; stored as NULL", value)
+            return None
 
 
     def _text(raw: bytes) -> str:
@@ -718,9 +729,10 @@ def register_lakeflow_source(spark):
 
 
     def _path(raw: bytes) -> str:
-        # Paths are not required to be UTF-8. Escaping keeps two distinct byte paths
-        # from collapsing into one primary key.
-        return raw.decode("utf-8", "backslashreplace")
+        # Paths are not required to be UTF-8. A literal backslash is doubled before the
+        # invalid bytes are written as \xNN, so no two byte strings share one escaped
+        # text, and two paths cannot collapse into one primary key.
+        return raw.replace(b"\\", b"\\\\").decode("utf-8", "backslashreplace")
 
 
     def parse_commit_records(raw: bytes, repo_url: str) -> list:
@@ -790,6 +802,8 @@ def register_lakeflow_source(spark):
                 else:
                     old_path, new_path = None, _path(tokens[i + 1])
                     i += 2
+                if new_path in rows:
+                    raise ValueError(f"git change output lists {new_path!r} more than once")
                 rows[new_path] = {
                     "old_path": old_path,
                     "change_type": status[:1],
@@ -894,11 +908,14 @@ def register_lakeflow_source(spark):
     MIN_GIT_VERSION = (2, 44)
 
     _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
+    # scp-style "[user@]host:path". git takes the host to be the text before the first colon, so
+    # the path after it may not hold another "@" or ":". Such a URL would name one host to this
+    # check and another to git.
     _SCP_LIKE_URL = re.compile(
-        r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*:(?!:)\S+$"
+        r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*:[^@:\s]+$"
     )
+    _SCP_HOST_ONLY = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
     _PLAIN_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-    _SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
     _LOGGER = logging.getLogger(__name__)
 
@@ -985,7 +1002,8 @@ def register_lakeflow_source(spark):
                 return repo_url
             raise ValueError(
                 "repo_url must be an https://, http://, ssh://, git:// or file:// URL, "
-                "or an ssh form such as git@host:org/repo.git"
+                "or an ssh form such as git@host:org/repo.git (the path after the colon may not "
+                "contain '@' or ':'; use an ssh:// URL for those)"
             )
 
         parts = urlsplit(repo_url)
@@ -1012,6 +1030,11 @@ def register_lakeflow_source(spark):
         return repo_url
 
 
+    def _scp_host(url: str) -> str:
+        """The host of an scp-style URL as git reads it: after the user, before the first colon."""
+        return url.partition(":")[0].rpartition("@")[2]
+
+
     def endpoint_of(url: str) -> tuple:
         """(scheme, host, port) that a repository or base URL names.
 
@@ -1019,7 +1042,7 @@ def register_lakeflow_source(spark):
         port is given.
         """
         if "://" not in url:
-            return ("ssh", url.rpartition("@")[2].partition(":")[0].lower(), 22)
+            return ("ssh", _scp_host(url).lower(), 22)
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
         if scheme == "ssh":
@@ -1038,13 +1061,15 @@ def register_lakeflow_source(spark):
                     "auth_type is https_token"
                 )
             return endpoint_of(text)
-        if "://" in text and urlsplit(text).scheme.lower() != "ssh":
+        if ("://" in text and urlsplit(text).scheme.lower() != "ssh") or (
+            "://" not in text and not _SCP_HOST_ONLY.match(text)
+        ):
             raise ValueError(
                 "base_url must be an ssh:// URL or an ssh host such as git@github.com when "
                 "auth_type is ssh_key"
             )
         endpoint = endpoint_of(text)
-        if not endpoint[1] or ("://" not in text and not _SSH_HOST.match(endpoint[1])):
+        if not endpoint[1]:
             raise ValueError("base_url does not name a host when auth_type is ssh_key")
         return endpoint
 
@@ -1148,14 +1173,30 @@ def register_lakeflow_source(spark):
 
 
     def tip_value(ref: dict) -> str:
-        """The object a ref names once annotated tags are peeled (one level in a mirror, full on the wire)."""
+        """The commit a ref names with annotated tags peeled.
+
+        ``peeled_sha`` is the wire's fully peeled object, or a mirror's object one level down,
+        which :meth:`GitRepo.peel` completes for nested tags.
+        """
         return ref["peeled_sha"] or ref["target_sha"]
+
+
+    def _digest(pairs) -> str:
+        return hashlib.sha256(json.dumps(sorted(pairs)).encode("utf-8")).hexdigest()
 
 
     def tip_digest(refs) -> str:
         """Digest of the ``ref_name -> tip`` map. Equal digests mean equal tips, whether the map came from ls-remote or a mirror."""
-        pairs = sorted((ref["ref_name"], tip_value(ref)) for ref in refs)
-        return hashlib.sha256(json.dumps(pairs).encode("utf-8")).hexdigest()
+        return _digest((ref["ref_name"], tip_value(ref)) for ref in refs)
+
+
+    def object_digest(refs) -> str:
+        """Digest of the ``ref_name -> target`` map, each target being the object the ref names.
+
+        An annotated tag names its tag object, so re-creating it on the same commit changes this
+        digest. :func:`tip_digest` peels to the commit and does not change.
+        """
+        return _digest((ref["ref_name"], ref["target_sha"]) for ref in refs)
 
 
     def parse_ls_remote(text: str) -> tuple:
@@ -1224,7 +1265,7 @@ def register_lakeflow_source(spark):
             self._mirror = root / f"{kind}-{key.hexdigest()[:24]}"
             self._env = self._build_env(root)
             self._env_lazy = {k: v for k, v in self._env.items() if k != _LAZY_FETCH_VAR}
-            # Digest of the remote tips the mirror was last fetched to.
+            # object_digest of the refs the mirror was last fetched to.
             self._synced: Optional[str] = None
             # Snapshot commits whose tree and blobs are in the mirror.
             self._complete: set = set()
@@ -1483,7 +1524,7 @@ def register_lakeflow_source(spark):
             with _FETCH_LOCK:
                 self._ensure_mirror()
                 refs, head_target, _ = remote if remote is not None else self.remote_refs()
-                if not force and tip_digest(refs) == self._synced:
+                if not force and object_digest(refs) == self._synced:
                     return
                 started = time.monotonic()
                 _LOGGER.info("git fetch starting for %s (%s mirror)", self.url, self.kind)
@@ -1497,7 +1538,7 @@ def register_lakeflow_source(spark):
                 if head_target and head_target.startswith("refs/heads/"):
                     if self._ref_exists(head_target):
                         self._run(["symbolic-ref", "HEAD", head_target])
-                self._synced = tip_digest(self.local_refs())
+                self._synced = object_digest(self.local_refs())
                 _LOGGER.info(
                     "git fetch finished for %s in %.1fs", self.url, time.monotonic() - started
                 )
@@ -1686,7 +1727,8 @@ def register_lakeflow_source(spark):
             StructField("author_at", TimestampType(), True),
             StructField("committer_name", StringType(), True),
             StructField("committer_email", StringType(), True),
-            StructField("committer_at", TimestampType(), False),
+            # NULL when git dates the commit outside years 1 to 9999.
+            StructField("committer_at", TimestampType(), True),
             StructField("subject", StringType(), True),
             StructField("message", StringType(), True),
             StructField("is_merge", BooleanType(), True),
@@ -1703,7 +1745,8 @@ def register_lakeflow_source(spark):
             StructField("additions", LongType(), True),
             StructField("deletions", LongType(), True),
             StructField("is_binary", BooleanType(), True),
-            StructField("committer_at", TimestampType(), False),
+            # NULL when git dates the commit outside years 1 to 9999.
+            StructField("committer_at", TimestampType(), True),
         ]
     )
 
@@ -2005,16 +2048,23 @@ def register_lakeflow_source(spark):
             repo = self._use(
                 _mirror_for(options.repo_url, self._auth, need_full=table_name == "file_changes")
             )
+            selection = _history_selection(options)
+            if start.get("selection") != selection:
+                # The selection changed (since, branches or include_tags). Commits that the old
+                # selection skipped are already marked as walked, so the walk starts over. The
+                # cdc upsert on the primary key absorbs the rows that come again.
+                start = {}
             pinned = start.get("target")
             if pinned is None:
                 # The first call of a trigger always asks the remote. Unchanged tips end the read
                 # here, with no fetch and no walk.
                 remote = repo.remote_refs()
                 selected = tip_digest(_select_refs(remote[0], options))
-                if "tips_digest" in start and start["tips_digest"] == selected:
+                if start.get("tips_digest") == selected:
                     return iter(()), {
                         "completed": dict(start.get("completed") or {}),
                         "tips_digest": selected,
+                        "selection": selection,
                     }
                 repo.ensure_fetched(remote=remote)
             elif not _pinned_walk_is_local(repo, start):
@@ -2027,11 +2077,12 @@ def register_lakeflow_source(spark):
             if pinned is None:
                 # Once the tips are fully read, return the same offset so the trigger ends.
                 if live == completed:
-                    return iter(()), {"completed": completed, "tips_digest": mirror_digest}
-                target = live
-                exclude = sorted(repo.present_objects(completed.values()))
-                skip = 0
-                digest = mirror_digest
+                    return iter(()), {
+                        "completed": completed,
+                        "tips_digest": mirror_digest,
+                        "selection": selection,
+                    }
+                target, exclude, skip, digest = _restart_walk(repo, completed, live, mirror_digest)
             else:
                 target = dict(pinned)
                 exclude = list(start.get("exclude") or [])
@@ -2041,10 +2092,9 @@ def register_lakeflow_source(spark):
                 if not set(target.values()) <= present:
                     # The pinned tips were force-pushed away and are gone from the mirror.
                     _LOGGER.warning("pinned tips for %s are gone; restarting the walk", repo.url)
-                    target = live
-                    exclude = sorted(repo.present_objects(completed.values()))
-                    skip = 0
-                    digest = mirror_digest
+                    target, exclude, skip, digest = _restart_walk(
+                        repo, completed, live, mirror_digest
+                    )
                 else:
                     kept = [sha for sha in exclude if sha in present]
                     if len(kept) != len(exclude):
@@ -2052,11 +2102,13 @@ def register_lakeflow_source(spark):
 
             shas = sorted(set(target.values()))
             if not shas:
-                return iter(()), {"completed": target, "tips_digest": digest}
+                return iter(()), {"completed": target, "tips_digest": digest, "selection": selection}
 
             extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
             if options.since:
-                extra.append(f"--since={options.since}")
+                # --since stops the walk at the first older commit, which hides in-range commits
+                # behind a skewed date. The filter form reads the whole range.
+                extra.append(f"--since-as-filter={options.since}")
             raw = repo.log(extra, shas, exclude, skip, options.batch)
             if table_name == "commits":
                 rows = parse_commit_records(raw, repo.url)
@@ -2065,7 +2117,7 @@ def register_lakeflow_source(spark):
                 count, rows = parse_change_records(raw, repo.url)
 
             if count < options.batch:
-                return iter(rows), {"completed": target, "tips_digest": digest}
+                return iter(rows), {"completed": target, "tips_digest": digest, "selection": selection}
             # ``completed`` travels with the walk so a restart after a force push still
             # excludes what was already ingested.
             return iter(rows), {
@@ -2074,7 +2126,22 @@ def register_lakeflow_source(spark):
                 "exclude": exclude,
                 "skip": skip + count,
                 "tips_digest": digest,
+                "selection": selection,
             }
+
+
+    def _history_selection(options: _Options) -> dict:
+        """The commits a history walk selects, in the JSON form an offset stores."""
+        return {
+            "since": options.since,
+            "branches": sorted(options.branches) if options.branches is not None else None,
+            "include_tags": options.include_tags,
+        }
+
+
+    def _restart_walk(repo: GitRepo, completed: dict, live: dict, mirror_digest: str) -> tuple:
+        """A walk from the live tips that excludes what the completed tips reach."""
+        return live, sorted(repo.present_objects(completed.values())), 0, mirror_digest
 
 
     def _base_endpoint_option(options: dict, auth: GitAuth) -> Optional[tuple]:

@@ -21,7 +21,8 @@ COMMITS_SCHEMA = StructType(
         StructField("author_at", TimestampType(), True),
         StructField("committer_name", StringType(), True),
         StructField("committer_email", StringType(), True),
-        StructField("committer_at", TimestampType(), False),
+        # NULL when git dates the commit outside years 1 to 9999.
+        StructField("committer_at", TimestampType(), True),
         StructField("subject", StringType(), True),
         StructField("message", StringType(), True),
         StructField("is_merge", BooleanType(), True),
@@ -38,7 +39,8 @@ FILE_CHANGES_SCHEMA = StructType(
         StructField("additions", LongType(), True),
         StructField("deletions", LongType(), True),
         StructField("is_binary", BooleanType(), True),
-        StructField("committer_at", TimestampType(), False),
+        # NULL when git dates the commit outside years 1 to 9999.
+        StructField("committer_at", TimestampType(), True),
     ]
 )
 

@@ -269,16 +269,23 @@ class GitLakeflowConnect(LakeflowConnect):
         repo = self._use(
             _mirror_for(options.repo_url, self._auth, need_full=table_name == "file_changes")
         )
+        selection = _history_selection(options)
+        if start.get("selection") != selection:
+            # The selection changed (since, branches or include_tags). Commits that the old
+            # selection skipped are already marked as walked, so the walk starts over. The
+            # cdc upsert on the primary key absorbs the rows that come again.
+            start = {}
         pinned = start.get("target")
         if pinned is None:
             # The first call of a trigger always asks the remote. Unchanged tips end the read
             # here, with no fetch and no walk.
             remote = repo.remote_refs()
             selected = tip_digest(_select_refs(remote[0], options))
-            if "tips_digest" in start and start["tips_digest"] == selected:
+            if start.get("tips_digest") == selected:
                 return iter(()), {
                     "completed": dict(start.get("completed") or {}),
                     "tips_digest": selected,
+                    "selection": selection,
                 }
             repo.ensure_fetched(remote=remote)
         elif not _pinned_walk_is_local(repo, start):
@@ -291,11 +298,12 @@ class GitLakeflowConnect(LakeflowConnect):
         if pinned is None:
             # Once the tips are fully read, return the same offset so the trigger ends.
             if live == completed:
-                return iter(()), {"completed": completed, "tips_digest": mirror_digest}
-            target = live
-            exclude = sorted(repo.present_objects(completed.values()))
-            skip = 0
-            digest = mirror_digest
+                return iter(()), {
+                    "completed": completed,
+                    "tips_digest": mirror_digest,
+                    "selection": selection,
+                }
+            target, exclude, skip, digest = _restart_walk(repo, completed, live, mirror_digest)
         else:
             target = dict(pinned)
             exclude = list(start.get("exclude") or [])
@@ -305,10 +313,9 @@ class GitLakeflowConnect(LakeflowConnect):
             if not set(target.values()) <= present:
                 # The pinned tips were force-pushed away and are gone from the mirror.
                 _LOGGER.warning("pinned tips for %s are gone; restarting the walk", repo.url)
-                target = live
-                exclude = sorted(repo.present_objects(completed.values()))
-                skip = 0
-                digest = mirror_digest
+                target, exclude, skip, digest = _restart_walk(
+                    repo, completed, live, mirror_digest
+                )
             else:
                 kept = [sha for sha in exclude if sha in present]
                 if len(kept) != len(exclude):
@@ -316,11 +323,13 @@ class GitLakeflowConnect(LakeflowConnect):
 
         shas = sorted(set(target.values()))
         if not shas:
-            return iter(()), {"completed": target, "tips_digest": digest}
+            return iter(()), {"completed": target, "tips_digest": digest, "selection": selection}
 
         extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
         if options.since:
-            extra.append(f"--since={options.since}")
+            # --since stops the walk at the first older commit, which hides in-range commits
+            # behind a skewed date. The filter form reads the whole range.
+            extra.append(f"--since-as-filter={options.since}")
         raw = repo.log(extra, shas, exclude, skip, options.batch)
         if table_name == "commits":
             rows = parse_commit_records(raw, repo.url)
@@ -329,7 +338,7 @@ class GitLakeflowConnect(LakeflowConnect):
             count, rows = parse_change_records(raw, repo.url)
 
         if count < options.batch:
-            return iter(rows), {"completed": target, "tips_digest": digest}
+            return iter(rows), {"completed": target, "tips_digest": digest, "selection": selection}
         # ``completed`` travels with the walk so a restart after a force push still
         # excludes what was already ingested.
         return iter(rows), {
@@ -338,7 +347,22 @@ class GitLakeflowConnect(LakeflowConnect):
             "exclude": exclude,
             "skip": skip + count,
             "tips_digest": digest,
+            "selection": selection,
         }
+
+
+def _history_selection(options: _Options) -> dict:
+    """The commits a history walk selects, in the JSON form an offset stores."""
+    return {
+        "since": options.since,
+        "branches": sorted(options.branches) if options.branches is not None else None,
+        "include_tags": options.include_tags,
+    }
+
+
+def _restart_walk(repo: GitRepo, completed: dict, live: dict, mirror_digest: str) -> tuple:
+    """A walk from the live tips that excludes what the completed tips reach."""
+    return live, sorted(repo.present_objects(completed.values())), 0, mirror_digest
 
 
 def _base_endpoint_option(options: dict, auth: GitAuth) -> Optional[tuple]:

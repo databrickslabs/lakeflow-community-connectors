@@ -16,7 +16,7 @@ Set `auth_type` to choose how the connector authenticates. It defaults to `none`
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `base_url` | string | Yes for `https_token` and `ssh_key` | The host that receives the credentials. For `https_token`, an `https://` origin such as `https://github.com`. For `ssh_key`, an `ssh://` URL or an ssh host such as `git@github.com`, matched by host and port. Every table's `repo_url` must name this host. |
+| `base_url` | string | Yes for `https_token` and `ssh_key` | The host that receives the credentials. For `https_token`, an `https://` origin such as `https://github.com`. For `ssh_key`, an `ssh://` URL or an ssh host such as `git@github.com` (no colon in that form; use `ssh://host:port` for another port), matched by host and port. Every table's `repo_url` must name this host. |
 | `auth_type` | string | No | `none` (default), `https_token`, or `ssh_key`. |
 | `username` | string | No | Used with `https_token`. Defaults to `x-access-token`. Set it when the host requires a specific account name. |
 | `token` | string (secret) | Yes for `https_token` | Access token sent as the HTTP Basic password. |
@@ -68,6 +68,7 @@ The connection can also be created using the standard Unity Catalog API.
 
 - The first run reads the full history of the selected branches and tags, unless `since` is set.
 - Each run reads only commits that are new since the previous run. A run that finds nothing new emits no rows.
+- Changing `since`, `branches` or `include_tags` restarts the walk on the next run. The run reads the selected history again from the current tips, and the primary key makes the rows already written replace themselves. Rows that the new selection leaves out stay in the destination.
 - Commits are immutable, so `cdc` upserts on the key are safe. Re-emitted rows with the same key replace the earlier copy.
 - Reads are batched by `max_records_per_batch`. A batch that ends in the middle of a history resumes exactly where it stopped.
 - Every run first asks the remote for its branch and tag tips with one `git ls-remote`. If those tips are the ones the previous run finished, the run ends there: nothing is cloned or fetched. Otherwise the connector fetches what changed, once, and then reads the history without fetching again until it is caught up.
@@ -111,10 +112,10 @@ Set these inside `table_configuration`, next to the common options.
 
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
-| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path`. Whitespace and control characters are rejected. |
+| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). Whitespace and control characters are rejected. |
 | `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. |
 | `include_tags` | `commits`, `file_changes` | No | `true` | `true` includes history reachable only from tags. `false` walks only the selected branches. Must be `true` or `false`. |
-| `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. |
+| `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
 | `max_records_per_batch` | `commits`, `file_changes` | No | `10000` for `commits`, `1000` for `file_changes` | Commits read per batch. For `file_changes` every row of a commit stays in the same batch, so a batch can hold more rows than the number of commits given here. Must be a whole number of at least 1. |
 | `ref` | `files` | No | `HEAD` | Branch, tag or commit whose tree is listed. `HEAD` follows the repository's default branch. |
 | `include_content` | `files` | No | `false` | `true` reads each file's contents into `content`, along with `content_sha256`, `is_binary`, `content_is_lossy` and `content_skipped_reason`. Contents are read only for blobs within `max_file_bytes`. Must be `true` or `false`. |
@@ -128,9 +129,9 @@ Options are validated before any git command runs. A bad value raises an error t
 
 | Source value | Databricks type | Notes |
 |---|---|---|
-| Commit SHA, tree SHA, refs, paths, names, emails, messages | `STRING` | Git output is decoded as UTF-8. Invalid bytes are replaced in messages and escaped (`\xNN`) in paths. |
+| Commit SHA, tree SHA, refs, paths, names, emails, messages | `STRING` | Git output is decoded as UTF-8. Invalid bytes are replaced in messages. In paths, each invalid byte is escaped as `\xNN` and a literal backslash is written as `\\`, so two different paths never share one value. |
 | Parent SHAs | `ARRAY<STRING>` | Empty for a root commit. |
-| Author and committer timestamps | `TIMESTAMP` | Converted from git's unix time to UTC. |
+| Author and committer timestamps | `TIMESTAMP` | Converted from git's unix time to UTC. `NULL` when git dates the value outside years 1 to 9999, which git allows; find those rows with `IS NULL`. `committer_at` is the cursor, so a commit with a `NULL` committer time has no cursor value. |
 | Line counts | `BIGINT` | `NULL` for binary files. |
 | Flags (`is_merge`, `is_binary`, `is_annotated`) | `BOOLEAN` | |
 | File size | `BIGINT` | `NULL` for a submodule entry. |
@@ -210,7 +211,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 #### Best Practices
 
-- **Start small.** Begin with `commits` and a `since` date, then widen the range once the run time is known.
+- **Start small.** Begin with `commits` and a `since` date, then widen the range once the run time is known. Widening `since`, or changing `branches` or `include_tags`, re-reads the selected history once.
 - **Keep batches bounded.** The first run of a large repository reads its whole history. Lower `max_records_per_batch` if a batch takes too long or uses too much memory.
 - **Schedule for the repository's pace.** A run with no new commits costs one `ls-remote` (about 2 to 3 seconds). A run with new commits fetches them once.
 - **Snapshot tables are full reads.** `refs`, `tags` and `files` replace the destination on every run. `files` with `include_content` reads every file within `max_file_bytes` on every run, so scope it with `include_paths` where you can.
@@ -286,7 +287,6 @@ Example table configuration:
 - Pull request and notes refs are not fetched.
 - Shallow history is never used for `commits` or `file_changes`. `files` fetches one ref with depth 1, which holds the tree and contents of that ref.
 - `files` is a snapshot and has no incremental mode (see "Why `files` is a snapshot").
-- `ssh_key` has not been tested against a live SSH server in this release; the unit tests cover its URL validation, key-file permissions and host-key settings only.
 - `ssh_key` has not been tested against a live SSH server in this release; the unit tests cover its URL validation, key-file permissions and host-key settings only.
 
 ## References
