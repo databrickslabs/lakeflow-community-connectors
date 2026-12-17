@@ -1611,6 +1611,7 @@ def test_repointed_table_reads_the_same_history_from_its_new_url(tmp_path):
     after, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(copy)}, start=offset)
 
     assert {r["sha"] for r in after} == {first, second}
+    assert {r["repo_url"] for r in after} == {_url(copy)}
 
 
 def test_tag_name_that_is_not_utf8_is_an_error_not_a_collision(tmp_path):
@@ -1629,6 +1630,7 @@ def test_output_that_ends_mid_record_is_an_error_not_a_partial_row(tmp_path, mon
     repo = _init_repo(tmp_path / "r")
     _commit(repo, "c1", files={"a": "1"})
     mirror = GitRepo(_url(repo), GitAuth(), KIND_FULL)
+    mirror._ensure_mirror()  # pylint: disable=protected-access
     monkeypatch.setattr(mirror, "_argv", lambda args: ["printf", "truncated"])
 
     with pytest.raises(GitCommandError, match="middle of a record"):
@@ -1655,3 +1657,107 @@ def test_mirror_whose_setup_failed_partway_is_set_up_again_on_the_next_read(tmp_
 
     records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
     assert len(records) == 1
+
+
+def test_failed_git_exit_is_reported_before_a_cut_short_record(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    mirror = GitRepo(_url(repo), GitAuth(), KIND_FULL)
+    mirror._ensure_mirror()  # pylint: disable=protected-access
+    monkeypatch.setattr(mirror, "_argv", lambda args: ["sh", "-c", "printf truncated; exit 3"])
+
+    with pytest.raises(GitCommandError, match="exit 3"):
+        list(mirror.stream_nul_records(["ls-tree"]))
+
+
+def test_selection_with_no_branches_left_keeps_the_exclusion_set(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "main", files={"m": "1"})
+    _git(repo, "checkout", "-q", "-b", "side")
+    side = _commit(repo, "side", files={"s": "2"})
+    _git(repo, "checkout", "-q", "main")
+    options = {"repo_url": _url(repo), "branches": "side", "include_tags": "false"}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    assert offset["completed"] == {"refs/heads/side": side}
+    _git(repo, "branch", "-D", "side")
+
+    records, offset_after = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert records == []
+    # The walk read `side` before it was deleted; an empty selection must not forget that.
+    assert offset_after["completed"] == {"refs/heads/side": side}
+
+
+def test_files_listing_longer_than_one_read_matches_git_ls_tree(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    long_name = "n" * 120
+    files = {f"d{i // 100}/{long_name}-{i:05d}.txt": "x" for i in range(2000)}
+    _commit(repo, "many files", files=files)
+    # ls-tree output is about 400 KB here, several 64 KiB reads, so records straddle reads.
+    expected = set(_git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+
+    got = {r["path"] for r in _files(_url(repo))}
+
+    assert len(expected) == 2000
+    assert got == expected
+
+
+def test_rebuilt_mirror_keeps_its_partial_clone_setting(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    url = _url(repo)
+    real_config = GitRepo._config
+    failed_once = []
+
+    def fail_first_config(self, *args):
+        if not failed_once:
+            failed_once.append(True)
+            raise GitCommandError("simulated failure while configuring the mirror")
+        return real_config(self, *args)
+
+    monkeypatch.setattr(GitRepo, "_config", fail_first_config)
+    with pytest.raises(GitCommandError):
+        GitLakeflowConnect({}).read_table("commits", {}, {"repo_url": url})
+    monkeypatch.setattr(GitRepo, "_config", real_config)
+
+    _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+
+    assert _git(_mirror_dir(url), "config", "remote.origin.partialclonefilter") == "tree:0"
+
+
+@pytest.mark.parametrize("table", ["commits", "file_changes"])
+def test_since_includes_a_commit_dated_exactly_at_the_bound(tmp_path, table):
+    repo = _init_repo(tmp_path / "r")
+    bound = 1_704_067_200  # 2024-01-01T00:00:00Z
+    just_before = _commit(repo, "one second before", files={"a": "1"}, when=bound - 1)
+    at_bound = _commit(repo, "at the bound", files={"b": "2"}, when=bound)
+    _commit(repo, "after", files={"c": "3"}, when=bound + 3600)
+
+    records, _ = _drain(
+        GitLakeflowConnect({}),
+        table,
+        {"repo_url": _url(repo), "since": "2024-01-01T00:00:00Z"},
+    )
+
+    shas = {r["sha"] for r in records}
+    assert at_bound in shas
+    assert just_before not in shas
+
+
+def test_transient_git_failure_while_peeling_a_tag_is_an_error_not_unpeelable(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    _git(repo, "tag", "-a", "nested", "-m", "nested")
+    mirror = GitRepo(_url(repo), GitAuth(), KIND_FULL)
+    mirror._ensure_mirror()  # pylint: disable=protected-access
+    real_run = GitRepo._run
+
+    def busy_on_rev_parse(self, args, stdin=None, lazy=False):
+        if args[:1] == ["rev-parse"]:
+            # 128 is git's fatal-error code, not the "does not resolve" exit of rev-parse.
+            raise GitCommandError("git rev-parse failed (exit 128): index.lock busy", 128)
+        return real_run(self, args, stdin=stdin, lazy=lazy)
+
+    monkeypatch.setattr(GitRepo, "_run", busy_on_rev_parse)
+    with pytest.raises(GitCommandError, match="index.lock busy"):
+        mirror.peel("refs/tags/nested")

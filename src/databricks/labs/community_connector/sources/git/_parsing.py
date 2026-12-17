@@ -55,7 +55,7 @@ def _text(raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
-def _ref_text(raw: bytes) -> str:
+def decode_ref_text(raw: bytes) -> str:
     """A ref name as text. Replacing invalid bytes could merge two refs into one."""
     try:
         return raw.decode("utf-8")
@@ -190,7 +190,7 @@ def parse_ref_records(raw: bytes, peel: Callable[[str], Optional[tuple]]) -> lis
     for start in range(0, len(parts) - 8, 9):
         fields = [_text(part) for part in parts[start : start + 9]]
         # for-each-ref ends each record with a newline, so the next refname is prefixed by one.
-        fields[0] = _ref_text(parts[start].lstrip(b"\n"))
+        fields[0] = decode_ref_text(parts[start].lstrip(b"\n"))
         refname, objectname, objecttype, peeled, peeled_type = fields[:5]
         tagger_name, tagger_email, tagger_date, contents = fields[5:9]
         is_branch = refname.startswith("refs/heads/")

@@ -728,7 +728,7 @@ def register_lakeflow_source(spark):
         return raw.decode("utf-8", "replace")
 
 
-    def _ref_text(raw: bytes) -> str:
+    def decode_ref_text(raw: bytes) -> str:
         """A ref name as text. Replacing invalid bytes could merge two refs into one."""
         try:
             return raw.decode("utf-8")
@@ -863,7 +863,7 @@ def register_lakeflow_source(spark):
         for start in range(0, len(parts) - 8, 9):
             fields = [_text(part) for part in parts[start : start + 9]]
             # for-each-ref ends each record with a newline, so the next refname is prefixed by one.
-            fields[0] = _ref_text(parts[start].lstrip(b"\n"))
+            fields[0] = decode_ref_text(parts[start].lstrip(b"\n"))
             refname, objectname, objecttype, peeled, peeled_type = fields[:5]
             tagger_name, tagger_email, tagger_date, contents = fields[5:9]
             is_branch = refname.startswith("refs/heads/")
@@ -971,7 +971,15 @@ def register_lakeflow_source(spark):
 
 
     class GitCommandError(RuntimeError):
-        """A git command failed. The message has credentials redacted."""
+        """A git command failed. The message has credentials redacted.
+
+        ``returncode`` is git's exit status, or None when the command never reported one
+        (a timeout). Callers that treat one status as an expected answer check it.
+        """
+
+        def __init__(self, message: str, returncode: Optional[int] = None) -> None:
+            super().__init__(message)
+            self.returncode = returncode
 
 
     def _process_root() -> Path:
@@ -1194,15 +1202,6 @@ def register_lakeflow_source(spark):
     _READY_MARKER = "lakeflow-ready"
 
 
-    def _ref_output_text(out: bytes) -> str:
-        """ls-remote output as text. Ref names must decode: replacing bytes could merge two refs."""
-        try:
-            return out.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError(
-                "git returned a branch or tag name that is not valid UTF-8, which this connector "
-                "cannot read; rename that ref to read the repository"
-            ) from None
 
 
     def tip_value(ref: dict) -> str:
@@ -1420,7 +1419,9 @@ def register_lakeflow_source(spark):
 
         def _failure(self, args: list[str], returncode: int, stderr: bytes) -> GitCommandError:
             text = self.redact(stderr.decode("utf-8", "replace")).strip()
-            return GitCommandError(f"git {args[0]} failed (exit {returncode}) for {self.url}: {text}")
+            return GitCommandError(
+                f"git {args[0]} failed (exit {returncode}) for {self.url}: {text}", returncode
+            )
 
         def stream_nul_records(self, args: list[str]) -> Iterator[bytes]:
             """Yield NUL-terminated records from a git command without holding its whole output."""
@@ -1438,23 +1439,20 @@ def register_lakeflow_source(spark):
                 timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill_on_timeout)
                 timer.daemon = True
                 timer.start()
+                pending = b""
                 try:
-                    pending = b""
                     while True:
                         chunk = proc.stdout.read(1 << 16)
                         if not chunk:
                             break
                         *complete, pending = (pending + chunk).split(b"\0")
                         yield from complete
-                    if pending:
-                        # Every record ends with NUL, so unterminated bytes mean a cut-short output.
-                        raise GitCommandError(
-                            f"git {args[0]} output ended in the middle of a record for {self.url}"
-                        )
                 finally:
                     timer.cancel()
                     proc.stdout.close()
                     return_code = proc.wait()
+                # Decided after the process ends, so a timeout or a git failure is reported as such
+                # rather than as the cut-short output it usually causes.
                 if timed_out.is_set():
                     raise GitCommandError(
                         f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
@@ -1462,6 +1460,11 @@ def register_lakeflow_source(spark):
                 if return_code != 0:
                     stderr_file.seek(0)
                     raise self._failure(args, return_code, stderr_file.read())
+                if pending:
+                    # Every record ends with NUL, so unterminated bytes mean a cut-short output.
+                    raise GitCommandError(
+                        f"git {args[0]} output ended in the middle of a record for {self.url}"
+                    )
 
         @contextmanager
         def blob_reader(self) -> Iterator[Callable[[str], bytes]]:
@@ -1618,7 +1621,7 @@ def register_lakeflow_source(spark):
             out = self._run(
                 ["ls-remote", "--symref", self.url, "HEAD", "refs/heads/*", "refs/tags/*"], lazy=True
             )
-            return parse_ls_remote(_ref_output_text(out))
+            return parse_ls_remote(decode_ref_text(out))
 
         def resolve_remote_ref(self, ref: str) -> Optional[tuple]:
             """``(remote_name, commit_sha)`` of a branch, tag or HEAD on the remote, or None.
@@ -1635,7 +1638,7 @@ def register_lakeflow_source(spark):
             else:
                 names = (f"refs/tags/{ref}", f"refs/heads/{ref}")
             out = self._run(["ls-remote", "--symref", self.url, *names], lazy=True)
-            refs, _, head_sha = parse_ls_remote(_ref_output_text(out))
+            refs, _, head_sha = parse_ls_remote(decode_ref_text(out))
             if names == ("HEAD",):
                 return ("HEAD", head_sha) if head_sha else None
             tips = {r["ref_name"]: tip_value(r) for r in refs}
@@ -1672,14 +1675,18 @@ def register_lakeflow_source(spark):
                 sha = self._run(
                     ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{}}"]
                 ).decode("ascii").strip()
-            except GitCommandError:
-                return None
+            except GitCommandError as error:
+                # With --quiet, rev-parse exits 1 when the name does not resolve. Any other failure
+                # (a lock, I/O, a crash) is not an answer about the ref, so it is raised.
+                if error.returncode == 1:
+                    return None
+                raise
             if not sha:
                 return None
-            try:
-                kind = self._run(["cat-file", "-t", sha]).decode("ascii").strip()
-            except GitCommandError:
-                kind = "missing"
+            # --batch-check reports a missing object as text, so only a real failure raises.
+            kind = self._run(
+                ["cat-file", "--batch-check=%(objecttype)"], stdin=f"{sha}\n".encode("ascii")
+            ).decode("ascii").strip()
             return sha, kind
 
         def resolve_commit(self, rev: str) -> str:
@@ -2147,7 +2154,9 @@ def register_lakeflow_source(spark):
 
             shas = sorted(set(target.values()))
             if not shas:
-                return iter(()), _history_offset(selection, target, digest)
+                # No selected ref reaches a commit (a branch was deleted, say). The exclusions the
+                # offset holds are commits already read, so they are kept for when refs return.
+                return iter(()), _history_offset(selection, completed, digest)
 
             extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
             if options.since:

@@ -233,21 +233,21 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 These numbers come from a driver that starts a new process for each run, as a pipeline does. They were measured with git 2.54 on a development machine over the network to `github.com`. Serverless timings will differ. The shape should hold: a run's cost depends on what changed, not on the size of the repository.
 
-| Run | Repository | Before | After |
-|---|---|---|---|
-| `commits`, first run (all history) | `git/git` (86,702 commits) | 44.6 s | 15.2 s |
-| `commits`, run with no new commits (fresh process) | `git/git` | 40.0 s | 2.5 s |
-| `commits`, first run | `pallets/flask` (5,607 commits) | 10.9 s | 8.4 s |
-| `commits`, run with no new commits (fresh process) | `pallets/flask` | 7.1 s | 2.3 s |
-| `file_changes`, full history (17,278 rows) | `pallets/flask` | 12.4 s | 10.8 s |
-| `file_changes`, full history (279,811 rows) | `git/git` | not measured | 105 s |
-| `files` at `HEAD`, no contents | `git/git` (4,880 files) | 38.2 s | 8.6 s |
-| `files` at `HEAD`, no contents | `pallets/flask` (236 files) | 7.2 s | 5.6 s |
-| `files` at `HEAD`, `include_content` | `git/git` | not available | 7.5 s (48 MB of text) |
-| `files` at `HEAD`, `include_content` | `pallets/flask` | not available | 5.8 s |
+| Run | Repository | Time |
+|---|---|---|
+| `commits`, first run (all history) | `git/git` (86,702 commits) | 15.2 s |
+| `commits`, run with no new commits (fresh process) | `git/git` | 2.5 s |
+| `commits`, first run | `pallets/flask` (5,607 commits) | 8.4 s |
+| `commits`, run with no new commits (fresh process) | `pallets/flask` | 2.3 s |
+| `file_changes`, full history (17,278 rows) | `pallets/flask` | 10.8 s |
+| `file_changes`, full history (279,811 rows) | `git/git` | 105 s |
+| `files` at `HEAD`, no contents | `git/git` (4,880 files) | 8.6 s |
+| `files` at `HEAD`, no contents | `pallets/flask` (236 files) | 5.6 s |
+| `files` at `HEAD`, `include_content` | `git/git` | 7.5 s (48 MB of text) |
+| `files` at `HEAD`, `include_content` | `pallets/flask` | 5.8 s |
 
-- "Before" is the previous version of this connector. Its `file_changes` run on `git/git` was not measured, because each of its 87 pages re-fetched the repository (3.7 to 4.9 s each in an earlier run), which would have taken several minutes and more clones of a large repository. The 105 s "after" figure includes one full clone of about 40 s.
-- Each run with new commits costs one `ls-remote` plus one fetch of what changed, and the fetch is shared by every page of the walk. Before, every page of a walk fetched again.
+- The `file_changes` run on `git/git` includes one full clone of about 40 s of its 105 s. A run that reads one page at a time would fetch again on every page, which is why the fetch is shared by the whole walk.
+- Each run with new commits costs one `ls-remote` plus one fetch of what changed, and the fetch is shared by every page of the walk.
 - The `ls-remote` round trip is about 2.3 to 2.6 s on both repositories, whatever the number of refs, so that is the floor of a run with nothing to do.
 - Partial mirrors cut the clone cost. `commits` and `tags` download commits and tag objects but not trees (`--filter=tree:0`, 7.1 s and 38 MB for `git/git` in an earlier measurement). `file_changes` needs every blob to count lines, so it uses a full mirror. `files` fetches only the ref it lists, with depth 1 (7.4 s for `git/git` in the same measurement). `refs` needs no mirror at all.
 - Within one process, the mirrors are shared. A full mirror that already holds a commit serves `files` and `commits` too, so a pipeline that reads several tables from one repository clones it once for each kind of mirror it needs.
@@ -288,6 +288,7 @@ Example table configuration:
 - Shallow history is never used for `commits` or `file_changes`. `files` fetches one ref with depth 1, which holds the tree and contents of that ref.
 - `files` is a snapshot and has no incremental mode (see "Why `files` is a snapshot").
 - `ssh_key` has not been tested against a live SSH server in this release; the unit tests cover its URL validation, key-file permissions and host-key settings only.
+- A commit or tag message that contains a NUL byte is read only up to that byte. Git's own porcelain never writes one, but plumbing commands such as `git hash-object` can, and the connector does not flag the shortened message.
 - A branch or tag whose name is not valid UTF-8 makes every `refs`, `tags` and history read fail with an error that says so. Rename the ref to read the repository.
 - A git command that runs longer than 15 minutes is stopped as a whole, including the time the pipeline takes to consume its rows. A very large first fetch, or a `files` read with `include_content` on a very large tree, can therefore never finish within that limit.
 

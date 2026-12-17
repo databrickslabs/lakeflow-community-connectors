@@ -46,7 +46,7 @@ git fetch --prune --quiet --no-write-fetch-head [--filter=tree:0] origin \
 git symbolic-ref HEAD refs/heads/<default>                     # set only if that ref exists
 ```
 
-The fetch runs only when the remote's tips differ from the tips the mirror was last fetched to. The tips are compared as a digest of `ref name -> tip`, where a tag's tip is its fully peeled object, and the same digest is computed from the mirror and from `ls-remote`. `--prune` removes local branches and tags deleted upstream, and the `+` makes force-pushed refs update. A fresh bare repository's HEAD names `master`, which usually does not exist, so the connector points HEAD at the remote default. Without this, `ref=HEAD` does not resolve.
+The fetch runs only when the remote's tips differ from the tips the mirror was last fetched to. The refs are compared as a digest of `ref name -> target`, where a tag's target is the tag object itself, not the commit it peels to. The same digest is computed from the mirror and from `ls-remote`. A tag re-created on the same commit therefore changes the digest and triggers a fetch, which refreshes the `tags` table. History reads use a separate digest of the peeled commit tips. `--prune` removes local branches and tags deleted upstream, and the `+` makes force-pushed refs update. A fresh bare repository's HEAD names `master`, which usually does not exist, so the connector points HEAD at the remote default. Without this, `ref=HEAD` does not resolve.
 
 For `files` with a branch, tag or HEAD ref, the connector fetches one ref:
 

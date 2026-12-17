@@ -324,7 +324,9 @@ class GitLakeflowConnect(LakeflowConnect):
 
         shas = sorted(set(target.values()))
         if not shas:
-            return iter(()), _history_offset(selection, target, digest)
+            # No selected ref reaches a commit (a branch was deleted, say). The exclusions the
+            # offset holds are commits already read, so they are kept for when refs return.
+            return iter(()), _history_offset(selection, completed, digest)
 
         extra = [CHANGE_FORMAT, *CHANGE_ARGS] if table_name == "file_changes" else [COMMIT_FORMAT]
         if options.since:
