@@ -315,6 +315,10 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   read a record twice when a new record with that cursor value is inserted ahead of the
   current position during the walk. Cursor, next-link and next-URL walks are not
   affected.
+- A lookback window that spans more pages than the page budget (`max_pages` times 10)
+  stops every read with an error before it reaches a new record, so the table does not
+  advance until the window or the budget is changed. Keep `cursor_lookback_seconds` small
+  relative to the page size and `max_pages`.
 - A cursor value shared by more records than one batch is walked again from its start
   on every batch, and its offset holds one identity per record. For a very large tie
   group, the cost grows with its size, and a read fails once the group needs more pages

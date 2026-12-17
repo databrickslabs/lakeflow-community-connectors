@@ -1927,14 +1927,18 @@ def test_extra_headers_are_not_sent_to_a_document_server_on_another_host_without
 
 
 def test_identical_rows_without_a_key_are_all_read_across_batch_cuts():
+    # No id column, so the identity is the whole declared record, not a primary key.
     connector = _connector(_op(list_path="/items", op_id="listItems", items={
         "type": "object",
         "properties": {
             "updated_at": {"type": "string", "format": "date-time"},
             "total": {"type": "number"},
-            "id": {"type": "integer"},
         },
     }))
+    assert connector.read_table_metadata(
+        "listItems",
+        {"cursor_field": "updated_at", "cursor_param": "since", "ingestion_type": "append"},
+    )["primary_keys"] == []
     rows = [
         {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
         {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
@@ -1953,7 +1957,7 @@ def test_identical_rows_without_a_key_are_all_read_across_batch_cuts():
     assert [r["total"] for r in records] == [5.0, 5.0, 1.0]
 
 
-def test_a_tie_group_spanning_more_than_ten_pages_of_repeats_fails_with_a_clear_error():
+def test_a_tie_group_needing_more_pages_than_the_budget_fails_with_a_clear_error():
     rows = [{"id": i, "updated_at": "2026-03-01T10:00:00Z"} for i in range(1, 13)]
     connector = _connector(PETSTORE_OPENAPI3, max_pages="1")
     seen = [_digest_of_id(i) for i in range(1, 13)]
@@ -1970,3 +1974,23 @@ def _digest_of_id(identifier):
     """The digest the connector stores for a primary-key record with this id."""
     encoded = json.dumps([identifier], sort_keys=True, default=str).encode()
     return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def test_row_keys_ignore_undeclared_fields_inside_declared_nested_objects_and_arrays():
+    item = {
+        "type": "object",
+        "properties": {
+            "term": {"type": "string"},
+            "meta": {"type": "object", "properties": {"href": {"type": "string"}}},
+            "links": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"href": {"type": "string"}}},
+            },
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    first = {"term": "Rain", "meta": {"href": "a", "sig": 1}, "links": [{"href": "b", "sig": 1}]}
+    second = {"term": "Rain", "meta": {"href": "a", "sig": 2}, "links": [{"href": "b", "sig": 2}]}
+    before = [r[ROW_KEY] for r in _read_terms(connector, [first])]
+    after = [r[ROW_KEY] for r in _read_terms(connector, [second])]
+    assert before == after
