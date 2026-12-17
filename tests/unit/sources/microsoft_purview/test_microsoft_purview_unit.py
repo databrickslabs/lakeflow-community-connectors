@@ -328,14 +328,24 @@ class TestSkipTopPaginate:
         assert [r["id"] for r in out] == ["a", "b"]
         assert session.calls[1] == ("https://x/p2", None)
 
-    def test_server_ignoring_skip_does_not_loop_forever(self):
-        """Guard: a server that ignores skip returns the same page again; stop
-        instead of re-reading it indefinitely."""
+    def test_server_ignoring_skip_raises(self):
+        """Guard: a server that ignores skip returns the same page again. Fail
+        instead of ending the read early as if the table were complete."""
         same = {"value": self._recs("a", "b")}
         session = _Session([_Resp(json_body=same), _Resp(json_body=same)])
-        out = list(skip_top_paginate(session, "https://x/t", {"top": "2"}, "t"))
+        out = []
+        with pytest.raises(RuntimeError, match="repeated the previous page for terms"):
+            out.extend(skip_top_paginate(session, "https://x/t", {"top": "2"}, "terms"))
         assert [r["id"] for r in out] == ["a", "b"]
-        assert len(session.calls) == 2
+        assert [p["skip"] for _, p in session.calls] == ["0", "2"]
+
+    def test_pages_that_only_start_with_the_same_id_are_read_on(self):
+        # The simulator's synthesized future records reuse one ID, so two pages
+        # can start with it without the server ignoring skip.
+        pages = [{"value": self._recs("f", "f"), "count": 3}, {"value": self._recs("f"), "count": 3}]
+        session = _Session([_Resp(json_body=b) for b in pages])
+        out = list(skip_top_paginate(session, "https://x/t", {"top": "2"}, "terms"))
+        assert [r["id"] for r in out] == ["f", "f", "f"]
 
 
 # --------------------------------------------------------------------------- #
@@ -1031,7 +1041,8 @@ class TestDataQualityTables:
     def test_an_asset_linked_by_two_products_is_looked_up_once(self):
         def products(url, params):
             rows = [{"id": p, "domain": _SUB} for p in ("prod-1", "prod-2")]
-            return _Resp(json_body={"value": rows if params["domainId"] == _SUB else []})
+            rows = rows if params["domainId"] == _SUB else []
+            return _Resp(json_body={"value": rows, "count": len(rows)})
 
         conn = _dq(_routes(**{"dataProducts$": products}))
         rows = {(r["dataProductId"], r["assetId"]): r["fqn"] for r in _read(conn, "dq_assets")}
@@ -1148,7 +1159,8 @@ class TestDataQualityTables:
         # duplicate row inside one response is kept once.
         def products(url, params):
             rows = [{"id": p, "domain": _SUB} for p in ("prod-1", "prod-2")]
-            return _Resp(json_body={"value": rows if params["domainId"] == _SUB else []})
+            rows = rows if params["domainId"] == _SUB else []
+            return _Resp(json_body={"value": rows, "count": len(rows)})
 
         def relationships(url, params):
             assets = ["cat-1", "cat-2"] if "/prod-1/" in url else ["cat-1"]
@@ -1183,7 +1195,7 @@ class TestDataQualityTables:
         def products(url, params):
             owner = {"grand-1": "prod-g", "other-1": "prod-o"}.get(params["domainId"])
             rows = [{"id": owner, "domain": params["domainId"]}] if owner else []
-            return _Resp(json_body={"value": rows})
+            return _Resp(json_body={"value": rows, "count": len(rows)})
 
         conn = _dq(
             _routes(**{"businessdomains": _ok({"value": domains}), "dataProducts$": products})

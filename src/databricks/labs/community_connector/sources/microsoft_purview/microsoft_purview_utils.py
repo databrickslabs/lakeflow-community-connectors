@@ -177,11 +177,13 @@ def skip_top_paginate(
     * If a response ever does carry a ``nextLink``, it is followed instead
       (it already embeds ``skip``/``top``), so the helper works with either
       continuation shape. A ``nextLink`` already followed raises.
-    * Guard: if a page repeats the previous page's first record (a server
-      ignoring ``skip``), stop rather than loop forever re-reading it.
+    * Guard: if a page repeats the previous page record for record (a server
+      ignoring ``skip``), raise rather than loop forever re-reading it or end
+      the read early as if the collection were complete. Only a whole page
+      counts: two pages that merely start with the same ID are read on.
     """
     skip = 0
-    prev_first_id: Any = None
+    prev_ids: list[Any] | None = None
     next_url: str | None = None
     seen: set[str] = set()
     while True:
@@ -202,10 +204,13 @@ def skip_top_paginate(
             if next_url:
                 continue
             return
-        first_id = batch[0].get("id") if isinstance(batch[0], dict) else None
-        if first_id is not None and first_id == prev_first_id:
-            return
-        prev_first_id = first_id
+        ids = [r.get("id") if isinstance(r, dict) else None for r in batch]
+        if ids == prev_ids and any(i is not None for i in ids):
+            raise RuntimeError(
+                f"Microsoft Purview API repeated the previous page for {label}; "
+                "the server may be ignoring skip"
+            )
+        prev_ids = ids
 
         yield from batch
         skip += len(batch)
