@@ -1078,3 +1078,53 @@ def test_override_start_overflowing_in_the_series_zone_leaves_the_master_intact(
     assert not any((row["start_at"] or "").startswith("9999") for row in rows)
     if table == "events":
         assert "good@t" in {row["uid"] for row in rows}
+
+
+# ----------------------------------------------------------------------
+# 12. Pipeline fixtures: a good run, then a damaged feed on the same table
+# ----------------------------------------------------------------------
+
+GOOD_FIXTURE = FIXTURES / "google_export.ics"
+DAMAGED_FIXTURE = FIXTURES / "damaged_unclosed_vevent.ics"
+EMPTY_FIXTURE = FIXTURES / "empty_calendar.ics"
+# raw.githubusercontent.com serves .ics as text/plain, and a valid calendar must still read.
+RAW_GITHUB_CONTENT_TYPE = "text/plain; charset=utf-8"
+
+
+def test_good_fixture_served_as_raw_github_text_plain_is_read(mock_http):
+    mock_http.add(responses.GET, CAL_URL, body=GOOD_FIXTURE.read_bytes(),
+                  content_type=RAW_GITHUB_CONTENT_TYPE)
+    assert _rows("events")
+
+
+def test_damaged_fixture_fails_the_read_and_drops_only_the_unclosed_event_when_partial(mock_http):
+    # second@fixture never closes, so it is the damaged component. third@fixture is intact
+    # and is read, not swallowed by second.
+    mock_http.add(responses.GET, CAL_URL, body=DAMAGED_FIXTURE.read_bytes(),
+                  content_type=RAW_GITHUB_CONTENT_TYPE)
+    with pytest.raises(ValueError, match="damaged component"):
+        _rows("events")
+    rows = _rows("events", allow_partial_calendar="true")
+    assert [row["uid"] for row in rows] == ["first@fixture", "third@fixture"]
+
+
+def test_empty_fixture_fails_the_read_unless_empty_is_allowed(mock_http):
+    mock_http.add(responses.GET, CAL_URL, body=EMPTY_FIXTURE.read_bytes(),
+                  content_type=RAW_GITHUB_CONTENT_TYPE)
+    with pytest.raises(ValueError, match="allow_empty_calendar"):
+        _rows("events")
+    assert not _rows("events", allow_empty_calendar="true")
+
+
+def test_damaged_second_run_fails_and_leaves_the_first_run_rows_untouched():
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
+        mock.add(responses.GET, CAL_URL, body=GOOD_FIXTURE.read_bytes(),
+                 content_type=RAW_GITHUB_CONTENT_TYPE)
+        first_run = _rows("events")
+    assert first_run
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
+        mock.add(responses.GET, CAL_URL, body=DAMAGED_FIXTURE.read_bytes(),
+                 content_type=RAW_GITHUB_CONTENT_TYPE)
+        # The read raises before any rows are produced, so the destination keeps run 1.
+        with pytest.raises(ValueError, match="damaged component"):
+            _rows("events")
