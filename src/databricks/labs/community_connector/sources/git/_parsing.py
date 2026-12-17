@@ -1,9 +1,8 @@
 """Parsers for ``git`` plumbing output.
 
-Records are NUL-terminated (``-z``) and fields are separated by the ASCII unit
-separator (0x1f). Commit messages can contain any text, so the message is always
-the last field and is split off with a bounded ``split``. Git never writes a NUL
-into a commit message, so NUL is a safe record terminator.
+Records and fields are NUL-terminated (``-z``). Commit messages can contain any
+text, so the message is always the last field and is split off with a bounded
+``split``. Plumbing can write a NUL into a message; the README documents that limit.
 """
 
 import logging

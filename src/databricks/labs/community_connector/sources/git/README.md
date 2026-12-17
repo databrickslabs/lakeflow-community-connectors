@@ -113,7 +113,7 @@ Set these inside `table_configuration`, next to the common options.
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
 | `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, `file:///abs/path`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). Whitespace, control characters, `?` and `#` are rejected. |
-| `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. |
+| `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. Tags are not filtered by this option: they still count unless `include_tags` is `false`. |
 | `include_tags` | `commits`, `file_changes` | No | `true` | `true` includes history reachable only from tags. `false` walks only the selected branches. Must be `true` or `false`. |
 | `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. Dates before 1970-01-01 are refused. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
 | `max_records_per_batch` | `commits`, `file_changes` | No | `10000` for `commits`, `1000` for `file_changes` | Commits read per batch. For `file_changes` every row of a commit stays in the same batch, so a batch can hold more rows than the number of commits given here. Must be a whole number of at least 1. |
@@ -213,7 +213,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 - **Start small.** Begin with `commits` and a `since` date, then widen the range once the run time is known. Widening `since`, or changing `branches` or `include_tags`, re-reads the selected history once.
 - **Keep batches bounded.** The first run of a large repository reads its whole history. Lower `max_records_per_batch` if a batch takes too long or uses too much memory.
-- **Schedule for the repository's pace.** A run with no new commits costs one `ls-remote` (about 2 to 3 seconds). A run with new commits fetches them once.
+- **Schedule for the repository's pace.** A run with no new commits costs one `ls-remote` (about 2 to 3 seconds). A run with new commits fetches the repository again, because the mirror is kept only for the life of the process that runs it. The cost of such a run grows with the size of the repository, not only with the number of new commits.
 - **Snapshot tables are full reads.** `refs`, `tags` and `files` replace the destination on every run. `files` with `include_content` reads every file within `max_file_bytes` on every run, so scope it with `include_paths` where you can.
 
 #### Troubleshooting
@@ -222,7 +222,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - `needs the 'git' executable on PATH` or `needs git 2.44 or newer`: install or upgrade git on the pipeline's environment.
 - `repo_url scheme ... is not allowed` or `must not embed credentials`: use one of the accepted URL forms and move credentials to the `auth_type` parameters.
 - `git ls-remote failed` or `git fetch failed` with an authentication or permission message from the host: check the token's scope, or that the deploy key is registered on the repository. Error text never includes the token or key.
-- `repo_url ... must name the host of base_url`: a table is on a different host from the connection's `base_url`. Move the table to that host, or create a connection for the other host.
+- `table option 'repo_url' must match base_url`: a table is on a different host from the connection's `base_url`. Move the table to that host, or create a connection for the other host.
 - `returned error: 301` (or 302, 307, 308) with `auth_type = https_token`: the repository was moved, and redirects are refused so the token stays on `base_url`. Set `repo_url` to the new address.
 - `Host key verification failed`: add the host's current `known_hosts` line to `ssh_known_hosts`.
 - `does not resolve to a commit`: the `ref` option names something that is not a commit in the repository.
@@ -231,7 +231,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 ## Performance
 
-These numbers come from a driver that starts a new process for each run, as a pipeline does. They were measured with git 2.54 on a development machine over the network to `github.com`. Serverless timings will differ. The shape should hold: a run's cost depends on what changed, not on the size of the repository.
+These numbers come from a driver that starts a new process for each run, as a pipeline does, so every run starts with an empty mirror and pays for a clone. They were measured with git 2.54 on a development machine over the network to `github.com`. Serverless timings will differ. The cost of a run grows with the size of the repository, not only with the number of new commits.
 
 | Run | Repository | Time |
 |---|---|---|
@@ -247,7 +247,7 @@ These numbers come from a driver that starts a new process for each run, as a pi
 | `files` at `HEAD`, `include_content` | `pallets/flask` | 5.8 s |
 
 - The `file_changes` run on `git/git` includes one full clone of about 40 s of its 105 s. A run that reads one page at a time would fetch again on every page, which is why the fetch is shared by the whole walk.
-- Each run with new commits costs one `ls-remote` plus one fetch of what changed, and the fetch is shared by every page of the walk.
+- Each run with new commits costs one `ls-remote` plus one fetch of the repository into a mirror that is created for that run, and the fetch is shared by every page of the walk.
 - The `ls-remote` round trip is about 2.3 to 2.6 s on both repositories, whatever the number of refs, so that is the floor of a run with nothing to do.
 - Partial mirrors cut the clone cost. `commits` and `tags` download commits and tag objects but not trees (`--filter=tree:0`, 7.1 s and 38 MB for `git/git` in an earlier measurement). `file_changes` needs every blob to count lines, so it uses a full mirror. `files` fetches only the ref it lists, with depth 1 (7.4 s for `git/git` in the same measurement). `refs` needs no mirror at all.
 - Within one process, the mirrors are shared. A full mirror that already holds a commit serves `files` and `commits` too, so a pipeline that reads several tables from one repository clones it once for each kind of mirror it needs.
@@ -262,7 +262,7 @@ Some ways to use it:
 - **Documents for RAG or vector search.** Read `*.md` and `docs/**` with `include_paths`, then chunk `content` and index it. `content_sha256` lets an embedding job skip files that have not changed.
 - **Infrastructure and configuration auditing.** Read `*.tf`, `*.yaml` and `*.json` across many repositories in one table, then search `content` for risky settings. `content_is_lossy` flags files that were not valid UTF-8.
 - **Dependency manifests across repositories.** Read `package.json`, `requirements*.txt` or `pom.xml` from each repository, one table per repository (`destination_table` keeps them apart).
-- **Datasets kept in git.** Read small CSV or JSON files directly. Keep `max_file_bytes` above the largest file you need, and leave larger files out with `max_file_bytes`.
+- **Datasets kept in git.** Read small CSV or JSON files directly. Keep `max_file_bytes` above the largest file you need, and leave other files out with `exclude_paths` or `include_paths`.
 
 Example table configuration:
 

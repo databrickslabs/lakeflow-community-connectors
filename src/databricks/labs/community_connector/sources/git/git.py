@@ -360,7 +360,11 @@ def _history_offset(selection: dict, completed: dict, digest: str, **walk) -> di
 
 
 def _history_selection(options: _Options) -> dict:
-    """The commits a history walk selects, in the JSON form an offset stores."""
+    """The commits a history walk selects, in the JSON form an offset stores.
+
+    Any option that changes which commits a walk emits must be listed here. Otherwise
+    changing it does not restart the walk, and commits the old setting skipped are lost.
+    """
     return {
         "repo_url": options.repo_url,
         "since": options.since,

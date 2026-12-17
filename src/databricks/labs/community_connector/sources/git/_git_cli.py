@@ -389,6 +389,27 @@ def parse_ls_remote(text: str) -> tuple:
     return refs, head_target, head_sha
 
 
+@contextmanager
+def _git_deadline(proc: subprocess.Popen, fired: threading.Event) -> Iterator[None]:
+    """Kill git if one read from it stays blocked for GIT_TIMEOUT_SECONDS.
+
+    Armed only around the read: the time a consumer spends between reads is not git's time,
+    and a slow consumer must not get a healthy git killed.
+    """
+
+    def _kill() -> None:
+        fired.set()
+        proc.kill()
+
+    timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
 class GitRepo:
     """One repository as a mirror of the given kind, created on first use.
 
@@ -547,24 +568,16 @@ class GitRepo:
                 self._argv(args), stdout=subprocess.PIPE, stderr=stderr_file, env=self._env
             )
             timed_out = threading.Event()
-
-            def _kill_on_timeout() -> None:
-                timed_out.set()
-                proc.kill()
-
-            timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill_on_timeout)
-            timer.daemon = True
-            timer.start()
             pending = b""
             try:
                 while True:
-                    chunk = proc.stdout.read(1 << 16)
+                    with _git_deadline(proc, timed_out):
+                        chunk = proc.stdout.read(1 << 16)
                     if not chunk:
                         break
                     *complete, pending = (pending + chunk).split(b"\0")
                     yield from complete
             finally:
-                timer.cancel()
                 proc.stdout.close()
                 return_code = proc.wait()
             # Decided after the process ends, so a timeout or a git failure is reported as such
@@ -600,32 +613,35 @@ class GitRepo:
             )
             timed_out = threading.Event()
 
-            def _kill_on_timeout() -> None:
-                timed_out.set()
-                proc.kill()
-
-            timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill_on_timeout)
-            timer.daemon = True
-            timer.start()
-
             def read(sha: str) -> bytes:
-                try:
-                    proc.stdin.write(f"{sha}\n".encode("ascii"))
-                    proc.stdin.flush()
-                except OSError:
-                    pass  # the process has exited; the header read below reports why
-                header = proc.stdout.readline().split()
-                if timed_out.is_set():
-                    raise GitCommandError(
-                        f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
-                    )
-                if len(header) == 2 and header[1] == b"missing":
-                    raise GitCommandError(f"blob {sha} is missing from the mirror of {self.url}")
-                if len(header) != 3:
-                    raise GitCommandError(f"git cat-file stopped early for {self.url}")
-                size = int(header[2])
-                data = proc.stdout.read(size)
-                proc.stdout.read(1)  # the newline after each object
+                # Each blocking call is bounded on its own; the consumer's time between blobs
+                # is not counted.
+                with _git_deadline(proc, timed_out):
+                    try:
+                        proc.stdin.write(f"{sha}\n".encode("ascii"))
+                        proc.stdin.flush()
+                    except OSError:
+                        pass  # the process has exited; the header read below reports why
+                    header = proc.stdout.readline().split()
+                    if timed_out.is_set():
+                        raise GitCommandError(
+                            "git cat-file timed out after "
+                            f"{GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                        )
+                    if len(header) == 2 and header[1] == b"missing":
+                        raise GitCommandError(
+                            f"blob {sha} is missing from the mirror of {self.url}"
+                        )
+                    if len(header) != 3:
+                        raise GitCommandError(f"git cat-file stopped early for {self.url}")
+                    size = int(header[2])
+                    data = proc.stdout.read(size)
+                    proc.stdout.read(1)  # the newline after each object
+                    if timed_out.is_set():
+                        raise GitCommandError(
+                            "git cat-file timed out after "
+                            f"{GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                        )
                 if len(data) != size:
                     raise GitCommandError(f"git cat-file stopped early for {self.url}")
                 return data
@@ -633,7 +649,6 @@ class GitRepo:
             try:
                 yield read
             finally:
-                timer.cancel()
                 try:
                     proc.stdin.close()
                 except OSError:

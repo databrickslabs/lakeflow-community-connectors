@@ -125,6 +125,7 @@ git log -z --format=<COMMIT_FORMAT> --skip=<skip> --max-count=<batch> [--since-a
 
 - **Tips.** Commit SHAs of the selected branches (glob-filtered on short names, default all) and, if `include_tags`, of tags. Annotated tags are peeled to their commit. Tags that point at trees or blobs are skipped.
 - **Excluded.** The SHAs of the tips that were fully read in earlier runs and still exist in the mirror. Objects that are missing are dropped from the list.
+- **Offset rule.** Any option that changes which commits a walk emits must be part of `selection`, or changing it will not restart the walk.
 - **Offset.** In-progress: `{"completed": {ref: sha}, "target": {ref: sha}, "exclude": [sha], "skip": n, "tips_digest": hex, "selection": {...}}`. Completed: `{"completed": {ref: sha}, "tips_digest": hex, "selection": {...}}`. `tips_digest` is the digest of the selected `ref name -> tip` map at the start of the walk. `selection` holds `repo_url`, `since`, `branches` and `include_tags` as the walk read them. A read whose selection differs from the offset's starts over with an empty completed set. A missing offset is read as an empty completed set.
 - **No-op check.** On the first call of a trigger (no `target`), the selected tips are read with `ls-remote`. If their digest equals the offset's `tips_digest`, the call returns the same offset without fetching. This is the termination of an unchanged read, and it costs one round trip.
 
@@ -141,7 +142,7 @@ The offset only moves forward, and it only describes commits that were emitted. 
 
 ### Commit format
 
-Each record is NUL-terminated (`-z`). Fields are separated by 0x1f, and the message is the last field, split off with a bounded split. Git never writes NUL into a commit message. Any text, including newlines, `\x1e` and `\x1f`, round-trips. Verified on a message containing `\x1f`, `\x1e`, a newline and `é`.
+Each record is NUL-terminated (`-z`). Fields and records are NUL-terminated, and the message is the last field, split off with a bounded split. Git's porcelain never writes NUL into a commit message; plumbing can, and the README Limitations section covers that case. Any text, including newlines, `\x1e` and `\x1f`, round-trips. Verified on a message containing `\x1f`, `\x1e`, a newline and `é`.
 
 ### File-change format
 
@@ -204,7 +205,7 @@ Timestamps are emitted as ISO 8601 strings with `+00:00`, which the framework pa
 | Option | Applies to | Default | Notes |
 |---|---|---|---|
 | `repo_url` | all | required | Validated: allowed scheme, no leading `-`, no whitespace, control characters, `?` or `#`, no credentials in the URL, `file://` needs an absolute path. Scp form `user@host:path` is accepted when the path has no `@` or `:`; the host is the text before the first colon. |
-| `branches` | `commits`, `file_changes` | all | Comma list of names or `fnmatch` globs. |
+| `branches` | `commits`, `file_changes` | all | Comma list of names or `fnmatch` globs, matched against short names. Tags are not filtered by this option; see `include_tags`. |
 | `include_tags` | `commits`, `file_changes` | `true` | `true` or `false`. |
 | `since` | `commits`, `file_changes` | none | ISO 8601. Naive values are read as UTC. Passed to `git log --since-as-filter`, which compares committer date and, unlike `--since`, does not stop at the first older commit. Dates before 1970-01-01 are refused, because git reads them as recent dates. |
 | `max_records_per_batch` | `commits`, `file_changes` | 10000 / 1000 | At least 1. For `file_changes` it counts commits. |

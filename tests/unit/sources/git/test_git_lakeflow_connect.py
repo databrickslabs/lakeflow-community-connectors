@@ -15,6 +15,7 @@ import pickle
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -702,6 +703,26 @@ def test_pinned_walk_is_not_shifted_by_commits_pushed_mid_pagination(tmp_path):
     assert [r["sha"] for r in later] == [late]
 
 
+def test_pinned_walk_resumed_in_a_new_process_after_a_mid_walk_push_still_reads_the_late_commit(
+    tmp_path,
+):
+    repo = _init_repo(tmp_path / "r")
+    for i in range(8):
+        _commit(repo, f"c{i}", files={f"f{i}": "x"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+    iterator, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    list(iterator)
+    assert "target" in offset
+    late = _commit(repo, "pushed mid-walk")
+    # The pinned walk resumes in a new process, which fetches the late commit. The walk must
+    # keep its saved digest so the commit is read once the walk ends.
+    _new_process(_url(repo))
+    rest, offset = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert late in {r["sha"] for r in rest}
+    assert _drain(GitLakeflowConnect({}), "commits", options, start=offset)[0] == []
+
+
 def test_force_push_mid_walk_keeps_completed_exclusions_after_mirror_loss(tmp_path):
     repo = _init_repo(tmp_path / "r")
     base = _commit(repo, "base", files={"a": "1"})
@@ -800,6 +821,39 @@ def test_pinned_pages_after_the_first_do_not_fetch_again(tmp_path, monkeypatch):
     _, offset = connector.read_table("commits", offset, options)
 
     assert not fetches
+
+
+def test_consumer_time_between_records_does_not_count_against_the_git_timeout(monkeypatch):
+    # The timeout bounds git, not the consumer. Spark writing rows is slower than git here.
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(repo, "_ensure_mirror", lambda: None)
+    monkeypatch.setattr(repo, "_argv", lambda args: ["sh", "-c", "printf 'a\\0b\\0c\\0d\\0'"])
+
+    records = []
+    for record in repo.stream_nul_records(["ls-tree"]):
+        time.sleep(0.3)
+        records.append(record)
+
+    assert records == [b"a", b"b", b"c", b"d"]
+
+
+def test_consumer_time_between_blobs_does_not_count_against_the_git_timeout(
+    tmp_path, monkeypatch
+):
+    source = _init_repo(tmp_path / "src")
+    for i in range(4):
+        _commit(source, f"blob {i}", files={f"f{i}.txt": f"content {i}"})
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.5)
+    options = {"repo_url": _url(source), "include_content": "true"}
+
+    rows = []
+    for row in GitLakeflowConnect({}).read_table("files", {}, options)[0]:
+        time.sleep(0.3)  # the consumer is slower than git, and the total exceeds the timeout
+        rows.append(row)
+
+    assert sorted(r["path"] for r in rows) == ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
+    assert all(r["content_skipped_reason"] is None for r in rows)
 
 
 def test_streaming_git_read_stops_at_the_timeout_with_a_timeout_error(monkeypatch):
@@ -1160,6 +1214,23 @@ def test_no_op_check_agrees_with_the_mirror_for_nested_and_tree_tags(tmp_path, g
 # ----------------------------------------------------------------------
 # Files: depth-one fetches and file contents
 # ----------------------------------------------------------------------
+
+
+def test_submodule_entry_in_files_is_listed_without_reading_its_content(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "a file", files={"a.txt": "hello"})
+    # A gitlink names a commit in another repository. Its object is not in this mirror.
+    gitlink = "1" * 40
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},sub")
+    _git(repo, "commit", "-q", "-m", "add submodule")
+
+    rows = _files(_url(repo), include_content="true")
+    by_path = {r["path"]: r for r in rows}
+
+    assert by_path["sub"]["object_type"] == "commit"
+    assert by_path["sub"]["size"] is None
+    assert by_path["sub"]["content_skipped_reason"] == "not_a_blob"
+    assert by_path["a.txt"]["content_skipped_reason"] is None
 
 
 def test_files_fetch_only_the_resolved_ref_with_depth_one(tmp_path, git_calls):
