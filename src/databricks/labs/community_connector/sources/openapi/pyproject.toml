@@ -12,7 +12,7 @@ dependencies = [
     "requests>=2.31.0,<3.0",
     # Pinned in requirements/sources.txt. Parses YAML OpenAPI documents.
     "pyyaml>=6.0,<7.0",
-    "lakeflow-community-connectors>=0.1.0,<1.0",
+    "lakeflow-community-connectors>=0.2.0,<1.0",
 ]
 
 [project.optional-dependencies]
