@@ -23,6 +23,8 @@ DEFAULT_PAGES_BATCH = 100
 # Any page that fails transiently, or is refused, fails the run: a snapshot cannot keep
 # the stored content of a page it failed to fetch, so the default is to write nothing.
 DEFAULT_MAX_FAILED_PAGE_RATIO = 0.0
+# Permanent HTTP errors (404, 410, ...) across most of a run look like a broken deploy.
+DEFAULT_MAX_UNFETCHED_PAGE_RATIO = 0.5
 AUTH_TYPES = ("none", "basic", "bearer")
 HTTP_SCHEMES = ("http", "https")
 _TRUE = {"true", "1", "yes"}
@@ -104,6 +106,7 @@ class SiteOptions:
     same_host_only: bool
     max_records_per_batch: int
     max_failed_page_ratio: float
+    max_unfetched_page_ratio: float
     skip_missing_child_sitemaps: bool
     allow_empty_snapshot: bool
 
@@ -295,6 +298,11 @@ def parse_site_options(table_options: dict, default_batch: int) -> SiteOptions:
             "max_failed_page_ratio",
             table_options.get("max_failed_page_ratio"),
             DEFAULT_MAX_FAILED_PAGE_RATIO,
+        ),
+        max_unfetched_page_ratio=_ratio(
+            "max_unfetched_page_ratio",
+            table_options.get("max_unfetched_page_ratio"),
+            DEFAULT_MAX_UNFETCHED_PAGE_RATIO,
         ),
         skip_missing_child_sitemaps=_bool(
             "skip_missing_child_sitemaps", table_options.get("skip_missing_child_sitemaps"), False

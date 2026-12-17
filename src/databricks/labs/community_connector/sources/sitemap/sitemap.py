@@ -22,7 +22,8 @@ blanked by a transient or ambiguous condition. Those conditions fail the run:
   ``allow_empty_snapshot``.
 
 Permanent page conditions are kept as rows with ``skipped_reason`` set: 404/410, other
-non-2xx responses, non-HTML bodies and bodies over ``max_page_bytes``. A page that
+non-2xx responses, non-HTML bodies and bodies over ``max_page_bytes``. Most of a run's pages
+answering with a permanent HTTP error fails the run, as a broken deploy would. A page that
 robots.txt disallows is left out. The connector keeps no state between runs, so it cannot
 tell that a listing has shrunk; a shrink is not guarded.
 
@@ -41,7 +42,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Iterator, Optional
-from urllib.parse import urldefrag
+from urllib.parse import urldefrag, urljoin
 
 from pyspark.sql.types import StructType
 
@@ -87,7 +88,9 @@ PRIMARY_KEYS = ["sitemap_root", "url"]
 GONE_STATUS = (404, 410)
 # Page outcomes that say nothing about the page's content, so a run must not write them
 # over stored content: the fetch failed, or the page was refused in a way that may pass later.
-FAILURE_REASONS = frozenset({"fetch_error", "blocked_url", "redirected_off_host"})
+FAILURE_REASONS = frozenset({
+    "fetch_error", "blocked_url", "redirected_off_host", "redirected_robots_disallowed",
+})
 
 
 @dataclass
@@ -118,6 +121,21 @@ class _Catalog:
     keys: list = field(default_factory=list)
     attempted: int = 0
     pages_failed: int = 0
+    pages_unfetched: int = 0
+
+
+def _is_unfetched(record: dict) -> bool:
+    """A page that answered with a permanent non-2xx status (404, 410 and similar)."""
+    reason = record["skipped_reason"]
+    return reason is not None and reason.startswith("http_") and not _is_failure(record)
+
+
+def _resolve_hint(robots_url: str, hint: str) -> Optional[str]:
+    """A robots.txt Sitemap line as an absolute http(s) URL, or None when it is not one."""
+    try:
+        return clean_http_url(urljoin(robots_url, hint))
+    except ValueError:
+        return None
 
 
 def _is_failure(record: dict) -> bool:
@@ -276,8 +294,17 @@ class SitemapLakeflowConnect(LakeflowConnect):
         """
         if opts.sitemap_url:
             return [(urldefrag(opts.sitemap_url)[0], False)]
-        hints = [clean_http_url(h) for h in self._client.sitemap_hints(opts.site_url)]
-        listed = [(hint, True) for hint in hints if hint]
+        robots_url = f"{origin_of(opts.site_url)}/robots.txt"
+        listed = []
+        for hint in self._client.sitemap_hints(opts.site_url):
+            sitemap = _resolve_hint(robots_url, hint)
+            if sitemap is None:
+                # Dropping a listed shard would delete its URLs, so the run fails instead.
+                raise FetchError(
+                    f"robots.txt for {opts.site_url} names a sitemap that is not an http(s) URL "
+                    f"({hint!r}); failing the run rather than skip a listed sitemap."
+                )
+            listed.append((sitemap, True))
         return listed or [(f"{origin_of(opts.site_url)}/sitemap.xml", False)]
 
     def _robots_disallows(self, url: str) -> bool:
@@ -451,8 +478,17 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 reasons[record["skipped_reason"]] += 1
             if _is_failure(record):
                 catalog.pages_failed += 1
+            elif _is_unfetched(record):
+                catalog.pages_unfetched += 1
         logger.info("sitemap pages: %d URLs, %d records, not fetched: %s",
                     len(batch), len(records), dict(reasons))
+        if catalog.pages_unfetched > opts.max_unfetched_page_ratio * catalog.attempted:
+            raise FetchError(
+                f"{catalog.pages_unfetched} of {catalog.attempted} pages answered with a permanent "
+                "HTTP error (404, 410 or another non-2xx status). That is the pattern of a broken "
+                "deploy, so the run fails rather than write rows that blank the stored content. "
+                "Retry later, or raise max_unfetched_page_ratio if the site really removed them."
+            )
         if catalog.pages_failed > opts.max_failed_page_ratio * catalog.attempted:
             raise FetchError(
                 f"{catalog.pages_failed} of {catalog.attempted} pages failed transiently or were "
@@ -487,8 +523,13 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 allow=self._client.allowed,
             )
         except RobotsDisallowedError:
-            logger.debug("robots.txt disallows %s; left out", row.url)
-            return None
+            if self._robots_disallows(row.url):
+                logger.debug("robots.txt disallows %s; left out", row.url)
+                return None
+            # Only a redirect hop is disallowed. The site moved the page somewhere robots.txt
+            # forbids, often a login page, so the row must not be deleted without a failure.
+            logger.warning("redirect from %s leads to a URL robots.txt disallows", row.url)
+            return self._failed_page(row, fetched_at, "redirected_robots_disallowed")
         except BlockedUrlError as e:
             logger.warning("not fetching page %s: %s", row.url, e)
             return self._failed_page(row, fetched_at, "blocked_url")

@@ -679,11 +679,12 @@ def test_same_host_redirect_is_followed_and_checked_against_robots(rsps):
              content_type="text/html")
     rsps.add(responses.GET, f"{SITE}/b", status=301, headers={"Location": f"{SITE}/private/x"})
     rsps.add(responses.GET, f"{SITE}/private/x", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"}
+    rows, _ = read_all(connector(), "pages", opts)
     by_url = {r["url"]: r for r in rows}
     assert by_url[f"{SITE}/a"]["final_url"] == f"{SITE}/final"
     assert by_url[f"{SITE}/a"]["title"] == "final"
-    assert f"{SITE}/b" not in by_url
+    assert by_url[f"{SITE}/b"]["skipped_reason"] == "redirected_robots_disallowed"
     assert not fetched(rsps, f"{SITE}/private/x")
 
 
@@ -986,7 +987,7 @@ def test_rows_convert_to_declared_schemas(rsps):
 # row from a failed one, so these runs must fail instead.
 
 
-@pytest.mark.parametrize("status", [500, 503, 429, 403, 401])
+@pytest.mark.parametrize("status", [500, 503, 429, 403, 401, 407, 408, 425, 520])
 def test_a_single_failed_page_fails_a_small_run_by_default(rsps, status):
     rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/s{i}") for i in range(3)]))
     rsps.add(responses.GET, f"{SITE}/s0", body=html_page(), content_type="text/html")
@@ -1244,3 +1245,136 @@ def test_new_table_options_are_validated():
             conn.read_table("pages", None, {"sitemap_url": SITEMAP, name: value})
     with pytest.raises(ValueError, match="allow_empty_snapshot"):
         conn.read_table("urls", None, {"sitemap_url": SITEMAP, "allow_empty_snapshot": "maybe"})
+
+
+def test_redirects_into_a_disallowed_path_fail_the_run_by_default(rsps):
+    """A site-wide login redirect must not delete every pages row without a failure."""
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /login\n")
+    entries = [url_entry(f"{SITE}/r{i}") for i in range(5)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(5):
+        rsps.add(responses.GET, f"{SITE}/r{i}", status=302, headers={"Location": f"{SITE}/login"})
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_all_pages_answering_404_fail_the_run_by_default(rsps):
+    """A misrouted deploy that 404s every page must not blank the stored content."""
+    entries = [url_entry(f"{SITE}/g{i}") for i in range(30)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(30):
+        rsps.add(responses.GET, f"{SITE}/g{i}", status=404)
+    with pytest.raises(FetchError, match="permanent HTTP error"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_all_pages_404_are_written_only_when_the_ratio_allows_it(rsps):
+    entries = [url_entry(f"{SITE}/h{i}") for i in range(30)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(30):
+        rsps.add(responses.GET, f"{SITE}/h{i}", status=404)
+    rows, _ = read_all(connector(), "pages",
+                       {"sitemap_url": SITEMAP, "max_unfetched_page_ratio": "1"})
+    assert len(rows) == 30
+    assert all(r["skipped_reason"] == "http_404" and r["text"] is None for r in rows)
+
+
+def test_unfetched_ratio_is_inclusive_at_its_limit(rsps):
+    entries = [url_entry(f"{SITE}/k{i}") for i in range(4)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    rsps.add(responses.GET, f"{SITE}/k0", status=404)
+    rsps.add(responses.GET, f"{SITE}/k1", status=410)
+    rsps.add(responses.GET, f"{SITE}/k2", body=html_page(), content_type="text/html")
+    rsps.add(responses.GET, f"{SITE}/k3", body=html_page(), content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert len(rows) == 4
+
+    rsps.replace(responses.GET, f"{SITE}/k2", status=404)
+    with pytest.raises(FetchError, match="permanent HTTP error"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_failure_ratio_counts_failures_across_batches_not_per_batch(rsps):
+    """Two failures in each of four batches are 8 of 40, over a 10% limit of 4."""
+    entries = [url_entry(f"{SITE}/y{i:02d}") for i in range(40)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(40):
+        if i % 10 < 2:
+            rsps.add(responses.GET, f"{SITE}/y{i:02d}", status=500)
+        else:
+            rsps.add(responses.GET, f"{SITE}/y{i:02d}", body=html_page(), content_type="text/html")
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.1", "max_records_per_batch": "10"}
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages", opts)
+
+
+def test_failures_within_the_whole_run_ratio_pass_even_when_clustered(rsps):
+    """Four failures in the first batch of forty are exactly the 10% limit, so they pass."""
+    entries = [url_entry(f"{SITE}/z{i:02d}") for i in range(40)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(40):
+        if i < 4:
+            rsps.add(responses.GET, f"{SITE}/z{i:02d}", status=500)
+        else:
+            rsps.add(responses.GET, f"{SITE}/z{i:02d}", body=html_page(), content_type="text/html")
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.1", "max_records_per_batch": "10"}
+    rows, _ = read_all(connector(max_retries="0"), "pages", opts)
+    assert len(rows) == 40
+
+
+def test_no_readable_sitemap_still_fails_when_empty_is_allowed(rsps):
+    rsps.add(responses.GET, SITEMAP, status=404)
+    with pytest.raises(FetchError, match="no readable sitemap"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
+
+
+def test_unavailable_pages_still_fail_when_empty_is_allowed(rsps):
+    entries = [url_entry(f"{SITE}/u{i}") for i in range(3)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(3):
+        rsps.add(responses.GET, f"{SITE}/u{i}", status=503)
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages",
+                 {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
+
+
+def test_disallowed_pages_count_out_of_the_failure_denominator(rsps):
+    """Eight of ten listed pages are disallowed. The two that remain both fail: 2 of 2 > 50%."""
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /d/\n")
+    entries = [url_entry(f"{SITE}/d/{i}") for i in range(8)]
+    entries += [url_entry(f"{SITE}/x/1"), url_entry(f"{SITE}/x/2")]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    rsps.add(responses.GET, f"{SITE}/x/1", status=500)
+    rsps.add(responses.GET, f"{SITE}/x/2", status=500)
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.5"}
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages", opts)
+
+
+def test_corrupt_gzip_page_counts_as_a_failure(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/bad-gz")))
+    rsps.add(responses.GET, f"{SITE}/bad-gz", body=b"\x1f\x8b not really gzip",
+             content_type="text/html")
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_empty_robots_user_agent_does_not_replace_the_star_group(rsps):
+    from databricks.labs.community_connector.sources.sitemap._robots import RobotsRules
+
+    rules = RobotsRules.parse("User-agent:\nDisallow: /\n\nUser-agent: *\nDisallow: /private/\n")
+    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/public")
+    assert not rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/private/a")
+
+
+def test_relative_robots_sitemap_line_is_read_not_guessed(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="Sitemap: /s1.xml\n")
+    rsps.add(responses.GET, f"{SITE}/s1.xml", body=urlset(url_entry(f"{SITE}/from-relative")))
+    rows, _ = read_all(connector(), "urls", {"site_url": SITE})
+    assert [r["url"] for r in rows] == [f"{SITE}/from-relative"]
+
+
+def test_robots_sitemap_line_that_is_not_http_fails_the_run(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="Sitemap: ftp://www.example.com/s.xml\n")
+    with pytest.raises(FetchError, match="not an http"):
+        read_all(connector(), "urls", {"site_url": SITE})

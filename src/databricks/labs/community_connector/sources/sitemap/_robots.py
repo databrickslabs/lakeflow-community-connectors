@@ -85,15 +85,10 @@ class RobotsRules:
     def _selected(self, token: str) -> list:
         """The groups that apply to ``token``: the most specific named group, else ``*``."""
         token = token.lower()
-        named = [
-            agent
-            for group in self._groups
-            for agent in group.agents
-            if agent != "*" and agent in token
-        ]
-        if named:
-            best = max(named, key=len)
-            return [group for group in self._groups if best in group.agents]
+        # Exact match on the product token: a substring test would let an empty "User-agent:"
+        # line, or a short name such as "map", replace the "*" group.
+        if any(group_agent == token for group in self._groups for group_agent in group.agents):
+            return [group for group in self._groups if token in group.agents]
         return [group for group in self._groups if "*" in group.agents]
 
     def can_fetch(self, token: str, url: str) -> bool:
