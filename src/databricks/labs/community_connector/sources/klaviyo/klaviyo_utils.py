@@ -55,20 +55,24 @@ def parse_int_option(
 ) -> int | None:
     """Read an integer option from ``table_options``.
 
-    Returns ``default`` when the key is missing, the value is empty, or
-    the value fails to parse or is out of range (must be positive, or
-    non-negative with ``allow_zero`` — e.g. ``lookback_seconds=0`` turns
-    the lookback off).
+    Returns ``default`` when the key is missing or empty.  A value that
+    is present but not a whole number, or out of range (must be
+    positive, or non-negative with ``allow_zero`` — e.g.
+    ``lookback_seconds=0`` turns the lookback off), raises
+    ``ValueError`` naming the option rather than being replaced.
     """
     raw = table_options.get(key)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
+    if raw is None or str(raw).strip() == "":
         return default
     minimum = 0 if allow_zero else 1
-    return value if value >= minimum else default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        value = minimum - 1
+    if value < minimum:
+        kind = "a non-negative" if allow_zero else "a positive"
+        raise ValueError(f"Table option '{key}' must be {kind} whole number, got {raw!r}")
+    return value
 
 
 # --------------------------------------------------------------------------- #

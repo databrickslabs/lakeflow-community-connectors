@@ -318,3 +318,42 @@ def test_dropped_body_is_retried(monkeypatch):
 
     # Assert
     assert response.status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# Option validation
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("table", "key", "value"),
+    [
+        ("profiles", "max_records_per_batch", "10k"),
+        ("profiles", "max_records_per_batch", "0"),
+        ("profiles", "page_size", "abc"),
+        ("events", "window_seconds", "1d"),
+        ("events", "lookback_seconds", "-5"),
+    ],
+)
+def test_bad_option_raises_naming_it(monkeypatch, table, key, value):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated"))
+    options = {"start_timestamp": "2026-05-01T00:00:00Z", key: value}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match=key):
+        _connector().read_table(table, {}, options)
+
+
+def test_page_size_above_the_endpoint_maximum_is_reduced_with_a_warning(monkeypatch, caplog):
+    # Arrange: lists allow at most 10 per page.
+    fake = FakePages([], "updated")
+    monkeypatch.setattr(kmod, "paginate_get", fake)
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
+        _connector().read_table("lists", {}, {"page_size": "50"})
+
+    # Assert
+    assert fake.calls[0]["page[size]"] == "10"
+    assert "page_size=50" in caplog.text

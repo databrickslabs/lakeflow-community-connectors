@@ -452,6 +452,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             table_options, "lookback_seconds", EVENTS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
         )
 
+    def _validate_events_options(self, table_options: dict[str, str]) -> None:
+        """Parse every events option up front, so a bad value fails on any read."""
+        self._events_lookback(table_options)
+        self._events_window_seconds(table_options)
+        self._max_records(table_options)
+
     def _events_window_seconds(self, table_options: dict[str, str]) -> int:
         return parse_int_option(table_options, "window_seconds", EVENTS_DEFAULT_WINDOW_SECONDS)
 
@@ -494,6 +500,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``drained`` marks an offset at the cap.  An offset already at
         the cap is returned unchanged, so ``Trigger.AvailableNow`` ends.
         """
+        self._validate_events_options(table_options)
         cursor = (start_offset or {}).get("cursor")
         if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
             return {"cursor": cursor, "drained": True}
@@ -553,6 +560,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``start_offset``, up to ``end_offset``.  Batch (no offsets): the
         whole history up to the cap.
         """
+        self._validate_events_options(table_options)
         if start_offset is not None and end_offset is not None and start_offset == end_offset:
             return []
         start = self._events_read_start(table_options, start_offset)
@@ -661,4 +669,13 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if max_size <= 0:
             return {}
         requested = parse_int_option(table_options, "page_size", max_size)
-        return {"page[size]": str(max(1, min(requested, max_size)))}
+        if requested > max_size:
+            _LOG.warning(
+                "page_size=%d is more than the %s maximum of %d; using %d",
+                requested,
+                table_name,
+                max_size,
+                max_size,
+            )
+            requested = max_size
+        return {"page[size]": str(requested)}

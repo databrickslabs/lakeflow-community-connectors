@@ -1134,20 +1134,24 @@ def register_lakeflow_source(spark):
     ) -> int | None:
         """Read an integer option from ``table_options``.
 
-        Returns ``default`` when the key is missing, the value is empty, or
-        the value fails to parse or is out of range (must be positive, or
-        non-negative with ``allow_zero`` — e.g. ``lookback_seconds=0`` turns
-        the lookback off).
+        Returns ``default`` when the key is missing or empty.  A value that
+        is present but not a whole number, or out of range (must be
+        positive, or non-negative with ``allow_zero`` — e.g.
+        ``lookback_seconds=0`` turns the lookback off), raises
+        ``ValueError`` naming the option rather than being replaced.
         """
         raw = table_options.get(key)
-        if raw is None or raw == "":
-            return default
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
+        if raw is None or str(raw).strip() == "":
             return default
         minimum = 0 if allow_zero else 1
-        return value if value >= minimum else default
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            value = minimum - 1
+        if value < minimum:
+            kind = "a non-negative" if allow_zero else "a positive"
+            raise ValueError(f"Table option '{key}' must be {kind} whole number, got {raw!r}")
+        return value
 
 
     # --------------------------------------------------------------------------- #
@@ -1853,6 +1857,12 @@ def register_lakeflow_source(spark):
                 table_options, "lookback_seconds", EVENTS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
             )
 
+        def _validate_events_options(self, table_options: dict[str, str]) -> None:
+            """Parse every events option up front, so a bad value fails on any read."""
+            self._events_lookback(table_options)
+            self._events_window_seconds(table_options)
+            self._max_records(table_options)
+
         def _events_window_seconds(self, table_options: dict[str, str]) -> int:
             return parse_int_option(table_options, "window_seconds", EVENTS_DEFAULT_WINDOW_SECONDS)
 
@@ -1895,6 +1905,7 @@ def register_lakeflow_source(spark):
             ``drained`` marks an offset at the cap.  An offset already at
             the cap is returned unchanged, so ``Trigger.AvailableNow`` ends.
             """
+            self._validate_events_options(table_options)
             cursor = (start_offset or {}).get("cursor")
             if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
                 return {"cursor": cursor, "drained": True}
@@ -1954,6 +1965,7 @@ def register_lakeflow_source(spark):
             ``start_offset``, up to ``end_offset``.  Batch (no offsets): the
             whole history up to the cap.
             """
+            self._validate_events_options(table_options)
             if start_offset is not None and end_offset is not None and start_offset == end_offset:
                 return []
             start = self._events_read_start(table_options, start_offset)
@@ -2062,7 +2074,16 @@ def register_lakeflow_source(spark):
             if max_size <= 0:
                 return {}
             requested = parse_int_option(table_options, "page_size", max_size)
-            return {"page[size]": str(max(1, min(requested, max_size)))}
+            if requested > max_size:
+                _LOG.warning(
+                    "page_size=%d is more than the %s maximum of %d; using %d",
+                    requested,
+                    table_name,
+                    max_size,
+                    max_size,
+                )
+                requested = max_size
+            return {"page[size]": str(requested)}
 
 
     ########################################################

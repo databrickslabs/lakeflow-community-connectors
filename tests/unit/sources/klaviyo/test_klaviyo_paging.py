@@ -294,4 +294,5 @@ def test_lookback_seconds_zero_is_accepted():
         )
         == 0
     )
-    assert kutils.parse_int_option({"page_size": "0"}, "page_size", 10) == 10
+    with pytest.raises(ValueError, match="page_size"):
+        kutils.parse_int_option({"page_size": "0"}, "page_size", 10)
