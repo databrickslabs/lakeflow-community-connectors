@@ -105,11 +105,11 @@ All tables work with no options. Optional table-specific options narrow the extr
 | Table | Required Options | Optional Options | Notes |
 |-------|------------------|------------------|-------|
 | `business_domains` | None | `write_only` | `write_only=true` maps to the endpoint's `writeOnly` filter (domains the principal can write). |
-| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). It takes one ID: a comma fails the read. |
-| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. `domain_id` takes one ID: a comma fails the read. |
+| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). It takes one ID: a comma fails the read. `order_by` accepts `name`, `status` or `assetCount`, with `asc` or `desc`; any other value fails the read with Purview's 400. |
+| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. `domain_id` takes one ID: a comma fails the read. `order_by` accepts only `name`, with `asc` or `desc`; any other value fails the read with Purview's 400. |
 | `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` takes one domain ID or several, comma-separated (`<id1>,<id2>`). Each is read with every subdomain below it, in the order given, and each domain once. An unknown ID fails the read. |
 
-To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only`. The allowlist no longer declares `page_size`; the connection option is the documented place for it. A connection whose allowlist still lists it passes a table's `page_size` through, and the connector uses it. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
+To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only`. The allowlist no longer declares `page_size`; the connection option is the documented place for it. A connection whose allowlist still lists it passes a table's `page_size` through, and the connector uses it. (`max_records_per_batch` is intentionally **not** in the allowlist — the cdc tables don't honor it; see the incremental-sync notes below.)
 
 ### Schema highlights
 
@@ -198,7 +198,7 @@ Because the Purview Unified Catalog list endpoints have **no server-side modifie
 - At startup the connector records an upper-bound timestamp (`_init_ts`) and skips any record modified after it. This caps a single `Trigger.AvailableNow` microbatch so it terminates; records modified after startup are picked up on the next trigger with a fresh bound.
 - When no new records are emitted, the offset is returned unchanged so the framework sees `end_offset == start_offset` and converges.
 
-Because records are not guaranteed to arrive in cursor order (`orderBy` on the nested `systemData/lastModifiedAt` path is not yet verified against a live tenant), the connector drains the full collection per run rather than truncating by count. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
+Records don't arrive in cursor order, and Purview can't sort them by it: live on 2026-12-17, `orderBy=systemData/lastModifiedAt` (and `lastModifiedAt`) answered 400 `Invalid sorter field` on both endpoints, which sort only by `name`, `status` and `assetCount` (data products) or `name` (terms). So the connector drains the full collection per run rather than truncating by count, and `max_records_per_batch` can't be honored as a server-side cap. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
 
 ## Data quality
 
@@ -257,7 +257,7 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 - **Read-only** — the connector never writes back to Purview.
 - **Public-preview API** — targets `api-version=2026-03-20-preview`. The Unified Catalog Data Governance API is in public preview; fields and the `api-version` string may change before GA.
 - **No server-side modified-since filter** — the list endpoints have no `updateTime`/`since` parameter, so incremental sync filters `systemData.lastModifiedAt` client-side and scans the full collection each run.
-- **No count-based batching yet (`max_records_per_batch` not honored on cdc tables)** — because `orderBy` on the nested cursor path (`systemData/lastModifiedAt`) is unverified against a live tenant, records are treated as unordered and the full collection is drained per run (bounded by the init-time cap). Once ordered reads are confirmed live, a soft, tie-group-aware count cap can be enabled. See the connector docstring.
+- **No count-based batching (`max_records_per_batch` not honored on cdc tables)** — Purview can't sort `dataProducts` or `terms` by `lastModifiedAt` (live on 2026-12-17, `orderBy` on it answered 400 `Invalid sorter field`), so records are unordered and the full collection is drained per run (bounded by the init-time cap). `max_records_per_batch` can't be honored as a server-side cap. See the connector docstring.
 - **No delete feed** — these list endpoints do not expose a deletion feed. Soft-deleted entities may surface via `systemData.provisioningState = SoftDeleted` / `expiredAt`, but the connector does not emit tombstones; the `cdc` tables use `cdc` (not `cdc_with_deletes`). Use the framework's full-refresh option to drop stale rows.
 - **No partitioned reads** — a single sequential driver-side reader (see [Why not partitioned reads?](#why-not-partitioned-reads)).
 - **Data quality is preview and opt-in** — the `dq_*` tables need `include_data_quality`. On 2026-12-11 the connector read a live test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types through both paths, with `continuationToken` paging on the domain asset list. `dq_rule_results` has not been read live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
@@ -268,7 +268,6 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 
 A few behaviors must be confirmed against a live Purview tenant (flagged in code):
 
-- **`orderBy` on the cursor path** — whether `orderBy=systemData/lastModifiedAt asc` (or an equivalent expression) is accepted, which would let the cdc readers batch safely by count instead of draining the whole collection.
 - **`nextLink` semantics** — confirm the `nextLink` URL is absolute and self-contained (embeds `api-version` + `$skipToken`/`skip`) across all three endpoints, as assumed by `next_link_paginate`.
 - **Soft-delete surfacing** — whether soft-deleted products/terms appear with `provisioningState = SoftDeleted` and whether `lastModifiedAt` advances on deletion (needed before enabling `cdc_with_deletes`).
 - **Rate-limit behavior** — actual `429` / `Retry-After` behavior on a small tenant during large first-loads.
