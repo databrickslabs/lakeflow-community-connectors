@@ -61,7 +61,7 @@
     },
     {
       "method": "GET",
-      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getContractMetadata",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/getContractMetadata",
       "count": 4,
       "param_shapes": [
         [
@@ -71,7 +71,7 @@
     },
     {
       "method": "GET",
-      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getFloorPrice",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/getFloorPrice",
       "count": 4,
       "param_shapes": [
         [
@@ -81,7 +81,7 @@
     },
     {
       "method": "GET",
-      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTMetadata",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTMetadata",
       "count": 4,
       "param_shapes": [
         [
@@ -92,7 +92,7 @@
     },
     {
       "method": "GET",
-      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTsForOwner",
+      "url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTsForOwner",
       "count": 11,
       "param_shapes": [
         [

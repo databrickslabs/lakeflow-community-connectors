@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-17T08:45:33.141257Z",
+  "generated_at": "2026-12-17T09:44:48.395211Z",
   "endpoints": [
     {
       "method": "POST",
@@ -48,8 +48,8 @@
     },
     {
       "method": "GET",
-      "spec_path": "/nft/v3/{api_key}/getContractMetadata",
-      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getContractMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
+      "spec_path": "/nft/v3/getContractMetadata",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getContractMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
       "status": "validated",
       "calls": 4,
       "matched": 4,
@@ -59,8 +59,8 @@
     },
     {
       "method": "GET",
-      "spec_path": "/nft/v3/{api_key}/getFloorPrice",
-      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getFloorPrice?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
+      "spec_path": "/nft/v3/getFloorPrice",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getFloorPrice?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
       "status": "validated",
       "calls": 4,
       "matched": 4,
@@ -70,8 +70,8 @@
     },
     {
       "method": "GET",
-      "spec_path": "/nft/v3/{api_key}/getNFTMetadata",
-      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D&tokenId=1",
+      "spec_path": "/nft/v3/getNFTMetadata",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D&tokenId=1",
       "status": "validated",
       "calls": 4,
       "matched": 4,
@@ -81,8 +81,8 @@
     },
     {
       "method": "GET",
-      "spec_path": "/nft/v3/{api_key}/getNFTsForOwner",
-      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/{api_key}/getNFTsForOwner?owner=0x28C6c06298d514Db089934071355E5743bf21d60&withMetadata=true&pageSize=100",
+      "spec_path": "/nft/v3/getNFTsForOwner",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTsForOwner?owner=0x28C6c06298d514Db089934071355E5743bf21d60&withMetadata=true&pageSize=100",
       "status": "validated",
       "calls": 11,
       "matched": 11,
