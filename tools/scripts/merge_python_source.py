@@ -733,12 +733,13 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
     """
     # Define file paths
     src_base = PROJECT_ROOT / "src" / "databricks" / "labs" / "community_connector"
-    utils_path = src_base / "libs" / "utils.py"
-    interface_path = src_base / "interface" / "lakeflow_connect.py"
-    partition_path = src_base / "interface" / "supports_partition.py"
-    namespaces_path = src_base / "interface" / "supports_namespaces.py"
+    framework_paths = {rel: src_base / rel for rel in ALWAYS_INLINED_FRAMEWORK_FILES}
+    utils_path = framework_paths["libs/utils.py"]
+    interface_path = framework_paths["interface/lakeflow_connect.py"]
+    partition_path = framework_paths["interface/supports_partition.py"]
+    namespaces_path = framework_paths["interface/supports_namespaces.py"]
     source_path = src_base / "sources" / source_name / f"{source_name}.py"
-    lakeflow_source_path = src_base / "sparkpds" / "lakeflow_datasource.py"
+    lakeflow_source_path = framework_paths["sparkpds/lakeflow_datasource.py"]
 
     # If no output path specified, use default location in source directory
     if output_path is None:
@@ -751,12 +752,13 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
 
     try:
         # Read all files
-        utils_content = read_file_content(utils_path)
-        interface_content = read_file_content(interface_path)
-        partition_content = read_file_content(partition_path)
-        namespaces_content = read_file_content(namespaces_path)
+        framework_contents = {rel: read_file_content(path) for rel, path in framework_paths.items()}
+        utils_content = framework_contents["libs/utils.py"]
+        interface_content = framework_contents["interface/lakeflow_connect.py"]
+        partition_content = framework_contents["interface/supports_partition.py"]
+        namespaces_content = framework_contents["interface/supports_namespaces.py"]
         source_content = read_file_content(source_path)
-        lakeflow_source_content = read_file_content(lakeflow_source_path)
+        lakeflow_source_content = framework_contents["sparkpds/lakeflow_datasource.py"]
 
         # Read library files
         lib_contents = []
@@ -774,10 +776,6 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
                 [(_relative(source_path), source_content)]
                 + [(_relative(Path(f)), c) for f, c in lib_contents]
             )
-            framework_contents = dict(zip(ALWAYS_INLINED_FRAMEWORK_FILES, (
-                utils_content, interface_content, partition_content,
-                namespaces_content, lakeflow_source_content,
-            )))
             _check_no_nested_shared_lib_imports(
                 framework_contents,
                 {f"libs/{name}.py": content for name, content in all_shared_libs.items()},

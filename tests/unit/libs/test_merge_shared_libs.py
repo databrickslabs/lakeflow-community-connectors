@@ -31,6 +31,20 @@ def test_collibra_merge_inlines_the_resumable_helper(tmp_path):
     assert f"from {PKG}.resumable import" not in source
 
 
+def test_collibra_merged_source_runs_and_registers(tmp_path):
+    """Run the merged file's registration, as SDP does, so a name the inlined
+    helper needs but the merge left out fails here rather than in a pipeline."""
+    from unittest.mock import MagicMock  # pylint: disable=import-outside-toplevel
+
+    out = tmp_path / "merged.py"
+    merge.merge_files("collibra", output_path=out)
+    namespace: dict = {"__name__": "merged_collibra"}
+    exec(compile(out.read_text(), str(out), "exec"), namespace)  # noqa: S102
+    spark = MagicMock()
+    namespace["register_lakeflow_source"](spark)
+    spark.dataSource.register.assert_called_once()
+
+
 def test_supported_import_form_is_detected():
     content = f"from {PKG}.resumable import resumable_cdc_read\n"
     assert merge.get_referenced_shared_libs([content]) == ["resumable"]

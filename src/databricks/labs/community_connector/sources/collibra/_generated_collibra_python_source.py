@@ -7,7 +7,7 @@
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
     Callable,
@@ -49,6 +49,7 @@ from pyspark.sql.types import (
 )
 import base64
 import logging
+import math
 import requests
 
 
@@ -104,12 +105,38 @@ def register_lakeflow_source(spark):
         return str(value)
 
 
+    # Larger exponents would make int() build a huge number before Spark rejects it as
+    # out of range for IntegerType/LongType.
+    _MAX_INTEGER_EXPONENT = 1000
+
+
     def _parse_integer(value: Any) -> int:
-        """Convert value to integer."""
-        if isinstance(value, str) and value.strip():
-            return int(float(value)) if "." in value else int(value)
-        if isinstance(value, (int, float)):
+        """Convert value to integer, truncating any fractional part toward zero.
+
+        Strings that are not plain integers are parsed with Decimal rather than float, so
+        large integral values such as ``"9007199254740993.0"`` keep every digit.
+        """
+        if isinstance(value, bool):
             return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            try:
+                return int(text)
+            except ValueError:
+                pass
+            try:
+                number = Decimal(text)
+            except InvalidOperation as e:
+                raise ValueError(f"Cannot convert {value} to integer") from e
+            if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(number)
         raise ValueError(f"Cannot convert {value} to integer")
 
 
@@ -167,15 +194,30 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    def _decode_string_to_bytes(value: str) -> bytes:
-        """Try to decode a string as base64, then hex, then UTF-8."""
+    def _decode_base64(value: str) -> Optional[bytes]:
+        """Strictly decode standard base64; ``None`` if the string is not base64.
+
+        Strict, because lenient decoding drops characters outside the alphabet and turns
+        text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+        ignored. base64url is not decoded: it can't be told
+        apart from text such as ``user_123``, so a connector that knows a field is
+        base64url decodes it itself.
+        """
+        compact = value.replace("\r", "").replace("\n", "")
         try:
-            return base64.b64decode(value)
-        except Exception:
-            pass
+            return base64.b64decode(compact, validate=True)
+        except ValueError:  # binascii.Error, or non-ASCII input
+            return None
+
+
+    def _decode_string_to_bytes(value: str) -> bytes:
+        """Decode a string as base64, then hex, then UTF-8."""
+        decoded = _decode_base64(value)
+        if decoded is not None:
+            return decoded
         try:
             return bytes.fromhex(value)
-        except Exception:
+        except ValueError:
             pass
         return value.encode("utf-8")
 
@@ -251,7 +293,7 @@ def register_lakeflow_source(spark):
     RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
 
 
-    class _ResumableKeys(NamedTuple):
+    class _ResumableOffsetKeys(NamedTuple):
         watermark: str
         resume_token: str
         snapshot_ts: str
@@ -318,7 +360,8 @@ def register_lakeflow_source(spark):
             the ``resume_token`` and frozen ``snapshot_ts``. When already caught up,
             ``end_offset`` echoes the committed watermark so the trigger converges.
         """
-        keys = _resolve_offset_keys(offset_keys)
+        keys = _resumable_offset_keys(offset_keys)
+        _resumable_check_lookback(lookback, snapshot_ts, label)
         start_offset = start_offset or {}
         watermark = start_offset.get(keys.watermark)
         resume_token = start_offset.get(keys.resume_token) or ""
@@ -335,13 +378,13 @@ def register_lakeflow_source(spark):
         if not resume_token and watermark is not None and watermark >= pass_ts:
             return iter([]), {keys.watermark: watermark}
 
-        floor = _read_floor(watermark, lookback, label)
+        floor = _resumable_read_floor(watermark, lookback, label)
 
         records: list[dict[str, Any]] = []
         next_resume: Optional[str] = None
         pass_complete = True
         pages_read = 0
-        pages = _open_pages(
+        pages = _resumable_open_pages(
             paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
         )
         for batch, next_token in pages:
@@ -390,7 +433,7 @@ def register_lakeflow_source(spark):
         }
 
 
-    def _resolve_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableKeys:
+    def _resumable_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableOffsetKeys:
         """The offset key names to read and write, after ``offset_keys`` renames."""
         names = {
             RESUMABLE_WATERMARK: RESUMABLE_WATERMARK,
@@ -405,12 +448,34 @@ def register_lakeflow_source(spark):
         names.update(offset_keys or {})
         if len(set(names.values())) != len(names):
             raise ValueError(f"offset_keys maps two keys to the same name: {names}")
-        return _ResumableKeys(
+        return _ResumableOffsetKeys(
             names[RESUMABLE_WATERMARK], names[RESUMABLE_RESUME_TOKEN], names[RESUMABLE_SNAPSHOT_TS]
         )
 
 
-    def _read_floor(watermark: Any, lookback: Any, label: str) -> Any:
+    def _resumable_check_lookback(lookback: Any, snapshot_ts: Any, label: str) -> None:
+        """Reject an unusable ``lookback`` before the first page, on every run:
+        a negative one (it would raise the floor above the watermark and skip
+        records), or one the cursor type can't be lowered by."""
+        if lookback is None or lookback == 0:
+            return
+        try:
+            negative = lookback < 0
+        except TypeError:
+            negative = False
+        if negative:
+            raise ValueError(f"{label}: lookback must not be negative, got {lookback!r}")
+        try:
+            snapshot_ts - lookback  # pylint: disable=pointless-statement
+        except TypeError as exc:
+            raise ValueError(
+                f"{label}: lookback {lookback!r} can't lower the {type(snapshot_ts).__name__} "
+                f"cursor {snapshot_ts!r}. lookback needs a cursor that supports subtraction "
+                "(e.g. int epoch ms); leave it unset for other cursor types."
+            ) from exc
+
+
+    def _resumable_read_floor(watermark: Any, lookback: Any, label: str) -> Any:
         """The read filter floor: the committed watermark, lowered by ``lookback``."""
         if watermark is None or not lookback:
             return watermark
@@ -424,7 +489,7 @@ def register_lakeflow_source(spark):
             ) from exc
 
 
-    def _open_pages(
+    def _resumable_open_pages(
         paginate: Callable[[str], ResumablePageIterator], resume_token: str, label: str, state: str
     ) -> ResumablePageIterator:
         """Fetch the first page eagerly, then yield it followed by the rest.
@@ -442,10 +507,10 @@ def register_lakeflow_source(spark):
                     label, resume_token, state,
                 )
             raise
-        return _chain_first([] if first_page is None else [first_page], page_iter)
+        return _resumable_chain_first([] if first_page is None else [first_page], page_iter)
 
 
-    def _chain_first(first: list, rest: Iterator) -> Iterator:
+    def _resumable_chain_first(first: list, rest: Iterator) -> Iterator:
         """Yield the already-fetched first page, then the rest of the iterator."""
         yield from first
         yield from rest
@@ -547,6 +612,11 @@ def register_lakeflow_source(spark):
             read the entire table in one batch. Non-checkpointable synthetic offsets can
             be used to split the data into multiple batches.
 
+            A batch read (used for snapshot tables) calls read_table once with
+            start_offset None, and a snapshot apply deletes every row it does not
+            return. A table that pages across calls must opt in through
+            :meth:`batch_read_follows_offsets`.
+
             Args:
                 table_name: The name of the table to read.
                 start_offset: The offset to start reading from. None only on the
@@ -564,6 +634,25 @@ def register_lakeflow_source(spark):
                     values according to get_table_schema(); the framework handles that.
                 offset: A dict representing the position after this batch.
             """
+
+        def batch_read_follows_offsets(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> bool:
+            """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+            The default False makes a batch read call read_table once with
+            start_offset None. Return True for a table whose read_table returns the
+            table across several calls: the batch read then keeps calling it with
+            the previous end offset, keeping every call's records, until the
+            returned offset is None, {} or equal to its start_offset.
+
+            Args:
+                table_name: The name of the table being read.
+                table_options: The read's table options.
+            Returns:
+                True to follow offsets in batch reads of the table.
+            """
+            return False
 
         def read_table_deletes(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -657,6 +746,11 @@ def register_lakeflow_source(spark):
         micro-batches. A connector implementing this mixin automatically supports
         both partitioned batch reads (via the inherited interface) and partitioned
         streaming reads.
+
+        Partitioned streaming covers upserted records only. For a table whose
+        ``ingestion_type`` is ``"cdc_with_deletes"``, the delete stream always uses
+        the simple stream reader, which calls
+        :meth:`LakeflowConnect.read_table_deletes`; implement that method as usual.
 
         Usage::
 
@@ -1133,7 +1227,10 @@ def register_lakeflow_source(spark):
 
     # Resumable ``assets`` scan limits. /assets has no server-side modified-since
     # filter, so every pass pages the whole collection: cap the pages scanned per
-    # batch so one batch finishes well inside a ~5-minute access token.
+    # batch so a batch stays short. The access token usually lasts an hour
+    # (``expires_in: 3600``), though some instances issue tokens of a few minutes;
+    # either way a failed batch loses at most one batch of pages, and the next run
+    # resumes from the last saved page.
     # ``lookback_seconds`` (re-read a window below the watermark, for clock skew and
     # indexing lag) is opt-in: on by default it would re-emit rows on every pass,
     # which an append-only target stores again.
@@ -1551,13 +1648,17 @@ def register_lakeflow_source(spark):
             # Coerce the saved epoch-ms cursor and frozen snapshot bound to int
             # (older offsets may hold numeric strings); the keys stay Collibra's.
             start: dict[str, Any] = {}
-            committed = self._as_cursor((start_offset or {}).get("cursor"))
+            cursor_key = _ASSETS_OFFSET_KEYS[RESUMABLE_WATERMARK]
+            token_key = _ASSETS_OFFSET_KEYS[RESUMABLE_RESUME_TOKEN]
+            pass_key = _ASSETS_OFFSET_KEYS[RESUMABLE_SNAPSHOT_TS]
+            saved = start_offset or {}
+            committed = self._as_cursor(saved.get(cursor_key))
             if committed is not None:
-                start["cursor"] = committed
-            if (start_offset or {}).get("page_token"):
-                start["page_token"] = start_offset["page_token"]
-            if (start_offset or {}).get("pass_ts") is not None:
-                start["pass_ts"] = int(start_offset["pass_ts"])
+                start[cursor_key] = committed
+            if saved.get(token_key):
+                start[token_key] = saved[token_key]
+            if saved.get(pass_key) is not None:
+                start[pass_key] = int(saved[pass_key])
 
             url = f"{self.base_url}/assets"
             records, end_offset = resumable_cdc_read(
@@ -1581,8 +1682,8 @@ def register_lakeflow_source(spark):
             )
             # Mid-pass with no committed floor yet, Collibra has always saved
             # ``cursor: 0`` rather than null.
-            if "page_token" in end_offset and end_offset.get("cursor") is None:
-                end_offset["cursor"] = 0
+            if token_key in end_offset and end_offset.get(cursor_key) is None:
+                end_offset[cursor_key] = 0
             return records, end_offset
 
         # ------------------------------------------------------------------ #
@@ -1725,6 +1826,33 @@ def register_lakeflow_source(spark):
     NAMESPACE_PREFIX = "namespacePrefix"
     NAMESPACE = "namespace"
 
+    # Upper bound on read_table calls in one batch read. Generous enough for any
+    # real table; it only stops a connector that never stops returning offsets.
+    MAX_BATCH_READ_CALLS = 100_000
+
+    # Upper bound on read() calls when a micro-batch is replayed after a restart.
+    # The batch was planned from one read(), so reaching `end` again takes a few
+    # reads at most; the bound stops a replay that overshoots `end` (offsets that
+    # carry wall-clock values never match it) from pulling the whole backlog.
+    MAX_REPLAY_READS = 100
+
+    _LOGGER = logging.getLogger(__name__)
+
+    _NO_RECORD = object()
+
+
+    def _same_offset(a: dict | None, b: dict | None) -> bool:
+        """Compare offsets by their JSON form, ignoring key order.
+
+        Offsets round-trip through Spark's offset log as JSON, so two offsets are
+        the same when their serialized forms are.
+        """
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+    def _has_records(records) -> bool:
+        return next(iter(records), _NO_RECORD) is not _NO_RECORD
+
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
         """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -1750,6 +1878,39 @@ def register_lakeflow_source(spark):
         return decoded
 
 
+    def read_whole_table(
+        lakeflow_connect: LakeflowConnect,
+        table_name: str,
+        table_options: dict[str, str],
+    ) -> Iterator[dict]:
+        """Yield every record of ``table_name`` for a batch read.
+
+        A batch read must see the whole table: a snapshot apply deletes every row
+        the read does not return. By default read_table is called once from
+        ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+        across calls instead: keep calling read_table with the previous end offset,
+        keeping every call's records, until it returns ``None``, ``{}`` or its start
+        offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+        partial table. Records are yielded lazily.
+        """
+        if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
+            records, _ = lakeflow_connect.read_table(table_name, None, table_options)
+            yield from records
+            return
+        start = None
+        for _ in range(MAX_BATCH_READ_CALLS):
+            records, end = lakeflow_connect.read_table(table_name, start, table_options)
+            yield from records
+            if end is None or end == {} or (start is not None and _same_offset(end, start)):
+                return
+            start = end
+        raise RuntimeError(
+            f"read_table for table '{table_name}' returned a new offset on each of "
+            f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+            f"partial batch read. Last offset: {start!r}"
+        )
+
+
     def _decode_dict_option(option_name: str, value: str | None) -> dict:
         """Decode and validate a JSON-encoded ``dict`` Spark option."""
         if value is None:
@@ -1766,6 +1927,11 @@ def register_lakeflow_source(spark):
                 f"option '{option_name}' must be a JSON-encoded dict; got: {decoded!r}"
             )
         return decoded
+
+
+    def _is_delete_flow(options: dict[str, str]) -> bool:
+        """Whether the read asks for a table's deleted records (``cdc_with_deletes``)."""
+        return options.get(IS_DELETE_FLOW) == "true"
 
 
     # PySpark's DataSource API requires camelCase method names and inherits
@@ -1793,7 +1959,7 @@ def register_lakeflow_source(spark):
             return {}
 
         def read(self, start: dict) -> (Iterator[tuple], dict):
-            is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
+            is_delete_flow = _is_delete_flow(self.options)
             # Strip delete flow options before passing to connector
             table_options = {
                 k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
@@ -1811,12 +1977,39 @@ def register_lakeflow_source(spark):
             return rows, offset
 
         def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
-            # TODO: This does not ensure the records returned are identical across repeated calls.
-            # For append-only tables, the data source must guarantee that reading from the same
-            # start offset will always yield the same set of records.
-            # For tables ingested as incremental CDC, it is only necessary that no new changes
-            # are missed in the returned records.
-            return self.read(start)[0]
+            # Spark calls this to replay a micro-batch whose offsets were logged but
+            # not committed before a restart, and the next batch starts at `end`. A
+            # replayed read() from `start` may end before `end` (paging or batch-cap
+            # options changed), which would leave a gap, so chain reads until one
+            # returns exactly `end`. If the source can't land on `end`, read until a
+            # read makes no progress or MAX_REPLAY_READS is reached; records past
+            # `end` may then be read again by the next batch.
+            if _same_offset(start, end):
+                return
+            current = start
+            for _ in range(MAX_REPLAY_READS):
+                records, offset = self.read(current)
+                if _same_offset(offset, current):
+                    # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                    # records returned without advancing the offset are an error.
+                    if _has_records(records):
+                        raise RuntimeError(
+                            f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                            f"records without advancing past offset {current}."
+                        )
+                    reason = "the source returned no new data"
+                    break
+                yield from records
+                if _same_offset(offset, end):
+                    return
+                current = offset
+            else:
+                reason = f"{MAX_REPLAY_READS} reads were made"
+            _LOGGER.warning(
+                "Replay of table %r from %s stopped at %s without landing on the logged end "
+                "offset %s (%s); records after it may be read again by the next batch.",
+                self.options.get(TABLE_NAME), start, current, end, reason,
+            )
 
         def prepareForTriggerAvailableNow(self) -> None:
             # No need to do anything special here. Everything is handled in the __init__ method.
@@ -1903,7 +2096,15 @@ def register_lakeflow_source(spark):
                         self.table_name, self.options
                     )
                     return [InputPartition(json.dumps(p)) for p in partition_descs]
-                except Exception:
+                except Exception as e:
+                    # Fall back to the paginated read_table path, which reads the
+                    # whole table; log so a broken get_partitions is not invisible.
+                    _LOGGER.warning(
+                        "get_partitions failed for table '%s'; falling back to "
+                        "read_table pagination: %r",
+                        self.table_name,
+                        e,
+                    )
                     self._supports_partition = False
             return [InputPartition(None)]
 
@@ -1920,7 +2121,7 @@ def register_lakeflow_source(spark):
                     self.table_name, partition_desc, self.options
                 )
             else:
-                records, _ = self.lakeflow_connect.read_table(self.table_name, None, self.options)
+                records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
             return map(lambda x: parse_value(x, self.schema), records)
 
         def _read_table_metadata(self):
@@ -2065,13 +2266,23 @@ def register_lakeflow_source(spark):
             return self.lakeflow_connect.get_table_schema(table, self.options)
 
         def reader(self, schema: StructType):
+            # Deleted records are only read by the streaming delete flow. A batch
+            # read would return upserted records under a delete-flow request.
+            if _is_delete_flow(self.options):
+                raise ValueError(
+                    f"'{IS_DELETE_FLOW}=true' is only supported on streaming reads "
+                    f"(table '{self.options.get(TABLE_NAME)}')."
+                )
             return LakeflowBatchReader(self.options, schema, self.lakeflow_connect)
 
         def streamReader(self, schema: StructType):
             # Use the partitioned DataSourceStreamReader when the connector
             # implements SupportsPartitionedStream and the table opts in.
             # Otherwise, delegate to super() which raises PySparkNotImplementedError,
-            # causing Spark to fall back to simpleStreamReader().
+            # causing Spark to fall back to simpleStreamReader(). The delete flow
+            # always takes the simple reader: only it calls read_table_deletes().
+            if _is_delete_flow(self.options):
+                return super().streamReader(schema)
             if isinstance(self.lakeflow_connect, SupportsPartitionedStream):
                 table = self.options[TABLE_NAME]
                 if self.lakeflow_connect.is_partitioned(table):

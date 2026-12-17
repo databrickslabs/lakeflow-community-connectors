@@ -56,11 +56,15 @@ reader):
   * ``snapshot_ts``  — upper bound frozen at pass start, kept across resumes
 
 Cursor values are compared with the standard ordering operators, so any
-consistently ordered, JSON-serialisable type works (int epoch ms, ISO-8601 UTC
-strings, ...). ``cursor_of`` and ``snapshot_ts`` must yield the same type.
-``lookback`` additionally needs ``watermark - lookback`` to be valid, so it
-works with numeric cursors (e.g. int epoch ms) but not with ISO-8601 strings;
-a non-subtractable cursor with ``lookback`` set raises ``ValueError``.
+consistently ordered, JSON-serialisable type works, but ordering must match
+time order. Numbers (e.g. int epoch ms) always do. Strings compare as text, so
+string cursors are only safe in one fixed-width format: ISO-8601 strings with
+varying fractional digits or offsets sort wrongly (``...00.5Z`` before
+``...00Z``), which would skip records. When the source's spelling varies,
+parse it to a number in ``cursor_of``. ``cursor_of`` and ``snapshot_ts`` must
+yield the same type. ``lookback`` additionally needs ``snapshot_ts - lookback``
+to be valid and must not be negative; otherwise the call raises ``ValueError``
+before reading.
 """
 
 import logging
@@ -75,7 +79,7 @@ RESUMABLE_RESUME_TOKEN = "resume_token"
 RESUMABLE_SNAPSHOT_TS = "snapshot_ts"
 
 
-class _ResumableKeys(NamedTuple):
+class _ResumableOffsetKeys(NamedTuple):
     watermark: str
     resume_token: str
     snapshot_ts: str
@@ -142,7 +146,8 @@ def resumable_cdc_read(
         the ``resume_token`` and frozen ``snapshot_ts``. When already caught up,
         ``end_offset`` echoes the committed watermark so the trigger converges.
     """
-    keys = _resolve_offset_keys(offset_keys)
+    keys = _resumable_offset_keys(offset_keys)
+    _resumable_check_lookback(lookback, snapshot_ts, label)
     start_offset = start_offset or {}
     watermark = start_offset.get(keys.watermark)
     resume_token = start_offset.get(keys.resume_token) or ""
@@ -159,13 +164,13 @@ def resumable_cdc_read(
     if not resume_token and watermark is not None and watermark >= pass_ts:
         return iter([]), {keys.watermark: watermark}
 
-    floor = _read_floor(watermark, lookback, label)
+    floor = _resumable_read_floor(watermark, lookback, label)
 
     records: list[dict[str, Any]] = []
     next_resume: Optional[str] = None
     pass_complete = True
     pages_read = 0
-    pages = _open_pages(
+    pages = _resumable_open_pages(
         paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
     )
     for batch, next_token in pages:
@@ -214,7 +219,7 @@ def resumable_cdc_read(
     }
 
 
-def _resolve_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableKeys:
+def _resumable_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableOffsetKeys:
     """The offset key names to read and write, after ``offset_keys`` renames."""
     names = {
         RESUMABLE_WATERMARK: RESUMABLE_WATERMARK,
@@ -229,12 +234,34 @@ def _resolve_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableKey
     names.update(offset_keys or {})
     if len(set(names.values())) != len(names):
         raise ValueError(f"offset_keys maps two keys to the same name: {names}")
-    return _ResumableKeys(
+    return _ResumableOffsetKeys(
         names[RESUMABLE_WATERMARK], names[RESUMABLE_RESUME_TOKEN], names[RESUMABLE_SNAPSHOT_TS]
     )
 
 
-def _read_floor(watermark: Any, lookback: Any, label: str) -> Any:
+def _resumable_check_lookback(lookback: Any, snapshot_ts: Any, label: str) -> None:
+    """Reject an unusable ``lookback`` before the first page, on every run:
+    a negative one (it would raise the floor above the watermark and skip
+    records), or one the cursor type can't be lowered by."""
+    if lookback is None or lookback == 0:
+        return
+    try:
+        negative = lookback < 0
+    except TypeError:
+        negative = False
+    if negative:
+        raise ValueError(f"{label}: lookback must not be negative, got {lookback!r}")
+    try:
+        snapshot_ts - lookback  # pylint: disable=pointless-statement
+    except TypeError as exc:
+        raise ValueError(
+            f"{label}: lookback {lookback!r} can't lower the {type(snapshot_ts).__name__} "
+            f"cursor {snapshot_ts!r}. lookback needs a cursor that supports subtraction "
+            "(e.g. int epoch ms); leave it unset for other cursor types."
+        ) from exc
+
+
+def _resumable_read_floor(watermark: Any, lookback: Any, label: str) -> Any:
     """The read filter floor: the committed watermark, lowered by ``lookback``."""
     if watermark is None or not lookback:
         return watermark
@@ -248,7 +275,7 @@ def _read_floor(watermark: Any, lookback: Any, label: str) -> Any:
         ) from exc
 
 
-def _open_pages(
+def _resumable_open_pages(
     paginate: Callable[[str], ResumablePageIterator], resume_token: str, label: str, state: str
 ) -> ResumablePageIterator:
     """Fetch the first page eagerly, then yield it followed by the rest.
@@ -266,10 +293,10 @@ def _open_pages(
                 label, resume_token, state,
             )
         raise
-    return _chain_first([] if first_page is None else [first_page], page_iter)
+    return _resumable_chain_first([] if first_page is None else [first_page], page_iter)
 
 
-def _chain_first(first: list, rest: Iterator) -> Iterator:
+def _resumable_chain_first(first: list, rest: Iterator) -> Iterator:
     """Yield the already-fetched first page, then the rest of the iterator."""
     yield from first
     yield from rest

@@ -51,6 +51,7 @@ from databricks.labs.community_connector.interface import (
     SupportsIngestionAgent,
 )
 from databricks.labs.community_connector.libs.utils import parse_value
+from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 
 
 # ---------------------------------------------------------------------------
@@ -834,8 +835,7 @@ def _default_read_records(
     table_options: Mapping[str, str],
 ) -> Iterator[Mapping[str, Any]]:
     """Pull all records from ``connector.read_table`` and yield them."""
-    records, _offset = connector.read_table(table_name, None, dict(table_options))
-    return records
+    return read_whole_table(connector, table_name, dict(table_options))
 
 
 def _to_str_value(value: Any) -> Optional[str]:

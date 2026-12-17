@@ -103,6 +103,12 @@ The skills below are the building blocks the commands above orchestrate. Invoke 
 | `/deploy-connector for {source}` | Build and deploy the connector as a pipeline |
 | `/research-write-api-of-source for {source}` | Research the source's write APIs (for write-back testing) |
 | `/write-back-testing for {source}` | Implement write-back tests against a real source |
+| `/collect-credentials for {source}` | Run the authenticate script to collect credentials via a browser form |
+| `/implement-partitioned-connector for {source}` | Single step only: add partitioned reads (`SupportsPartitionedStream` or `SupportsPartition`) to a connector; not for full connector creation |
+| `/validate-connector-auth for {source}` | Generate and run an auth verification test to confirm that collected credentials are valid |
+| `/validate-incremental-sync for {source}` | Validate that a connector's CDC or incremental sync tracks offsets and filters records correctly |
+| `/build_connector_package for {source}` | Create a `pyproject.toml` for a connector, bump its version, and build its prebuilt wheel into `wheelhouse/` |
+| `/migrate-legacy-implementation for {source}` | Migrate a legacy connector from the old `sources/` directory to the new package structure |
 
 ## Deploy and Run
 

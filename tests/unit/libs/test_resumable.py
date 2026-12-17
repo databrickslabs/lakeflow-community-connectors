@@ -308,9 +308,45 @@ def test_lookback_applies_on_a_resumed_pass_too():
 def test_lookback_with_a_non_subtractable_cursor_raises_value_error():
     pages = [([_rec("a", "2026-01-02T00:00:00Z")], None)]
     start = {WATERMARK: "2026-01-01T00:00:00Z"}
-    with pytest.raises(ValueError, match=r"lookback 600 can't lower the str watermark"):
+    with pytest.raises(ValueError, match=r"lookback 600 can't lower the str cursor"):
         _run_with(_paginator(pages), start, "2026-01-03T00:00:00Z", max_records=None,
                   lookback=600)
+
+
+def test_lookback_with_a_non_subtractable_cursor_fails_on_the_first_run_too():
+    """Checked against snapshot_ts before the first page, so a wrong setup
+    fails on the first run instead of after a full pass is committed."""
+    paginate = _paginator([([_rec("a", "2026-01-02T00:00:00Z")], None)])
+    with pytest.raises(ValueError, match="can't lower the str cursor"):
+        _run_with(paginate, None, "2026-01-03T00:00:00Z", max_records=None, lookback=600)
+    assert paginate.calls == []
+
+
+def test_negative_lookback_is_rejected():
+    paginate = _paginator([([_rec("a", 150)], None)])
+    with pytest.raises(ValueError, match="lookback must not be negative, got -5"):
+        _run_with(paginate, {WATERMARK: 100}, 200, max_records=None, lookback=-5)
+    assert paginate.calls == []
+
+
+def test_resume_token_without_snapshot_ts_starts_a_fresh_pass():
+    """A token with no frozen bound can't resume safely: start over from page 1
+    under the new snapshot bound."""
+    pages = [([_rec("a", 150)], "t1"), ([_rec("b", 160)], None)]
+    paginate = _paginator(pages)
+    ids, off = _run_with(paginate, {WATERMARK: 100, RESUME_TOKEN: "t1"}, 200, max_records=None)
+    assert paginate.calls == [""]
+    assert ids == ["a", "b"]
+    assert off == {WATERMARK: 200}
+
+
+def test_paginate_with_no_pages_completes_the_pass():
+    def paginate(_token):
+        return iter([])
+
+    ids, off = _run_with(paginate, {WATERMARK: 100}, 200, max_records=10)
+    assert ids == []
+    assert off == {WATERMARK: 200}
 
 
 def test_iso_cursor_without_lookback_still_works_on_a_second_pass():

@@ -311,6 +311,69 @@ def test_mid_pass_offset_with_no_floor_saves_cursor_zero(monkeypatch):
     assert off == {"cursor": 0, "page_token": "a01", "pass_ts": _FAR_FUTURE}
 
 
+def test_resume_from_string_cursor_and_pass_ts(monkeypatch):
+    """Older offsets may hold the epoch-ms cursor and snapshot bound as numeric
+    strings; they're coerced to int and the pass resumes from the saved page."""
+    assets = [_asset(f"a{i:02d}", 150) for i in range(4)]
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    start = {"cursor": "100", "page_token": "a01", "pass_ts": "200"}
+
+    ids, off = _drain(_read(_connector(), start, {}))
+    assert ids == ["a02", "a03"]
+    assert off == {"cursor": 200}
+    assert fake.calls == ["a01"]
+
+
+def test_replay_after_restart_leaves_no_gap(monkeypatch, caplog):
+    """A batch that started a fresh pass is logged but not committed, then the
+    driver restarts with a later init time. Spark replays it with
+    readBetweenOffsets(start, logged_end). The new bound can't reproduce the
+    logged end exactly, so the replay reads to the end of the pass and warns;
+    the next batch resumes from the logged end. Every asset is still read,
+    some twice (the CDC merge on ``id`` dedupes them)."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        TABLE_NAME,
+        LakeflowStreamReader,
+    )
+
+    assets = [_asset(f"a{i:02d}", 500) for i in range(6)] + [_asset("a06", 1500)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=2))
+    options = {TABLE_NAME: "assets", "max_pages_per_batch": "1"}
+
+    def reader(init_ts):
+        conn = _connector()
+        conn._init_ts = init_ts
+        return LakeflowStreamReader(options, conn.get_table_schema("assets", {}), conn)
+
+    def ids(rows):
+        return [r["id"] for r in rows]
+
+    # Original process: one page, then the driver dies before the commit.
+    start = {"cursor": 100}
+    first_rows, logged_end = reader(1000).read(start)
+    assert ids(first_rows) == ["a00", "a01"]
+    assert logged_end == {"cursor": 100, "page_token": "a01", "pass_ts": 1000}
+
+    # Restarted process (later init time) replays the logged batch.
+    restarted = reader(2000)
+    with caplog.at_level("WARNING"):
+        replayed = ids(restarted.readBetweenOffsets(start, logged_end))
+    assert set(replayed) >= {"a00", "a01"}  # the logged batch is fully covered
+    assert "without landing on the logged end offset" in caplog.text
+
+    # The next batch starts at the logged end; then the stream carries on.
+    seen = set(replayed)
+    offset = logged_end
+    for _ in range(10):
+        rows, end = restarted.read(offset)
+        seen.update(ids(rows))
+        if end == offset:
+            break
+        offset = end
+    assert seen == {a["id"] for a in assets}
+
+
 @pytest.mark.parametrize("raw", ["abc", "-1", "2.5", ""])
 def test_invalid_limit_warns_and_keeps_the_default(raw, caplog):
     with caplog.at_level("WARNING"):

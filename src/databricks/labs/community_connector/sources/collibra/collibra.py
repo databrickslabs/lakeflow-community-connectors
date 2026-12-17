@@ -71,7 +71,10 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
 # Resumable ``assets`` scan limits. /assets has no server-side modified-since
 # filter, so every pass pages the whole collection: cap the pages scanned per
-# batch so one batch finishes well inside a ~5-minute access token.
+# batch so a batch stays short. The access token usually lasts an hour
+# (``expires_in: 3600``), though some instances issue tokens of a few minutes;
+# either way a failed batch loses at most one batch of pages, and the next run
+# resumes from the last saved page.
 # ``lookback_seconds`` (re-read a window below the watermark, for clock skew and
 # indexing lag) is opt-in: on by default it would re-emit rows on every pass,
 # which an append-only target stores again.
@@ -489,13 +492,17 @@ class CollibraLakeflowConnect(LakeflowConnect):
         # Coerce the saved epoch-ms cursor and frozen snapshot bound to int
         # (older offsets may hold numeric strings); the keys stay Collibra's.
         start: dict[str, Any] = {}
-        committed = self._as_cursor((start_offset or {}).get("cursor"))
+        cursor_key = _ASSETS_OFFSET_KEYS[RESUMABLE_WATERMARK]
+        token_key = _ASSETS_OFFSET_KEYS[RESUMABLE_RESUME_TOKEN]
+        pass_key = _ASSETS_OFFSET_KEYS[RESUMABLE_SNAPSHOT_TS]
+        saved = start_offset or {}
+        committed = self._as_cursor(saved.get(cursor_key))
         if committed is not None:
-            start["cursor"] = committed
-        if (start_offset or {}).get("page_token"):
-            start["page_token"] = start_offset["page_token"]
-        if (start_offset or {}).get("pass_ts") is not None:
-            start["pass_ts"] = int(start_offset["pass_ts"])
+            start[cursor_key] = committed
+        if saved.get(token_key):
+            start[token_key] = saved[token_key]
+        if saved.get(pass_key) is not None:
+            start[pass_key] = int(saved[pass_key])
 
         url = f"{self.base_url}/assets"
         records, end_offset = resumable_cdc_read(
@@ -519,8 +526,8 @@ class CollibraLakeflowConnect(LakeflowConnect):
         )
         # Mid-pass with no committed floor yet, Collibra has always saved
         # ``cursor: 0`` rather than null.
-        if "page_token" in end_offset and end_offset.get("cursor") is None:
-            end_offset["cursor"] = 0
+        if token_key in end_offset and end_offset.get(cursor_key) is None:
+            end_offset[cursor_key] = 0
         return records, end_offset
 
     # ------------------------------------------------------------------ #
