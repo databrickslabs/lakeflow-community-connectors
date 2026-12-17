@@ -232,3 +232,56 @@ def test_curves_fetches_the_next_page_only_when_the_first_is_consumed(monkeypatc
     assert fetched_after_first_page == [1]
     assert [r["name"] for r in first + rest] == [f"c{i}" for i in range(10)] + ["last"]
     assert fetched == [1, 2]
+
+
+# --------------------------------------------------------------------------- #
+# Option bounds
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("table_name", "key", "value"),
+    [
+        ("timeseries", "partition_days", "0"),
+        ("periods", "lookback_days", "-1"),
+        ("instances", "limit", "0"),
+    ],
+)
+def test_option_below_its_minimum_raises(monkeypatch, table_name, key, value):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi([]))
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect, f"_fetch_{table_name}", lambda *_a, **_k: [], raising=False
+    )
+    start = {"cursor": "2026-05-10"} if table_name == "periods" else {}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match=key):
+        _make_connector().read_table(table_name, start, {**OPTIONS, key: value})
+
+
+def test_instances_limit_above_the_api_maximum_is_reduced_with_a_warning(monkeypatch, caplog):
+    # Arrange
+    fake = FakeInstancesApi([])
+    monkeypatch.setattr(eq_module, "api_get", fake)
+
+    # Act
+    with caplog.at_level("WARNING"):
+        _make_connector().read_table("instances", {}, {**OPTIONS, "limit": "50"})
+
+    # Assert
+    assert fake.calls[0]["limit"] == 25
+    assert "limit=50" in caplog.text
+
+
+def test_range_tables_have_a_finite_default_batch_cap(monkeypatch):
+    # Arrange: more rows than the default cap in the first window.
+    big = [{"curve_name": CURVE, "datetime": "2026-05-01"}] * 50_001
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", lambda *_a: big)
+    options = {"curve_name": CURVE, "start_date": "2026-04-01", "partition_days": "10"}
+
+    # Act
+    _, offset = _make_connector().read_table("timeseries", {}, options)
+
+    # Assert: the batch stopped after the first window instead of reading them all.
+    assert offset == {"cursor": "2026-04-11"}

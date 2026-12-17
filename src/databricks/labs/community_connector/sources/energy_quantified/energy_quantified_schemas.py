@@ -376,3 +376,8 @@ MAX_INSTANCES_LIMIT = 25
 # over a long ``start_date`` must not read the whole window at once.
 # ``max_records_per_batch=0`` removes the cap.
 DEFAULT_INSTANCES_MAX_RECORDS = 50_000
+
+# Default ``max_records_per_batch`` for the range tables on the
+# single-driver path (``read_table``); a batch holds whole windows.
+# Partitioned reads are sized by ``partition_days`` instead.
+DEFAULT_RANGE_MAX_RECORDS = 50_000

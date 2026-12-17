@@ -50,6 +50,7 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     DEFAULT_INSTANCES_MAX_RECORDS,
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PARTITION_DAYS,
+    DEFAULT_RANGE_MAX_RECORDS,
     MAX_CURVES_PAGE_SIZE,
     MAX_INSTANCES_LIMIT,
     MIN_CURVES_PAGE_SIZE,
@@ -75,7 +76,7 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     days_ago_iso_date,
     encode_curve_name,
     is_date_only,
-    parse_int_option,
+    parse_bounded_int_option,
     parse_iso_date_or_datetime,
     parse_max_records,
     require_option,
@@ -323,8 +324,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if table_name not in PARTITIONED_TABLES:
             raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
-        partition_days = max(
-            1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+        partition_days = parse_bounded_int_option(
+            table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
         )
 
         if start_offset is None and end_offset is None:
@@ -347,7 +348,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             # CDC tables widen the window backward by ``lookback_days``
             # to catch revisions to recently opened intervals.
             if table_name == "periods":
-                lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+                lookback = parse_bounded_int_option(
+                table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+            )
                 start = _subtract_days_iso_date(start, lookback)
 
         if not start or not end or start >= end:
@@ -408,14 +411,24 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         headers are missing (e.g. an in-process simulator that doesn't
         replicate them) so behaviour stays robust off-prod.
         """
-        # EQ rejects page-size outside [MIN, MAX] with a 400, so clamp.
-        page_size = min(
-            MAX_CURVES_PAGE_SIZE,
-            max(
-                MIN_CURVES_PAGE_SIZE,
-                parse_int_option(table_options, "page_size", DEFAULT_CURVES_PAGE_SIZE),
-            ),
+        # EQ rejects page-size outside [MIN, MAX] with a 400, so a value
+        # in range is used as is, a larger one is reduced with a warning,
+        # and a smaller one is raised to the minimum with a warning.
+        page_size = parse_bounded_int_option(
+            table_options,
+            "page_size",
+            DEFAULT_CURVES_PAGE_SIZE,
+            minimum=1,
+            maximum=MAX_CURVES_PAGE_SIZE,
         )
+        if page_size < MIN_CURVES_PAGE_SIZE:
+            _LOG.warning(
+                "Table option page_size=%d is below the API minimum of %d; using %d",
+                page_size,
+                MIN_CURVES_PAGE_SIZE,
+                MIN_CURVES_PAGE_SIZE,
+            )
+            page_size = MIN_CURVES_PAGE_SIZE
         params: dict[str, Any] = {"page-size": page_size}
 
         # Optional catalog filters — pass through verbatim using the
@@ -519,8 +532,13 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if resume_upper is None and since_dt >= top_dt:
             return iter([]), start_offset
 
-        limit = parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT)
-        limit = max(1, min(limit, MAX_INSTANCES_LIMIT))
+        limit = parse_bounded_int_option(
+            table_options,
+            "limit",
+            DEFAULT_INSTANCES_LIMIT,
+            minimum=1,
+            maximum=MAX_INSTANCES_LIMIT,
+        )
         walk = self._walk_instances(
             curve_name,
             self._instances_params(table_options, since_dt, limit),
@@ -737,7 +755,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
 
         start = since or self._resolve_start_date(table_options)
         if table_name == "periods" and since:
-            lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+            lookback = parse_bounded_int_option(
+                table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+            )
             start = _subtract_days_iso_date(start, lookback)
 
         end = min(self._resolve_end_date(table_options), self._init_date)
@@ -749,10 +769,10 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if table_name == "ohlc" and not since:
             self._check_ohlc_history(table_options, start, end)
 
-        partition_days = max(
-            1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+        partition_days = parse_bounded_int_option(
+            table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
         )
-        max_records = parse_max_records(table_options)
+        max_records = parse_max_records(table_options, default=DEFAULT_RANGE_MAX_RECORDS)
         fetch = self._range_fetcher(table_name)
 
         records: list[dict] = []

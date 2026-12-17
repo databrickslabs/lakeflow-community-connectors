@@ -251,6 +251,31 @@ def parse_int_option(table_options: dict[str, str], key: str, default: int) -> i
         ) from None
 
 
+def parse_bounded_int_option(
+    table_options: dict[str, str],
+    key: str,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    """Parse an integer option that must be at least ``minimum``.
+
+    A value below ``minimum`` raises ``ValueError`` naming the option.
+    A value above ``maximum`` (an API limit) is reduced to it, with a
+    warning, so the change is never silent.
+    """
+    value = parse_int_option(table_options, key, default)
+    if value < minimum:
+        raise ValueError(f"Table option '{key}' must be at least {minimum}, got {value!r}")
+    if maximum is not None and value > maximum:
+        _LOG.warning(
+            "Table option %s=%d is above the maximum of %d; using %d", key, value, maximum, maximum
+        )
+        return maximum
+    return value
+
+
 def parse_max_records(table_options: dict[str, str], default: int | None = None) -> int | None:
     """Parse the ``max_records_per_batch`` cap.
 

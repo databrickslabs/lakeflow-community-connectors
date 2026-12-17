@@ -1019,6 +1019,11 @@ def register_lakeflow_source(spark):
     # ``max_records_per_batch=0`` removes the cap.
     DEFAULT_INSTANCES_MAX_RECORDS = 50_000
 
+    # Default ``max_records_per_batch`` for the range tables on the
+    # single-driver path (``read_table``); a batch holds whole windows.
+    # Partitioned reads are sized by ``partition_days`` instead.
+    DEFAULT_RANGE_MAX_RECORDS = 50_000
+
 
     ########################################################
     # src/databricks/labs/community_connector/sources/energy_quantified/energy_quantified_responses.py
@@ -1562,6 +1567,31 @@ def register_lakeflow_source(spark):
             ) from None
 
 
+    def parse_bounded_int_option(
+        table_options: dict[str, str],
+        key: str,
+        default: int,
+        *,
+        minimum: int,
+        maximum: int | None = None,
+    ) -> int:
+        """Parse an integer option that must be at least ``minimum``.
+
+        A value below ``minimum`` raises ``ValueError`` naming the option.
+        A value above ``maximum`` (an API limit) is reduced to it, with a
+        warning, so the change is never silent.
+        """
+        value = parse_int_option(table_options, key, default)
+        if value < minimum:
+            raise ValueError(f"Table option '{key}' must be at least {minimum}, got {value!r}")
+        if maximum is not None and value > maximum:
+            _LOG.warning(
+                "Table option %s=%d is above the maximum of %d; using %d", key, value, maximum, maximum
+            )
+            return maximum
+        return value
+
+
     def parse_max_records(table_options: dict[str, str], default: int | None = None) -> int | None:
         """Parse the ``max_records_per_batch`` cap.
 
@@ -1908,8 +1938,8 @@ def register_lakeflow_source(spark):
             if table_name not in PARTITIONED_TABLES:
                 raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
-            partition_days = max(
-                1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+            partition_days = parse_bounded_int_option(
+                table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
             )
 
             if start_offset is None and end_offset is None:
@@ -1932,7 +1962,9 @@ def register_lakeflow_source(spark):
                 # CDC tables widen the window backward by ``lookback_days``
                 # to catch revisions to recently opened intervals.
                 if table_name == "periods":
-                    lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+                    lookback = parse_bounded_int_option(
+                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+                )
                     start = _subtract_days_iso_date(start, lookback)
 
             if not start or not end or start >= end:
@@ -1993,14 +2025,24 @@ def register_lakeflow_source(spark):
             headers are missing (e.g. an in-process simulator that doesn't
             replicate them) so behaviour stays robust off-prod.
             """
-            # EQ rejects page-size outside [MIN, MAX] with a 400, so clamp.
-            page_size = min(
-                MAX_CURVES_PAGE_SIZE,
-                max(
-                    MIN_CURVES_PAGE_SIZE,
-                    parse_int_option(table_options, "page_size", DEFAULT_CURVES_PAGE_SIZE),
-                ),
+            # EQ rejects page-size outside [MIN, MAX] with a 400, so a value
+            # in range is used as is, a larger one is reduced with a warning,
+            # and a smaller one is raised to the minimum with a warning.
+            page_size = parse_bounded_int_option(
+                table_options,
+                "page_size",
+                DEFAULT_CURVES_PAGE_SIZE,
+                minimum=1,
+                maximum=MAX_CURVES_PAGE_SIZE,
             )
+            if page_size < MIN_CURVES_PAGE_SIZE:
+                _LOG.warning(
+                    "Table option page_size=%d is below the API minimum of %d; using %d",
+                    page_size,
+                    MIN_CURVES_PAGE_SIZE,
+                    MIN_CURVES_PAGE_SIZE,
+                )
+                page_size = MIN_CURVES_PAGE_SIZE
             params: dict[str, Any] = {"page-size": page_size}
 
             # Optional catalog filters — pass through verbatim using the
@@ -2104,8 +2146,13 @@ def register_lakeflow_source(spark):
             if resume_upper is None and since_dt >= top_dt:
                 return iter([]), start_offset
 
-            limit = parse_int_option(table_options, "limit", DEFAULT_INSTANCES_LIMIT)
-            limit = max(1, min(limit, MAX_INSTANCES_LIMIT))
+            limit = parse_bounded_int_option(
+                table_options,
+                "limit",
+                DEFAULT_INSTANCES_LIMIT,
+                minimum=1,
+                maximum=MAX_INSTANCES_LIMIT,
+            )
             walk = self._walk_instances(
                 curve_name,
                 self._instances_params(table_options, since_dt, limit),
@@ -2322,7 +2369,9 @@ def register_lakeflow_source(spark):
 
             start = since or self._resolve_start_date(table_options)
             if table_name == "periods" and since:
-                lookback = parse_int_option(table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS)
+                lookback = parse_bounded_int_option(
+                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+                )
                 start = _subtract_days_iso_date(start, lookback)
 
             end = min(self._resolve_end_date(table_options), self._init_date)
@@ -2334,10 +2383,10 @@ def register_lakeflow_source(spark):
             if table_name == "ohlc" and not since:
                 self._check_ohlc_history(table_options, start, end)
 
-            partition_days = max(
-                1, parse_int_option(table_options, "partition_days", DEFAULT_PARTITION_DAYS)
+            partition_days = parse_bounded_int_option(
+                table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
             )
-            max_records = parse_max_records(table_options)
+            max_records = parse_max_records(table_options, default=DEFAULT_RANGE_MAX_RECORDS)
             fetch = self._range_fetcher(table_name)
 
             records: list[dict] = []
