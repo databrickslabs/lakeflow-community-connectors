@@ -49,6 +49,7 @@ from databricks.labs.community_connector.sources.openapi._schema import (
     add_string_column,
     normalize_record,
     parse_timestamp,
+    project_record,
 )
 from databricks.labs.community_connector.sources.openapi._spec import (
     ApiSpec,
@@ -427,12 +428,14 @@ def _identity(table: "_Table", record: dict) -> str:
     """What makes two records the same row at one cursor value.
 
     A primary key identifies a row, so a field that changes on every request cannot
-    make the boundary grow. Without one, the whole record identifies it, less the
-    fields listed in digest_exclude.
+    make the boundary grow. Without one, the declared columns identify it, less the
+    fields listed in digest_exclude. Undeclared fields are not stored, so they are
+    left out of the identity as well.
     """
+    projected = project_record(table.node, record)
     if table.primary_keys:
-        return _digest([record.get(k) for k in table.primary_keys])
-    return _digest({k: v for k, v in record.items() if k not in table.digest_exclude})
+        return _digest([projected.get(k) for k in table.primary_keys])
+    return _digest({k: v for k, v in projected.items() if k not in table.digest_exclude})
 
 
 class _Walk:
@@ -598,7 +601,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
         # confirmed by setting base_url.
         if (
             not conn.base_url
-            and conn.auth.auth_type != "none"
+            and (conn.auth.auth_type != "none" or conn.extra_headers)
             and conn.spec_url
             and origin_of(base_url) != origin_of(conn.spec_url)
         ):
@@ -834,7 +837,9 @@ class OpenApiLakeflowConnect(LakeflowConnect):
             for record in records:
                 # Before normalize_record, which rewrites the record in place.
                 if table.row_key:
-                    record[ROW_KEY_COLUMN] = _row_key(record, seen_counts)
+                    record[ROW_KEY_COLUMN] = _row_key(
+                        project_record(table.node, record), seen_counts
+                    )
                 yield normalize_record(table.node, record)
             pages += 1
             if step is not None and pages >= self._conn.max_pages:

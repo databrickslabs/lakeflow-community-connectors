@@ -13,6 +13,7 @@ Two layers:
   validation.
 """
 
+import hashlib
 import json
 import re
 import time
@@ -1396,7 +1397,12 @@ def test_identical_rows_get_distinct_ordinals_and_distinct_rows_distinct_digests
 
 
 def test_row_keys_are_stable_across_reads_and_change_with_any_field():
-    connector = _terms_connector()
+    # rank is declared here: an undeclared field is not stored, so it does not change a key.
+    item = {
+        "type": "object",
+        "properties": {"term": {"type": "string"}, "rank": {"type": "integer"}},
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
     rows = [{"term": "Outlook", "rank": 1}, {"term": "Outlook", "rank": 1}, {"term": "Rain"}]
     first = [r[ROW_KEY] for r in _read_terms(connector, rows)]
     second = [r[ROW_KEY] for r in _read_terms(connector, rows)]
@@ -1640,7 +1646,13 @@ def test_a_server_that_shifts_rows_during_an_offset_walk_does_not_skip_any_row()
             responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows, update_first_row)
         )
         records, _ = _drain(connector, "list_orders", {**_CDC, "max_records_per_batch": "100"})
-    assert {r["id"] for r in records} == {1, 2, 3, 4, 5}
+    pairs = [(r["id"], r["updated_at"]) for r in records]
+    # Row 1 was read at its first version and must also be read at its updated version.
+    first = datetime(2026, 3, 1, 1, 0, tzinfo=timezone.utc)
+    updated = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
+    assert pairs.count((1, first)) == 1
+    assert pairs.count((1, updated)) == 1
+    assert {i for i, _ in pairs} == {1, 2, 3, 4, 5}
 
 
 def test_a_tie_group_wider_than_max_pages_is_walked_without_stalling():
@@ -1695,8 +1707,19 @@ def test_a_future_dated_record_does_not_freeze_the_cursor_for_later_real_updates
     second._init_ts = datetime(2026, 3, 1, 12, 2, tzinfo=timezone.utc)
     with responses.RequestsMock() as rsps:
         rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(later))
-        iterator, _ = second.read_table("list_orders", end, {**_CDC, "max_records_per_batch": "10"})
+        iterator, end_after_three = second.read_table(
+            "list_orders", end, {**_CDC, "max_records_per_batch": "10"}
+        )
         assert _ids(iterator) == [3]
+    # The record held back above is read once the trigger time has passed it.
+    third = _connector(PETSTORE_OPENAPI3)
+    third._init_ts = datetime(2026, 3, 1, 16, 0, tzinfo=timezone.utc)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(later))
+        iterator, _ = third.read_table(
+            "list_orders", end_after_three, {**_CDC, "max_records_per_batch": "10"}
+        )
+        assert _ids(iterator) == [2]
 
 
 def test_append_with_a_lookback_is_refused_because_late_records_cannot_be_told_apart():
@@ -1845,3 +1868,105 @@ def test_drain_rejects_records_returned_at_an_unchanged_offset():
 
     with pytest.raises(AssertionError):
         _drain(Stuck(), "t", {})
+
+
+def test_row_keys_ignore_fields_the_document_does_not_declare():
+    # An undeclared field the API adds or varies must not change the row key: the stored
+    # row never shows it, so a new key would delete and re-insert the same visible row.
+    connector = _terms_connector()
+    before = [r[ROW_KEY] for r in _read_terms(connector, [{"term": "Rain", "noise": 1}])]
+    after = [r[ROW_KEY] for r in _read_terms(connector, [{"term": "Rain", "noise": 2}])]
+    assert before == after
+
+
+def test_append_without_a_key_converges_when_an_undeclared_field_changes_per_request():
+    served = []
+
+    def callback(request):
+        served.append(1)
+        body = {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0, "url": f"sig={len(served)}"}
+        return (200, {"Content-Type": "application/json"}, json.dumps([body]))
+
+    item = {
+        "type": "object",
+        "properties": {
+            "updated_at": {"type": "string", "format": "date-time"},
+            "total": {"type": "number"},
+        },
+    }
+    connector = _connector(_op(list_path="/items", op_id="listItems", items=item))
+    options = {
+        "cursor_field": "updated_at",
+        "cursor_param": "since",
+        "ingestion_type": "append",
+        "pagination": "none",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, API + "/items", callback=callback)
+        first, end = connector.read_table("listItems", None, options)
+        assert len(list(first)) == 1
+        second, again = connector.read_table("listItems", end, options)
+        assert list(second) == []
+    assert again == end
+
+
+def test_extra_headers_are_not_sent_to_a_document_server_on_another_host_without_base_url():
+    spec_url = "https://docs.fixture.test/openapi.json"
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=_op())
+        connector = OpenApiLakeflowConnect(
+            {
+                "spec_url": spec_url,
+                "extra_headers": '{"X-Auth-Token": "tok"}',
+                "max_retries": "0",
+            }
+        )
+        with pytest.raises(ValueError, match="Set base_url"):
+            connector.get_table_schema("listItems", {})
+        assert all("api.fixture.test" not in c.request.url for c in rsps.calls)
+
+
+def test_identical_rows_without_a_key_are_all_read_across_batch_cuts():
+    connector = _connector(_op(list_path="/items", op_id="listItems", items={
+        "type": "object",
+        "properties": {
+            "updated_at": {"type": "string", "format": "date-time"},
+            "total": {"type": "number"},
+            "id": {"type": "integer"},
+        },
+    }))
+    rows = [
+        {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
+        {"updated_at": "2026-03-01T10:00:00Z", "total": 5.0},
+        {"updated_at": "2026-03-01T11:00:00Z", "total": 1.0},
+    ]
+    options = {
+        "cursor_field": "updated_at",
+        "cursor_param": "since",
+        "ingestion_type": "append",
+        "pagination": "none",
+        "max_records_per_batch": "1",
+    }
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, API + "/items", json=rows)
+        records, _ = _drain(connector, "listItems", options)
+    assert [r["total"] for r in records] == [5.0, 5.0, 1.0]
+
+
+def test_a_tie_group_spanning_more_than_ten_pages_of_repeats_fails_with_a_clear_error():
+    rows = [{"id": i, "updated_at": "2026-03-01T10:00:00Z"} for i in range(1, 13)]
+    connector = _connector(PETSTORE_OPENAPI3, max_pages="1")
+    seen = [_digest_of_id(i) for i in range(1, 13)]
+    start = {"cursor": "2026-03-01T10:00:00Z", "seen": seen}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_sorted_orders_server(rows))
+        with pytest.raises(RuntimeError, match="pages held only records"):
+            connector.read_table(
+                "list_orders", start, {**_CDC, "page_size": "1", "max_records_per_batch": "100"}
+            )
+
+
+def _digest_of_id(identifier):
+    """The digest the connector stores for a primary-key record with this id."""
+    encoded = json.dumps([identifier], sort_keys=True, default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()[:32]

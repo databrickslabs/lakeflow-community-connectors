@@ -1591,6 +1591,22 @@ def register_lakeflow_source(spark):
         return value
 
 
+    def project_record(node: SchemaNode, value: Any) -> Any:
+        """The part of ``value`` that ``node`` declares, recursively.
+
+        Identity and row keys are computed on this projection. A field the document does
+        not declare is never stored, so it must not change a row's identity either.
+        JSON-text values are kept whole, because they are stored whole.
+        """
+        if node.kind == "object" and isinstance(value, dict):
+            return {
+                name: project_record(child, value[name]) for name, child in node.fields if name in value
+            }
+        if node.kind == "array" and isinstance(value, list) and node.item is not None:
+            return [project_record(node.item, item) for item in value]
+        return value
+
+
     def normalize_record(node: SchemaNode, value: Any) -> Any:
         """Rewrite one raw value so the framework can store it under ``node``.
 
@@ -1628,6 +1644,7 @@ def register_lakeflow_source(spark):
         "add_string_column",
         "normalize_record",
         "parse_timestamp",
+        "project_record",
     ]
 
 
@@ -2422,12 +2439,14 @@ def register_lakeflow_source(spark):
         """What makes two records the same row at one cursor value.
 
         A primary key identifies a row, so a field that changes on every request cannot
-        make the boundary grow. Without one, the whole record identifies it, less the
-        fields listed in digest_exclude.
+        make the boundary grow. Without one, the declared columns identify it, less the
+        fields listed in digest_exclude. Undeclared fields are not stored, so they are
+        left out of the identity as well.
         """
+        projected = project_record(table.node, record)
         if table.primary_keys:
-            return _digest([record.get(k) for k in table.primary_keys])
-        return _digest({k: v for k, v in record.items() if k not in table.digest_exclude})
+            return _digest([projected.get(k) for k in table.primary_keys])
+        return _digest({k: v for k, v in projected.items() if k not in table.digest_exclude})
 
 
     class _Walk:
@@ -2593,7 +2612,7 @@ def register_lakeflow_source(spark):
             # confirmed by setting base_url.
             if (
                 not conn.base_url
-                and conn.auth.auth_type != "none"
+                and (conn.auth.auth_type != "none" or conn.extra_headers)
                 and conn.spec_url
                 and origin_of(base_url) != origin_of(conn.spec_url)
             ):
@@ -2829,7 +2848,9 @@ def register_lakeflow_source(spark):
                 for record in records:
                     # Before normalize_record, which rewrites the record in place.
                     if table.row_key:
-                        record[ROW_KEY_COLUMN] = _row_key(record, seen_counts)
+                        record[ROW_KEY_COLUMN] = _row_key(
+                            project_record(table.node, record), seen_counts
+                        )
                     yield normalize_record(table.node, record)
                 pages += 1
                 if step is not None and pages >= self._conn.max_pages:

@@ -33,7 +33,7 @@ required for a particular `auth_type`.
 | `api_key` | string | When `auth_type` is `api_key` | The API key |
 | `api_key_name` | string | No | Header or query parameter name for the key. Default `X-API-Key`. |
 | `api_key_in` | string | No | `header` (default) or `query` |
-| `extra_headers` | string | No | JSON object of extra headers, for example `{"X-Tenant": "acme"}` |
+| `extra_headers` | string | No | JSON object of extra headers, for example `{"X-Tenant": "acme"}`. Sent only to the API's own host. If the document names another host and `base_url` is not set, the connector refuses to start, as it does for credentials. |
 | `timeout_seconds` | string | No | Per-request timeout in seconds. Default `60`. |
 | `max_retries` | string | No | Retries for transient failures. Default `5`. |
 | `max_pages` | string | No | Safety cap on pages in one read. For incremental reads it counts pages that move the cursor, and a snapshot read fails above it. Default `1000`. |
@@ -174,8 +174,9 @@ duplicated, even when several records share a cursor value. Timestamps are compa
 instants, so offsets such as `+05:30` are ordered correctly.
 
 A record is identified at the stored cursor value by its primary key when it has one.
-An `append` table without a primary key identifies it by the whole record, less the
-`digest_exclude` columns. Two identical rows in one read are both kept, and a record
+An `append` table without a primary key identifies it by its declared columns, less the
+`digest_exclude` columns. Fields the document does not declare are not stored, so they
+do not take part in a record's identity either. Two identical rows in one read are both kept, and a record
 that changes only in an excluded column is not read again. Records with a cursor value
 later than the moment the read started are not read yet. The cursor stays before them,
 and a later run reads them.
@@ -304,8 +305,20 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
 - `append` tables cannot see a record written with a cursor value earlier than the
   stored cursor. Only `cdc` reads late records, through `cursor_lookback_seconds`.
 - An `append` table without a primary key keeps one row per distinct record. If a
-  field changes on every request (a signed URL, a fetch time), list it in
+  declared field changes on every request (a signed URL, a fetch time), list it in
   `digest_exclude`. Without that, the same record is appended again on each read.
+- A second version of a row that arrives with the same cursor value as its first
+  version is not read. The cursor compares whole seconds, or whatever precision the API
+  uses, so an update within the same value is missed until the row's cursor changes
+  again. Use a cursor with finer precision, or accept that the row can lag.
+- Within one cursor value, an `append` table that uses offset or page pagination can
+  read a record twice when a new record with that cursor value is inserted ahead of the
+  current position during the walk. Cursor, next-link and next-URL walks are not
+  affected.
+- A cursor value shared by more records than one batch is walked again from its start
+  on every batch, and its offset holds one identity per record. For a very large tie
+  group, the cost grows with its size, and a read fails once the group needs more pages
+  than `max_pages` allows.
 - A next-page property that the document does not declare is used as written, and a
   warning is logged. If the API omits its next cursor on the last page, the walk ends
   there. A misspelt `next_cursor_path` is caught when the response shows the real

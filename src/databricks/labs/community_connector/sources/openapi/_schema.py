@@ -330,6 +330,22 @@ def _normalize_scalar(spark_type: DataType, value: Any) -> Any:
     return value
 
 
+def project_record(node: SchemaNode, value: Any) -> Any:
+    """The part of ``value`` that ``node`` declares, recursively.
+
+    Identity and row keys are computed on this projection. A field the document does
+    not declare is never stored, so it must not change a row's identity either.
+    JSON-text values are kept whole, because they are stored whole.
+    """
+    if node.kind == "object" and isinstance(value, dict):
+        return {
+            name: project_record(child, value[name]) for name, child in node.fields if name in value
+        }
+    if node.kind == "array" and isinstance(value, list) and node.item is not None:
+        return [project_record(node.item, item) for item in value]
+    return value
+
+
 def normalize_record(node: SchemaNode, value: Any) -> Any:
     """Rewrite one raw value so the framework can store it under ``node``.
 
@@ -367,4 +383,5 @@ __all__ = [
     "add_string_column",
     "normalize_record",
     "parse_timestamp",
+    "project_record",
 ]
