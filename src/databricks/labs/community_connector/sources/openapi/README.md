@@ -18,22 +18,21 @@ becomes a table.
 ### Required Connection Parameters
 
 Provide the following parameters in your connector options. Set `spec_url` or
-`spec_json` (at least one). All other parameters are optional unless marked as
-required for a particular `auth_type`.
+`spec_json` (at least one). Set `base_url` on the connection too whenever the connection has credentials, as described under [Credentials](#credentials). All other parameters are optional unless marked as required for a particular `auth_type`.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `spec_url` | string | Yes, unless `spec_json` is set | URL of the document (JSON or YAML). Downloaded without credentials. Example: `https://api.example.com/openapi.json` |
-| `spec_json` | string | Yes, unless `spec_url` is set | The document inline, as JSON or YAML text. Use it for a private document. When both are set, `spec_json` is used. `spec_url` then serves the document's `$ref` links to other files, and its origin is the one that the server check below compares against. |
-| `base_url` | string | No | Overrides the API base URL. By default it comes from the document (`servers`, or `host`, `schemes` and `basePath`). Example: `https://api.example.com/v2` |
+| `spec_url` | string | Yes, unless `spec_json` is set | URL of the document (JSON or YAML). Downloaded without credentials. Set it on the connection: the document decides which endpoints the credentials are used against. Example: `https://api.example.com/openapi.json` |
+| `spec_json` | string | Yes, unless `spec_url` is set | The document inline, as JSON or YAML text. Use it for a private document. When both are set, `spec_json` is used. `spec_url` then serves the document's `$ref` links to other files, and its origin is the one that the server check below compares against. Set it on the connection, for the same reason as `spec_url`. |
+| `base_url` | string | Yes with `bearer`, `basic` or `api_key`, and with `extra_headers`; otherwise No | Overrides the API base URL. By default it comes from the document (`servers`, or `host`, `schemes` and `basePath`). Credentials go to this URL's host, so set it on the connection with the credentials. Example: `https://api.example.com/v2` |
 | `auth_type` | string | No | `none` (default), `bearer`, `basic` or `api_key` |
 | `token` | string | When `auth_type` is `bearer` | Bearer token. Sent as `Authorization: Bearer <token>`. |
 | `username` | string | When `auth_type` is `basic` | Username for HTTP basic authentication |
 | `password` | string | When `auth_type` is `basic` | Password for HTTP basic authentication |
 | `api_key` | string | When `auth_type` is `api_key` | The API key |
-| `api_key_name` | string | No | Header or query parameter name for the key. Default `X-API-Key`. |
-| `api_key_in` | string | No | `header` (default) or `query`. Use `header` wherever the API accepts it. A `query` key is part of the request URL; see the security note below. |
-| `extra_headers` | string | No | JSON object of extra headers, for example `{"X-Tenant": "acme"}`. Sent only to the API's own host. If the document names another host and `base_url` is not set, the connector refuses to start, as it does for credentials. |
+| `api_key_name` | string | No | Header or query parameter name for the key. Default `X-API-Key`. Set it on the connection: a table option of the same name would change where the key is sent. |
+| `api_key_in` | string | No | `header` (default) or `query`. Use `header` wherever the API accepts it. A `query` key is part of the request URL; see the security note below. Set it on the connection: a table option of the same name would move the key. |
+| `extra_headers` | string | Yes, with `base_url` on the connection | JSON object of extra headers, for example `{"X-Tenant": "acme"}`. Sent only to the API's own host. If the document names another host and `base_url` is not set, the connector refuses to send them there, as it does for credentials. |
 | `timeout_seconds` | string | No | Per-request timeout in seconds. Default `60`. |
 | `max_retries` | string | No | Retries for transient failures. Default `5`. |
 | `max_pages` | string | No | Safety cap on pages in one read. For incremental reads it counts pages that move the cursor, and a snapshot read fails above it. Default `1000`. |
@@ -43,10 +42,13 @@ table is used. A bad value fails with a message that names the option.
 
 Credentials are sent only to the API's own host. A redirect to another host is
 refused, and so is a pagination link that points to another origin (scheme, host or
-port). When `base_url` is not set and the document's `servers` entry is on a
-different origin than `spec_url`, the connector refuses to send credentials there:
-set `base_url` to confirm the API. The document's own `$ref` links are fetched only
-from the `spec_url` origin.
+port).
+
+#### Credentials
+
+Set `base_url` on the connection itself, in the same connection as the credentials. The platform refuses any pipeline option that tries to override a connection option, so a table cannot send the token, password, API key or extra headers to another host. Set `spec_url` or `spec_json`, `api_key_name` and `api_key_in` on the connection too. A table that could choose the document chooses the endpoints the credentials are used against, and a table that could change `api_key_in` moves the key into the request URL. An option that is not set on the connection can be supplied by any pipeline spec, so never rely on a table-level default for a security setting.
+
+When `base_url` is not set and the document's `servers` entry is on a different origin than `spec_url`, the connector refuses to send credentials there: set `base_url` to confirm the API. A `spec_url` on another host than the API is allowed when `base_url` is set, because API documentation is often served from a different host. The document's own `$ref` links are fetched only from the `spec_url` origin.
 
 ### Where to find the document
 

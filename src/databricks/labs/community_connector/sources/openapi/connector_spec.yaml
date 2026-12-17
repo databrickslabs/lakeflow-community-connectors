@@ -4,6 +4,108 @@
 
 display_name: OpenAPI
 connection:
+  auth_methods:
+    - name: none
+      description: >
+        No credentials. Use for an API that anyone can call.
+      parameters:
+        - name: base_url
+          type: string
+          required: false
+          description: >
+            Overrides the API base URL. Leave it unset to use the document's own server.
+
+    - name: bearer
+      description: >
+        Bearer token, sent as Authorization: Bearer <token>.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Overrides the API base URL and names the host that receives the token, for
+            example https://api.example.com/v2. Set it on the connection, in the same
+            connection as the token: a pipeline option cannot override a connection option.
+        - name: token
+          type: string
+          required: true
+          secret: true
+          description: Bearer token.
+
+    - name: basic
+      description: >
+        HTTP Basic authentication.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Overrides the API base URL and names the host that receives the username and password, for
+            example https://api.example.com/v2. Set it on the connection, in the same
+            connection as the username and password: a pipeline option cannot override a connection option.
+        - name: username
+          type: string
+          required: true
+          description: Username for HTTP basic authentication.
+        - name: password
+          type: string
+          required: true
+          secret: true
+          description: Password for HTTP basic authentication.
+
+    - name: api_key
+      description: >
+        API key, sent in a header (the default) or in a query parameter.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Overrides the API base URL and names the host that receives the API key, for
+            example https://api.example.com/v2. Set it on the connection, in the same
+            connection as the API key: a pipeline option cannot override a connection option.
+        - name: api_key
+          type: string
+          required: true
+          secret: true
+          description: The API key.
+        - name: api_key_name
+          type: string
+          required: false
+          description: >
+            Name of the API key header or query parameter. Defaults to X-API-Key. Set it on
+            the connection: a table option of the same name would change where the key is sent.
+        - name: api_key_in
+          type: string
+          required: false
+          description: >
+            Where the API key is sent: header (default) or query. Use header wherever the API
+            accepts it. A query key is part of the request URL, so proxies, load balancers and
+            server logs can record it, and the connector logs a warning each time it is set to
+            query. Use query only for an API that accepts no other form, and read the README's
+            security note first. Set it on the connection: a table option of the same name
+            would change where the key is sent.
+
+    - name: extra_headers
+      description: >
+        Extra request headers, for header-based credentials or an API that needs fixed
+        headers. Works with any auth_type.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Overrides the API base URL and names the host that receives the extra headers, for
+            example https://api.example.com/v2. Set it on the connection, in the same
+            connection as the extra headers: a pipeline option cannot override a connection option.
+        - name: extra_headers
+          type: string
+          required: true
+          secret: true
+          description: >
+            JSON object of extra request headers, for example {"X-Tenant": "acme"}. Values may
+            carry credentials, so they are stored as secrets and redacted from error messages.
+
   parameters:
     - name: spec_url
       type: string
@@ -11,7 +113,8 @@ connection:
       description: >
         URL of the OpenAPI 3.0/3.1 or Swagger 2.0 document, as JSON or YAML.
         Required unless spec_json is set. The document is downloaded without
-        credentials.
+        credentials. Set it on the connection: the document decides which endpoints
+        the credentials are used against, so a table must not choose it.
 
     - name: spec_json
       type: string
@@ -20,15 +123,8 @@ connection:
         The OpenAPI or Swagger document inline, as JSON or YAML text. Use it for
         a private document. When both are set, this value is used, and spec_url
         serves the document's $ref links to other files and sets the origin that
-        the server check compares against.
-
-    - name: base_url
-      type: string
-      required: false
-      description: >
-        Overrides the API base URL. By default the URL comes from the first entry
-        of the document's servers (OpenAPI 3) or from host, schemes and basePath
-        (Swagger 2). Must be an absolute http or https URL.
+        the server check compares against. Set it on the connection, for the same reason as
+        spec_url.
 
     - name: auth_type
       type: string
@@ -36,53 +132,6 @@ connection:
       description: >
         How to authenticate: none (default), bearer, basic or api_key. Credentials
         are sent only to the API's own host.
-
-    - name: token
-      type: string
-      required: false
-      secret: true
-      description: Bearer token. Required when auth_type is bearer.
-
-    - name: username
-      type: string
-      required: false
-      description: Username. Required when auth_type is basic.
-
-    - name: password
-      type: string
-      required: false
-      secret: true
-      description: Password. Required when auth_type is basic.
-
-    - name: api_key
-      type: string
-      required: false
-      secret: true
-      description: API key. Required when auth_type is api_key.
-
-    - name: api_key_name
-      type: string
-      required: false
-      description: >
-        Name of the API key header or query parameter. Defaults to X-API-Key.
-
-    - name: api_key_in
-      type: string
-      required: false
-      description: >
-        Where the API key is sent: header (default) or query. Use header wherever the
-        API accepts it. A query key is part of the request URL, so proxies, load balancers
-        and server logs can record it, and the connector logs a warning each time it is
-        set to query. Use query only for an API that accepts no other form, and read
-        the README's security note first.
-
-    - name: extra_headers
-      type: string
-      required: false
-      secret: true
-      description: >
-        JSON object of extra request headers, for example {"X-Tenant": "acme"}. Values may
-        carry credentials, so they are stored as secrets and redacted from error messages.
 
     - name: timeout_seconds
       type: string
