@@ -115,7 +115,7 @@ To use any of these table options, include them in the connection's `externalOpt
 
 All schemas preserve the nested JSON structure from the Purview API rather than flattening it. Nested objects (`systemData`, `contacts`, `thumbnail`, `additionalProperties`) are kept as structs, and repeated objects (`contacts.owner`, `termsOfUse`, `documentation`, `domains`, `managedAttributes`, `resources`) are kept as arrays of structs.
 
-- **`systemData`** (all tables): `{createdAt, createdBy, lastModifiedAt, lastModifiedBy, expiredAt, expiredBy, provisioningState}`. The `*At` fields are ISO-8601 UTC date-time strings; the `*By` fields are Entra user object IDs. `lastModifiedAt` is the incremental cursor for the `cdc` tables.
+- **`systemData`** (`business_domains`, `data_products`, `terms`; not the `dq_*` tables): `{createdAt, createdBy, lastModifiedAt, lastModifiedBy, expiredAt, expiredBy, provisioningState}`. The `*At` fields are ISO-8601 UTC date-time strings; the `*By` fields are Entra user object IDs. `lastModifiedAt` is the incremental cursor for the `cdc` tables.
 - **`contacts`** (`data_products`, `terms`): `{owner[], expert[], databaseAdmin[]}`, each an array of `{id, description}`. `id` is an Entra user object ID.
 - **`business_domains`**: identity (`id`, `name`, `description`), hierarchy (`parentId`), lifecycle (`status`, `type`), plus `isRestricted`, `thumbnail`, `domains[]` (platform-domain mappings to physical collections), and `managedAttributes[]`.
 - **`data_products`**: identity (`id`, `name`, `domain`, `type`), business context (`description`, `businessUse`, `audience[]`, `updateFrequency`), governance (`status`, `endorsed`, `sensitivityLabel`, `dataQualityScore`, `activeSubscriberCount`), `contacts`, `termsOfUse[]`, `documentation[]`, `managedAttributes[]`, and `additionalProperties.assetCount`.
@@ -286,8 +286,7 @@ A few behaviors must be confirmed against a live Purview tenant (flagged in code
 ## Connector Information
 
 - **Source**: Microsoft Purview Unified Catalog, Data Governance data-plane API (`https://api.purview-service.microsoft.com`, `api-version=2026-03-20-preview`, public preview)
-- **Supported Objects**: 3 tables (business_domains, data_products, terms)
+- **Supported Objects**: 3 tables by default (business_domains, data_products, terms), plus 3 opt-in data quality tables with `include_data_quality` (dq_assets, dq_rules, dq_rule_results)
 - **Authentication**: Azure Entra (AAD) OAuth 2.0 client-credentials (m2m), bearer token injected by the Unity Catalog connection; personal `token` fallback
 - **Supported Ingestion Types**: cdc, snapshot
 - **Delete handling**: no delete feed (snapshot staleness on CDC tables)
-</content>
