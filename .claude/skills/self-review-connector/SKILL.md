@@ -95,7 +95,7 @@ cannot be listed in simulate mode also fails B9/B10.
 
 ---
 
-### Section A — Connector implementation (13 checks)
+### Section A — Connector implementation (18 checks)
 
 Source under audit:
 `src/databricks/labs/community_connector/sources/{{source_name}}/{{source_name}}.py`
@@ -110,11 +110,16 @@ Source under audit:
 | A6 | MAJOR | Admission control: every incremental table reads `max_records_per_batch` from `table_options`. Append-only tables use server-side limit (Strategy B), not client-side truncation | `grep -nE "max_records_per_batch" ...` cross-checked with ingestion type per table |
 | A7 | MAJOR | All `requests.get/post/put/delete/patch` and `Session.*` calls have `timeout=` | `grep -nE "(requests\\.\\|self\\.session\\.)(get\\|post\\|put\\|delete\\|patch)\\(" ...` then visual check |
 | A8 | MINOR | Schemas use `LongType` not `IntegerType`; `StructType` not `MapType` | `grep -nE "IntegerType\\|MapType" ...` |
-| A9 | MINOR | `get_table_schema` does not flatten nested fields | spot-check schemas for `StructType` returns |
+| A9 | MINOR | `get_table_schema` does not flatten nested fields (a top-level copy of a nested cursor or key, required by A14, is the one allowed exception) | spot-check schemas for `StructType` returns |
 | A10 | MAJOR | Imports clean — no imports outside `sources/{{source_name}}/`, `interface/`, `libs/`, `requests`, `pyspark`, std-lib | `grep -nE "^(from\\|import) " ...` |
 | A11 | MAJOR | Pylint clean on connector source — same gate as `.github/workflows/pylint.yml` and the `tools/scripts/precommit_pylint.sh` PreToolUse hook | see "Running pylint" below |
 | A12 | MAJOR | Connector does **not** implement the experimental ingestion-agent surface (still in design). | `grep -nE "SupportsIngestionAgent\|AgentOperation\|agent_operations\(\)" src/.../sources/{{source_name}}/` — must be empty |
 | A13 | BLOCKER | Source package exposes a `<Source>DataSource(LakeflowSource)` subclass binding the connector via `_lakeflow_connect_cls`, so it can register via `spark.dataSource.register` / `find_data_source`. Leaves `_format_name` at its default. | `grep -nE "class \\w+DataSource\\(LakeflowSource\\)" src/.../sources/{{source_name}}/__init__.py` and verify `_lakeflow_connect_cls\\s*=` is set |
+| A14 | BLOCKER | Every `cursor_field` and every `primary_keys` entry returned by `read_table_metadata` is a **top-level** column of that table's schema (no dotted path like `attributes.updated_at`). Managed ingestion only resolves top-level columns for these: a nested cursor fails pipeline analysis with `SEQUENCE_BY_COLUMN_NOT_FOUND`, and a nested key is quoted as one literal column name that doesn't exist. *Fix: add a top-level copy of the nested value to `get_table_schema()` and every record.* | for each table, `m = read_table_metadata(t, {})`; require every name in `m.get('primary_keys', [])` and `m.get('cursor_field')` (if set) to be in `get_table_schema(t, {}).fieldNames()` (run via simulator). Also `grep -nE '"(cursor_field|primary_keys)":[^\n]*"[^"]+\.[^"]+"' src/.../sources/{{source_name}}/{{source_name}}.py` |
+| A15 | MAJOR | Retries cover transport errors and are bounded: if the connector retries, the loop also catches `requests.ConnectionError` / `requests.Timeout` (or `RequestException`), has a fixed attempt limit, and caps any `Retry-After` wait | `grep -nE "Retry-After\|retry\|backoff" ...` to find the loop, then `grep -nE "except .*(ConnectionError\|Timeout\|RequestException)" ...`; visual check for the attempt limit and the cap |
+| A16 | MAJOR | Errors are not turned into empty results: no `except` or status branch returns `[]`, `iter([])`, `None` or default values for a 4xx/5xx or unparsable body, except for a documented, logged skip (e.g. a 404 for a deleted child). Snapshot tables get extra care: an empty snapshot deletes target rows | `grep -nE "except .*:\s*$\|status_code (==\|in\|>=)" ...` then read each branch |
+| A17 | MAJOR | Table options are validated: each numeric or enum option is parsed once and a bad value raises `ValueError` naming the option (no silent clamp or default); `max_records_per_batch` has a finite default | `grep -nE "int\(.*options\|float\(.*options\|max\(1,\|min\(" ...`; visual check |
+| A18 | MAJOR | Credentials never go in a URL path or query string, and the auth header is sent only to the source's API host | `grep -nE "f[\"'][^\"']*\{[^}]*(key\|token\|secret\|password)[^}]*\}" ...` and `grep -nE "params=.*(key\|token\|secret)" ...`; check downloads from other hosts don't reuse the authed session |
 
 #### Running pylint (A11)
 
