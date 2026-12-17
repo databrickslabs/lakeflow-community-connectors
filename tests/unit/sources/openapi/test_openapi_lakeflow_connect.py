@@ -1440,6 +1440,33 @@ def test_credentials_without_base_url_are_refused_before_any_request(options):
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        {"auth_type": "bearer", "token": "tok"},
+        {"auth_type": "basic", "username": "u", "password": "p"},
+        {"auth_type": "api_key", "api_key": "k"},
+        {"extra_headers": '{"X-Auth-Token": "tok"}'},
+    ],
+)
+def test_credentials_with_a_plain_http_base_url_are_refused(options):
+    with pytest.raises(ValueError, match="must be https"):
+        OpenApiLakeflowConnect(
+            {
+                "spec_url": "https://docs.fixture.test/openapi.json",
+                "base_url": "http://api.fixture.test",
+                **options,
+            }
+        )
+
+
+def test_plain_http_base_url_without_credentials_is_allowed():
+    connector = OpenApiLakeflowConnect(
+        {"spec_url": "https://docs.fixture.test/openapi.json", "base_url": "http://api.fixture.test"}
+    )
+    assert connector is not None
+
+
+@pytest.mark.parametrize(
     "options, header",
     [
         ({"auth_type": "bearer", "token": "tok-doc"}, "Authorization"),

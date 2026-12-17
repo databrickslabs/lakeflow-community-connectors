@@ -219,6 +219,8 @@ def _parse_connection(options: dict) -> _Connection:
             "Option 'base_url' is required when auth_type or extra_headers is set: it names "
             "the host that receives the credentials and extra_headers."
         )
+    if (auth.auth_type != "none" or extra_headers) and urlsplit(base_url).scheme != "https":
+        raise ValueError("Option 'base_url' must be https when auth_type or extra_headers is set.")
 
     return _Connection(
         spec_url=spec_url,
