@@ -27,7 +27,7 @@ Provide the following **connection-level** options when configuring the connecto
 |------|------|----------|-------------|---------|
 | `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. | `72f988bf-...` |
 | `endpoint` | string | no | Unified Catalog data-plane base URL. Defaults to the shared endpoint `https://api.purview-service.microsoft.com`. Override only for sovereign / non-public clouds. | `https://api.purview-service.microsoft.com` |
-| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. | `100` |
+| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. Connection option only. | `100` |
 | `include_data_quality` | string | no | `"true"` (any case) enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Any other value, `1` and `yes` included, leaves them off. Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
 
 Every emitted row carries a non-null `purview_tenant_id` column so tables from multiple Purview tenants can be disambiguated downstream.
@@ -109,7 +109,7 @@ All tables work with no options. Optional table-specific options narrow the extr
 | `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. |
 | `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` reads that domain and every subdomain below it. |
 
-To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size`. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
+To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only`. `page_size` is a connection option, not a table option. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
 
 ### Schema highlights
 

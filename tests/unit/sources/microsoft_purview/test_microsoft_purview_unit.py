@@ -16,8 +16,10 @@ this file targets the pieces that harness does not fully drive:
 
 import json
 import re
+from pathlib import Path
 
 import pytest
+import yaml
 
 from databricks.labs.community_connector.sources.microsoft_purview import (
     microsoft_purview as mp,
@@ -699,6 +701,14 @@ class TestTableOptionsToQueryParams:
 # --------------------------------------------------------------------------- #
 # Connector version reporting
 # --------------------------------------------------------------------------- #
+
+
+class TestConnectorSpec:
+    def test_allowlist_holds_the_table_options_the_code_reads(self):
+        # page_size is read from the connection options only (__init__).
+        spec = yaml.safe_load((Path(mp.__file__).parent / "connector_spec.yaml").read_text())
+        allowlist = spec["external_options_allowlist"].split(",")
+        assert allowlist == ["domain_id", "parent_id", "keyword", "order_by", "write_only"]
 
 
 class TestConnectorVersion:
