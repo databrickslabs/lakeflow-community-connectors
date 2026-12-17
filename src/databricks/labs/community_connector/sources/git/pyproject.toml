@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lakeflow-community-connectors-git"
+version = "0.1.0"
+description = "Git connector for Lakeflow Community Connectors"
+requires-python = ">=3.10"
+dependencies = [
+    "lakeflow-community-connectors>=0.1.0,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyspark>=4.2.0.dev0",
+    "pytest>=7.0.0,<9.0",
+]
+
+[tool.setuptools]
+packages = ["databricks.labs.community_connector.sources.git"]
+
+[tool.setuptools.package-dir]
+"databricks.labs.community_connector.sources.git" = "."
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.md", "*.yaml"]
+
+# ----- pylint -----
+# _generated_git_python_source.py is built by tools/scripts/merge_python_source.py
+# and duplicates library code that is linted at its own location.
+
+[tool.pylint.main]
+ignore-patterns = ["_generated_.*\\.py"]
+
+[tool.pylint.format]
+max-module-lines = 1500

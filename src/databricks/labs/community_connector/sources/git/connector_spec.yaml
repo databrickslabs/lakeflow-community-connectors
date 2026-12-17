@@ -1,0 +1,81 @@
+# Git Community Connector Spec
+# Connection-level options live here; table-level options must appear in
+# external_options_allowlist so the pipeline can pass them through.
+
+display_name: Git
+connection:
+  auth_methods:
+    - name: none
+      description: >
+        No credentials. Use for public repositories that anyone can clone over
+        https, git:// or file://.
+      parameters: []
+
+    - name: https_token
+      description: >
+        Personal access token or similar secret sent as an HTTP Basic
+        Authorization header to the repository's https host. Works with hosts
+        that accept a token as the password (GitHub, GitLab, Bitbucket, Azure
+        DevOps and similar).
+      parameters:
+        - name: username
+          type: string
+          required: false
+          description: >
+            Account name sent with the token. Defaults to x-access-token, which
+            GitHub accepts. Set it when the host requires a specific account name.
+        - name: token
+          type: string
+          required: true
+          secret: true
+          description: Access token used as the HTTP Basic password.
+
+    - name: ssh_key
+      description: >
+        SSH private key for ssh:// and scp-style (user@host:path) repository URLs.
+        Host key checking is on by default and needs the host's known_hosts line.
+      parameters:
+        - name: ssh_private_key
+          type: string
+          required: true
+          secret: true
+          description: >
+            OpenSSH private key (PEM or OpenSSH format) that can read the repository.
+        - name: ssh_known_hosts
+          type: string
+          required: false
+          description: >
+            known_hosts line for the repository host, for example the output of
+            ssh-keyscan -t ed25519 host. Required unless ssh_strict_host_key_checking
+            is false.
+        - name: ssh_strict_host_key_checking
+          type: string
+          required: false
+          description: >
+            "true" (default) verifies the server against ssh_known_hosts. "false"
+            accepts any host key and exposes the connection to man-in-the-middle
+            attacks; use it only for hosts you cannot key-scan.
+
+  parameters:
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        Host that receives the credentials. Required when auth_type is https_token or
+        ssh_key. For https_token, an https origin such as https://github.com. For ssh_key,
+        an ssh:// URL or an ssh host such as git@github.com, matched by host and port. Every
+        table's repo_url must name this host; credentials are never sent to any other host,
+        and redirects are refused for https_token.
+    - name: auth_type
+      type: string
+      required: false
+      description: >
+        Authentication method. Set to "none", "https_token" or "ssh_key" to match
+        the selected authentication method. Defaults to "none".
+
+# ============================================================================
+# External Options Allowlist
+# These table-specific options must be included in the externalOptionsAllowList
+# parameter of the UC connection to allow them to be passed through.
+# ============================================================================
+external_options_allowlist: "repo_url,branches,include_tags,since,max_records_per_batch,ref,include_content,max_file_bytes,include_paths,exclude_paths"

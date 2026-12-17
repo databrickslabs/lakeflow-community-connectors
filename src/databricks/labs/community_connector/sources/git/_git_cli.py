@@ -1,0 +1,812 @@
+"""Hardened wrapper around the ``git`` CLI.
+
+Every git call goes through :class:`GitRepo`. Arguments are passed as a list
+(never through a shell), the repository URL is validated before it reaches git,
+credentials travel in the environment rather than in argv or in the URL, and
+error text is redacted before it is raised.
+"""
+
+import atexit
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterator, Optional
+from urllib.parse import urlsplit
+
+from databricks.labs.community_connector.sources.git._parsing import parse_ref_records
+
+ALLOWED_SCHEMES = ("https", "http", "ssh", "git", "file")
+AUTH_TYPES = ("none", "https_token", "ssh_key")
+GIT_TIMEOUT_SECONDS = 900
+# 2.31 added ``--diff-merges`` and ``GIT_CONFIG_COUNT``; 2.44 added ``GIT_NO_LAZY_FETCH``,
+# which partial clones rely on to fail fast instead of fetching objects one by one.
+MIN_GIT_VERSION = (2, 44)
+
+_GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
+_SCP_LIKE_URL = re.compile(
+    r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*:(?!:)\S+$"
+)
+_PLAIN_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_SSH_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _ProcessLock:
+    """A re-entrant lock that pickles as a new, unlocked lock.
+
+    Spark pickles the connector by value in the merged single-file build, and a bare
+    ``threading.RLock`` cannot be pickled.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> "_ProcessLock":
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._lock.release()
+
+    def __reduce__(self):
+        return (_ProcessLock, ())
+
+
+class _ProcessRoot:
+    """Holds this process's private scratch directory. Pickles as an empty holder."""
+
+    def __init__(self) -> None:
+        self.path: Optional[Path] = None
+
+    def __reduce__(self):
+        return (_ProcessRoot, ())
+
+
+_ROOT_LOCK = _ProcessLock()
+_FETCH_LOCK = _ProcessLock()
+_ROOT = _ProcessRoot()
+
+
+class GitCommandError(RuntimeError):
+    """A git command failed. The message has credentials redacted."""
+
+
+def _process_root() -> Path:
+    """Private 0700 directory for this process: mirrors, ssh key files, and HOME for git."""
+    with _ROOT_LOCK:
+        if _ROOT.path is None or not _ROOT.path.exists():
+            _ROOT.path = Path(tempfile.mkdtemp(prefix="lakeflow-git-"))
+            atexit.register(shutil.rmtree, str(_ROOT.path), True)
+        return _ROOT.path
+
+
+def _git_binary() -> str:
+    path = shutil.which("git")
+    if path is None:
+        raise RuntimeError(
+            "The git connector needs the 'git' executable on PATH, but none was found. "
+            "Install git on the cluster or host and retry."
+        )
+    version_out = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, check=False, timeout=60
+    ).stdout
+    match = _GIT_VERSION_RE.search(version_out)
+    if match is None or (int(match.group(1)), int(match.group(2))) < MIN_GIT_VERSION:
+        raise RuntimeError(
+            f"The git connector needs git {MIN_GIT_VERSION[0]}.{MIN_GIT_VERSION[1]} or newer; "
+            f"found: {version_out.strip() or 'unknown'}"
+        )
+    return path
+
+
+def validate_repo_url(repo_url: str) -> str:
+    """Accept only the URL forms the connector supports, and reject option injection."""
+    if not repo_url or not repo_url.strip():
+        raise ValueError("table option 'repo_url' is required")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in repo_url):
+        raise ValueError("repo_url must not contain whitespace or control characters")
+    if repo_url.startswith("-"):
+        raise ValueError(f"repo_url must not start with '-': {repo_url!r}")
+
+    if "://" not in repo_url:
+        if _SCP_LIKE_URL.match(repo_url):
+            return repo_url
+        raise ValueError(
+            "repo_url must be an https://, http://, ssh://, git:// or file:// URL, "
+            "or an ssh form such as git@host:org/repo.git"
+        )
+
+    parts = urlsplit(repo_url)
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise ValueError(
+            f"repo_url scheme {scheme!r} is not allowed; use one of {', '.join(ALLOWED_SCHEMES)}"
+        )
+    if scheme == "file":
+        if parts.netloc not in ("", "localhost") or parts.path in ("", "/"):
+            raise ValueError("file repo_url must be file:///absolute/path to a repository")
+        return repo_url
+
+    _ = parts.port  # raises ValueError for a malformed port
+    if not parts.hostname or not parts.hostname[0].isalnum():
+        raise ValueError(f"repo_url has no valid host: {repo_url!r}")
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rpartition("@")[0]
+        # Credentials in the URL would be echoed in errors and process lists.
+        if scheme in ("http", "https") or ":" in userinfo or not _PLAIN_USER.match(userinfo):
+            raise ValueError(
+                "repo_url must not embed credentials; set auth_type and its connection parameters"
+            )
+    return repo_url
+
+
+def endpoint_of(url: str) -> tuple:
+    """(scheme, host, port) that a repository or base URL names.
+
+    scp-style (user@host:path) and ssh:// URLs name an ssh endpoint, on port 22 unless a
+    port is given.
+    """
+    if "://" not in url:
+        return ("ssh", url.rpartition("@")[2].partition(":")[0].lower(), 22)
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme == "ssh":
+        return ("ssh", parts.hostname, parts.port or 22)
+    return scheme, parts.hostname, parts.port
+
+
+def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
+    """The endpoint that receives the credentials: an https origin, or an ssh host and port."""
+    text = base_url.strip()
+    if auth_type == "https_token":
+        parts = urlsplit(text)
+        if parts.scheme.lower() != "https" or not parts.hostname:
+            raise ValueError(
+                "base_url must be an https:// URL, for example https://github.com, when "
+                "auth_type is https_token"
+            )
+        return endpoint_of(text)
+    if "://" in text and urlsplit(text).scheme.lower() != "ssh":
+        raise ValueError(
+            "base_url must be an ssh:// URL or an ssh host such as git@github.com when "
+            "auth_type is ssh_key"
+        )
+    endpoint = endpoint_of(text)
+    if not endpoint[1] or ("://" not in text and not _SSH_HOST.match(endpoint[1])):
+        raise ValueError("base_url does not name a host when auth_type is ssh_key")
+    return endpoint
+
+
+def describe_endpoint(endpoint: tuple) -> str:
+    """Scheme, host and port of an endpoint, for error messages. Never includes a path."""
+    scheme, host, port = endpoint
+    if host is None:
+        return f"{scheme}:// (no host)"
+    if scheme == "ssh":
+        return f"ssh host {host} port {port}"
+    return f"{scheme}://{host}" + (f":{port}" if port else "")
+
+
+def same_endpoint(repo_url: str, base: tuple, auth_type: str) -> bool:
+    endpoint = endpoint_of(repo_url)
+    if auth_type == "ssh_key":
+        # The key is offered only to ssh hosts, so the scheme is not part of the match.
+        return endpoint[1:] == base[1:]
+    return endpoint == base
+
+
+def parse_bool_option(value: Optional[str], name: str, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    lowered = value.strip().lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    raise ValueError(f"'{name}' must be 'true' or 'false', got {value!r}")
+
+
+@dataclass(frozen=True)
+class GitAuth:
+    """Connection-level credentials. ``token`` and ``ssh_private_key`` are secrets."""
+
+    auth_type: str = "none"
+    username: str = ""
+    token: str = field(default="", repr=False)
+    ssh_private_key: str = field(default="", repr=False)
+    ssh_known_hosts: str = ""
+    ssh_strict_host_key_checking: bool = True
+
+    @classmethod
+    def from_options(cls, options: dict) -> "GitAuth":
+        auth_type = (options.get("auth_type") or "none").strip().lower()
+        if auth_type not in AUTH_TYPES:
+            raise ValueError(
+                f"auth_type {auth_type!r} is not supported; use one of {', '.join(AUTH_TYPES)}"
+            )
+        if auth_type == "https_token":
+            token = options.get("token") or ""
+            if not token:
+                raise ValueError(
+                    "auth_type 'https_token' requires the 'token' connection parameter"
+                )
+            return cls("https_token", username=options.get("username") or "", token=token)
+        if auth_type == "ssh_key":
+            key = (options.get("ssh_private_key") or "").strip()
+            if not key:
+                raise ValueError(
+                    "auth_type 'ssh_key' requires the 'ssh_private_key' connection parameter"
+                )
+            strict = parse_bool_option(
+                options.get("ssh_strict_host_key_checking"), "ssh_strict_host_key_checking", True
+            )
+            known_hosts = options.get("ssh_known_hosts") or ""
+            if strict and not known_hosts.strip():
+                raise ValueError(
+                    "ssh_known_hosts is required while ssh_strict_host_key_checking is true; "
+                    "paste the host's known_hosts line or set ssh_strict_host_key_checking to false"
+                )
+            return cls(
+                "ssh_key",
+                ssh_private_key=key + "\n",
+                ssh_known_hosts=known_hosts,
+                ssh_strict_host_key_checking=strict,
+            )
+        return cls()
+
+    def fingerprint(self) -> str:
+        material = "\0".join(
+            [
+                self.auth_type,
+                self.username,
+                self.token,
+                self.ssh_private_key,
+                self.ssh_known_hosts,
+                str(self.ssh_strict_host_key_checking),
+            ]
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+KIND_REFS = "refs"  # ls-remote only; the mirror holds no objects
+KIND_TREELESS = "treeless"  # commits and tags: partial clone without trees
+KIND_FULL = "full"  # file changes and file contents: every object
+KIND_SNAPSHOT = "snapshot"  # one resolved ref of the files table, fetched with depth 1
+_KINDS = (KIND_REFS, KIND_TREELESS, KIND_FULL, KIND_SNAPSHOT)
+_SNAPSHOT_REF = "refs/lakeflow/snapshot"
+_LAZY_FETCH_VAR = "GIT_NO_LAZY_FETCH"
+
+
+def tip_value(ref: dict) -> str:
+    """The object a ref names once annotated tags are peeled (one level in a mirror, full on the wire)."""
+    return ref["peeled_sha"] or ref["target_sha"]
+
+
+def tip_digest(refs) -> str:
+    """Digest of the ``ref_name -> tip`` map. Equal digests mean equal tips, whether the map came from ls-remote or a mirror."""
+    pairs = sorted((ref["ref_name"], tip_value(ref)) for ref in refs)
+    return hashlib.sha256(json.dumps(pairs).encode("utf-8")).hexdigest()
+
+
+def parse_ls_remote(text: str) -> tuple:
+    """Parse ``git ls-remote --symref`` output into ``(refs, head_target, head_sha)``.
+
+    ``refs`` lists the branches and tags with the same fields as a mirror's refs. The
+    ``^{}`` line that follows an annotated tag gives its fully peeled object.
+    """
+    head_target = None
+    head_sha = None
+    shas: dict = {}
+    peeled: dict = {}
+    for line in text.splitlines():
+        if line.startswith("ref: "):
+            target, _, name = line[len("ref: ") :].partition("\t")
+            if name == "HEAD":
+                head_target = target
+            continue
+        sha, _, name = line.partition("\t")
+        if name == "HEAD":
+            head_sha = sha
+        elif name.endswith("^{}"):
+            peeled[name[:-3]] = sha
+        elif name:
+            shas[name] = sha
+    refs = []
+    for name in sorted(shas):
+        if name.startswith("refs/heads/"):
+            ref_type, peeled_sha = "branch", None
+        elif name.startswith("refs/tags/"):
+            ref_type, peeled_sha = "tag", peeled.get(name)
+        else:
+            continue
+        refs.append(
+            {
+                "ref_name": name,
+                "ref_type": ref_type,
+                "target_sha": shas[name],
+                "peeled_sha": peeled_sha,
+            }
+        )
+    return refs, head_target, head_sha
+
+
+class GitRepo:
+    """One repository as a mirror of the given kind, created on first use.
+
+    A mirror is fetched only when the remote's branches and tags differ from the last
+    fetch, so a read with no changes costs one ls-remote and no fetch.
+    """
+
+    def __init__(self, repo_url: str, auth: GitAuth, kind: str = KIND_FULL):
+        if kind not in _KINDS:
+            raise ValueError(f"unknown mirror kind {kind!r}")
+        self.url = validate_repo_url(repo_url)
+        self.kind = kind
+        self._auth = auth
+        self._git = _git_binary()
+        self._secrets: list[str] = []
+
+        if auth.auth_type == "https_token" and urlsplit(self.url).scheme != "https":
+            raise ValueError("auth_type 'https_token' requires an https:// repo_url")
+
+        root = _process_root()
+        key = hashlib.sha256(f"{self.url}\0{auth.fingerprint()}\0{kind}".encode("utf-8"))
+        self._mirror = root / f"{kind}-{key.hexdigest()[:24]}"
+        self._env = self._build_env(root)
+        self._env_lazy = {k: v for k, v in self._env.items() if k != _LAZY_FETCH_VAR}
+        # Digest of the remote tips the mirror was last fetched to.
+        self._synced: Optional[str] = None
+        # Snapshot commits whose tree and blobs are in the mirror.
+        self._complete: set = set()
+
+    # ------------------------------------------------------------------
+    # environment and credentials
+    # ------------------------------------------------------------------
+
+    def _build_env(self, root: Path) -> dict:
+        # Start from an empty environment so that no caller GIT_* variable (GIT_DIR,
+        # GIT_TRACE, a credential helper) changes what this connector does.
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": ":".join(ALLOWED_SCHEMES),
+            # A partial clone would otherwise fetch each missing object on its own, one
+            # process per object. Reads fail at once instead. Fetches are not affected.
+            _LAZY_FETCH_VAR: "1",
+        }
+        auth = self._auth
+        if auth.auth_type == "https_token":
+            parts = urlsplit(self.url)
+            username = auth.username or "x-access-token"
+            basic = base64.b64encode(f"{username}:{auth.token}".encode("utf-8")).decode("ascii")
+            self._secrets.extend([auth.token, basic])
+            # Scoping the header to the repo's origin keeps it off other hosts. git does not
+            # re-check that scope when a redirect moves the request, so redirects are refused
+            # and a moved repository has to be configured at its new URL.
+            env.update(
+                GIT_CONFIG_COUNT="2",
+                GIT_CONFIG_KEY_0=f"http.{parts.scheme}://{parts.netloc}/.extraHeader",
+                GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
+                GIT_CONFIG_KEY_1="http.followRedirects",
+                GIT_CONFIG_VALUE_1="false",
+            )
+        elif auth.auth_type == "ssh_key":
+            key_path = self._write_private_file(root, "key-", auth.ssh_private_key)
+            if auth.ssh_strict_host_key_checking:
+                known_hosts = self._write_private_file(root, "known-hosts-", auth.ssh_known_hosts)
+                host_check = "yes"
+            else:
+                known_hosts = os.devnull
+                host_check = "no"
+            self._secrets.append(auth.ssh_private_key.strip())
+            env["GIT_SSH_COMMAND"] = " ".join(
+                [
+                    "ssh",
+                    "-i",
+                    shlex.quote(key_path),
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"StrictHostKeyChecking={host_check}",
+                    "-o",
+                    f"UserKnownHostsFile={shlex.quote(known_hosts)}",
+                ]
+            )
+        return env
+
+    @staticmethod
+    def _write_private_file(root: Path, prefix: str, content: str) -> str:
+        # Content-addressed, so a long-running process that creates one instance per
+        # trigger writes each key to disk once, not once per trigger.
+        text = content if content.endswith("\n") else content + "\n"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+        path = root / f"{prefix}{digest}"
+        if not path.exists():
+            # Rename into place so a concurrent caller never reads a half-written key.
+            staging = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(staging, path)
+        return str(path)
+
+    def redact(self, text: str) -> str:
+        for secret in self._secrets:
+            if secret:
+                text = text.replace(secret, "***")
+        return text
+
+    # ------------------------------------------------------------------
+    # command execution
+    # ------------------------------------------------------------------
+
+    def _argv(self, args: list[str]) -> list[str]:
+        return [self._git, "--git-dir", str(self._mirror), *args]
+
+    def _exec(self, argv: list[str], args: list[str], stdin=None, env=None) -> bytes:
+        try:
+            proc = subprocess.run(
+                argv,
+                input=stdin,
+                capture_output=True,
+                env=self._env if env is None else env,
+                timeout=GIT_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise GitCommandError(
+                f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+            ) from None
+        if proc.returncode != 0:
+            raise self._failure(args, proc.returncode, proc.stderr)
+        return proc.stdout
+
+    def _run(self, args: list[str], stdin: Optional[bytes] = None, lazy: bool = False) -> bytes:
+        """Run a git command on the mirror. ``lazy`` lets it fetch missing objects (fetches only)."""
+        if args[0] != "ls-remote":
+            # ls-remote reads the remote alone, so it must not create a mirror.
+            self._ensure_mirror()
+        env = self._env_lazy if lazy else self._env
+        return self._exec(self._argv(args), args, stdin=stdin, env=env)
+
+    def _failure(self, args: list[str], returncode: int, stderr: bytes) -> GitCommandError:
+        text = self.redact(stderr.decode("utf-8", "replace")).strip()
+        return GitCommandError(f"git {args[0]} failed (exit {returncode}) for {self.url}: {text}")
+
+    def stream_nul_records(self, args: list[str]) -> Iterator[bytes]:
+        """Yield NUL-terminated records from a git command without holding its whole output."""
+        self._ensure_mirror()
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(  # pylint: disable=consider-using-with
+                self._argv(args), stdout=subprocess.PIPE, stderr=stderr_file, env=self._env
+            )
+            timed_out = threading.Event()
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                proc.kill()
+
+            timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+            try:
+                pending = b""
+                while True:
+                    chunk = proc.stdout.read(1 << 16)
+                    if not chunk:
+                        break
+                    *complete, pending = (pending + chunk).split(b"\0")
+                    yield from complete
+                if pending:
+                    yield pending
+            finally:
+                timer.cancel()
+                proc.stdout.close()
+                return_code = proc.wait()
+            if timed_out.is_set():
+                raise GitCommandError(
+                    f"git {args[0]} timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                )
+            if return_code != 0:
+                stderr_file.seek(0)
+                raise self._failure(args, return_code, stderr_file.read())
+
+    @contextmanager
+    def blob_reader(self) -> Iterator[Callable[[str], bytes]]:
+        """One ``git cat-file --batch`` process. The yielded function returns one blob's bytes.
+
+        Requests and replies alternate, so the process is started once for any number of
+        blobs and only one blob is held in memory at a time.
+        """
+        self._ensure_mirror()
+        with tempfile.TemporaryFile() as stderr_file:
+            proc = subprocess.Popen(  # pylint: disable=consider-using-with
+                self._argv(["cat-file", "--batch"]),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                env=self._env,
+            )
+            timed_out = threading.Event()
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                proc.kill()
+
+            timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill_on_timeout)
+            timer.daemon = True
+            timer.start()
+
+            def read(sha: str) -> bytes:
+                try:
+                    proc.stdin.write(f"{sha}\n".encode("ascii"))
+                    proc.stdin.flush()
+                except OSError:
+                    pass  # the process has exited; the header read below reports why
+                header = proc.stdout.readline().split()
+                if timed_out.is_set():
+                    raise GitCommandError(
+                        f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                    )
+                if len(header) == 2 and header[1] == b"missing":
+                    raise GitCommandError(f"blob {sha} is missing from the mirror of {self.url}")
+                if len(header) != 3:
+                    raise GitCommandError(f"git cat-file stopped early for {self.url}")
+                size = int(header[2])
+                data = proc.stdout.read(size)
+                proc.stdout.read(1)  # the newline after each object
+                if len(data) != size:
+                    raise GitCommandError(f"git cat-file stopped early for {self.url}")
+                return data
+
+            try:
+                yield read
+            finally:
+                timer.cancel()
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.stdout.close()
+                return_code = proc.wait()
+            if timed_out.is_set():
+                raise GitCommandError(
+                    f"git cat-file timed out after {GIT_TIMEOUT_SECONDS} seconds for {self.url}"
+                )
+            if return_code != 0:
+                stderr_file.seek(0)
+                raise self._failure(["cat-file"], return_code, stderr_file.read())
+
+    # ------------------------------------------------------------------
+    # mirror lifecycle
+    # ------------------------------------------------------------------
+
+    def _ensure_mirror(self) -> None:
+        with _ROOT_LOCK:
+            if (self._mirror / "HEAD").exists():
+                return
+            # A mirror that was removed is created again, and nothing is known about its contents.
+            self._synced = None
+            self._complete = set()
+            self._exec([self._git, "init", "--bare", "--quiet", str(self._mirror)], ["init"])
+            self._run(["config", "remote.origin.url", self.url])
+            if self.kind in (KIND_FULL, KIND_TREELESS):
+                # Commit-graph files make the paged `git log --skip` walks several times cheaper.
+                self._run(["config", "fetch.writeCommitGraph", "true"])
+            if self.kind == KIND_TREELESS:
+                # Declares the partial clone. A missing tree is then a promised object, and
+                # reads fail fast on it because lazy fetch is off.
+                self._run(["config", "remote.origin.promisor", "true"])
+                self._run(["config", "remote.origin.partialclonefilter", "tree:0"])
+
+    def ensure_fetched(self, force: bool = False, remote: Optional[tuple] = None) -> None:
+        """Bring the mirror's branches and tags up to the remote's, fetching only if they moved.
+
+        ``remote`` is the result of :meth:`remote_refs` when the caller already ran it.
+        ``force`` fetches even when the tips look unchanged, for a walk whose objects are missing.
+        """
+        with _FETCH_LOCK:
+            self._ensure_mirror()
+            refs, head_target, _ = remote if remote is not None else self.remote_refs()
+            if not force and tip_digest(refs) == self._synced:
+                return
+            started = time.monotonic()
+            _LOGGER.info("git fetch starting for %s (%s mirror)", self.url, self.kind)
+            args = ["fetch", "--prune", "--quiet", "--no-write-fetch-head"]
+            if self.kind == KIND_TREELESS:
+                args.append("--filter=tree:0")
+            args += ["origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+            self._run(args, lazy=True)
+            # A fresh bare repo points HEAD at a branch named master, so point it at the
+            # remote's default branch. Otherwise HEAD does not resolve.
+            if head_target and head_target.startswith("refs/heads/"):
+                if self._ref_exists(head_target):
+                    self._run(["symbolic-ref", "HEAD", head_target])
+            self._synced = tip_digest(self.local_refs())
+            _LOGGER.info(
+                "git fetch finished for %s in %.1fs", self.url, time.monotonic() - started
+            )
+
+    def fetch_snapshot(self, remote_name: str, remote_sha: str) -> str:
+        """Fetch one remote ref with depth 1 and return its commit. Used by the snapshot mirror."""
+        with _FETCH_LOCK:
+            self._ensure_mirror()
+            if remote_sha in self._complete:
+                return remote_sha
+            self._run(
+                [
+                    "fetch",
+                    "--quiet",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--depth=1",
+                    "origin",
+                    f"+{remote_name}:{_SNAPSHOT_REF}",
+                ],
+                lazy=True,
+            )
+            commit = self.resolve_commit(_SNAPSHOT_REF)
+            self._complete.add(commit)
+            return commit
+
+    # ------------------------------------------------------------------
+    # repository operations
+    # ------------------------------------------------------------------
+
+    def remote_refs(self) -> tuple:
+        """Branches, tags and HEAD of the remote as ``(refs, head_target, head_sha)``. One ls-remote call."""
+        out = self._run(
+            ["ls-remote", "--symref", self.url, "HEAD", "refs/heads/*", "refs/tags/*"], lazy=True
+        )
+        return parse_ls_remote(out.decode("utf-8", "replace"))
+
+    def resolve_remote_ref(self, ref: str) -> Optional[tuple]:
+        """``(remote_name, commit_sha)`` of a branch, tag or HEAD on the remote, or None.
+
+        Tags are tried before branches, as git's own lookup does. Commit shas, globs and
+        other revision expressions return None, so the caller resolves them locally.
+        """
+        if ref == "HEAD":
+            names = ("HEAD",)
+        elif ref.startswith("refs/"):
+            names = (ref,)
+        elif any(ch in ref for ch in "*?["):
+            return None
+        else:
+            names = (f"refs/tags/{ref}", f"refs/heads/{ref}")
+        out = self._run(["ls-remote", "--symref", self.url, *names], lazy=True)
+        refs, _, head_sha = parse_ls_remote(out.decode("utf-8", "replace"))
+        if names == ("HEAD",):
+            return ("HEAD", head_sha) if head_sha else None
+        tips = {r["ref_name"]: tip_value(r) for r in refs}
+        for name in names:
+            if name in tips:
+                return name, tips[name]
+        return None
+
+    def _ref_exists(self, ref: str) -> bool:
+        try:
+            self._run(["show-ref", "--verify", "--quiet", ref])
+        except GitCommandError:
+            return False
+        return True
+
+    def for_each_ref(self) -> bytes:
+        fmt = (
+            "%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00"
+            "%(taggername)%00%(taggeremail)%00%(taggerdate:unix)%00%(contents)%00"
+        )
+        return self._run(["for-each-ref", f"--format={fmt}", "refs/heads", "refs/tags"])
+
+    def local_refs(self) -> list:
+        """The mirror's branches and tags, with the same fields as :meth:`remote_refs`."""
+        return parse_ref_records(self.for_each_ref(), self.peel)
+
+    def peel(self, ref: str) -> Optional[tuple]:
+        """Dereference a (possibly nested) tag to ``(sha, type)`` of the object it names.
+
+        The type is ``missing`` when the object is not in the mirror. A treeless mirror lacks
+        only trees and blobs, so a missing object is never a commit.
+        """
+        try:
+            sha = self._run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{}}"]
+            ).decode("ascii").strip()
+        except GitCommandError:
+            return None
+        if not sha:
+            return None
+        try:
+            kind = self._run(["cat-file", "-t", sha]).decode("ascii").strip()
+        except GitCommandError:
+            kind = "missing"
+        return sha, kind
+
+    def resolve_commit(self, rev: str) -> str:
+        try:
+            out = self._run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"]
+            )
+        except GitCommandError:
+            raise ValueError(f"ref {rev!r} does not resolve to a commit in {self.url}") from None
+        return out.decode("ascii").strip()
+
+    def has_commit(self, sha: str) -> bool:
+        try:
+            return self._run(["cat-file", "-t", sha]).decode("ascii").strip() == "commit"
+        except GitCommandError:
+            return False
+
+    def present_objects(self, shas) -> set:
+        shas = sorted(set(shas))
+        if not shas:
+            return set()
+        out = self._run(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            stdin=("\n".join(shas) + "\n").encode("ascii"),
+        )
+        present = set()
+        for line in out.decode("ascii", "replace").splitlines():
+            sha, _, kind = line.partition(" ")
+            if kind and kind != "missing":
+                present.add(sha)
+        return present
+
+    def log(self, extra_args: list[str], tips, excludes, skip: int, count: int) -> bytes:
+        """``git log`` over ``tips`` minus ``excludes``, one page of ``count`` commits.
+
+        Revisions go through ``--stdin`` so that a large branch or tag list cannot
+        exceed the argv limit.
+        """
+        revs = "".join(f"{sha}\n" for sha in tips) + "".join(f"^{sha}\n" for sha in excludes)
+        args = ["log", "-z", f"--skip={skip}", f"--max-count={count}", *extra_args, "--stdin"]
+        return self._run(args, stdin=revs.encode("ascii"))
+
+    def stream_tree(self, commit: str) -> Iterator[bytes]:
+        return self.stream_nul_records(["ls-tree", "-r", "-l", "-z", commit])
+
+
+class _MirrorCache:
+    """The mirrors this process has used, shared by every connector instance in it.
+
+    Pickles as an empty cache, so a connector shipped to another process starts clean.
+    """
+
+    def __init__(self) -> None:
+        self._lock = _ProcessLock()
+        self._repos: dict = {}
+
+    def __reduce__(self):
+        return (_MirrorCache, ())
+
+    def get(self, repo_url: str, auth: GitAuth, kind: str) -> GitRepo:
+        with self._lock:
+            key = (repo_url, auth.fingerprint(), kind)
+            repo = self._repos.get(key)
+            if repo is None:
+                repo = GitRepo(repo_url, auth, kind)
+                self._repos[key] = repo
+            return repo
+
+    def peek(self, repo_url: str, auth: GitAuth, kind: str) -> Optional[GitRepo]:
+        with self._lock:
+            return self._repos.get((repo_url, auth.fingerprint(), kind))
+
+
+_MIRRORS = _MirrorCache()

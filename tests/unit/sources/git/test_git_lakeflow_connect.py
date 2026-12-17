@@ -1,0 +1,1310 @@
+"""Tests for the git connector.
+
+The generic harness (``LakeflowConnectTests``) runs against a local fixture
+repository reached through a ``file://`` URL. The HTTP simulator does not apply
+here: the connector shells out to git, so every test builds its repositories
+with the git CLI in temporary directories and needs no network or credentials.
+"""
+
+import base64
+import hashlib
+import importlib
+import json
+import os
+import pickle
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from databricks.labs.community_connector.sources.git import _git_cli
+from databricks.labs.community_connector.sources.git._git_cli import (
+    KIND_FULL,
+    KIND_REFS,
+    KIND_SNAPSHOT,
+    KIND_TREELESS,
+    GitAuth,
+    GitCommandError,
+    GitRepo,
+    base_endpoint_of,
+    same_endpoint,
+    validate_repo_url,
+)
+from databricks.labs.community_connector.sources.git.git import GitLakeflowConnect
+from tests.unit.sources.test_suite import LakeflowConnectTests
+
+_GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_COUNT": "3",
+    "GIT_CONFIG_KEY_0": "core.hooksPath",
+    "GIT_CONFIG_VALUE_0": os.devnull,
+    "GIT_CONFIG_KEY_1": "commit.gpgsign",
+    "GIT_CONFIG_VALUE_1": "false",
+    "GIT_CONFIG_KEY_2": "tag.gpgsign",
+    "GIT_CONFIG_VALUE_2": "false",
+    "GIT_AUTHOR_NAME": "Test Author",
+    "GIT_AUTHOR_EMAIL": "author@example.com",
+    "GIT_COMMITTER_NAME": "Test Committer",
+    "GIT_COMMITTER_EMAIL": "committer@example.com",
+}
+_clock = [1_700_000_000]
+
+
+def _git(repo: Path, *args: str, env: dict | None = None) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env={**os.environ, **_GIT_ENV, **(env or {})},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main")
+    # A partial clone of a file:// source needs the source to serve filtered fetches.
+    _git(path, "config", "uploadpack.allowFilter", "true")
+    return path
+
+
+def _commit(repo: Path, message: str, *, files=None, delete=(), when=None) -> str:
+    for rel, data in (files or {}).items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data.encode("utf-8") if isinstance(data, str) else data)
+    for rel in delete:
+        os.remove(repo / rel)
+    if when is None:
+        _clock[0] += 60
+        when = _clock[0]
+    _git(repo, "add", "-A")
+    _git(
+        repo,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        message,
+        env={"GIT_AUTHOR_DATE": f"@{when} +0000", "GIT_COMMITTER_DATE": f"@{when} +0000"},
+    )
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _url(repo: Path) -> str:
+    return f"file://{repo}"
+
+
+def _drain(connector, table, options, start=None, max_calls=500):
+    """Call read_table until the offset stops changing, the way a trigger does."""
+    offset = start if start is not None else {}
+    records = []
+    for _ in range(max_calls):
+        iterator, new_offset = connector.read_table(table, offset, options)
+        records.extend(iterator)
+        if new_offset == offset:
+            return records, new_offset
+        offset = new_offset
+    raise AssertionError(f"read_table('{table}') did not converge in {max_calls} calls")
+
+
+def _mirror_dir(repo_url: str, auth: GitAuth = GitAuth(), kind: str = KIND_TREELESS) -> Path:
+    """The mirror that commit reads use, unless another kind is named."""
+    return GitRepo(repo_url, auth, kind)._mirror  # pylint: disable=protected-access
+
+
+def _build_fixture_repo(root: Path) -> Path:
+    """A repository with a merge, a rename, a binary file, a unicode path, a tricky
+    message, an annotated tag, a lightweight tag and a second branch."""
+    repo = _init_repo(root / "fixture")
+    _commit(repo, "initial", files={"a.txt": "one\n"})
+    _commit(
+        repo,
+        "Add unicode dir\n\nBody line with é and a \x1f unit separator.\n",
+        files={"dïr/cödé.txt": "two\n", "b.txt": "bee\n"},
+    )
+    _commit(repo, "Edit a", files={"a.txt": "one\ntwo\n"})
+    _commit(repo, "Rename b", files={"dir/renamed.txt": "bee\n"}, delete=["b.txt"])
+    _commit(repo, "Binary", files={"bin.dat": b"\x00\x01\x02binary"})
+    _git(repo, "tag", "lw")  # lightweight, on the current commit
+    _git(repo, "checkout", "-q", "-b", "feature")
+    _commit(repo, "Feature work", files={"feat.txt": "feature\n"})
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "Main work", files={"main.txt": "main\n"})
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge feature", "feature")
+    _git(repo, "tag", "-a", "v1", "-m", "Release v1")
+    return repo
+
+
+class TestGitConnector(LakeflowConnectTests):
+    connector_class = GitLakeflowConnect
+    replay_config: dict = {}
+    sample_records = 50
+
+    @classmethod
+    def setup_class(cls):
+        cls._tmp = Path(tempfile.mkdtemp(prefix="git-connector-harness-"))
+        url = _url(_build_fixture_repo(cls._tmp))
+        cls.table_configs = {
+            "commits": {"repo_url": url, "max_records_per_batch": "3"},
+            "file_changes": {"repo_url": url, "max_records_per_batch": "2"},
+            "refs": {"repo_url": url},
+            "tags": {"repo_url": url},
+            "files": {"repo_url": url},
+        }
+        super().setup_class()
+
+    @classmethod
+    def teardown_class(cls):
+        super().teardown_class()
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------
+# Commit history: offsets and convergence
+# ----------------------------------------------------------------------
+
+
+def test_initial_read_emits_each_commit_once(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    shas = [_commit(repo, f"c{i}", files={f"f{i}.txt": "x"}) for i in range(5)]
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+
+    records, offset = _drain(GitLakeflowConnect({}), "commits", options)
+
+    emitted = [r["sha"] for r in records]
+    assert sorted(emitted) == sorted(shas)
+    assert len(emitted) == len(set(emitted))
+    json.dumps(offset)  # checkpoint must be JSON-serialisable
+
+
+def test_second_read_without_changes_is_empty_and_keeps_offset(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    options = {"repo_url": _url(repo)}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+
+    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert not records
+    assert same == offset
+
+
+def test_second_read_emits_only_new_commits(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    new_sha = _commit(repo, "c2", files={"b": "2"})
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert [r["sha"] for r in records] == [new_sha]
+
+
+def test_force_push_emits_rewritten_history_without_loss(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    c1 = _commit(repo, "c1", files={"a": "1"})
+    _commit(repo, "c2", files={"b": "2"})
+    options = {"repo_url": _url(repo)}
+    first_records, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    assert len(first_records) == 2
+
+    _git(repo, "reset", "-q", "--hard", c1)
+    rewritten = _commit(repo, "d1 after force push", files={"d": "4"})
+
+    # Same process: the old tip object is still in the mirror.
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    assert [r["sha"] for r in records] == [rewritten]
+
+
+def test_force_push_with_fresh_mirror_does_not_lose_rewritten_history(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    c1 = _commit(repo, "c1", files={"a": "1"})
+    _commit(repo, "c2", files={"b": "2"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+
+    _git(repo, "reset", "-q", "--hard", c1)
+    rewritten = _commit(repo, "d1", files={"d": "4"})
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "d2", env={})
+    d2 = _git(repo, "rev-parse", "HEAD")
+    # A new process starts with no mirror, so the old tips are unavailable.
+    shutil.rmtree(_mirror_dir(_url(repo)))
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    emitted = {r["sha"] for r in records}
+    assert {rewritten, d2, c1} <= emitted
+
+
+def test_interrupted_batch_resumes_without_duplicates_across_triggers(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    shas = [_commit(repo, f"c{i}", files={f"f{i}": "x"}) for i in range(7)]
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+
+    emitted = []
+    offset = {}
+    # Each trigger uses a new connector instance, as the framework does.
+    for _ in range(3):
+        iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+        emitted.extend(r["sha"] for r in iterator)
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    emitted.extend(r["sha"] for r in records)
+
+    assert sorted(emitted) == sorted(shas)
+    assert len(emitted) == len(set(emitted))
+
+
+def test_merge_commit_is_flagged_with_two_parents(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    options = {"repo_url": _url(repo)}
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+
+    merges = [r for r in records if r["is_merge"]]
+    assert len(merges) == 1
+    assert merges[0]["subject"] == "Merge feature"
+    assert len(merges[0]["parents"]) == 2
+
+
+def test_since_limits_commits_by_committer_date(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    old = _commit(repo, "old", files={"a": "1"}, when=1_577_836_800)  # 2020-01-01
+    new = _commit(repo, "new", files={"b": "2"}, when=1_735_689_600)  # 2025-01-01
+    options = {"repo_url": _url(repo), "since": "2024-01-01"}
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+
+    assert [r["sha"] for r in records] == [new]
+    assert old not in {r["sha"] for r in records}
+
+
+def test_commit_row_fields_are_utc_and_escaped_text(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    options = {"repo_url": _url(repo)}
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+
+    tricky = [r for r in records if r["subject"] == "Add unicode dir"]
+    assert len(tricky) == 1
+    assert tricky[0]["message"].startswith("Add unicode dir\n\nBody line with é")
+    assert "\x1f" in tricky[0]["message"]
+    assert tricky[0]["committer_at"].endswith("+00:00")
+    assert tricky[0]["author_name"] == "Test Author"
+
+
+# ----------------------------------------------------------------------
+# File changes
+# ----------------------------------------------------------------------
+
+
+def test_file_changes_report_rename_binary_and_unicode_paths(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+
+    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
+
+    by_path = {(r["sha"], r["path"]): r for r in records}
+    rename = [r for r in records if r["change_type"] == "R"]
+    assert len(rename) == 1
+    assert rename[0]["old_path"] == "b.txt"
+    assert rename[0]["path"] == "dir/renamed.txt"
+
+    binary = [r for r in records if r["path"] == "bin.dat"]
+    assert len(binary) == 1
+    assert binary[0]["additions"] is None
+    assert binary[0]["deletions"] is None
+    assert binary[0]["is_binary"] is True
+
+    unicode_row = [r for r in records if r["path"] == "dïr/cödé.txt"]
+    assert len(unicode_row) == 1
+    assert unicode_row[0]["additions"] == 1
+    assert unicode_row[0]["change_type"] == "A"
+    assert len(by_path) == len(records)
+
+
+def test_merge_file_changes_are_relative_to_first_parent(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    options = {"repo_url": _url(repo)}
+
+    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
+
+    merge_sha = _git(repo, "rev-parse", "main")
+    merge_rows = [r for r in records if r["sha"] == merge_sha]
+    assert [r["path"] for r in merge_rows] == ["feat.txt"]
+
+
+def test_file_changes_converge_when_batched_by_commit(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
+
+    records, _ = _drain(GitLakeflowConnect({}), "file_changes", options)
+    all_rows, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": _url(repo)})
+
+    assert sorted((r["sha"], r["path"]) for r in records) == sorted(
+        (r["sha"], r["path"]) for r in all_rows
+    )
+
+
+# ----------------------------------------------------------------------
+# Refs, tags and file snapshots
+# ----------------------------------------------------------------------
+
+
+def test_refs_list_branches_and_tags_with_peeled_targets(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+
+    records, _ = GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})
+    refs = {r["ref_name"]: r for r in records}
+
+    assert refs["refs/heads/main"]["ref_type"] == "branch"
+    assert refs["refs/heads/feature"]["ref_type"] == "branch"
+    assert refs["refs/tags/lw"]["ref_type"] == "tag"
+    assert refs["refs/tags/lw"]["peeled_sha"] is None
+    annotated = refs["refs/tags/v1"]
+    assert annotated["target_sha"] != annotated["peeled_sha"]
+    assert annotated["peeled_sha"] == _git(repo, "rev-parse", "main")
+
+
+def test_tags_distinguish_annotated_from_lightweight(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+
+    records, _ = GitLakeflowConnect({}).read_table("tags", {}, {"repo_url": _url(repo)})
+    tags = {r["tag_name"]: r for r in records}
+
+    assert set(tags) == {"v1", "lw"}
+    assert tags["v1"]["is_annotated"] is True
+    assert tags["v1"]["tagger_name"] == "Test Committer"
+    assert tags["v1"]["tagger_at"].endswith("+00:00")
+    assert tags["v1"]["message"].startswith("Release v1")
+    assert tags["lw"]["is_annotated"] is False
+    assert tags["lw"]["tagger_name"] is None
+    assert tags["lw"]["message"] is None
+    assert tags["lw"]["peeled_sha"] is None
+
+
+def test_files_snapshot_lists_tree_at_ref(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    head = _git(repo, "rev-parse", "main")
+
+    records, offset = GitLakeflowConnect({}).read_table(
+        "files", {}, {"repo_url": _url(repo)}
+    )
+    rows = list(records)
+    paths = {r["path"]: r for r in rows}
+
+    assert not offset
+    assert "dir/renamed.txt" in paths and "b.txt" not in paths
+    assert "dïr/cödé.txt" in paths
+    assert paths["a.txt"]["size"] == len("one\ntwo\n")
+    assert paths["a.txt"]["commit_sha"] == head
+    assert paths["a.txt"]["object_type"] == "blob"
+
+
+def test_files_snapshot_honours_ref_option(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+
+    records, _ = GitLakeflowConnect({}).read_table(
+        "files", {}, {"repo_url": _url(repo), "ref": "feature"}
+    )
+    paths = {r["path"] for r in records}
+
+    assert "feat.txt" in paths
+    assert "main.txt" not in paths
+
+
+def test_branch_glob_and_include_tags_select_commit_tips(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    main_only = _commit(repo, "main-only", files={"m": "1"})
+    _git(repo, "checkout", "-q", "-b", "release/1.0")
+    release = _commit(repo, "release-only", files={"r": "2"})
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "tag", "-a", "t1", "-m", "tag")
+    _git(repo, "checkout", "-q", "-b", "scratch")
+    scratch = _commit(repo, "scratch-only", files={"s": "3"})
+    _git(repo, "checkout", "-q", "main")
+    # The scratch commit is reachable only through a tag once its branch is gone.
+    _git(repo, "tag", "t2", scratch)
+    _git(repo, "branch", "-D", "scratch")
+
+    release_only, _ = _drain(
+        GitLakeflowConnect({}),
+        "commits",
+        {"repo_url": _url(repo), "branches": "release/*", "include_tags": "false"},
+    )
+    # release/1.0 was cut from main, so its history includes main-only; scratch and the
+    # tag are left out.
+    assert {r["sha"] for r in release_only} == {main_only, release}
+
+    everything, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+    assert scratch in {r["sha"] for r in everything}
+    no_tags, _ = _drain(
+        GitLakeflowConnect({}), "commits", {"repo_url": _url(repo), "include_tags": "false"}
+    )
+    assert scratch not in {r["sha"] for r in no_tags}
+
+
+def test_empty_repository_reads_nothing_and_converges(tmp_path):
+    repo = _init_repo(tmp_path / "empty")
+    options = {"repo_url": _url(repo)}
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options)
+    refs, _ = GitLakeflowConnect({}).read_table("refs", {}, options)
+
+    assert not records
+    assert not list(refs)
+    with pytest.raises(ValueError, match="does not resolve"):
+        GitLakeflowConnect({}).read_table("files", {}, options)
+
+
+# ----------------------------------------------------------------------
+# Options, URLs and credentials
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "--upload-pack=touch /tmp/pwned",
+        "ext::sh -c touch% /tmp/pwned",
+        "ssh://-oProxyCommand=touch/x@host/repo",
+        "ssh://-oProxy@example.com/repo",
+        "https://user:secret@example.com/repo.git",
+        "https://bob@example.com/repo.git",
+        "http://bob@example.com/repo.git",
+        "ftp://example.com/repo.git",
+        "file://",
+        "file://host.example.com/repo",
+        "repo with spaces",
+        "",
+    ],
+)
+def test_rejects_unsafe_repo_urls(repo_url):
+    with pytest.raises(ValueError):
+        validate_repo_url(repo_url)
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "https://github.com/databrickslabs/example.git",
+        "http://example.com/repo.git",
+        "ssh://git@github.com/org/repo.git",
+        "git://example.com/repo.git",
+        "git@github.com:org/repo.git",
+        "file:///tmp/some/repo",
+    ],
+)
+def test_accepts_supported_repo_urls(repo_url):
+    assert validate_repo_url(repo_url) == repo_url
+
+
+@pytest.mark.parametrize(
+    "options,fragment",
+    [
+        ({"auth_type": "kerberos"}, "auth_type"),
+        ({"auth_type": "https_token"}, "requires the 'token'"),
+        ({"auth_type": "ssh_key"}, "requires the 'ssh_private_key'"),
+        (
+            {"auth_type": "ssh_key", "ssh_private_key": "KEY"},
+            "ssh_known_hosts is required",
+        ),
+    ],
+)
+def test_invalid_auth_options_are_named(options, fragment):
+    with pytest.raises(ValueError, match=fragment):
+        GitAuth.from_options(options)
+
+
+def test_https_token_is_not_allowed_over_plain_http(tmp_path):
+    auth = GitAuth(auth_type="https_token", token="tok")
+    with pytest.raises(ValueError, match="https://"):
+        GitRepo("http://example.com/repo.git", auth)
+
+
+def test_token_is_scoped_to_origin_and_kept_out_of_argv():
+    token = "sekrit-token-123"
+    auth = GitAuth(auth_type="https_token", username="bob", token=token)
+    repo = GitRepo("https://example.com/org/repo.git", auth)
+    expected_header = "Authorization: Basic " + base64.b64encode(
+        b"bob:sekrit-token-123"
+    ).decode("ascii")
+
+    matched = subprocess.run(
+        ["git", "config", "--get-urlmatch", "http.extraHeader", "https://example.com/org/x.git"],
+        env=repo._env,  # pylint: disable=protected-access
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    unrelated = subprocess.run(
+        ["git", "config", "--get-urlmatch", "http.extraHeader", "https://other.example.net/x"],
+        env=repo._env,  # pylint: disable=protected-access
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert matched.stdout.strip() == expected_header
+    assert unrelated.returncode != 0
+    assert not any(token in part for part in repo._argv(["fetch"]))  # pylint: disable=protected-access
+
+
+def test_error_text_never_contains_the_token():
+    token = "another-secret-token-999"
+    auth = GitAuth(auth_type="https_token", username="bob", token=token)
+    repo = GitRepo("https://127.0.0.1:9/nothing.git", auth)
+
+    with pytest.raises(GitCommandError) as excinfo:
+        repo.ensure_fetched()
+
+    message = str(excinfo.value)
+    assert token not in message
+    assert base64.b64encode(f"bob:{token}".encode()).decode() not in message
+    assert repo.redact(f"leaked {token} here") == "leaked *** here"
+
+
+def test_ssh_key_is_written_0600_and_host_checking_is_strict(tmp_path):
+    known_hosts = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKE"
+    auth = GitAuth.from_options(
+        {
+            "auth_type": "ssh_key",
+            "ssh_private_key": (
+                "-----BEGIN OPENSSH " "PRIVATE KEY-----\nAAAA\n-----END OPENSSH " "PRIVATE KEY-----"
+            ),
+            "ssh_known_hosts": known_hosts,
+        }
+    )
+    repo = GitRepo("git@example.com:org/repo.git", auth)
+
+    ssh_command = repo._env["GIT_SSH_COMMAND"]  # pylint: disable=protected-access
+    assert "StrictHostKeyChecking=yes" in ssh_command
+    assert "IdentitiesOnly=yes" in ssh_command
+    key_path = ssh_command.split("-i ")[1].split(" ")[0].strip("'")
+    assert os.stat(key_path).st_mode & 0o777 == 0o600
+    assert "PRIVATE KEY" not in " ".join(repo._argv(["fetch"]))  # pylint: disable=protected-access
+    key_text = "-----BEGIN OPENSSH " "PRIVATE KEY-----\nAAAA\n-----END OPENSSH " "PRIVATE KEY-----"
+    assert "AAAA" not in repo.redact(f"ssh said: {key_text}")
+
+
+def test_missing_git_binary_is_a_clear_error(monkeypatch):
+    monkeypatch.setattr(_git_cli.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="needs the 'git' executable"):
+        _git_cli._git_binary()  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "1.5"])
+def test_bad_batch_size_names_the_option(tmp_path, value):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    with pytest.raises(ValueError, match="max_records_per_batch"):
+        GitLakeflowConnect({}).read_table(
+            "commits", {}, {"repo_url": _url(repo), "max_records_per_batch": value}
+        )
+
+
+def test_bad_since_and_include_tags_name_the_option(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    with pytest.raises(ValueError, match="'since'"):
+        GitLakeflowConnect({}).read_table(
+            "commits", {}, {"repo_url": _url(repo), "since": "last tuesday"}
+        )
+    with pytest.raises(ValueError, match="'include_tags'"):
+        GitLakeflowConnect({}).read_table(
+            "commits", {}, {"repo_url": _url(repo), "include_tags": "maybe"}
+        )
+
+
+def test_missing_repo_url_is_named_and_unknown_table_is_rejected():
+    with pytest.raises(ValueError, match="'repo_url' is required"):
+        GitLakeflowConnect({}).read_table("commits", {}, {})
+    with pytest.raises(ValueError, match="Unknown table"):
+        GitLakeflowConnect({}).read_table_metadata("nope", {})
+
+
+def test_table_metadata_matches_documented_ingestion_types():
+    connector = GitLakeflowConnect({})
+    assert connector.read_table_metadata("commits", {})["ingestion_type"] == "cdc"
+    assert connector.read_table_metadata("file_changes", {})["primary_keys"] == [
+        "repo_url",
+        "sha",
+        "path",
+    ]
+    for table in ("refs", "tags", "files"):
+        assert connector.read_table_metadata(table, {})["ingestion_type"] == "snapshot"
+
+
+def test_nested_and_tree_tags_resolve_to_commits_or_are_skipped(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    head = _commit(repo, "one", files={"a": "1"})
+    _git(repo, "tag", "-a", "v1", "-m", "one tag")
+    _git(repo, "tag", "-a", "outer", "-m", "tag of a tag", "v1")
+    _git(repo, "tag", "-a", "treetag", "-m", "tree tag", "HEAD^{tree}")
+
+    refs = {
+        r["ref_name"]: r
+        for r in GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": _url(repo)})[0]
+    }
+    commits, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": _url(repo)})
+
+    assert refs["refs/tags/outer"]["peeled_sha"] == head
+    assert refs["refs/tags/treetag"]["peeled_sha"] == _git(repo, "rev-parse", "HEAD^{tree}")
+    assert [c["sha"] for c in commits] == [head]
+
+
+def test_connector_instance_sees_commits_pushed_after_its_last_read(tmp_path):
+    # A streaming query keeps one connector instance for its whole life.
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "one", files={"a": "1"})
+    options = {"repo_url": _url(repo)}
+    connector = GitLakeflowConnect({})
+    _, offset = _drain(connector, "commits", options)
+
+    later = _commit(repo, "two", files={"b": "2"})
+    records, _ = _drain(connector, "commits", options, start=offset)
+
+    assert [r["sha"] for r in records] == [later]
+
+
+def test_pinned_walk_is_not_shifted_by_commits_pushed_mid_pagination(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    shas = [_commit(repo, f"c{i}", files={f"f{i}": "x"}) for i in range(8)]
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+
+    emitted = []
+    offset = {}
+    # Finish the pinned walk one trigger at a time; each trigger is a new instance.
+    iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+    emitted.extend(r["sha"] for r in iterator)
+    assert "target" in offset
+    late = _commit(repo, "pushed mid-walk")
+    while "target" in offset:
+        iterator, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+        emitted.extend(r["sha"] for r in iterator)
+
+    assert sorted(emitted) == sorted(shas)
+    assert len(emitted) == len(set(emitted))
+    later, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+    assert [r["sha"] for r in later] == [late]
+
+
+def test_force_push_mid_walk_keeps_completed_exclusions_after_mirror_loss(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    base = _commit(repo, "base", files={"a": "1"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    assert list(offset["completed"].values()) == [base]
+
+    for i in range(4):
+        _commit(repo, f"n{i}", files={f"n{i}": "x"})
+    _, offset = GitLakeflowConnect({}).read_table("commits", offset, options)
+    assert "target" in offset
+
+    # Rewrite history on top of base, then lose the mirror as a new process would.
+    _git(repo, "reset", "-q", "--hard", base)
+    rewritten = _commit(repo, "r1", files={"r": "9"})
+    shutil.rmtree(_mirror_dir(_url(repo)))
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    # base was ingested before the pause, so the restarted walk must not emit it again.
+    assert [r["sha"] for r in records] == [rewritten]
+
+
+def test_batch_read_of_history_table_returns_every_commit(tmp_path):
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+        read_whole_table,
+    )
+
+    repo = _init_repo(tmp_path / "r")
+    shas = [_commit(repo, f"c{i}", files={f"f{i}": "x"}) for i in range(5)]
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+    connector = GitLakeflowConnect({})
+
+    assert connector.batch_read_follows_offsets("commits", options)
+    for table in ("commits", "file_changes"):
+        assert connector.batch_read_follows_offsets(table, options)
+        emitted = {r["sha"] for r in read_whole_table(connector, table, options)}
+        assert emitted == set(shas), table
+    assert not connector.batch_read_follows_offsets("refs", options)
+
+
+def test_git_stderr_and_argv_never_carry_the_credential(monkeypatch):
+    token = "stderr-token-777"
+    basic = base64.b64encode(f"bob:{token}".encode()).decode("ascii")
+    auth = GitAuth(auth_type="https_token", username="bob", token=token)
+    repo = GitRepo("https://example.com/org/repo.git", auth)
+    seen_argv = []
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        seen_argv.append(list(argv))
+        if "ls-remote" in argv:
+            # Simulate a host that echoes the credential back in its error text.
+            return subprocess.CompletedProcess(argv, 128, b"", f"fatal: {token} {basic}".encode())
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(_git_cli.subprocess, "run", fake_run)
+    with pytest.raises(GitCommandError) as excinfo:
+        repo.ensure_fetched()
+
+    message = str(excinfo.value)
+    assert token not in message and basic not in message
+    assert "***" in message
+    assert not any(token in arg or basic in arg for argv in seen_argv for arg in argv)
+    assert token not in repr(auth)
+
+
+def test_git_timeout_raises_a_timeout_error_not_a_raw_exception(monkeypatch):
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+
+    def fake_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 900)
+
+    monkeypatch.setattr(_git_cli.subprocess, "run", fake_run)
+    with pytest.raises(GitCommandError, match="timed out"):
+        repo.ensure_fetched()
+
+
+def test_pinned_pages_after_the_first_do_not_fetch_again(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "r")
+    for i in range(6):
+        _commit(repo, f"c{i}", files={f"f{i}": "x"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+    _, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    assert "target" in offset
+
+    fetches = []
+    real_fetch = _git_cli.GitRepo.ensure_fetched
+
+    def counting_fetch(self):
+        fetches.append(self.url)
+        real_fetch(self)
+
+    monkeypatch.setattr(_git_cli.GitRepo, "ensure_fetched", counting_fetch)
+    connector = GitLakeflowConnect({})
+    _, offset = connector.read_table("commits", offset, options)
+
+    assert not fetches
+
+
+def test_streaming_git_read_stops_at_the_timeout_with_a_timeout_error(monkeypatch):
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(repo, "_argv", lambda args: ["sleep", "5"])
+
+    with pytest.raises(GitCommandError, match="timed out"):
+        list(repo.stream_nul_records(["ls-tree"]))
+
+
+# ----------------------------------------------------------------------
+# Credentials go only to base_url, and redirects cannot move them
+# ----------------------------------------------------------------------
+
+
+def test_base_url_is_required_when_credentials_are_set():
+    with pytest.raises(ValueError, match="'base_url' is required"):
+        GitLakeflowConnect({"auth_type": "https_token", "token": "tok"})
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"auth_type": "https_token", "token": "tok", "base_url": "http://github.com"},
+         "must be an https://"),
+        ({"auth_type": "https_token", "token": "tok", "base_url": "github.com"},
+         "must be an https://"),
+        ({"auth_type": "ssh_key", "ssh_private_key": "KEY", "ssh_known_hosts": "k",
+          "base_url": "https://github.com"}, "when auth_type is ssh_key"),
+    ],
+)
+def test_base_url_must_suit_the_auth_type(options, message):
+    with pytest.raises(ValueError, match=message):
+        GitLakeflowConnect(options)
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    [
+        "https://evil.example.net/org/repo.git",
+        "https://github.com.evil.example/org/repo.git",
+        "http://github.com/org/repo.git",
+        "https://github.com:8443/org/repo.git",
+        "file:///tmp/not-the-host",
+    ],
+)
+def test_table_repo_on_another_origin_is_refused_with_credentials(repo_url):
+    connector = GitLakeflowConnect(
+        {"auth_type": "https_token", "token": "TOKEN-SECRET", "base_url": "https://github.com"}
+    )
+    with pytest.raises(ValueError, match="must match base_url") as exc:
+        connector.read_table("commits", {}, {"repo_url": repo_url})
+    assert "TOKEN-SECRET" not in str(exc.value)
+    assert connector._repos == {}  # pylint: disable=protected-access
+
+
+def test_table_repo_on_base_origin_is_read_with_credentials(monkeypatch):
+    # No network: refs come from ls-remote, which is stubbed to report no refs.
+    monkeypatch.setattr(GitRepo, "remote_refs", lambda self: ([], None, None))
+    connector = GitLakeflowConnect(
+        {"auth_type": "https_token", "token": "tok", "base_url": "https://github.com"}
+    )
+    rows, _ = connector.read_table("refs", {}, {"repo_url": "https://github.com/org/repo.git"})
+    assert list(rows) == []
+
+
+def test_ssh_key_connector_refuses_a_table_on_another_host():
+    connector = GitLakeflowConnect({
+        "auth_type": "ssh_key",
+        "ssh_private_key": "KEY",
+        "ssh_known_hosts": "github.com ssh-ed25519 AAAA",
+        "base_url": "ssh://git@github.com",
+    })
+    with pytest.raises(ValueError, match="must match base_url"):
+        connector.read_table("commits", {}, {"repo_url": "git@evil.example.net:org/repo.git"})
+
+
+@pytest.mark.parametrize(
+    "repo_url, base_url, expected",
+    [
+        ("git@github.com:org/repo.git", "ssh://github.com", True),
+        ("ssh://git@github.com/org/repo.git", "git@github.com", True),
+        ("ssh://git@github.com:22/org/repo.git", "ssh://github.com", True),
+        ("ssh://git@github.com:2222/org/repo.git", "ssh://github.com", False),
+        ("git@evil.example.net:org/repo.git", "ssh://github.com", False),
+    ],
+)
+def test_ssh_key_endpoint_is_host_and_port(repo_url, base_url, expected):
+    base = base_endpoint_of(base_url, "ssh_key")
+    assert same_endpoint(repo_url, base, "ssh_key") is expected
+
+
+def test_https_token_refuses_git_redirects_and_other_auth_follows_git_default():
+    token_repo = GitRepo(
+        "https://example.com/org/repo.git", GitAuth(auth_type="https_token", token="tok")
+    )
+    value = subprocess.run(
+        ["git", "config", "--get", "http.followRedirects"],
+        env=token_repo._env,  # pylint: disable=protected-access
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert value == "false"
+
+    public_repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    unset = subprocess.run(
+        ["git", "config", "--get", "http.followRedirects"],
+        env=public_repo._env,  # pylint: disable=protected-access
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unset.returncode != 0
+
+
+def test_merged_single_file_source_pickles_after_a_read(tmp_path):
+    """Spark ships the merged single-file build by value, so everything it reaches must pickle.
+
+    The read runs first so the connector holds the state it builds up (mirrors, temp root).
+    """
+    from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
+
+    merged = importlib.import_module(
+        "databricks.labs.community_connector.sources.git._generated_git_python_source"
+    )
+    registered = []
+    merged.register_lakeflow_source(
+        SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
+    )
+    source_cls = registered[0]
+    options = {"tableName": "commits", "repo_url": _url(_build_fixture_repo(tmp_path))}
+    instance = source_cls(options)
+    first_records, _ = _drain(instance.lakeflow_connect, "commits", options)
+    assert first_records
+
+    for obj in (source_cls, instance, instance.lakeflow_connect):
+        assert pickle.loads(cloudpickle.dumps(obj)) is not None
+    restored = pickle.loads(cloudpickle.dumps(instance))
+    restored_records, _ = _drain(restored.lakeflow_connect, "commits", options)
+    assert len(restored_records) == len(first_records)
+
+
+# ----------------------------------------------------------------------
+# Mirrors: which repositories are fetched, how much, and when
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def git_calls(monkeypatch):
+    """Record ``(argv, env)`` of every git process the connector starts."""
+    calls = []
+
+    def record(argv, kwargs):
+        # The version probe runs once per repository object, not against a mirror.
+        if "--version" not in argv:
+            calls.append((list(argv), kwargs.get("env") or {}))
+
+    def run(argv, **kwargs):
+        record(argv, kwargs)
+        return subprocess.run(argv, **kwargs)
+
+    def popen(argv, **kwargs):
+        record(argv, kwargs)
+        return subprocess.Popen(argv, **kwargs)  # pylint: disable=consider-using-with
+
+    monkeypatch.setattr(
+        _git_cli,
+        "subprocess",
+        SimpleNamespace(
+            run=run,
+            Popen=popen,
+            PIPE=subprocess.PIPE,
+            TimeoutExpired=subprocess.TimeoutExpired,
+        ),
+    )
+    return calls
+
+
+def _verb(argv) -> str:
+    """The git subcommand of an argv built by the connector (skips ``--git-dir <path>``)."""
+    rest = argv[1:]
+    if rest[:1] == ["--git-dir"]:
+        rest = rest[2:]
+    return rest[0]
+
+
+def _verbs(calls) -> list:
+    return [_verb(argv) for argv, _ in calls]
+
+
+def _new_process(repo_url: str) -> None:
+    """Forget the in-process mirrors and delete their directories, as a new process would."""
+    _git_cli._MIRRORS._repos.clear()  # pylint: disable=protected-access
+    for kind in (KIND_TREELESS, KIND_FULL, KIND_SNAPSHOT, KIND_REFS):
+        shutil.rmtree(_mirror_dir(repo_url, kind=kind), ignore_errors=True)
+
+
+def _files(repo_url: str, **table_options) -> list:
+    options = {"repo_url": repo_url, **table_options}
+    records, _ = GitLakeflowConnect({}).read_table("files", {}, options)
+    return list(records)
+
+
+def test_unchanged_repo_is_read_with_one_ls_remote_and_no_fetch(tmp_path, git_calls):
+    repo = _init_repo(tmp_path / "r")
+    for i in range(3):
+        _commit(repo, f"c{i}", files={f"f{i}": "x"})
+    url = _url(repo)
+    options = {"repo_url": url}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+
+    _new_process(url)
+    git_calls.clear()
+    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert not records
+    assert same == offset
+    assert _verbs(git_calls) == ["ls-remote"]
+    assert not _mirror_dir(url).exists()
+
+
+def test_new_process_resumes_from_offset_and_reads_only_new_commits(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "1"}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+    new_sha = _commit(repo, "c2", files={"b": "2"})
+
+    _new_process(options["repo_url"])
+    records, _ = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert [r["sha"] for r in records] == [new_sha]
+
+
+def test_refs_are_listed_with_ls_remote_and_nothing_is_cloned(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    git_calls.clear()
+
+    records, _ = GitLakeflowConnect({}).read_table("refs", {}, {"repo_url": url})
+    refs = {r["ref_name"]: r for r in records}
+
+    assert "refs/heads/feature" in refs and "refs/tags/v1" in refs
+    assert _verbs(git_calls) == ["ls-remote"]
+
+
+def test_commits_use_a_treeless_mirror_and_reads_never_fetch_lazily(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    git_calls.clear()
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+
+    assert len(records) == int(_git(repo, "rev-list", "--all", "--count"))
+    fetches = [argv for argv, _ in git_calls if _verb(argv) == "fetch"]
+    assert len(fetches) == 1
+    assert "--filter=tree:0" in fetches[0]
+    mirror = _mirror_dir(url)
+    partial = subprocess.run(
+        ["git", "--git-dir", str(mirror), "config", "remote.origin.partialclonefilter"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert partial == "tree:0"
+    for argv, env in git_calls:
+        if _verb(argv) not in ("fetch", "ls-remote"):
+            assert env.get("GIT_NO_LAZY_FETCH") == "1", argv
+
+
+def test_file_changes_fetch_every_object_into_a_full_mirror(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    git_calls.clear()
+
+    records, _ = _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+
+    assert any(r["change_type"] == "R" for r in records)
+    fetches = [argv for argv, _ in git_calls if _verb(argv) == "fetch"]
+    assert len(fetches) == 1 and "--filter=tree:0" not in fetches[0]
+    assert _mirror_dir(url, kind=KIND_FULL).exists()
+    assert not _mirror_dir(url, kind=KIND_TREELESS).exists()
+
+
+def test_full_mirror_serves_commits_without_a_second_clone(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+    git_calls.clear()
+
+    records, _ = _drain(GitLakeflowConnect({}), "commits", {"repo_url": url})
+
+    assert len(records) > 0
+    assert "fetch" not in _verbs(git_calls)
+    assert not _mirror_dir(url, kind=KIND_TREELESS).exists()
+
+
+def test_treeless_mirror_fails_fast_instead_of_fetching_a_missing_tree(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c1", files={"a": "1"})
+    url = _url(repo)
+    mirror = GitRepo(url, GitAuth(), KIND_TREELESS)
+    mirror.ensure_fetched()
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    assert mirror.present_objects([tree]) == set()
+    with pytest.raises(GitCommandError):
+        mirror._run(["ls-tree", tree])  # pylint: disable=protected-access
+    assert mirror.present_objects([tree]) == set()  # still not fetched
+
+
+def test_pinned_pages_resume_in_a_new_process_with_one_fetch(tmp_path, git_calls):
+    repo = _init_repo(tmp_path / "r")
+    for i in range(7):
+        _commit(repo, f"c{i}", files={f"f{i}": "x"})
+    options = {"repo_url": _url(repo), "max_records_per_batch": "2"}
+    iterator, offset = GitLakeflowConnect({}).read_table("commits", {}, options)
+    assert "target" in offset
+    emitted = [r["sha"] for r in iterator]
+
+    _new_process(options["repo_url"])
+    git_calls.clear()
+    connector = GitLakeflowConnect({})
+    while "target" in offset:
+        iterator, offset = connector.read_table("commits", offset, options)
+        emitted.extend(r["sha"] for r in iterator)
+
+    assert len(emitted) == len(set(emitted)) == 7
+    # The first page after the restart fetches; the pages of the same walk then reuse it.
+    assert _verbs(git_calls).count("fetch") == 1
+
+
+def test_no_op_check_agrees_with_the_mirror_for_nested_and_tree_tags(tmp_path, git_calls):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "one", files={"a": "1"})
+    _git(repo, "tag", "-a", "v1", "-m", "one tag")
+    _git(repo, "tag", "-a", "outer", "-m", "tag of a tag", "v1")
+    _git(repo, "tag", "-a", "treetag", "-m", "tree tag", "HEAD^{tree}")
+    options = {"repo_url": _url(repo)}
+    _, offset = _drain(GitLakeflowConnect({}), "commits", options)
+
+    _new_process(options["repo_url"])
+    git_calls.clear()
+    records, same = _drain(GitLakeflowConnect({}), "commits", options, start=offset)
+
+    assert not records and same == offset
+    assert "fetch" not in _verbs(git_calls)
+
+
+# ----------------------------------------------------------------------
+# Files: depth-one fetches and file contents
+# ----------------------------------------------------------------------
+
+
+def test_files_fetch_only_the_resolved_ref_with_depth_one(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    git_calls.clear()
+
+    paths = {r["path"] for r in _files(url, ref="feature")}
+
+    assert "feat.txt" in paths and "main.txt" not in paths
+    fetches = [argv for argv, _ in git_calls if _verb(argv) == "fetch"]
+    assert len(fetches) == 1
+    assert "--depth=1" in fetches[0] and "--filter=tree:0" not in fetches[0]
+    snapshot = _mirror_dir(url, kind=KIND_SNAPSHOT)
+    assert (snapshot / "shallow").exists()
+    assert not _mirror_dir(url, kind=KIND_TREELESS).exists()
+
+
+def test_files_read_from_a_full_mirror_that_already_has_the_commit(tmp_path, git_calls):
+    repo = _build_fixture_repo(tmp_path)
+    url = _url(repo)
+    _new_process(url)
+    _drain(GitLakeflowConnect({}), "file_changes", {"repo_url": url})
+    git_calls.clear()
+
+    paths = {r["path"] for r in _files(url)}
+
+    assert "dir/renamed.txt" in paths
+    assert "fetch" not in _verbs(git_calls)
+
+
+def test_files_resolve_a_commit_sha_through_the_full_mirror(tmp_path):
+    repo = _build_fixture_repo(tmp_path)
+    head = _git(repo, "rev-parse", "main")
+
+    rows = _files(_url(repo), ref=head)
+
+    assert {r["commit_sha"] for r in rows} == {head}
+    assert "dir/renamed.txt" in {r["path"] for r in rows}
+
+
+def test_file_content_is_text_with_hash_and_binary_and_large_files_are_marked(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(
+        repo,
+        "c",
+        files={
+            "notes.md": "héllo\n",
+            "bin.dat": b"\x00\x01binary",
+            "big.txt": "x" * 2000,
+            "empty.txt": "",
+        },
+    )
+    rows = {r["path"]: r for r in _files(_url(repo), include_content="true", max_file_bytes="1000")}
+
+    notes = rows["notes.md"]
+    assert notes["content"] == "héllo\n"
+    assert notes["is_binary"] is False and notes["content_is_lossy"] is False
+    assert notes["content_skipped_reason"] is None
+    assert notes["content_sha256"] == hashlib.sha256("héllo\n".encode("utf-8")).hexdigest()
+    assert rows["bin.dat"]["content"] is None
+    assert rows["bin.dat"]["is_binary"] is True
+    assert rows["bin.dat"]["content_skipped_reason"] == "binary"
+    assert rows["big.txt"]["content"] is None
+    assert rows["big.txt"]["is_binary"] is None
+    assert rows["big.txt"]["content_skipped_reason"] == "too_large"
+    assert rows["big.txt"]["content_sha256"] is None
+    assert rows["empty.txt"]["content"] == ""
+    assert rows["empty.txt"]["content_sha256"] == hashlib.sha256(b"").hexdigest()
+
+
+def test_content_columns_stay_null_unless_include_content_is_set(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c", files={"a.txt": "one\n"})
+
+    rows = _files(_url(repo))
+
+    assert rows and all(
+        r["content"] is None and r["is_binary"] is None and r["content_skipped_reason"] is None
+        for r in rows
+    )
+
+
+def test_invalid_utf8_is_decoded_lossily_and_flagged(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c", files={"latin.txt": b"caf\xe9\n"})
+
+    row = _files(_url(repo), include_content="true")[0]
+
+    assert row["content"] == "caf�\n"
+    assert row["content_is_lossy"] is True
+    assert row["is_binary"] is False
+
+
+def test_include_and_exclude_globs_select_the_listed_files(tmp_path):
+    repo = _init_repo(tmp_path / "r")
+    _commit(
+        repo,
+        "c",
+        files={
+            "docs/a.md": "a",
+            "docs/deep/b.md": "b",
+            "src/x.py": "x",
+            "README.md": "r",
+        },
+    )
+    url = _url(repo)
+
+    docs = {r["path"] for r in _files(url, include_paths="docs/**")}
+    markdown = {r["path"] for r in _files(url, include_paths="*.md")}
+    no_src = {r["path"] for r in _files(url, exclude_paths="src/*")}
+    content_docs = {
+        r["path"]: r["content"]
+        for r in _files(url, include_content="true", include_paths="docs/**,README.md")
+    }
+
+    assert docs == {"docs/a.md", "docs/deep/b.md"}
+    assert markdown == {"docs/a.md", "docs/deep/b.md", "README.md"}
+    assert no_src == {"docs/a.md", "docs/deep/b.md", "README.md"}
+    assert content_docs == {"docs/a.md": "a", "docs/deep/b.md": "b", "README.md": "r"}
+
+
+def test_many_blobs_are_read_through_one_cat_file_process(tmp_path, git_calls):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c", files={f"f{i:03d}.txt": f"body {i}\n" for i in range(300)})
+    url = _url(repo)
+    _new_process(url)
+    git_calls.clear()
+
+    rows = _files(url, include_content="true")
+
+    assert len(rows) == 300
+    assert all(r["content"] is not None for r in rows)
+    batch_processes = [
+        argv for argv, _ in git_calls if _verb(argv) == "cat-file" and "--batch" in argv
+    ]
+    assert len(batch_processes) == 1
+
+
+@pytest.mark.parametrize(
+    "table_options, option",
+    [
+        ({"include_content": "maybe"}, "include_content"),
+        ({"max_file_bytes": "0"}, "max_file_bytes"),
+        ({"max_file_bytes": "big"}, "max_file_bytes"),
+        ({"include_paths": " , "}, "include_paths"),
+    ],
+)
+def test_bad_file_content_options_name_the_option(tmp_path, table_options, option):
+    repo = _init_repo(tmp_path / "r")
+    _commit(repo, "c", files={"a": "1"})
+    with pytest.raises(ValueError, match=option):
+        GitLakeflowConnect({}).read_table(
+            "files", {}, {"repo_url": _url(repo), **table_options}
+        )
