@@ -89,7 +89,13 @@ def test_retry_after_header_sets_the_wait(sleeps):
 
 
 @pytest.mark.parametrize(
-    "error", [requests.ConnectionError("connection reset"), requests.Timeout("read timed out")]
+    "error",
+    [
+        requests.ConnectionError("connection reset"),
+        requests.Timeout("read timed out"),
+        # Raised when the connection drops while the body is being read.
+        requests.exceptions.ChunkedEncodingError("connection broken mid-body"),
+    ],
 )
 def test_transport_error_is_retried_then_succeeds(sleeps, error):
     # Arrange

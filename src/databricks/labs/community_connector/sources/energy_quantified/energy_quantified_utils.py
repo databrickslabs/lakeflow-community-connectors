@@ -165,7 +165,12 @@ def request_with_retry(
         rate_limiter.wait()
         try:
             resp = session.get(url, params=params, timeout=_TIMEOUT)
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            # A connection that drops while the body is read.
+            requests.exceptions.ChunkedEncodingError,
+        ) as exc:
             if is_last_attempt:
                 raise
             backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__)

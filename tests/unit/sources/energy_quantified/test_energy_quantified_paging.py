@@ -162,12 +162,13 @@ def test_instances_capped_offset_keeps_window_and_resume_point(monkeypatch):
     _, offset = _make_connector().read_table("instances", {}, options)
 
     # Assert: kept the 17th and 16th; resume strictly below the 16th,
-    # and remember the newest instance read (the 17th).
+    # keep the (empty) marks, and remember the newest read per tag.
     assert offset == {
         "issued": "2026-04-30 23:59:59+00:00",
         "window_top": INIT_TS,
         "next_upper": "2026-05-16 05:59:59+00:00",
-        "high": "2026-05-17 06:00:00+00:00",
+        "tags": {},
+        "highs": {"": "2026-05-17 06:00:00+00:00"},
     }
 
 
@@ -417,13 +418,21 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
     # by exactly lookback_days.
     partitions = connector.get_partitions("periods", options, offset, {"cursor": INIT_DATE})
     assert partitions[0]["begin"] == "2026-04-24"
+    days: list[str] = []
     for _ in range(MAX_BATCHES):
-        _, next_offset = connector.read_table("periods", offset, options)
+        rows, next_offset = connector.read_table("periods", offset, options)
+        days.extend(r["begin"] for r in rows)
         if next_offset == offset:
             break
         assert next_offset["cursor"] > offset["cursor"], "periods cursor did not advance"
         offset = next_offset
     assert offset == {"cursor": INIT_DATE}
+    # Every day from the lookback start to the cap is read, none lost.
+    # Days inside a batch's lookback zone are read again by design (this
+    # is a cdc table; the upsert keeps the newest read).
+    expected = [r["datetime"] for r in _daily_rows("2026-04-24", INIT_DATE)]
+    assert sorted(set(days)) == expected
+    assert all(day < INIT_DATE for day in days)
 
 
 # --------------------------------------------------------------------------- #
@@ -531,18 +540,20 @@ def test_ohlc_incremental_sync_does_not_probe(monkeypatch):
 
 def test_ohlc_short_first_sync_range_does_not_probe(monkeypatch):
     # Arrange: a 2-day range (e.g. a weekend) can legitimately be empty.
+    calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
         EnergyQuantifiedLakeflowConnect,
         "_fetch_ohlc",
-        _ohlc_fetch_with_history_from("2099-01-01", []),
+        _ohlc_fetch_with_history_from("2099-01-01", calls),
     )
     options = {**OHLC_OPTIONS, "start_date": "2026-05-16", "end_date": "2026-05-18"}
 
     # Act
     rows, _ = _make_connector().read_table("ohlc", {}, options)
 
-    # Assert
+    # Assert: only the real window was fetched; no 7-day probe call.
     assert not list(rows)
+    assert calls == [("2026-05-16", "2026-05-18")]
 
 
 # --------------------------------------------------------------------------- #
@@ -673,7 +684,7 @@ def test_curves_page_size_stays_within_api_limits(monkeypatch, page_size_option,
     options = {} if page_size_option is None else {"page_size": page_size_option}
 
     # Act
-    _make_connector().read_table("curves", {}, options)
+    list(_make_connector().read_table("curves", {}, options)[0])
 
     # Assert
     assert sent == [expected]

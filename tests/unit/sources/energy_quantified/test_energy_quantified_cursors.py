@@ -1,0 +1,234 @@
+"""Tests for Energy Quantified per-tag cursors, request names and option checks.
+
+Covers the ``instances`` per-tag high-water marks (a tag published later
+at an issue time already read for another tag), capped batches with
+several tags at one issue time, the wire names of the ``instances``
+query parameters, ``start_date`` validation, the init-time cap on the
+partitioned path, and the paged ``curves`` reader.  Reuses the fakes
+from ``test_energy_quantified_paging``.
+"""
+
+import pytest
+
+from databricks.labs.community_connector.sources.energy_quantified import (
+    energy_quantified as eq_module,
+)
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified import (
+    EnergyQuantifiedLakeflowConnect,
+)
+from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
+    CURVE,
+    INIT_DATE,
+    FakeInstancesApi,
+    _drain,
+    _instance,
+    _instance_keys,
+    _make_connector,
+)
+
+OPTIONS = {"curve_name": CURVE, "start_date": "2026-05-01"}
+
+
+# --------------------------------------------------------------------------- #
+# instances: one high-water mark per tag
+# --------------------------------------------------------------------------- #
+
+
+def test_tag_published_later_at_an_issue_time_already_read_is_still_read(monkeypatch):
+    # Arrange: both tags have earlier instances, so both have marks.  At
+    # the first sync only ``gfs`` 18th 00:00 is published; ``ec`` 18th
+    # 00:00 is published after it.
+    published = [
+        _instance("2026-05-17 00:00:00+00:00", tag="ec"),
+        _instance("2026-05-17 00:00:00+00:00", tag="gfs"),
+        _instance("2026-05-18 00:00:00+00:00", tag="gfs"),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    first_rows, offset = _drain(_make_connector(), "instances", OPTIONS)
+
+    # Act
+    published.append(_instance("2026-05-18 00:00:00+00:00", tag="ec"))
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    later_rows, later_offset = _drain(_make_connector(), "instances", OPTIONS, offset)
+
+    # Assert: the offset kept a mark per tag, and the late ``ec`` was read.
+    assert offset == {
+        "issued": "2026-05-17 00:00:00+00:00",
+        "tags": {"ec": "2026-05-17 00:00:00+00:00", "gfs": "2026-05-18 00:00:00+00:00"},
+    }
+    assert {(r["issued"], r["tag"]) for r in later_rows} == {("2026-05-18 00:00:00+00:00", "ec")}
+    keys = _instance_keys(list(first_rows) + later_rows)
+    assert len(keys) == len(set(keys)) == 4 * 2
+    assert later_offset["tags"] == {
+        "ec": "2026-05-18 00:00:00+00:00",
+        "gfs": "2026-05-18 00:00:00+00:00",
+    }
+
+
+def test_each_tag_is_re_read_only_from_its_own_mark(monkeypatch):
+    # Arrange: ``gfs`` is ahead of ``ec``; a sync from those marks must
+    # not repeat ``gfs`` 17th even though the query starts at ``ec``'s mark.
+    published = [
+        _instance("2026-05-16 00:00:00+00:00", tag="ec"),
+        _instance("2026-05-17 00:00:00+00:00", tag="gfs"),
+        _instance("2026-05-17 00:00:00+00:00", tag="ec"),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    start = {
+        "issued": "2026-05-16 00:00:00+00:00",
+        "tags": {"ec": "2026-05-16 00:00:00+00:00", "gfs": "2026-05-17 00:00:00+00:00"},
+    }
+
+    # Act
+    rows, _ = _drain(_make_connector(), "instances", OPTIONS, start)
+
+    # Assert
+    assert {(r["issued"], r["tag"]) for r in rows} == {("2026-05-17 00:00:00+00:00", "ec")}
+
+
+def test_capped_batches_with_three_tags_at_one_issue_time_read_each_once(monkeypatch):
+    # Arrange: three tags share one issue time; a cap of 2 rows (one
+    # instance) is reached inside that issue time.
+    issued = "2026-05-15 06:00:00+00:00"
+    instances = [
+        _instance("2026-05-16 06:00:00+00:00", tag="a", rows=1),
+        _instance(issued, tag="a", rows=1),
+        _instance(issued, tag="b", rows=1),
+        _instance(issued, tag="c", rows=1),
+        _instance("2026-05-14 06:00:00+00:00", tag="a", rows=1),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    options = {**OPTIONS, "max_records_per_batch": "2"}
+
+    # Act
+    rows, offset = _drain(_make_connector(), "instances", options)
+
+    # Assert: every (issued, tag) once, and all three tags got a mark.
+    pairs = [(r["issued"], r["tag"]) for r in rows]
+    assert len(pairs) == len(set(pairs)) == 5
+    assert set(offset["tags"]) == {"a", "b", "c"}
+
+
+def test_old_single_mark_offset_still_resumes(monkeypatch):
+    # Arrange: an offset written before per-tag marks existed.
+    monkeypatch.setattr(
+        eq_module, "api_get", FakeInstancesApi([_instance("2026-05-17 06:00:00+00:00")])
+    )
+
+    # Act
+    rows, offset = _drain(
+        _make_connector(), "instances", OPTIONS, {"issued": "2026-05-16 06:00:00+00:00"}
+    )
+
+    # Assert
+    assert {r["issued"] for r in rows} == {"2026-05-17 06:00:00+00:00"}
+    assert offset["tags"] == {"": "2026-05-17 06:00:00+00:00"}
+
+
+def test_instances_query_uses_energy_quantified_wire_names(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi([])
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    options = {
+        **OPTIONS,
+        "limit": "7",
+        "tags": "ec",
+        "exclude_tags": "gfs",
+        "frequency": "PT1H",
+        "timezone": "CET",
+    }
+
+    # Act
+    _make_connector().read_table("instances", {}, options)
+
+    # Assert: hyphenated names, as the REST API expects.
+    assert set(fake.calls[0]) == {
+        "limit",
+        "issued-at-earliest",
+        "issued-at-latest",
+        "timezone",
+        "tags",
+        "exclude-tags",
+        "frequency",
+    }
+    assert fake.calls[0]["exclude-tags"] == "gfs"
+    assert fake.calls[0]["limit"] == 7
+
+
+# --------------------------------------------------------------------------- #
+# start_date validation
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("table_name", ["timeseries", "instances"])
+@pytest.mark.parametrize("bad", ["2024/01/01", "yesterday"])
+def test_unparseable_start_date_raises(table_name, bad):
+    # Arrange
+    options = {"curve_name": CURVE, "start_date": bad}
+
+    # Act / Assert: no silent empty read that still moves the cursor.
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().read_table(table_name, {}, options)
+
+
+def test_unparseable_start_date_raises_on_the_partitioned_path():
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().get_partitions("timeseries", {"curve_name": CURVE, "start_date": "x"})
+
+
+# --------------------------------------------------------------------------- #
+# Partitioned path: same init-time cap as the single-driver path
+# --------------------------------------------------------------------------- #
+
+
+def test_read_partition_drops_rows_at_or_after_the_init_cap(monkeypatch):
+    # Arrange: 00:30+01:00 on the cap date is before the cap in UTC; the
+    # Z value on the cap date is not.
+    rows = [
+        {"curve_name": CURVE, "datetime": "2026-05-19 23:00Z"},
+        {"curve_name": CURVE, "datetime": f"{INIT_DATE}T00:30:00+01:00"},
+        {"curve_name": CURVE, "datetime": f"{INIT_DATE} 00:30Z"},
+    ]
+    monkeypatch.setattr(
+        EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", lambda *_a, **_k: rows
+    )
+    partition = {"begin": "2026-05-19", "end": INIT_DATE}
+
+    # Act
+    kept = list(_make_connector().read_partition("timeseries", partition, {"curve_name": CURVE}))
+
+    # Assert
+    assert [r["datetime"] for r in kept] == [
+        "2026-05-19 23:00Z",
+        f"{INIT_DATE}T00:30:00+01:00",
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# curves: one page in memory at a time
+# --------------------------------------------------------------------------- #
+
+
+def test_curves_fetches_the_next_page_only_when_the_first_is_consumed(monkeypatch):
+    # Arrange
+    pages = {1: [{"name": f"c{i}"} for i in range(10)], 2: [{"name": "last"}]}
+    fetched: list[int] = []
+
+    def fake_api_get(_session, _url, _label, *, rate_limiter, params=None, return_headers=False):
+        del rate_limiter, return_headers
+        fetched.append(params["page"])
+        return pages.get(params["page"], []), {}
+
+    monkeypatch.setattr(eq_module, "api_get", fake_api_get)
+
+    # Act
+    records, _ = _make_connector().read_table("curves", {}, {"page_size": "10"})
+    first = [next(records) for _ in range(10)]
+    fetched_after_first_page = list(fetched)
+    rest = list(records)
+
+    # Assert
+    assert fetched_after_first_page == [1]
+    assert [r["name"] for r in first + rest] == [f"c{i}" for i in range(10)] + ["last"]
+    assert fetched == [1, 2]

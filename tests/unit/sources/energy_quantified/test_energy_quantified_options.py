@@ -251,7 +251,10 @@ def test_instances_published_after_a_sync_is_read_by_the_next_sync(monkeypatch):
 
     # Assert: the cursor stayed at the newest issue read, so the late
     # instance is not skipped.
-    assert offset == {"issued": "2026-05-17 06:00:00+00:00"}
+    assert offset == {
+        "issued": "2026-05-17 06:00:00+00:00",
+        "tags": {"": "2026-05-17 06:00:00+00:00"},
+    }
     assert {r["issued"] for r in first_rows} == {"2026-05-17 06:00:00+00:00"}
     assert {r["issued"] for r in later_rows} == {"2026-05-18 06:00:00+00:00"}
 
@@ -266,7 +269,7 @@ def test_instances_empty_window_keeps_the_floor_as_cursor(monkeypatch):
 
     # Assert
     assert not rows
-    assert offset == {"issued": "2026-04-30 23:59:59+00:00"}
+    assert offset == {"issued": "2026-04-30 23:59:59+00:00", "tags": {}}
 
 
 # --------------------------------------------------------------------------- #
@@ -280,4 +283,4 @@ def test_curves_non_list_response_raises(monkeypatch):
 
     # Act / Assert
     with pytest.raises(RuntimeError, match="JSON array"):
-        _make_connector().read_table("curves", {}, {})
+        list(_make_connector().read_table("curves", {}, {})[0])

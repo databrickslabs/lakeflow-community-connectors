@@ -112,13 +112,31 @@ class _InstancesWalk(NamedTuple):
 
     records: list[dict]
     cut_at: datetime | None
-    newest: datetime | None
+    newest_by_tag: dict[str, datetime]
 
 
-def _latest(*values: datetime | None) -> datetime | None:
-    """Return the latest non-null datetime, or ``None``."""
-    present = [value for value in values if value is not None]
-    return max(present) if present else None
+def _merge_marks(*marks: dict[str, datetime]) -> dict[str, datetime]:
+    """Merge per-tag marks, keeping the newest issue time for each tag."""
+    merged: dict[str, datetime] = {}
+    for mark in marks:
+        for tag, issued in mark.items():
+            merged[tag] = max(issued, merged.get(tag, issued))
+    return merged
+
+
+def _parse_marks(raw: dict[str, str] | None) -> dict[str, datetime]:
+    """Parse a ``{tag: issued}`` offset map, raising on a bad value."""
+    marks: dict[str, datetime] = {}
+    for tag, value in (raw or {}).items():
+        parsed = _parse_issued(value)
+        if parsed is None:
+            raise ValueError(f"Invalid instances offset mark for tag {tag!r}: {value!r}")
+        marks[tag] = parsed
+    return marks
+
+
+def _format_marks(marks: dict[str, datetime]) -> dict[str, str]:
+    return {tag: to_eq_datetime(issued) for tag, issued in sorted(marks.items())}
 
 
 def _at_or_after(value: str | None, cap: datetime | None) -> bool:
@@ -359,7 +377,20 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if table_name not in PARTITIONED_TABLES:
             raise ValueError(f"Table '{table_name}' does not support partitioned reads")
         fetch = self._range_fetcher(table_name)
-        return iter(fetch(table_options, partition["begin"], partition["end"]))
+        rows = fetch(table_options, partition["begin"], partition["end"])
+        return iter(self._before_init_cap(table_name, rows))
+
+    def _before_init_cap(self, table_name: str, rows: list[dict]) -> list[dict]:
+        """Drop rows at or after the init-time cap.
+
+        Shared by the partitioned and single-driver paths so they agree.
+        Compared as datetimes: a value with a local offset (e.g.
+        ``2026-12-10T00:30:00+01:00``) can sort after the cap date as
+        text while still being before it in UTC, and vice versa.
+        """
+        time_field = RANGE_TABLE_TIME_FIELDS[table_name]
+        init_dt = parse_iso_date_or_datetime(self._init_date)
+        return [row for row in rows if not _at_or_after(row.get(time_field), init_dt)]
 
     # ================================================================== #
     # curves — paginated catalog (snapshot)
@@ -407,8 +438,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             if opt_key in table_options:
                 params[http_key] = table_options[opt_key]
 
+        return self._iter_curves(params, page_size), {}
+
+    def _iter_curves(self, params: dict[str, Any], page_size: int) -> Iterator[dict]:
+        """Yield catalog curves one page at a time (one page in memory)."""
         url = f"{API_BASE_URL}/metadata/curves/"
-        records: list[dict] = []
+        params = dict(params)
         page = 1
         while True:
             params["page"] = page
@@ -427,7 +462,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                     f"shape ({type(body).__name__}); expected a JSON array"
                 )
             page_records = body
-            records.extend(normalise_curve(raw) for raw in page_records)
+            for raw in page_records:
+                yield normalise_curve(raw)
 
             last_page = _header_int(headers.get("X-Last-Page"))
             if not page_records:
@@ -438,8 +474,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 # No pagination headers (simulator path); short page = done.
                 break
             page += 1
-
-        return iter(records), {}
 
     # ================================================================== #
     # instances — cursor walk-backward (append)
@@ -454,22 +488,24 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
 
         ``/instances/{curve}/`` returns full timeseries data per
         instance, newest first, and pages backward via the inclusive
-        ``issued-at-latest`` bound.  Each sync reads the window
-        ``(issued, window_top]``: ``issued`` is the exclusive
-        high-water mark of earlier syncs (or the ``start_date`` floor on
-        a first sync) and ``window_top`` is the init-time cap.
+        ``issued-at-latest`` bound.  Each sync reads up to
+        ``window_top`` (the init-time cap) from ``issued``, the oldest
+        mark: the ``start_date`` floor on a first sync.
 
-        The high-water mark is the newest ``issued`` actually read, not
-        ``window_top``.  EQ publishes an instance some hours after its
-        issue time (``created`` trails ``issued`` by about 5 hours on
-        the live API), so an instance issued before this sync but not
-        yet published stays above the mark and is read by a later sync.
+        The offset keeps one high-water mark per tag (``tags``): the
+        newest ``issued`` actually read for that tag.  An instance is
+        kept only if it is newer than its own tag's mark (tags not seen
+        before use ``issued``).  EQ publishes instances some hours after
+        their issue time (``created`` trails ``issued`` by about 5
+        hours on the live API), and tags of the same issue time are
+        published separately, so a later tag at an issue time already
+        read for another tag is still picked up by a later sync.
 
         When ``max_records_per_batch`` (default 50,000) cuts the walk
-        short, the offset keeps the same window, records ``next_upper``
-        — the point to resume the backward walk from — and carries the
-        newest ``issued`` seen so far as ``high``.  The offset only
-        advances once the whole window has been returned.
+        short, the offset keeps the same window and marks, records
+        ``next_upper`` (the point to resume the backward walk from) and
+        carries the newest issue time seen so far per tag as ``highs``.
+        The marks only advance once the whole window has been returned.
         """
         curve_name = require_option(table_options, "curve_name", "instances")
         since = start_offset.get("issued") or self._instances_floor(table_options)
@@ -479,6 +515,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         top_dt = _parse_issued(window_top)
         if since_dt is None or top_dt is None:
             raise ValueError(f"Invalid instances offset: {start_offset!r}")
+        marks = _parse_marks(start_offset.get("tags"))
         if resume_upper is None and since_dt >= top_dt:
             return iter([]), start_offset
 
@@ -488,23 +525,41 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             curve_name,
             self._instances_params(table_options, since_dt, limit),
             window=(since_dt, top_dt),
+            marks=marks,
             upper=resume_upper or window_top,
             max_records=parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS),
         )
-        newest = _latest(_parse_issued(start_offset.get("high")), walk.newest)
+        highs = _merge_marks(_parse_marks(start_offset.get("highs")), walk.newest_by_tag)
         if walk.cut_at is not None:
             offset = {
                 "issued": since,
                 "window_top": window_top,
                 "next_upper": to_eq_datetime(walk.cut_at - _ISSUED_STEP),
+                "tags": _format_marks(marks),
+                "highs": _format_marks(highs),
             }
-            if newest is not None:
-                offset["high"] = to_eq_datetime(newest)
             return iter(walk.records), offset
-        next_offset = {"issued": to_eq_datetime(newest) if newest is not None else since}
+        return self._finish_instances_window(start_offset, since_dt, marks, highs, walk.records)
+
+    @staticmethod
+    def _finish_instances_window(
+        start_offset: dict,
+        since_dt: datetime,
+        marks: dict[str, datetime],
+        highs: dict[str, datetime],
+        records: list[dict],
+    ) -> tuple[Iterator[dict], dict]:
+        """Advance the per-tag marks once a whole window has been read.
+
+        ``issued`` becomes the oldest tag mark: it is the query's lower
+        bound, so every known tag is re-checked from its own mark.
+        """
+        new_marks = _merge_marks(marks, highs)
+        floor = min(new_marks.values()) if new_marks else since_dt
+        next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
         if next_offset == start_offset:
             return iter([]), start_offset
-        return iter(walk.records), next_offset
+        return iter(records), next_offset
 
     def _instances_floor(self, table_options: dict[str, str]) -> str:
         """Return the exclusive lower bound for a first ``instances`` sync.
@@ -545,6 +600,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         params: dict[str, Any],
         *,
         window: tuple[datetime, datetime],
+        marks: dict[str, datetime],
         upper: str,
         max_records: int | None,
     ) -> _InstancesWalk:
@@ -552,7 +608,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
 
         Returns the rows, ``cut_at`` — the oldest issue time that was
         fully read when the cap stopped the walk, or ``None`` when the
-        window was drained — and the newest issue time kept.  Batches
+        window was drained — and the newest issue time kept per tag.  An
+        instance is kept only if it is newer than its tag's mark in
+        ``marks`` (or than the window's low end for a new tag).  Batches
         are cut only between distinct issue times so every instance
         sharing an issue time (one per tag) lands in the same batch.
 
@@ -566,7 +624,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         records: list[dict] = []
         seen: set[tuple[datetime, str]] = set()
         cut_at: datetime | None = None
-        newest: datetime | None = None
+        newest: dict[str, datetime] = {}
         while True:
             body = api_get(
                 self._session,
@@ -587,12 +645,17 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 if cut_at is not None and issued_dt < cut_at:
                     return _InstancesWalk(records, cut_at, newest)
                 oldest = issued_dt if oldest is None else min(oldest, issued_dt)
-                key = (issued_dt, instance.get("tag") or "")
-                if key in seen or not since_dt < issued_dt <= top_dt:
+                tag = instance.get("tag") or ""
+                key = (issued_dt, tag)
+                if key in seen:
                     continue
+                # Count every unseen instance as progress, even one that
+                # is at or below its tag's mark and so is not kept.
                 seen.add(key)
                 new_in_page += 1
-                newest = _latest(newest, issued_dt)
+                if not marks.get(tag, since_dt) < issued_dt <= top_dt:
+                    continue
+                newest = _merge_marks(newest, {tag: issued_dt})
                 records.extend(explode_instance_response(curve_name, ts_obj))
                 if cut_at is None and max_records is not None and len(records) >= max_records:
                     cut_at = issued_dt
@@ -691,8 +754,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         )
         max_records = parse_max_records(table_options)
         fetch = self._range_fetcher(table_name)
-        time_field = RANGE_TABLE_TIME_FIELDS[table_name]
-        init_dt = parse_iso_date_or_datetime(self._init_date)
 
         records: list[dict] = []
         last_window_end = start
@@ -704,11 +765,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
 
         for window in _split_date_range_into_partitions(start, end, partition_days):
             batch = fetch(table_options, window["begin"], window["end"])
-            # Defensive — drop anything at or past the init-time cap.
-            # Compared as datetimes: a value with a local offset (e.g.
-            # ``2026-12-10T00:30:00+01:00``) can sort after the cap date
-            # as text while still being before it in UTC.
-            records.extend(rec for rec in batch if not _at_or_after(rec.get(time_field), init_dt))
+            records.extend(self._before_init_cap(table_name, batch))
             last_window_end = window["end"]
             # Check the cap only after the whole window is kept: the
             # cursor moves window by window, so stopping mid-window
@@ -909,10 +966,20 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         )
 
     def _resolve_start_date(self, table_options: dict[str, str]) -> str:
-        explicit = table_options.get("start_date")
-        if explicit:
-            return explicit
-        return days_ago_iso_date(DEFAULT_INITIAL_LOOKBACK_DAYS)
+        """Return ``start_date`` (ISO 8601 date or datetime), default 30 days ago.
+
+        An unparseable value (e.g. ``2024/01/01``) would give no windows,
+        so the sync would read nothing and still move the cursor to
+        today.  Reject it.
+        """
+        explicit = (table_options.get("start_date") or "").strip()
+        if not explicit:
+            return days_ago_iso_date(DEFAULT_INITIAL_LOOKBACK_DAYS)
+        if parse_iso_date_or_datetime(explicit) is None:
+            raise ValueError(
+                f"Table option 'start_date' is not an ISO 8601 date or datetime: {explicit!r}"
+            )
+        return explicit
 
     def _resolve_end_date(self, table_options: dict[str, str]) -> str:
         """Return ``end_date`` (exclusive, ``YYYY-MM-DD``), default today.
