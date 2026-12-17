@@ -706,9 +706,6 @@ def register_lakeflow_source(spark):
         (codecs.BOM_UTF16_LE, "utf-16"),
         (codecs.BOM_UTF16_BE, "utf-16"),
     )
-    _XML_DECLARATION_ENCODING = re.compile(
-        rb"^\s*(?:\xef\xbb\xbf)?<\?xml[^>]*encoding\s*=", re.IGNORECASE
-    )
     _PROLOG_ENCODING = re.compile(
         rb"^\s*<\?xml[^>]*encoding\s*=\s*[\"']([A-Za-z0-9._-]+)[\"']", re.IGNORECASE
     )
@@ -766,7 +763,7 @@ def register_lakeflow_source(spark):
         * A prolog encoding that expat cannot decode itself (for example gb2312 or
           shift_jis) is decoded here.
         * Without a mark, when the XML prolog has no encoding and HTTP declares a charset,
-          the bytes are decoded with that charset. Otherwise ElementTree reads the prolog.
+          the bytes are decoded with that charset. Otherwise expat reads the prolog.
         """
         if raw[:2] == b"\x1f\x8b":
             raw = _gunzip_bounded(raw, max_bytes)
@@ -791,7 +788,7 @@ def register_lakeflow_source(spark):
                 except UnicodeDecodeError as exc:
                     raise ValueError(f"Feed bytes are not valid {name} text.") from exc
 
-        if http_charset and not _XML_DECLARATION_ENCODING.search(raw):
+        if http_charset and not declared:
             try:
                 return raw.decode(http_charset)
             except (LookupError, UnicodeDecodeError) as exc:
@@ -1284,7 +1281,9 @@ def register_lakeflow_source(spark):
         links: list,
         published_raw: Optional[str] = None,
     ) -> dict[str, Any]:
-        item_id = item_id_source or _fallback_id(link, title, published_at, published_raw)
+        # An empty identifier is no identifier: it must not count as an explicit id.
+        raw_guid = raw_guid or None
+        item_id = raw_guid or _fallback_id(link, title, published_at, published_raw)
         return {
             "item_id": item_id,
             "raw_guid": raw_guid,
@@ -1829,8 +1828,12 @@ def register_lakeflow_source(spark):
             raise RuntimeError(f"Feed request to {redacted} did not complete")  # pragma: no cover
 
         def _parse(self, result: _FetchResult, max_feed_bytes: int) -> ParsedFeed:
-            document = decode_document(result.body or b"", result.charset, max_feed_bytes)
-            return parse_feed(document, base_url=result.final_url)
+            try:
+                document = decode_document(result.body or b"", result.charset, max_feed_bytes)
+                return parse_feed(document, base_url=result.final_url)
+            except ValueError as exc:
+                # Name the feed, so a pipeline with many feed tables shows which one failed.
+                raise ValueError(f"Feed {_redact_url(result.final_url)}: {exc}") from None
 
         # ------------------------------------------------------------------
         # Validation
@@ -1859,8 +1862,8 @@ def register_lakeflow_source(spark):
           sequence later than the batch before it, so a later version of an entry always
           sorts after the version it replaces, whatever the entry's own dates say.
         * ``etag``/``last_modified``: validators from the last read that left nothing
-          pending. Reads that emit nothing return the offset unchanged, so they are not
-          stored.
+          pending. They are stored only then, and an unchanged read that is not partial
+          keeps the previous offset.
         * ``partial``: entries are still pending from the last batch. While partial, no
           validators are sent, so the next read continues instead of getting a 304.
         """
