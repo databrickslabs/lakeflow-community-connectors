@@ -63,7 +63,7 @@
     {
       "method": "GET",
       "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/assets",
-      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000002/assets?api-version=2026-01-12-preview&dataProductId=00000000-0000-0000-0000-000000000004",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000002/assets?api-version=2026-01-12-preview&dataProductId=00000000-0000-0000-0000-000000000000",
       "status": "validated",
       "calls": 24,
       "matched": 24,
