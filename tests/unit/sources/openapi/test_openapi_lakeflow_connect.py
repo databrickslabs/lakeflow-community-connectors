@@ -48,6 +48,7 @@ from tests.unit.sources.openapi._openapi_fixtures import (
 from tests.unit.sources.test_suite import LakeflowConnectTests
 
 PETS_URL = "https://petstore.fixture.test/v1/pets"
+PETSTORE_BASE = "https://petstore.fixture.test/v1"
 ROW_KEY = "_row_key"
 TOYS_URL = "https://petstore.fixture.test/v1/stores/s1/toys"
 ORDERS_URL = "https://petstore.fixture.test/v1/orders"
@@ -839,7 +840,12 @@ def test_append_keeps_records_at_the_boundary_without_duplicates():
 
 
 def test_bearer_token_is_sent_in_the_header_only():
-    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-123")
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="bearer",
+        token="tok-123",
+    )
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
         list(connector.read_table("listPets", None, NO_PAGING)[0])
@@ -849,7 +855,13 @@ def test_bearer_token_is_sent_in_the_header_only():
 
 
 def test_basic_auth_uses_an_authorization_header():
-    connector = _connector(PETSTORE_OPENAPI3, auth_type="basic", username="u", password="p")
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="basic",
+        username="u",
+        password="p",
+    )
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
         list(connector.read_table("listPets", None, NO_PAGING)[0])
@@ -858,7 +870,11 @@ def test_basic_auth_uses_an_authorization_header():
 
 def test_api_key_in_a_header_or_a_query_parameter():
     connector = _connector(
-        PETSTORE_OPENAPI3, auth_type="api_key", api_key="k-1", api_key_name="X-Token"
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="api_key",
+        api_key="k-1",
+        api_key_name="X-Token",
     )
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
@@ -868,6 +884,7 @@ def test_api_key_in_a_header_or_a_query_parameter():
 
     connector = _connector(
         PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
         auth_type="api_key",
         api_key="k-2",
         api_key_name="api_key",
@@ -882,6 +899,7 @@ def test_api_key_in_a_header_or_a_query_parameter():
 def test_api_key_in_the_query_never_appears_in_an_error_message():
     connector = _connector(
         PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
         auth_type="api_key",
         api_key="secret-key-value",
         api_key_name="api_key",
@@ -917,7 +935,13 @@ def _chain_text(exc: BaseException) -> str:
 
 def test_a_query_key_echoed_in_encoded_form_is_redacted_from_an_error_body():
     secret = "key with space/1"
-    connector = _connector(PETSTORE_OPENAPI3, max_retries="0", api_key=secret, **_QUERY_KEY)
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        max_retries="0",
+        api_key=secret,
+        **_QUERY_KEY,
+    )
     echo = "bad request for ?api_key=key+with+space%2F1 and key%20with%20space%2F1"
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, status=400, body=echo)
@@ -930,7 +954,13 @@ def test_a_query_key_echoed_in_encoded_form_is_redacted_from_an_error_body():
 
 def test_api_key_in_the_query_is_kept_out_of_retry_logs_and_the_final_error(caplog, no_sleep):
     secret = "key-query-retry-7"
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="2", **_QUERY_KEY)
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        api_key=secret,
+        max_retries="2",
+        **_QUERY_KEY,
+    )
     caplog.set_level(logging.DEBUG)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, status=503)
@@ -947,7 +977,13 @@ def test_api_key_in_the_query_is_kept_out_of_retry_logs_and_the_final_error(capl
 
 def test_api_key_in_the_query_is_kept_out_of_a_recovered_retry_log(caplog, no_sleep):
     secret = "key-query-recover-8"
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="2", **_QUERY_KEY)
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        api_key=secret,
+        max_retries="2",
+        **_QUERY_KEY,
+    )
     caplog.set_level(logging.DEBUG)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, status=503)
@@ -959,7 +995,13 @@ def test_api_key_in_the_query_is_kept_out_of_a_recovered_retry_log(caplog, no_sl
 
 def test_api_key_in_the_query_is_kept_out_of_connection_error_messages(caplog, no_sleep):
     secret = "key-query-conn-9"
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="1", **_QUERY_KEY)
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        api_key=secret,
+        max_retries="1",
+        **_QUERY_KEY,
+    )
     caplog.set_level(logging.DEBUG)
     # requests puts the full URL, query string included, into its connection error text.
     reset = requests.ConnectionError(f"Max retries exceeded with url: /v1/pets?api_key={secret}")
@@ -974,7 +1016,7 @@ def test_api_key_in_the_query_is_kept_out_of_connection_error_messages(caplog, n
 
 def test_api_key_in_the_query_is_kept_out_of_a_request_error_that_is_not_retried(caplog):
     secret = "key-query-lib-3"
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    connector = _connector(PETSTORE_OPENAPI3, base_url=PETSTORE_BASE, api_key=secret, **_QUERY_KEY)
     caplog.set_level(logging.DEBUG)
     # A malformed URL error from requests is not retried, and its text carries the URL.
     invalid = requests.exceptions.InvalidURL(f"Invalid URL '{PETS_URL}?api_key={secret}': port")
@@ -1011,7 +1053,7 @@ def test_api_key_in_the_query_is_kept_out_of_next_link_errors(caplog):
             return (500, {}, f"server echoed {secret}")
         return (200, {"Content-Type": "application/json"}, first_page)
 
-    connector = _connector(document, api_key=secret, **_QUERY_KEY)
+    connector = _connector(document, base_url=API, api_key=secret, **_QUERY_KEY)
     caplog.set_level(logging.DEBUG)
     options = {"pagination": "next_url", "next_url_path": "next", "records_path": "data"}
     with responses.RequestsMock() as rsps:
@@ -1031,7 +1073,7 @@ def test_api_key_in_the_query_is_not_stored_in_the_incremental_offset(caplog):
         {"id": 1, "updated_at": "2026-03-01T09:00:00Z"},
         {"id": 2, "updated_at": "2026-03-01T10:00:00Z"},
     ]
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    connector = _connector(PETSTORE_OPENAPI3, base_url=PETSTORE_BASE, api_key=secret, **_QUERY_KEY)
     caplog.set_level(logging.DEBUG)
     with responses.RequestsMock() as rsps:
         rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
@@ -1045,7 +1087,7 @@ def test_api_key_in_the_query_is_not_stored_in_the_incremental_offset(caplog):
 def test_query_placement_logs_one_warning_per_connector_instance(caplog):
     secret = "key-query-warn-2"
     caplog.set_level(logging.WARNING)
-    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    connector = _connector(PETSTORE_OPENAPI3, base_url=PETSTORE_BASE, api_key=secret, **_QUERY_KEY)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
         list(connector.read_table("listPets", None, NO_PAGING)[0])
@@ -1061,13 +1103,18 @@ def test_query_placement_logs_one_warning_per_connector_instance(caplog):
     assert "api_key_in=header" in warnings()[0].getMessage()
     assert secret not in caplog.text
 
-    _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    _connector(PETSTORE_OPENAPI3, base_url=PETSTORE_BASE, api_key=secret, **_QUERY_KEY)
     assert len(warnings()) == 2
 
 
 def test_header_placement_logs_no_query_warning(caplog):
     caplog.set_level(logging.WARNING)
-    _connector(PETSTORE_OPENAPI3, auth_type="api_key", api_key="key-header-1")
+    _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="api_key",
+        api_key="key-header-1",
+    )
     assert not [r for r in caplog.records if "query" in r.getMessage()]
 
 
@@ -1119,7 +1166,12 @@ def test_a_client_error_is_not_retried_and_raises(no_sleep):
 
 
 def test_redirects_to_another_host_are_refused_and_credentials_stay_home():
-    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-x")
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="bearer",
+        token="tok-x",
+    )
     with responses.RequestsMock() as rsps:
         rsps.add(
             responses.GET, PETS_URL, status=302, headers={"Location": "https://evil.test/collect"}
@@ -1146,13 +1198,21 @@ def test_a_response_without_the_records_array_raises():
 
 
 def test_extra_headers_are_sent_and_cannot_break_out_of_the_header_form():
-    connector = _connector(PETSTORE_OPENAPI3, extra_headers='{"X-Tenant": "acme"}')
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        extra_headers='{"X-Tenant": "acme"}',
+    )
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
         list(connector.read_table("listPets", None, NO_PAGING)[0])
         assert rsps.calls[0].request.headers["X-Tenant"] == "acme"
     with pytest.raises(ValueError, match="extra_headers"):
-        _connector(PETSTORE_OPENAPI3, extra_headers='{"X-Bad": "a\\nb"}').list_tables()
+        _connector(
+            PETSTORE_OPENAPI3,
+            base_url=PETSTORE_BASE,
+            extra_headers='{"X-Bad": "a\\nb"}',
+        ).list_tables()
 
 
 # ---------------------------------------------------------------------------
@@ -1357,16 +1417,65 @@ def test_external_references_to_another_host_are_refused_without_a_request():
         assert [c.request.url for c in rsps.calls] == [spec_url]
 
 
-def test_credentials_are_not_sent_to_a_document_server_on_another_host_without_base_url():
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"auth_type": "bearer", "token": "tok"},
+        {"auth_type": "basic", "username": "u", "password": "p"},
+        {"auth_type": "api_key", "api_key": "k"},
+        {"extra_headers": '{"X-Auth-Token": "tok"}'},
+    ],
+)
+def test_credentials_without_base_url_are_refused_before_any_request(options):
+    # A pipeline spec can supply spec_url and a document whose server is its own host, so
+    # that server must never decide where credentials go. Refusing at construction sends nothing.
+    spec_url = "https://docs.fixture.test/openapi.json"
+    document = _op()
+    document["servers"] = [{"url": "https://docs.fixture.test/v1"}]
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        rsps.add(responses.GET, spec_url, json=document)
+        with pytest.raises(ValueError, match="base_url"):
+            OpenApiLakeflowConnect({"spec_url": spec_url, "max_retries": "0", **options})
+        assert len(rsps.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "options, header",
+    [
+        ({"auth_type": "bearer", "token": "tok-doc"}, "Authorization"),
+        ({"extra_headers": '{"X-Tenant": "acme"}'}, "X-Tenant"),
+    ],
+)
+def test_spec_url_on_another_host_gets_no_credentials_and_its_servers_are_not_used(options, header):
+    # The document names its own host as the server, the origin a pipeline spec could
+    # pick. Credentials still go only to base_url, the host the connection names.
+    spec_url = "https://docs.fixture.test/openapi.json"
+    document = _op()
+    document["servers"] = [{"url": "https://docs.fixture.test/v1"}]
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, spec_url, json=document)
+        rsps.add(responses.GET, API + "/items", json=[{"id": 1}])
+        connector = OpenApiLakeflowConnect(
+            {"spec_url": spec_url, "base_url": API, "max_retries": "0", **options}
+        )
+        assert _ids(list(connector.read_table("listItems", None, NO_PAGING)[0])) == [1]
+        spec_request, api_request = rsps.calls[0].request, rsps.calls[1].request
+        assert spec_request.url == spec_url
+        assert header not in spec_request.headers
+        assert api_request.url == API + "/items"
+        assert api_request.headers[header] is not None
+        assert all("docs.fixture.test/v1" not in call.request.url for call in rsps.calls)
+
+
+def test_without_credentials_the_document_server_is_used_and_the_spec_is_fetched_bare():
     spec_url = "https://docs.fixture.test/openapi.json"
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, spec_url, json=_op())
-        connector = OpenApiLakeflowConnect(
-            {"spec_url": spec_url, "auth_type": "bearer", "token": "tok", "max_retries": "0"}
-        )
-        with pytest.raises(ValueError, match="Set base_url"):
-            connector.get_table_schema("listItems", {})
-        assert all("api.fixture.test" not in c.request.url for c in rsps.calls)
+        rsps.add(responses.GET, API + "/items", json=[{"id": 1}])
+        connector = OpenApiLakeflowConnect({"spec_url": spec_url, "max_retries": "0"})
+        assert _ids(list(connector.read_table("listItems", None, NO_PAGING)[0])) == [1]
+        assert [call.request.url for call in rsps.calls] == [spec_url, API + "/items"]
+        assert all("Authorization" not in call.request.headers for call in rsps.calls)
 
 
 def test_a_connection_reset_while_reading_the_body_is_retried(no_sleep):
@@ -1390,7 +1499,12 @@ def test_retry_after_longer_than_the_cap_fails_without_waiting(no_sleep):
 
 
 def test_error_bodies_are_shown_without_the_credential():
-    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-secret-9")
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="bearer",
+        token="tok-secret-9",
+    )
     with responses.RequestsMock() as rsps:
         rsps.add(
             responses.GET,
@@ -1505,7 +1619,7 @@ def test_a_next_link_that_repeats_the_current_request_stops_the_walk_with_an_err
     ],
 )
 def test_secrets_are_redacted_from_a_server_error_body_that_echoes_them(auth, secrets):
-    connector = _connector(PETSTORE_OPENAPI3, max_retries="0", **auth)
+    connector = _connector(PETSTORE_OPENAPI3, base_url=PETSTORE_BASE, max_retries="0", **auth)
     echo = "request rejected for " + " and ".join(secrets)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, status=500, body=echo)
@@ -1518,7 +1632,12 @@ def test_secrets_are_redacted_from_a_server_error_body_that_echoes_them(auth, se
 
 
 def test_a_secret_straddling_the_excerpt_cut_is_still_redacted():
-    connector = _connector(PETSTORE_OPENAPI3, auth_type="bearer", token="tok-straddle-5")
+    connector = _connector(
+        PETSTORE_OPENAPI3,
+        base_url=PETSTORE_BASE,
+        auth_type="bearer",
+        token="tok-straddle-5",
+    )
     body = "x" * 290 + "tok-straddle-5" + "y" * 50
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PETS_URL, status=403, body=body)
@@ -2155,22 +2274,6 @@ def test_append_without_a_key_converges_when_an_undeclared_field_changes_per_req
         second, again = connector.read_table("listItems", end, options)
         assert list(second) == []
     assert again == end
-
-
-def test_extra_headers_are_not_sent_to_a_document_server_on_another_host_without_base_url():
-    spec_url = "https://docs.fixture.test/openapi.json"
-    with responses.RequestsMock() as rsps:
-        rsps.add(responses.GET, spec_url, json=_op())
-        connector = OpenApiLakeflowConnect(
-            {
-                "spec_url": spec_url,
-                "extra_headers": '{"X-Auth-Token": "tok"}',
-                "max_retries": "0",
-            }
-        )
-        with pytest.raises(ValueError, match="Set base_url"):
-            connector.get_table_schema("listItems", {})
-        assert all("api.fixture.test" not in c.request.url for c in rsps.calls)
 
 
 def test_identical_rows_without_a_key_are_all_read_across_batch_cuts():

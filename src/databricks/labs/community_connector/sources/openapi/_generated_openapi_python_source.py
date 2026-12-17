@@ -2229,6 +2229,15 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"Invalid extra_headers: the value of {name!r} contains a line break.")
             extra_headers[str(name)] = text
 
+        # Credentials and extra_headers go only to base_url. The document's server list is
+        # not a safe answer: a pipeline option can point spec_url at a document that names
+        # its own host, so the connection must name the host itself.
+        if (auth.auth_type != "none" or extra_headers) and not base_url:
+            raise ValueError(
+                "Option 'base_url' is required when auth_type or extra_headers is set: it names "
+                "the host that receives the credentials and extra_headers."
+            )
+
         return _Connection(
             spec_url=spec_url,
             spec_json=spec_json,
@@ -2766,21 +2775,9 @@ def register_lakeflow_source(spark):
                 document_url,
                 loader=lambda url: fetch_document(url, conn.timeout, conn.max_retries),
             )
+            # With credentials, base_url is always set (see _parse_connection), so the
+            # document's servers are used only for requests that carry no credentials.
             base_url = conn.base_url or spec.default_base_url()
-            # The document is fetched without credentials and its server list is not
-            # trusted to name where credentials go. A server on another host must be
-            # confirmed by setting base_url.
-            if (
-                not conn.base_url
-                and (conn.auth.auth_type != "none" or conn.extra_headers)
-                and conn.spec_url
-                and origin_of(base_url) != origin_of(conn.spec_url)
-            ):
-                raise ValueError(
-                    f"the document's server URL {redacted_url(base_url)} is on another origin "
-                    f"(scheme, host or port) than spec_url ({redacted_url(conn.spec_url)}). Set "
-                    "base_url to the API's URL to confirm that the credentials may be sent there."
-                )
             http = HttpClient(base_url, conn.auth, conn.extra_headers, conn.timeout, conn.max_retries)
             self._loaded = _Loaded(spec, base_url, http)
             return self._loaded

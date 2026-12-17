@@ -91,7 +91,7 @@ schema calls make no request to the API.
 **Base URL.** OpenAPI 3: the first `servers` entry, with server variables
 replaced by their defaults. A relative URL is resolved against `spec_url`.
 Swagger 2: `schemes` (https preferred), `host` and `basePath`. The `base_url`
-option overrides both. Operation-level and path-level `servers` are not used.
+option overrides both, and it is required when credentials or `extra_headers` are set: credentials never go to a host named by `servers`. Operation-level and path-level `servers` are not used.
 
 ## **Get Object Primary Keys**
 

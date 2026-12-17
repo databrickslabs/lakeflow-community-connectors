@@ -131,7 +131,7 @@ connection:
       required: false
       description: >
         How to authenticate: none (default), bearer, basic or api_key. Credentials
-        are sent only to the API's own host.
+        are sent only to base_url's host.
 
     - name: timeout_seconds
       type: string
