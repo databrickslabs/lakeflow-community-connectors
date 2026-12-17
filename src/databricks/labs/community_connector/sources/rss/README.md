@@ -154,7 +154,7 @@ Add the `feeds` table the same way if you want the feed metadata.
 
 ### Step 3: Run and Schedule the Pipeline
 
-Run the pipeline on the schedule you need. Feed hosts often publish on their own schedule, so running more often than the host updates costs little. Each unchanged run is one conditional request.
+Run the pipeline on the schedule you need. Feed hosts often publish on their own schedule, so running more often than the host updates costs little. Each unchanged run sends one conditional request. A publisher that changes its ETag without changing any entry gets a full download on each run until an entry changes, because the new validator is stored only with the next offset change.
 
 #### Best Practices
 
