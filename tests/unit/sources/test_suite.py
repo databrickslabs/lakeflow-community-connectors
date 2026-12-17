@@ -22,8 +22,8 @@ Then run::
 import inspect
 import json
 import os
-import warnings
 import traceback
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Type
 
