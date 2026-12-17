@@ -943,14 +943,34 @@ class TestDataQualityTables:
         assert params == {"api-version": API_VERSION, "entityType": "DATAASSET"}
 
     @pytest.mark.parametrize(
-        "rule_type,props",
+        "rule_type,props,expected",
         [
-            ("Unique", {"column": _col("id")}),
-            ("Duplicate", {"columns": [_col("id"), _col("region")]}),
-            ("Regex", {"column": _col("email"), "pattern": "^[^@]+@[^@]+$"}),
-            ("TypeMatch", {"column": _col("ordered_on"), "dataType": "date"}),
-            ("CustomTruth", {"condition": "{quantity} > 0", "columns": [_col("quantity")]}),
-            ("CustomSQL", {"condition": "qty > 0", "columns": [_col("qty")]}),
+            ("Unique", {"column": _col("id")}, ("id", None, None, None)),
+            (
+                "Duplicate",
+                {"columns": [_col("id"), _col("region")]},
+                (None, ["id", "region"], None, None),
+            ),
+            (
+                "Regex",
+                {"column": _col("email"), "pattern": "^[^@]+@[^@]+$"},
+                ("email", None, None, "^[^@]+@[^@]+$"),
+            ),
+            (
+                "TypeMatch",
+                {"column": _col("ordered_on"), "dataType": "date"},
+                ("ordered_on", None, None, None),
+            ),
+            (
+                "CustomTruth",
+                {"condition": "{quantity} > 0", "columns": [_col("quantity")]},
+                (None, ["quantity"], "{quantity} > 0", None),
+            ),
+            (
+                "CustomSQL",
+                {"condition": "qty > 0", "columns": [_col("qty")]},
+                (None, ["qty"], "qty > 0", None),
+            ),
             (
                 "ReferenceCheck",
                 {
@@ -959,21 +979,19 @@ class TestDataQualityTables:
                     "referenceAsset": {"type": "DataAssetReference", "referenceId": "c"},
                     "referenceDataProduct": {"type": "DataProductReference", "referenceId": "p"},
                 },
+                ("region", None, None, None),
             ),
         ],
     )
-    def test_live_rule_shapes_keep_type_properties_whole(self, rule_type, props):
+    def test_live_rule_shapes_keep_type_properties_whole(self, rule_type, props, expected):
+        # expected: (column, columns, condition, pattern), written out per case.
         rule = dict(_RULE, type=rule_type, typeProperties=props)
         (rec,) = _read(
             _dq(_routes(**{"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([rule])})),
             "dq_rules",
         )
         assert json.loads(rec["typeProperties"]) == props
-        assert rec["column"] == (props.get("column") or {}).get("value")
-        assert rec["columns"] == (
-            [c["value"] for c in props["columns"]] if "columns" in props else None
-        )
-        assert (rec["condition"], rec["pattern"]) == (props.get("condition"), props.get("pattern"))
+        assert (rec["column"], rec["columns"], rec["condition"], rec["pattern"]) == expected
 
     def test_rule_settings_and_the_raw_rule_are_kept(self):
         (rec,) = _read(_dq(), "dq_rules")
