@@ -2161,12 +2161,14 @@ def register_lakeflow_source(spark):
 
                 if document.kind == "index":
                     for entry in document.index_entries:
-                        child = clean_http_url(entry.loc)
+                        child = _resolve_hint(sitemap_url, entry.loc)
                         if child is None:
-                            logger.warning("skipping sitemap entry that is not an http(s) URL: %s",
-                                           entry.loc)
-                        else:
-                            queue.append((child, depth + 1, True))
+                            # Dropping a listed shard would delete its URLs, so the run fails instead.
+                            raise FetchError(
+                                f"sitemap index {sitemap_url} lists a child that is not an http(s) "
+                                f"URL ({entry.loc!r}); failing the run rather than skip a listed sitemap."
+                            )
+                        queue.append((child, depth + 1, True))
                     continue
                 leaf_readable += 1
                 self._collect(document, sitemap_url, opts, collected)

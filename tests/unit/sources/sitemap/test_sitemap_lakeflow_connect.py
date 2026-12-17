@@ -1254,16 +1254,20 @@ def test_redirects_into_a_disallowed_path_fail_the_run_by_default(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
     for i in range(5):
         rsps.add(responses.GET, f"{SITE}/r{i}", status=302, headers={"Location": f"{SITE}/login"})
+    rsps.add(responses.GET, f"{SITE}/login", body=html_page(title="login"),
+             content_type="text/html")
     with pytest.raises(FetchError, match="transiently"):
         read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert not fetched(rsps, f"{SITE}/login")
 
 
-def test_all_pages_answering_404_fail_the_run_by_default(rsps):
-    """A misrouted deploy that 404s every page must not blank the stored content."""
+@pytest.mark.parametrize("status", [404, 400, 451, 304])
+def test_all_pages_answering_permanent_errors_fail_the_run_by_default(rsps, status):
+    """A misrouted deploy answering every page with a non-2xx status must not blank the content."""
     entries = [url_entry(f"{SITE}/g{i}") for i in range(30)]
     rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
     for i in range(30):
-        rsps.add(responses.GET, f"{SITE}/g{i}", status=404)
+        rsps.add(responses.GET, f"{SITE}/g{i}", status=status)
     with pytest.raises(FetchError, match="permanent HTTP error"):
         read_all(connector(), "pages", {"sitemap_url": SITEMAP})
 
@@ -1378,3 +1382,53 @@ def test_robots_sitemap_line_that_is_not_http_fails_the_run(rsps):
     rsps.replace(responses.GET, ROBOTS, body="Sitemap: ftp://www.example.com/s.xml\n")
     with pytest.raises(FetchError, match="not an http"):
         read_all(connector(), "urls", {"site_url": SITE})
+
+
+def test_relative_child_in_a_sitemap_index_is_read_not_dropped(rsps):
+    """A relative index <loc> that is skipped would delete its shard's URLs from both tables."""
+    rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/a.xml", "/b.xml"))
+    rsps.add(responses.GET, f"{SITE}/a.xml", body=urlset(url_entry(f"{SITE}/from-a")))
+    rsps.add(responses.GET, f"{SITE}/b.xml", body=urlset(url_entry(f"{SITE}/from-b")))
+    rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+    assert sorted(r["url"] for r in rows) == [f"{SITE}/from-a", f"{SITE}/from-b"]
+
+
+def test_index_child_that_is_not_http_fails_the_run(rsps):
+    rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/a.xml", "ftp://www.example.com/b.xml"))
+    rsps.add(responses.GET, f"{SITE}/a.xml", body=urlset(url_entry(f"{SITE}/from-a")))
+    with pytest.raises(FetchError, match="not an http"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+
+
+def test_unfetched_count_spans_batches(rsps):
+    """Thirty pages that all 404, in batches of ten, must fail: the whole run is 100% unfetched."""
+    entries = [url_entry(f"{SITE}/n{i:02d}") for i in range(30)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(30):
+        rsps.add(responses.GET, f"{SITE}/n{i:02d}", status=404)
+    with pytest.raises(FetchError, match="permanent HTTP error"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP, "max_records_per_batch": "10"})
+
+
+def test_unfetched_ratio_is_judged_over_the_whole_run(rsps):
+    """Ten 404s, all in the first batch of forty, are 25%: under the 50% limit, so they pass."""
+    entries = [url_entry(f"{SITE}/m{i:02d}") for i in range(40)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(40):
+        if i < 10:
+            rsps.add(responses.GET, f"{SITE}/m{i:02d}", status=404)
+        else:
+            rsps.add(responses.GET, f"{SITE}/m{i:02d}", body=html_page(), content_type="text/html")
+    rows, _ = read_all(connector(), "pages",
+                       {"sitemap_url": SITEMAP, "max_records_per_batch": "10"})
+    assert len(rows) == 40
+
+
+def test_options_reject_values_that_would_disable_a_guard(rsps):
+    conn = connector()
+    for name, value in (("max_unfetched_page_ratio", "2"), ("max_unfetched_page_ratio", "nan")):
+        with pytest.raises(ValueError, match=name):
+            conn.read_table("pages", None, {"sitemap_url": SITEMAP, name: value})
+    with pytest.raises(ValueError, match="skip_missing_child_sitemaps"):
+        conn.read_table("urls", None,
+                        {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "maybe"})
