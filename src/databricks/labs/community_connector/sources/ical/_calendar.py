@@ -20,7 +20,7 @@ from math import ceil
 from typing import Optional
 
 from databricks.labs.community_connector.sources.ical._parser import (
-    IDENTITY_PROPERTIES,
+    KEYING_PROPERTIES,
     UTC,
     Component,
     ICalendarError,
@@ -150,7 +150,7 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
         if not component.closed:
             # Damaged: counted by count_damaged, and its content is not trusted.
             continue
-        if IDENTITY_PROPERTIES.intersection(component.skipped):
+        if KEYING_PROPERTIES.intersection(component.skipped):
             # A malformed RECURRENCE-ID (or DTSTART, RRULE, ...) would turn an override
             # into a second master, or move an instance; keeping the rest would be wrong.
             damaged_vevents += 1
@@ -203,7 +203,9 @@ def _build_event_or_none(component: Component, zone: tzinfo) -> Optional[VEvent]
 
 
 def _event_times(event: VEvent) -> list:
-    times = [event.dtstart, event.dtend, event.recurrence_id, *event.exdates, *event.rdates]
+    # Instance keys (RECURRENCE-ID, EXDATE, RDATE) are checked in the series zone by
+    # _normalise, which is the zone they are actually converted in.
+    times = [event.dtstart, event.dtend]
     return [value for value in times if value is not None and not value.is_date]
 
 
@@ -449,34 +451,45 @@ def _normalise(candidates: list, default_zone: tzinfo) -> tuple:
         [event for event in candidates if event.recurrence_id is None]
     )
     unkeyable = 0
-    keyed_masters = []
+    keyed_masters, unkeyable_uids = [], set()
     for master in masters:
-        try:
-            _set_keys(master, master.dtstart, default_zone)
-        except OverflowError:
+        if _key(master, master.dtstart, default_zone):
+            keyed_masters.append(master)
+        else:
             unkeyable += 1
-            continue
-        keyed_masters.append(master)
+            unkeyable_uids.add(master.uid)
     master_by_uid = {master.uid: master for master in keyed_masters}
-    overrides = [event for event in candidates if event.recurrence_id is not None]
     keyed_overrides = []
-    for override in overrides:
+    for override in (event for event in candidates if event.recurrence_id is not None):
+        if override.uid in unkeyable_uids:
+            unkeyable += 1
+            continue
         master = master_by_uid.get(override.uid)
-        if master is None and any(m.uid == override.uid for m in masters):
+        if _key(override, master.dtstart if master else None, default_zone):
+            keyed_overrides.append(override)
+        else:
             unkeyable += 1
-            continue
-        try:
-            _set_keys(override, master.dtstart if master else None, default_zone)
-        except OverflowError:
-            unkeyable += 1
-            continue
-        keyed_overrides.append(override)
     kept_overrides, override_duplicates = _dedupe(keyed_overrides)
     return (
         keyed_masters + kept_overrides,
         master_duplicates + override_duplicates,
         unkeyable,
     )
+
+
+def _key(event: VEvent, series_start: Optional[Temporal], default_zone: tzinfo) -> bool:
+    """Set the event's keys and check its row times in the series zone.
+
+    Both are converted in that zone, so an overflow in either must reject the event here;
+    once rows are built, the read has no way to drop one event and keep the others.
+    """
+    try:
+        _set_keys(event, series_start, default_zone)
+        zone = event.series_zone
+        _timing(event.dtstart, _span(event, zone), zone)
+    except OverflowError:
+        return False
+    return True
 
 
 def _dedupe(events: list) -> tuple:

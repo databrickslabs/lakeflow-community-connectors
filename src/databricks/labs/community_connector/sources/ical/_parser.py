@@ -205,10 +205,10 @@ def parse_content_line(line: str) -> Optional[ContentLine]:
     return ContentLine(name=name, params=params, value=value)
 
 
-# Properties whose value decides which event a VEVENT is, or when it occurs. A malformed
-# line for any other property (a raw newline in DESCRIPTION, say) changes nothing that a
-# snapshot keys on, so the event is kept.
-IDENTITY_PROPERTIES = frozenset({
+# Properties that set an event's key, time, revision or status. A malformed line for any
+# other property (a raw newline in DESCRIPTION, say) changes nothing a snapshot keys on,
+# so the event is kept.
+KEYING_PROPERTIES = frozenset({
     "UID", "RECURRENCE-ID", "DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE",
     "SEQUENCE", "LAST-MODIFIED", "DTSTAMP", "STATUS",
 })

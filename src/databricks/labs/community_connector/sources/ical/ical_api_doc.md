@@ -202,8 +202,8 @@ All three tables are `snapshot`. Reasons:
 - A document with no `VCALENDAR` raises. A valid `VCALENDAR` with no usable events also raises,
   unless `allow_empty_calendar` is set, because the snapshot would delete every previously ingested
   row. The same applies to a damaged or rejected component (see `allow_partial_calendar`). A
-  malformed line for an identity or timing property (UID, RECURRENCE-ID, DTSTART, RRULE and
-  similar) inside a VEVENT counts that VEVENT as damaged, because the line may be the
+  malformed line for a property that sets a key, time, revision or status (UID, RECURRENCE-ID,
+  DTSTART, RRULE and similar) inside a VEVENT counts that VEVENT as damaged, because the line may be the
   RECURRENCE-ID that turns an override into a second master.
 
 ### Rate limits and politeness
