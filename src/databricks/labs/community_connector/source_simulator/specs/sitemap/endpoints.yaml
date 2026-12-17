@@ -1,0 +1,28 @@
+# Sitemap connector endpoints, served for the simulated site https://www.example.com.
+#
+# Matching is by path only, so the host in base_url only has to pass the connector's
+# destination check (the test module stubs DNS to a public address).
+#
+# The first matching endpoint wins, so literal paths come before the page catch-all. The
+# catch-all takes one path segment, so corpus page paths are single-segment (/pricing,
+# /guide.pdf). Off-host URLs in the listing are dropped by same_host_only and never fetched.
+
+endpoints:
+  - path: "/robots.txt"
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.sitemaps:serve_robots
+
+  - path: "/sitemap_index.xml"
+    method: GET
+    corpus: urls
+    handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.sitemaps:serve_sitemap
+
+  - path: "/sitemap-{section}.xml"
+    method: GET
+    corpus: urls
+    handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.sitemaps:serve_sitemap
+
+  - path: "/{slug}"
+    method: GET
+    corpus: pages
+    handler: databricks.labs.community_connector.source_simulator.specs.sitemap.handlers.pages:serve_page

@@ -4,10 +4,10 @@ All HTTP is mocked with ``responses``; no test touches the network or needs
 credentials. ``time.sleep`` is patched so retries and request pacing run
 instantly, and DNS is stubbed to a public address unless a test says otherwise.
 
-The generic ``LakeflowConnectTests`` harness is not used: it is built around
-a source simulator spec (``simulator_source``) and otherwise runs in live
-mode, which would call real sites. The focused tests below cover the same
-contract for the parts that matter to this connector.
+The focused tests below cover the parts that matter to this connector. The
+shared ``LakeflowConnectTests`` suite runs at the end of this module against
+the simulator spec in ``source_simulator/specs/sitemap/``; the DNS stub above
+applies to it too, because the simulated host is not a real public host.
 """
 
 import gzip
@@ -39,6 +39,7 @@ from databricks.labs.community_connector.sources.sitemap._parsing import (
 )
 from databricks.labs.community_connector.sources.sitemap._schemas import PAGES_SCHEMA, URLS_SCHEMA
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
+from tests.unit.sources.test_suite import LakeflowConnectTests
 
 SITE = "https://www.example.com"
 SITEMAP = f"{SITE}/sitemap.xml"
@@ -1367,3 +1368,36 @@ def test_options_reject_values_that_would_disable_a_guard(rsps):
     with pytest.raises(ValueError, match="skip_missing_child_sitemaps"):
         conn.read_table("urls", None,
                         {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "maybe"})
+
+
+# ----------------------------------------------------------- shared suite (simulator)
+
+
+class TestSitemapConnector(LakeflowConnectTests):
+    """The shared LakeflowConnectTests suite, served by ``specs/sitemap/``.
+
+    The simulated site is https://www.example.com. ``urls`` finds its sitemaps through
+    robots.txt (``site_url``) and ``pages`` starts from the sitemap index (``sitemap_url``),
+    so both discovery paths run. ``request_delay_seconds`` is 0 so the suite does not pace
+    itself against the simulator; pacing has its own focused tests above.
+    """
+
+    connector_class = SitemapLakeflowConnect
+    simulator_source = "sitemap"
+    replay_config = {
+        "auth_type": "none",
+        "username": "",
+        "password": "",
+        "token": "",
+        "base_url": SITE,
+        "user_agent": "lakeflow-sitemap-connector/0.1 (simulator tests)",
+        "timeout_seconds": "30",
+        "max_retries": "3",
+        "extra_headers": "",
+        "respect_robots_txt": "true",
+        "request_delay_seconds": "0",
+    }
+    table_configs = {
+        "urls": {"site_url": SITE},
+        "pages": {"sitemap_url": f"{SITE}/sitemap_index.xml"},
+    }
