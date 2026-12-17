@@ -17,7 +17,7 @@ Feeds are normally public HTTP(S) documents, so no authorization is needed. Some
 
 Header-based credentials (for example an API key header) can be passed through `extra_headers`, a JSON object of header name to value.
 
-Credentials are never placed in the URL. When a redirect leaves the feed host, `requests` drops the `Authorization` header. Custom `extra_headers` are not dropped, so they are sent to any host the feed redirects to.
+Credentials are never placed in the URL, and they are sent only to `base_url`'s origin (scheme, host and port), which is required whenever `auth_type` or `extra_headers` is set. Redirects are followed one hop at a time. Each hop that leaves that origin is requested without `Authorization`, the basic-auth header or `extra_headers`, so a redirect to another host receives no credentials.
 
 ## **Object List**
 

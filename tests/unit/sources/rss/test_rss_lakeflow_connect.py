@@ -1298,3 +1298,28 @@ def test_replay_of_a_partial_batch_emits_the_same_entries(mock_http):
     first_ids = [r["item_id"] for r in first_rows]
     assert first_ids == [r["item_id"] for r in second_rows]
     assert first_end["digests"] == second_end["digests"]
+
+
+def test_empty_rdf_about_is_a_derived_identity_not_an_explicit_one(mock_http):
+    # An empty rdf:about must not be treated as an explicit id, or repeats get dropped.
+    item = (
+        '<item rdf:about=""><title>{t}</title><link>https://science.example.org/p</link></item>'
+    )
+    body = (
+        '<?xml version="1.0"?><rdf:RDF xmlns="http://purl.org/rss/1.0/" '
+        'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<channel rdf:about="https://science.example.org/"><title>t</title></channel>'
+        + item.format(t="one") + item.format(t="two") + "</rdf:RDF>"
+    )
+    mock_http.add(responses.GET, FEED_URL, body=body.encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert sorted(r["title"] for r in records) == ["one", "two"]
+
+
+def test_parse_errors_name_the_feed(mock_http):
+    # A pipeline with many feed tables must be able to tell which feed failed.
+    url = "https://feeds.example.com/broken.xml?token=TOPSECRET"
+    mock_http.add(responses.GET, url, body=b"<rss><channel><title>oops")
+    with pytest.raises(ValueError, match="feeds.example.com/broken.xml") as exc:
+        RssLakeflowConnect({}).read_table("items", None, {"feed_url": url})
+    assert "TOPSECRET" not in str(exc.value)

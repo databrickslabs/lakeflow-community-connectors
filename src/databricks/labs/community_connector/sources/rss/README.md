@@ -41,8 +41,8 @@ Create a connection with the parameters above. Leave them empty for a public fee
 
 `feed_url`, `item_id`, `raw_guid`, `title`, `link`, `links`, `summary`, `content`, `authors`, `categories`, `published_at`, `updated_at`, `comments_url`, `enclosures`, `source`, `fetched_at`.
 
-- `item_id` is the feed's own identifier for the entry (RSS `guid`, RSS 1.0 `rdf:about`, or Atom `id`), kept verbatim. An entry with none gets a `sha256:`-prefixed hash of its link and published date, or of its title and published date when it has no link. See [Entry identity](#entry-identity).
-- `raw_guid` is the identifier exactly as the feed gave it. It is NULL for entries that had none.
+- `item_id` is the feed's own identifier for the entry (RSS `guid`, RSS 1.0 `rdf:about`, or Atom `id`), trimmed of surrounding whitespace. A blank identifier counts as missing. An entry with none gets a `sha256:`-prefixed hash of its link and published date, or of its title and published date when it has no link. See [Entry identity](#entry-identity).
+- `raw_guid` is the identifier from the feed, trimmed of surrounding whitespace. It is NULL for entries that had none, or whose identifier was blank.
 - `fetched_at` is the cursor, and the connector sets it, not the feed. It is the connector's clock when a version of the entry was first emitted, moved forward where needed so that it is later than every earlier batch of the same feed. A later version of an entry therefore always has a later `fetched_at` than the version it replaces, whatever the feed says about the entry's dates. It is never NULL. The feed's own dates are the `published_at` and `updated_at` columns, and they do not affect ordering.
 - `content` is a single struct (`type`, `value`), not an array. RSS and Atom each allow at most one content body per entry. When the content is XHTML, `value` holds the serialised markup.
 - `enclosures` holds RSS `enclosure` and `media:content` entries, and Atom `rel="enclosure"` links. `length` is in bytes.
@@ -93,13 +93,15 @@ An entry with no usable `updated` or `published` date is handled like any other:
 
 - An entry with a `guid`, an RSS 1.0 `rdf:about`, or an Atom `id` is identified by that value, verbatim.
 - An entry without one is identified by its link and its published date. When the date does not parse, the raw date text is used. An entry with no link is identified by its title and published date instead. Because an edited title does not change an entry that has a link, a title fix updates the row rather than adding one.
-- Entries that share a derived identity within one document are told apart by a short digest of their own content, so an entry keeps its id when other entries are added or reordered. Entries identical in every field are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped.
+- Entries that share a derived identity within one document are told apart by a short digest of their own content, so an entry's id does not depend on where it sits in the feed. Entries identical in every field are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped.
+- A derived id with no collision has no suffix. Once another entry with the same link and date (or title and date) appears, the colliding entries get a content suffix, so their ids change. Editing a colliding entry changes its id too. In both cases the old row stays, because the connector does not delete. An entry with a guid, `rdf:about` or Atom `id` is never affected.
 - If one document repeats an explicit id, the first entry is kept and a warning is logged. The connector does not compare the dates of repeated entries.
 
 ## Limitations
 
 - **No deletes.** An entry that leaves the feed stays in the destination. To rebuild the table from the feed's current window, run a full refresh of `items`.
 - **Re-emission after leaving the window.** An entry that leaves the feed and later returns with the same content is emitted again, because its digest was dropped. Under SCD type 2 this adds one history row.
+- **Derived ids can change.** See Entry identity. An entry without a guid can gain a second row when its link and date collide with another entry.
 - **Dates are not checked.** A feed's dates are stored as published. A mistyped date appears in `published_at` or `updated_at` as written.
 - **Replays.** If Spark replays a micro-batch after a restart, the connector reads the live feed again. Its end offset carries a new `fetched_at`, so the replay cannot land on the logged offset, and the connector stops it with a warning. The replay returns what the live feed holds now, not the logged batch. An entry of the logged batch that has already left the feed is not returned, and the next batch does not emit it, because the offset records it as emitted. It stays missing until its content changes. If the feed later returns an entry to the content the offset recorded, a replayed newer version is not corrected. When a batch was split over several reads, the replay can also read entries of the next batch, and those may be emitted twice. Under SCD type 2 that adds one history row with identical content.
 - **Only the feed's window.** History older than the feed's own window is not available.

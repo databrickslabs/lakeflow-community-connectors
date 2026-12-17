@@ -348,8 +348,12 @@ class RssLakeflowConnect(LakeflowConnect):
         raise RuntimeError(f"Feed request to {redacted} did not complete")  # pragma: no cover
 
     def _parse(self, result: _FetchResult, max_feed_bytes: int) -> ParsedFeed:
-        document = decode_document(result.body or b"", result.charset, max_feed_bytes)
-        return parse_feed(document, base_url=result.final_url)
+        try:
+            document = decode_document(result.body or b"", result.charset, max_feed_bytes)
+            return parse_feed(document, base_url=result.final_url)
+        except ValueError as exc:
+            # Name the feed, so a pipeline with many feed tables shows which one failed.
+            raise ValueError(f"Feed {_redact_url(result.final_url)}: {exc}") from None
 
     # ------------------------------------------------------------------
     # Validation
@@ -378,8 +382,8 @@ class _ItemsState:
       sequence later than the batch before it, so a later version of an entry always
       sorts after the version it replaces, whatever the entry's own dates say.
     * ``etag``/``last_modified``: validators from the last read that left nothing
-      pending. Reads that emit nothing return the offset unchanged, so they are not
-      stored.
+      pending. They are stored only then, and an unchanged read that is not partial
+      keeps the previous offset.
     * ``partial``: entries are still pending from the last batch. While partial, no
       validators are sent, so the next read continues instead of getting a 304.
     """
