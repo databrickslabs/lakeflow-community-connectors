@@ -2,23 +2,30 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_purview/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 1.1.0 — 2026-12-11 - MINOR
+## 1.1.0 — 2026-12-17 - MINOR
 
 ### Changes
 - Three opt-in data quality tables, enabled with the connection option `include_data_quality`: `dq_assets`, `dq_rules` and `dq_rule_results` (latest run per asset, with its `jobId`). `dq_rules` keeps each rule's `typeProperties`, `filters` and `threshold` as JSON, and the whole rule in `rule_json`. `dq_assets` keeps a data product's asset that the catalog no longer has, with a null `fqn`. They read the Purview Data Quality API (`2026-01-12-preview`) per business domain and its subdomains, through the data products (where portal-made rules are stored) and the domain's assets outside any data product.
 - `business_domains`, `data_products` and `terms` now follow a `nextLink` after an empty page instead of stopping there, fail on a `nextLink` they already followed, and fail on a page without a records list instead of reading it as empty.
+- `data_products` and `terms` fail when the server returns the same page again, as a server that ignores `skip` would, instead of ending the read early with no error.
+- A 401 or 403 error names the URL that failed, without its query string, and says that the token may have expired or may lack a Data Quality role.
+- `page_size` is no longer in `external_options_allowlist`. The connector reads it only from the connection options, so as a table option it never had an effect.
+- The `dq_*` tables read a 404 as "not found" only when its body has an `error.code` ending in `NotFoundError`, as the live API sends for an asset with no run yet or a deleted catalog asset. Any other 404, such as a wrong route's empty body, fails the read instead of emptying the snapshot.
+- Each `dq_*` read logs one INFO line with the `domain_id` it used and its counts of domains, data products, assets, 404s and rows.
 
 ### Compatibility
-- Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.1. A read that got an empty page with a `nextLink` now continues to the next page.
+- Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.2. A read that got an empty page with a `nextLink` now continues to the next page.
+- `data_products` and `terms`: a read that got the same page twice used to stop quietly with the records read so far, and now fails. The live API pages by `skip`, so a correct read is not affected.
+- The allowlist in `connector_spec.yaml` drops `page_size`. Set it on the connection. A connection whose `externalOptionsAllowList` still lists it keeps working, and `page_size` as a table option is still ignored.
 - The `dq_*` tables need a data quality role on each governance domain they read. The read-only roles Microsoft documents are Data Quality Metadata Reader and Data Quality Reader, each with Governance Domain Reader and Global or Local Catalog Reader. Live, a user with only Data Catalog Reader got `DataQualityEntityAccessForbidden` on domains without a data quality role, and read everything with Data Quality Steward and Data Product Owner on the domain. The reader roles were not tried live.
-- Validated live on 2026-12-11 against a test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types through both paths, with `continuationToken` paging on the domain asset list. `dq_rule_results` was not validated live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
+- Validated live on 2026-12-11 against a test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types through both paths, with `continuationToken` paging on the domain asset list. A second check on 2026-12-17 read the 404 bodies for a snapshot with no run, an unknown data asset and a wrong route, and `200 []` for the rules of an asset with no rules. `dq_rule_results` was not validated live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0` (adds the upper cap).
 
 ### Upgrade instructions
-- No action required. Set `include_data_quality` to `true` on the connection to use the new tables.
+- No action required. Set `include_data_quality` to `true` on the connection to use the new tables. Set `page_size` on the connection, not on a table.
 
 ### Rollback
-- Safe: downgrading to 1.0.2 removes the three tables and restores the old paging.
+- Safe: downgrading to 1.0.2 removes the three tables, restores the old paging, and brings back the quiet stop on a repeated page.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/362
