@@ -576,7 +576,12 @@ def _origin(url: str) -> tuple:
     Read from the prepared URL: urlsplit can name a different host than requests does for
     a backslash before an '@', and credentials must follow the connection, not the parse.
     """
-    parts = urlsplit(requests.Request("GET", url).prepare().url)
+    try:
+        prepared = requests.Request("GET", url).prepare().url
+    except requests.RequestException:
+        # requests names the full URL in its message, and that URL can carry a token.
+        raise ValueError("A feed URL is not valid: its host or port could not be parsed.") from None
+    parts = urlsplit(prepared)
     return parts.scheme, parts.hostname, parts.port
 
 

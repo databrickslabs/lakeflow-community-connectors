@@ -914,6 +914,21 @@ def test_batch_read_returns_every_entry_across_pages(mock_http):
 
 
 @pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://feeds\u3002example\u3002com/f?token=SECRET-QS",
+        "https://user:SECRET-QS@feeds\uff0eexample.com/f",
+    ],
+)
+def test_malformed_base_url_errors_do_not_echo_credentials(base_url):
+    with pytest.raises((ValueError, RuntimeError)) as info:
+        RssLakeflowConnect(
+            {"auth_type": "bearer", "token": "t", "base_url": base_url}
+        ).read_table_metadata("items", _opts())
+    assert "SECRET-QS" not in str(info.value)
+
+
+@pytest.mark.parametrize(
     "feed_url",
     [
         "http://h x/f?token=SECRET-QS",
@@ -1400,6 +1415,19 @@ def test_replay_of_a_partial_batch_emits_the_same_entries(mock_http):
     first_ids = [r["item_id"] for r in first_rows]
     assert first_ids == [r["item_id"] for r in second_rows]
     assert first_end["digests"] == second_end["digests"]
+
+
+def test_rdf_about_is_trimmed_like_other_identifiers(mock_http):
+    body = (
+        '<?xml version="1.0"?><rdf:RDF xmlns="http://purl.org/rss/1.0/" '
+        'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<channel rdf:about="https://science.example.org/"><title>t</title></channel>'
+        '<item rdf:about="  https://science.example.org/p1  "><title>one</title>'
+        '<link>https://science.example.org/p1</link></item></rdf:RDF>'
+    )
+    mock_http.add(responses.GET, FEED_URL, body=body.encode())
+    records, _, _ = _drain(RssLakeflowConnect({}), "items", _opts())
+    assert [record["item_id"] for record in records] == ["https://science.example.org/p1"]
 
 
 def test_empty_rdf_about_is_a_derived_identity_not_an_explicit_one(mock_http):

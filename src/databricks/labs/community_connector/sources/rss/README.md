@@ -61,7 +61,7 @@ Each table reads one feed. The same source table can be added many times to a pi
 
 | Option | Required | Default | Tables | Description |
 |---|---|---|---|---|
-| `feed_url` | yes | | both | `http` or `https` URL of the feed. Tokens placed in the query string are not written to logs or to the stored offset. |
+| `feed_url` | yes | | both | `http` or `https` URL of the feed. Tokens placed in the query string are not written to logs or to the stored offset, but they are stored in the `feed_url` column (see Limitations). |
 | `max_records_per_batch` | no | `1000` | `items` | Maximum entries returned per read call. Must be at least 1. Larger feeds are emitted over several calls in the same run. |
 | `max_feed_bytes` | no | `20971520` (20 MiB) | both | Largest feed document accepted, measured after decompression. A larger document fails the read. Raise it for unusually large feeds. |
 
@@ -91,7 +91,7 @@ An entry with no usable `updated` or `published` date is handled like any other:
 
 ### Entry identity
 
-- An entry with a `guid`, an RSS 1.0 `rdf:about`, or an Atom `id` is identified by that value, verbatim.
+- An entry with a `guid`, an RSS 1.0 `rdf:about`, or an Atom `id` is identified by that value, trimmed of surrounding whitespace.
 - An entry without one is identified by its link and its published date. When the date does not parse, the raw date text is used. An entry with no link is identified by its title and published date instead. Because an edited title does not change an entry that has a link, a title fix updates the row rather than adding one.
 - Entries that share a derived identity within one document are told apart by a short digest of their own content, so an entry's id does not depend on where it sits in the feed. Entries identical in every field are numbered in document order (`#2`, `#3`, and so on), so none of them is dropped.
 - A derived id with no collision has no suffix. Once another entry with the same link and date (or title and date) appears, the colliding entries get a content suffix, so their ids change. Editing a colliding entry changes its id too. In both cases the old row stays, because the connector does not delete. An entry with a guid, `rdf:about` or Atom `id` is never affected.
@@ -99,6 +99,7 @@ An entry with no usable `updated` or `published` date is handled like any other:
 
 ## Limitations
 
+- **Feed URL in rows.** `feed_url` is written verbatim to every `items` and `feeds` row and is part of the primary key, so a token in the query string reaches the destination. Changing the URL, for example rotating a token, starts a new offset and new keys, and the old rows stay.
 - **No deletes.** An entry that leaves the feed stays in the destination. To rebuild the table from the feed's current window, run a full refresh of `items`.
 - **Re-emission after leaving the window.** An entry that leaves the feed and later returns with the same content is emitted again, because its digest was dropped. Under SCD type 2 this adds one history row.
 - **Derived ids can change.** See Entry identity. An entry without a guid can gain a second row when its link and date collide with another entry.

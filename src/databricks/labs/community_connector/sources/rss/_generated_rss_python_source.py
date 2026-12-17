@@ -1059,7 +1059,7 @@ def register_lakeflow_source(spark):
         items = []
         for element in root.findall(_q(RSS1_NS, "item")):
             base = _base_of(element, parents, base_url)
-            about = element.get(_q(RDF_NS, "about"))
+            about = (element.get(_q(RDF_NS, "about")) or "").strip() or None
             link = _resolve(base, _text(element.find(_q(RSS1_NS, "link"))))
             published = parse_datetime(_text(element.find(_q(DC_NS, "date"))))
             creator = _text(element.find(_q(DC_NS, "creator")))
@@ -2054,7 +2054,12 @@ def register_lakeflow_source(spark):
         Read from the prepared URL: urlsplit can name a different host than requests does for
         a backslash before an '@', and credentials must follow the connection, not the parse.
         """
-        parts = urlsplit(requests.Request("GET", url).prepare().url)
+        try:
+            prepared = requests.Request("GET", url).prepare().url
+        except requests.RequestException:
+            # requests names the full URL in its message, and that URL can carry a token.
+            raise ValueError("A feed URL is not valid: its host or port could not be parsed.") from None
+        parts = urlsplit(prepared)
         return parts.scheme, parts.hostname, parts.port
 
 

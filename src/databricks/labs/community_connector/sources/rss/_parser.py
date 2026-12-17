@@ -397,7 +397,7 @@ def _parse_rss1(root: ET.Element, parents: dict, base_url: str) -> ParsedFeed:
     items = []
     for element in root.findall(_q(RSS1_NS, "item")):
         base = _base_of(element, parents, base_url)
-        about = element.get(_q(RDF_NS, "about"))
+        about = (element.get(_q(RDF_NS, "about")) or "").strip() or None
         link = _resolve(base, _text(element.find(_q(RSS1_NS, "link"))))
         published = parse_datetime(_text(element.find(_q(DC_NS, "date"))))
         creator = _text(element.find(_q(DC_NS, "creator")))
