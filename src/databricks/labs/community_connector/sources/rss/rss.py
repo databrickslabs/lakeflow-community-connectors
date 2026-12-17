@@ -202,14 +202,12 @@ class RssLakeflowConnect(LakeflowConnect):
                 # Nothing new. Returning the offset unchanged lets the framework see
                 # convergence even when ETag or Last-Modified change on every response.
                 return iter([]), start_offset or {}
-            if not parsed.items and state.digests:
-                # A page of a feed being read in pages that now has no entries is a bad
-                # response, not an empty feed. Failing keeps the offset, so the next run
-                # retries it; clearing the digests would re-emit every entry already read.
-                raise RuntimeError(
-                    f"Feed {_redact_url(feed_url)} returned no entries while it was being "
-                    "read in pages; the read is retried from the same offset."
-                )
+            if not parsed.items:
+                # An empty page is not evidence that entries left the feed. Keep the digests,
+                # so entries already emitted are not emitted again; entries still owed have
+                # no digest, so the next read emits them.
+                kept = _ItemsState(state.feed_key, state.sequence, state.digests, None, None, False)
+                return iter([]), kept.to_offset()
             # The entries still pending from the last batch have left the feed, so
             # nothing is owed and the validators can be stored again.
             cleared = state.advance(parsed.items, [], result, False, state.sequence)
@@ -373,7 +371,8 @@ class RssLakeflowConnect(LakeflowConnect):
     def _parse(self, result: _FetchResult, max_feed_bytes: int) -> ParsedFeed:
         try:
             document = decode_document(result.body or b"", result.charset, max_feed_bytes)
-            return parse_feed(document, base_url=result.final_url)
+            # Relative links resolve against the base, so it must not carry the query token.
+            return parse_feed(document, base_url=_redact_url(result.final_url))
         except ValueError as exc:
             # Name the feed, so a pipeline with many feed tables shows which one failed.
             raise ValueError(f"Feed {_redact_url(result.final_url)}: {exc}") from None
@@ -539,14 +538,15 @@ def _row_feed_url(feed_url: str) -> str:
     """The feed URL as stored in rows: userinfo and fragment dropped, query values masked.
 
     Parameter names stay, so the row still shows which parameters a feed uses. A bare
-    segment with no name is masked whole, since it may be the token itself.
+    segment with no name is masked whole, since it may be the token itself. ';' separates
+    segments as '&' does.
     """
     parts = urlsplit(feed_url)
     host = parts.hostname or ""
     if parts.port:
         host = f"{host}:{parts.port}"
     segments = []
-    for segment in parts.query.split("&"):
+    for segment in parts.query.replace(";", "&").split("&"):
         if not segment:
             continue
         name, sep, _ = segment.partition("=")

@@ -80,8 +80,10 @@ def test_urls_differing_only_in_a_query_value_get_different_feed_keys(mock_http)
     assert len(keys) == 2
 
 
-def test_empty_page_while_paging_does_not_wipe_the_stored_digests(mock_http):
-    """Before the fix the empty page cleared the digests, so the next read emitted a and b again."""
+def test_empty_page_while_paging_keeps_the_digests_and_the_next_read_fills_the_gap(mock_http):
+    """An empty page is not evidence that entries left the feed. The digests of entries already
+    emitted are kept, so they are not emitted again; entries still owed have no digest, so the
+    next full read emits them."""
     mock_http.add(responses.GET, FEED_URL, body=_feed_with("a", "b", "c").encode("utf-8"))
     connector = RssLakeflowConnect({})
     first_rows, first_end = connector.read_table("items", None, _opts(max_records_per_batch="2"))
@@ -90,12 +92,41 @@ def test_empty_page_while_paging_does_not_wipe_the_stored_digests(mock_http):
     assert first_end["partial"] is True
 
     mock_http.replace(responses.GET, FEED_URL, body=_feed_with().encode("utf-8"))
-    with pytest.raises(RuntimeError, match="no entries"):
-        connector.read_table("items", first_end, _opts(max_records_per_batch="2"))
+    empty_rows, empty_end = connector.read_table(
+        "items", first_end, _opts(max_records_per_batch="2")
+    )
+    assert not list(empty_rows)
+    assert len(empty_end["digests"]) == 2
 
     mock_http.replace(responses.GET, FEED_URL, body=_feed_with("a", "b", "c").encode("utf-8"))
-    rows, _ = connector.read_table("items", first_end, _opts(max_records_per_batch="2"))
+    rows, _ = connector.read_table(
+        "items", json.loads(json.dumps(empty_end)), _opts(max_records_per_batch="2")
+    )
     assert [row["title"] for row in rows] == ["tc"]
+
+
+def test_relative_links_do_not_carry_the_feed_query_token(mock_http):
+    url = "https://feeds.example.com/news.xml?token=SECRET-LK"
+    body = (
+        '<rss version="2.0"><channel><title>t</title>'
+        '<item><guid>x</guid><title>a</title><link>#e1</link>'
+        '<enclosure url="?page=2" type="audio/mpeg" length="1"/></item></channel></rss>'
+    )
+    mock_http.add(responses.GET, "https://feeds.example.com/news.xml", body=body.encode("utf-8"))
+    rows = list(RssLakeflowConnect({}).read_table("items", None, _opts(feed_url=url))[0])
+    blob = json.dumps(rows, default=str)
+    assert "SECRET-LK" not in blob
+    assert rows[0]["link"] == "https://feeds.example.com/news.xml#e1"
+
+
+def test_bare_token_before_a_semicolon_is_masked(mock_http):
+    url = "https://feeds.example.com/news.xml?SECRET-SC;a=1"
+    mock_http.add(
+        responses.GET, "https://feeds.example.com/news.xml", body=_feed_with("a").encode("utf-8")
+    )
+    rows = list(RssLakeflowConnect({}).read_table("feeds", None, _opts(feed_url=url))[0])
+    assert "SECRET-SC" not in rows[0]["feed_url"]
+    assert rows[0]["feed_url"] == "https://feeds.example.com/news.xml?***&a=***"
 
 
 def _stream_reader(connector, page_size="2"):
