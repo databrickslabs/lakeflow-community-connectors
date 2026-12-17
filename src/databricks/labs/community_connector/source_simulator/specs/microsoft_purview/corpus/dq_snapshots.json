@@ -453,5 +453,55 @@
       "jobId": "c0ffee00-0000-4000-8000-000000000003",
       "businessDomainId": "bravo-78-pk0"
     }
+  },
+  {
+    "businessDomainId": "oscar-72-pk2",
+    "dataProductId": "00000000-0000-0000-0000-000000000000",
+    "assetId": "5e2b9c40-1111-4a2b-8c3d-000000000007",
+    "originAssetId": "5e2b9c40-1111-4a2b-8c3d-000000000007",
+    "isStandaloneAsset": true,
+    "assetScore": 1.0,
+    "rules": [
+      {
+        "name": "NotNull_rule_11",
+        "id": "b1f6c0de-0000-4c1e-9a00-000000000011",
+        "description": "",
+        "type": "NotNull",
+        "typeProperties": {
+          "column": {
+            "type": "Column",
+            "value": "load_id"
+          }
+        },
+        "status": "Active",
+        "score": 1.0,
+        "dimension": "Completeness",
+        "businessDomain": {
+          "type": "BusinessDomainReference",
+          "referenceId": "oscar-72-pk2"
+        },
+        "dataProduct": {
+          "type": "DataProductReference",
+          "referenceId": "00000000-0000-0000-0000-000000000000"
+        },
+        "dataAsset": {
+          "type": "DataAssetReference",
+          "referenceId": "5e2b9c40-1111-4a2b-8c3d-000000000007"
+        },
+        "createdAt": "2026-12-01T08:00:00Z",
+        "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+        "lastModifiedAt": "2026-12-01T09:00:00Z",
+        "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+        "totalRows": 10,
+        "passedRows": 10,
+        "failedRows": 0,
+        "emptyRows": 0,
+        "miscastRows": 0
+      }
+    ],
+    "job": {
+      "jobId": "c0ffee00-0000-4000-8000-000000000004",
+      "businessDomainId": "oscar-72-pk2"
+    }
   }
 ]

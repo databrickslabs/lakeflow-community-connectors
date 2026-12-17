@@ -112,6 +112,7 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 _CATALOG_BASE = "/datagovernance/catalog"
 _DQ_BASE = "/datagovernance/quality/business-domains"
 _DQ_OPTION = "include_data_quality"
+_DQ_OPTION_DOMAIN = "domain_id"
 _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
 _RULE_FIELDS = ("id", "name", "description", "type", "status")
 _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
@@ -119,6 +120,17 @@ _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows 
 
 def _enabled(value: Any) -> bool:
     return str(value or "").strip().lower() == "true"
+
+
+def _domain_roots(value: Any) -> list[str]:
+    """``domain_id`` of a ``dq_*`` table: one or more comma-separated domain IDs,
+    trimmed, empty items skipped, each once. None and "" mean every domain."""
+    if value is None or str(value) == "":
+        return []
+    roots = list(dict.fromkeys(p.strip() for p in str(value).split(",") if p.strip()))
+    if not roots:
+        raise ValueError(f"{_DQ_OPTION_DOMAIN} has no domain ID: {value!r}")
+    return roots
 
 
 def _json(value: Any) -> str | None:
@@ -338,7 +350,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             "Microsoft Purview %s: domain_id=%s domains=%d data_products=%d assets=%d "
             "not_found=%d rows=%d",
             table_name,
-            table_options.get("domain_id") or "all",
+            ",".join(_domain_roots(table_options.get(_DQ_OPTION_DOMAIN))) or "all",
             counts["domains"],
             counts["products"],
             counts["assets"],
@@ -443,22 +455,36 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     }
 
     def _dq_domains(self, table_options: dict[str, str]) -> list[str]:
-        """Every business domain, or ``domain_id`` and the subdomains below it
-        (data products made in a subdomain are listed only under it)."""
+        """Every business domain, or each ``domain_id`` root and the subdomains
+        below it, in the order given and each domain once (data products made in
+        a subdomain are listed only under it). An unknown root raises."""
+        roots = _domain_roots(table_options.get(_DQ_OPTION_DOMAIN))
         url = f"{self.endpoint}{_CATALOG_BASE}/businessdomains"
         domains = list(
             next_link_paginate(self._session, url, {"api-version": API_VERSION}, "business_domains")
         )
-        root = table_options.get("domain_id")
-        if not root:
+        if not roots:
             return [d["id"] for d in domains if d.get("id")]
-        ordered = [root]
-        for domain_id in ordered:  # grows while walking down parentId
-            ordered += [
-                d["id"]
-                for d in domains
-                if d.get("parentId") == domain_id and d.get("id") not in ordered
-            ]
+        unknown = [r for r in roots if r not in {d.get("id") for d in domains}]
+        if unknown:
+            raise ValueError(
+                f"{_DQ_OPTION_DOMAIN}: unknown business domain "
+                f"{', '.join(repr(r) for r in unknown)}"
+            )
+        ordered: list[str] = []
+        for root in roots:
+            if root in ordered:  # already reached under an earlier root
+                continue
+            subtree = [root]
+            for domain_id in subtree:  # grows while walking down parentId
+                subtree += [
+                    d["id"]
+                    for d in domains
+                    if d.get("parentId") == domain_id
+                    and d.get("id") not in subtree
+                    and d.get("id") not in ordered
+                ]
+            ordered += subtree
         return ordered
 
     def _catalog_fqn(self, asset_id: str, counts: Counter) -> str | None:

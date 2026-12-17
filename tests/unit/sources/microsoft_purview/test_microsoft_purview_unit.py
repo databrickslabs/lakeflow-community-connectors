@@ -1331,6 +1331,34 @@ class TestDataQualityTables:
         queried = dict.fromkeys(p["domainId"] for _, p in conn._session.to("dataProducts$"))
         assert list(queried) == [_DOM, _SUB, "grand-1"]
 
+    def test_overlapping_roots_query_each_domain_once_in_the_order_given(self):
+        domains = [
+            {"id": _DOM},
+            {"id": _SUB, "parentId": _DOM},
+            {"id": "other-1"},
+            {"id": "other-sub", "parentId": "other-1"},
+        ]
+        conn = _dq(_routes(**{"businessdomains": _ok({"value": domains})}))
+        _read(conn, "dq_rules", domain_id=f"other-1,{_SUB},{_DOM}")
+        queried = [p["domainId"] for _, p in conn._session.to("dataProducts$")]
+        assert queried == ["other-1", "other-sub", _SUB, _DOM]
+
+    @pytest.mark.parametrize("value", ["no-such-domain", f"{_DOM},no-such-domain"])
+    def test_an_unknown_root_raises(self, value):
+        conn = _dq()
+        with pytest.raises(ValueError, match="domain_id.*'no-such-domain'"):
+            _read(conn, "dq_rules", domain_id=value)
+        assert conn._session.to("dataProducts$") == []
+
+    @pytest.mark.parametrize("value", [",", " , "])
+    def test_a_domain_id_without_ids_raises(self, value):
+        with pytest.raises(ValueError, match="domain_id"):
+            _read(_dq(), "dq_rules", domain_id=value)
+
+    def test_the_log_line_shows_the_roots(self, caplog):
+        (line,) = self._dq_log(caplog, _dq(), "dq_rules", domain_id=f" {_SUB} , {_DOM} ")
+        assert line.startswith(f"Microsoft Purview dq_rules: domain_id={_SUB},{_DOM} domains=2 ")
+
     def test_empty_relationship_page_with_next_link_is_followed(self):
         link = "https://x/datagovernance/catalog/dataProducts/prod-1/relationships?page=2"
         routes = _routes(
@@ -1356,6 +1384,9 @@ def _rule(n):
     return f"b1f6c0de-0000-4c1e-9a00-0000000000{n:02d}"
 
 
+_ROOT1, _ROOT1_SUB, _ROOT2 = "bravo-78-pk0", "hotel-93-pk1", "oscar-72-pk2"
+
+
 def _sim_ids():
     """Primary keys the simulator corpus must yield, written out by hand."""
     parent, sub, p_parent, p_sub = "bravo-78-pk0", "hotel-93-pk1", "yankee-1-pk1", "alpha-30-pk0"
@@ -1370,7 +1401,10 @@ def _sim_ids():
     }
     # rule 10 sits on the standalone asset of the asset list's third page.
     rules |= {(parent, _ZERO, dq(1), rule(9)), (parent, _ZERO, dq(5), rule(10))}
-    results = {k for k in rules if k[3] in {rule(n) for n in (1, 2, 3, 4, 5, 6, 7, 9)}}
+    # A second root domain with one standalone asset, rule and result.
+    assets |= {(_ROOT2, _ZERO, dq(7))}
+    rules |= {(_ROOT2, _ZERO, dq(7), rule(11))}
+    results = {k for k in rules if k[3] in {rule(n) for n in (1, 2, 3, 4, 5, 6, 7, 9, 11)}}
     return {"dq_assets": assets, "dq_rules": rules, "dq_rule_results": results}
 
 
@@ -1395,14 +1429,51 @@ class TestDataQualityThroughSimulator:
             keys = TABLE_METADATA[table]["primary_keys"]
             return {tuple(r[k] for k in keys) for r in _read(conn, table, **table_options)}
 
+    @staticmethod
+    def _read_rows(table, **table_options):
+        """Primary keys as a list, so duplicates show."""
+        from databricks.labs.community_connector.source_simulator.simulator import Simulator
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview import (
+            handlers,
+        )
+
+        spec = Path(handlers.__file__).resolve().parents[1]
+        with Simulator(
+            mode="simulate", spec_path=spec / "endpoints.yaml", corpus_dir=spec / "corpus"
+        ):
+            conn = _connector(include_data_quality="true", page_size="2")
+            keys = TABLE_METADATA[table]["primary_keys"]
+            return [tuple(r[k] for k in keys) for r in _read(conn, table, **table_options)]
+
+    @staticmethod
+    def _in(domains, table):
+        return {k for k in _sim_ids()[table] if k[0] in domains}
+
     @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
     def test_complete_primary_keys(self, table):
         expected = _sim_ids()[table]
         assert self._read_all(table) == expected
-        assert self._read_all(table, domain_id="bravo-78-pk0") == expected
-        assert self._read_all(table, domain_id="hotel-93-pk1") == {
-            k for k in expected if k[0] == "hotel-93-pk1"
-        }
+        assert self._read_all(table, domain_id=_ROOT1) == self._in({_ROOT1, _ROOT1_SUB}, table)
+        assert self._read_all(table, domain_id=_ROOT1_SUB) == self._in({_ROOT1_SUB}, table)
+        assert self._read_all(table, domain_id=_ROOT2) == self._in({_ROOT2}, table)
+
+    @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
+    def test_two_roots_read_both_domains(self, table):
+        rows = self._read_rows(table, domain_id=f"{_ROOT1},{_ROOT2}")
+        assert set(rows) == self._in({_ROOT1, _ROOT1_SUB, _ROOT2}, table)
+        assert {k[0] for k in rows} == {_ROOT1, _ROOT1_SUB, _ROOT2}
+
+    @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
+    @pytest.mark.parametrize("value", [f"{_ROOT1},{_ROOT1_SUB}", f"{_ROOT1_SUB},{_ROOT1}"])
+    def test_overlapping_roots_read_each_domain_once(self, table, value):
+        rows = self._read_rows(table, domain_id=value)
+        assert len(rows) == len(set(rows))
+        assert set(rows) == self._in({_ROOT1, _ROOT1_SUB}, table)
+
+    @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
+    def test_whitespace_and_empty_items_are_skipped(self, table):
+        rows = self._read_rows(table, domain_id=f" {_ROOT1} , ,{_ROOT2}, ")
+        assert set(rows) == self._in({_ROOT1, _ROOT1_SUB, _ROOT2}, table)
 
 
 class TestCatalogThroughSimulator:
