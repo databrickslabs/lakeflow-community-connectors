@@ -7,9 +7,10 @@
 
 from abc import ABC, abstractmethod
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import (
     Any,
     Callable,
@@ -52,9 +53,9 @@ from pyspark.sql.types import (
     VariantVal,
 )
 from urllib.parse import urldefrag, urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
 import base64
 import bisect
+import codecs
 import hashlib
 import ipaddress
 import logging
@@ -694,6 +695,9 @@ def register_lakeflow_source(spark):
     DEFAULT_MAX_PAGE_BYTES = 5 * 1024 * 1024
     DEFAULT_URLS_BATCH = 1000
     DEFAULT_PAGES_BATCH = 100
+    # Any page that fails transiently, or is refused, fails the run: a snapshot cannot keep
+    # the stored content of a page it failed to fetch, so the default is to write nothing.
+    DEFAULT_MAX_FAILED_PAGE_RATIO = 0.0
     AUTH_TYPES = ("none", "basic", "bearer")
     HTTP_SCHEMES = ("http", "https")
     _TRUE = {"true", "1", "yes"}
@@ -711,10 +715,12 @@ def register_lakeflow_source(spark):
 
 
     def clean_http_url(url: str) -> Optional[str]:
-        """``url`` without its fragment when it is an absolute http(s) URL, else None.
+        """``url`` without its fragment and with its host lowercased, when it is an absolute
+        http(s) URL, else None.
 
-        Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket) that
-        make urlsplit raise; those are not URLs the connector can use, so they are skipped.
+        The host is case-insensitive, so ``WWW.Example.com`` and ``www.example.com`` must be one
+        row. Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket)
+        that make urlsplit raise; those are not URLs the connector can use, so they are skipped.
         """
         try:
             cleaned, _ = urldefrag(url)
@@ -723,6 +729,10 @@ def register_lakeflow_source(spark):
             return None
         if parts.scheme not in HTTP_SCHEMES or not parts.netloc:
             return None
+        if "@" not in parts.netloc:
+            # Userinfo is case-sensitive, so a URL that carries it keeps its netloc as written.
+            start = cleaned.index("//") + 2
+            cleaned = cleaned[:start] + parts.netloc.lower() + cleaned[start + len(parts.netloc):]
         return cleaned
 
 
@@ -768,6 +778,9 @@ def register_lakeflow_source(spark):
         max_page_bytes: int
         same_host_only: bool
         max_records_per_batch: int
+        max_failed_page_ratio: float
+        skip_missing_child_sitemaps: bool
+        allow_empty_snapshot: bool
 
         @property
         def root_host(self) -> str:
@@ -781,6 +794,7 @@ def register_lakeflow_source(spark):
                 tuple(p.pattern for p in self.exclude_patterns),
                 self.max_urls,
                 self.same_host_only,
+                self.skip_missing_child_sitemaps,
             )
 
 
@@ -816,6 +830,18 @@ def register_lakeflow_source(spark):
             raise ValueError(f"'{name}' must be a number, got {raw!r}") from e
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"'{name}' must be a finite number >= 0, got {raw!r}")
+        return value
+
+
+    def _ratio(name: str, raw: Optional[str], default: float) -> float:
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = float(str(raw).strip())
+        except ValueError as e:
+            raise ValueError(f"'{name}' must be a number from 0 to 1, got {raw!r}") from e
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError(f"'{name}' must be a number from 0 to 1, got {raw!r}")
         return value
 
 
@@ -940,357 +966,18 @@ def register_lakeflow_source(spark):
                 default_batch,
                 minimum=1,
             ),
+            max_failed_page_ratio=_ratio(
+                "max_failed_page_ratio",
+                table_options.get("max_failed_page_ratio"),
+                DEFAULT_MAX_FAILED_PAGE_RATIO,
+            ),
+            skip_missing_child_sitemaps=_bool(
+                "skip_missing_child_sitemaps", table_options.get("skip_missing_child_sitemaps"), False
+            ),
+            allow_empty_snapshot=_bool(
+                "allow_empty_snapshot", table_options.get("allow_empty_snapshot"), False
+            ),
         )
-
-
-    ########################################################
-    # src/databricks/labs/community_connector/sources/sitemap/_http.py
-    ########################################################
-
-    logger = logging.getLogger(__name__)
-
-    RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
-    REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
-    MAX_REDIRECTS = 5
-    MAX_BACKOFF_SECONDS = 30.0
-    MAX_RETRY_AFTER_SECONDS = 60.0
-    MAX_CRAWL_DELAY_SECONDS = 60.0
-    MAX_SITEMAP_BYTES = 50 * 1024 * 1024  # sitemaps.org limit for one uncompressed sitemap file
-    MAX_ROBOTS_BYTES = 512 * 1024
-    GZIP_MAGIC = b"\x1f\x8b"
-    PAGE_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
-
-
-    class FetchError(RuntimeError):
-        """A request failed after retries, or the response cannot be used safely."""
-
-        def __init__(self, message: str, status: Optional[int] = None):
-            super().__init__(message)
-            self.status = status
-
-
-    class BlockedUrlError(FetchError):
-        """The URL uses a non-http(s) scheme or resolves to a non-public address."""
-
-
-    class RobotsDisallowedError(BlockedUrlError):
-        """robots.txt disallows the URL, so it is not requested."""
-
-
-    @dataclass
-    class FetchResult:
-        url: str
-        status: int
-        content_type: Optional[str]
-        etag: Optional[str]
-        last_modified: Optional[str]
-        body: bytes
-        too_large: bool
-
-
-    def resolve_host(host: str) -> list:
-        """Every address the host resolves to. Kept as a module function so tests can stub DNS."""
-        try:
-            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        except (OSError, UnicodeError) as e:
-            raise FetchError(f"cannot resolve {host}: {e}") from e
-        return [info[4][0] for info in infos]
-
-
-    def parse_http_date(value: Optional[str]) -> Optional[datetime]:
-        """An HTTP date as an aware UTC datetime, or None when absent or not a date."""
-        if not value:
-            return None
-        try:
-            parsed = parsedate_to_datetime(value)
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc)
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-
-    def gunzip_capped(data: bytes, limit: int) -> bytes:
-        """Decompress gzip data, including concatenated members, refusing output over ``limit``."""
-        out = []
-        total = 0
-        rest = data
-        while rest:
-            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            try:
-                chunk = decoder.decompress(rest, limit + 1 - total)
-            except zlib.error as e:
-                raise FetchError(f"corrupt gzip body: {e}") from e
-            total += len(chunk)
-            if total > limit or decoder.unconsumed_tail:
-                raise FetchError(f"decompressed body exceeds {limit} bytes; refusing to expand it")
-            if not decoder.eof:
-                raise FetchError("truncated gzip body")
-            out.append(chunk)
-            rest = decoder.unused_data.lstrip(b"\x00")  # gzip allows zero padding after a member
-        return b"".join(out)
-
-
-    def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
-        if not value:
-            return None
-        try:
-            seconds = float(value)
-        except ValueError:
-            seconds = None
-        if seconds is not None:
-            if not math.isfinite(seconds):
-                return None
-            return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
-        when = parse_http_date(value)
-        if when is None:
-            return None
-        delta = (when - datetime.now(timezone.utc)).total_seconds()
-        return min(max(delta, 0.0), MAX_RETRY_AFTER_SECONDS)
-
-
-    class SitemapHttp:
-        """Shared HTTP client for one connector instance.
-
-        Caches robots.txt per origin (including a failed fetch, so one bad robots.txt is
-        not retried for every URL) and paces requests per origin.
-        """
-
-        def __init__(self, settings: ConnectionSettings, session: Optional[requests.Session] = None):
-            self._settings = settings
-            self._session = session or requests.Session()
-            self._session.headers.update({"User-Agent": settings.user_agent, "Accept-Encoding": "gzip"})
-            self._robots: dict = {}
-            self._last_request: dict = {}
-            self._resolved: dict = {}
-
-        # ------------------------------------------------------------------ robots
-
-        def robots_for(self, url: str) -> RobotFileParser:
-            """Parsed robots.txt for the origin of ``url``.
-
-            4xx (except 429) means no restrictions. 429, 5xx, a network failure or an
-            oversized file raise, because the crawl rules are then unknown and the run
-            must not guess.
-            """
-            origin = origin_of(url)
-            cached = self._robots.get(origin)
-            if isinstance(cached, FetchError):
-                raise cached
-            if cached is not None:
-                return cached
-            try:
-                parser = self._fetch_robots(origin)
-            except FetchError as e:
-                self._robots[origin] = e
-                raise
-            self._robots[origin] = parser
-            return parser
-
-        def _fetch_robots(self, origin: str) -> RobotFileParser:
-            parser = RobotFileParser()
-            result = self.get(f"{origin}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, with_secrets=False)
-            if result.too_large:
-                raise FetchError(f"robots.txt for {origin} is larger than {MAX_ROBOTS_BYTES} bytes")
-            if result.status == 200:
-                parser.parse(result.body.decode("utf-8", errors="replace").splitlines())
-            elif 400 <= result.status < 500 and result.status != 429:
-                logger.warning("robots.txt for %s returned HTTP %d; treating it as no restrictions",
-                               origin, result.status)
-                parser.allow_all = True
-            else:
-                raise FetchError(
-                    f"robots.txt for {origin} returned HTTP {result.status}; cannot crawl safely",
-                    status=result.status,
-                )
-            return parser
-
-        def sitemap_hints(self, origin_url: str) -> list:
-            """The ``Sitemap:`` lines from an origin's robots.txt."""
-            return list(self.robots_for(origin_url).site_maps() or [])
-
-        def allowed(self, url: str) -> bool:
-            if not self._settings.respect_robots_txt:
-                return True
-            return self.robots_for(url).can_fetch(self._user_agent_token(), url)
-
-        def _user_agent_token(self) -> str:
-            return self._settings.user_agent.split("/", 1)[0].strip()
-
-        def _pace(self, origin: str) -> None:
-            delay = self._settings.request_delay_seconds
-            parser = self._robots.get(origin)
-            if self._settings.respect_robots_txt and isinstance(parser, RobotFileParser):
-                crawl_delay = parser.crawl_delay(self._user_agent_token())
-                if crawl_delay:
-                    if float(crawl_delay) > MAX_CRAWL_DELAY_SECONDS:
-                        logger.warning(
-                            "robots.txt for %s asks for Crawl-delay %.0fs; capping the wait at %.0fs",
-                            origin, float(crawl_delay), MAX_CRAWL_DELAY_SECONDS,
-                        )
-                    delay = max(delay, min(float(crawl_delay), MAX_CRAWL_DELAY_SECONDS))
-            last = self._last_request.get(origin)
-            if last is not None and delay > 0:
-                wait = delay - (time.monotonic() - last)
-                if wait > 0:
-                    time.sleep(wait)
-            self._last_request[origin] = time.monotonic()
-
-        # ------------------------------------------------------------------ destinations
-
-        def check_destination(self, url: str) -> None:
-            """Refuse URLs that are not http(s) or whose host resolves to a non-public address.
-
-            Blocks the cloud metadata service (169.254.169.254), loopback and private ranges.
-            """
-            try:
-                parts = urlsplit(url)
-                host = parts.hostname
-            except ValueError as e:
-                raise BlockedUrlError(f"refusing malformed URL {url!r}: {e}") from e
-            if parts.scheme not in HTTP_SCHEMES or not host:
-                raise BlockedUrlError(f"refusing non-http(s) URL {url!r}")
-            try:
-                addresses = [str(ipaddress.ip_address(host))]
-            except ValueError:
-                addresses = self._resolved.get(host)
-                if addresses is None:
-                    addresses = resolve_host(host)
-                    self._resolved[host] = addresses
-            for address in addresses:
-                if not ipaddress.ip_address(address).is_global:
-                    raise BlockedUrlError(
-                        f"refusing {url!r}: host resolves to non-public address {address}"
-                    )
-
-        # ------------------------------------------------------------------ fetch
-
-        def get(
-            self,
-            url: str,
-            max_bytes: int,
-            with_secrets: bool = True,
-            same_host: Optional[str] = None,
-            allow: Optional[Callable[[str], bool]] = None,
-        ) -> FetchResult:
-            """GET with redirects checked hop by hop, retries on 429/5xx and network errors.
-
-            Non-2xx responses are returned, not raised. The body is read up to ``max_bytes``;
-            a longer body sets ``too_large``. Secrets are attached only to hops whose host is
-            ``base_url``'s host. With ``same_host`` set, a redirect to another host is not
-            followed: the 3xx response is returned with ``url`` set to the redirect target.
-            ``allow`` is asked about each hop and a False answer raises RobotsDisallowedError.
-            """
-            current = url
-            for _ in range(MAX_REDIRECTS + 1):
-                self.check_destination(current)
-                if allow is not None and not allow(current):
-                    raise RobotsDisallowedError(f"robots.txt disallows {current}")
-                secrets = with_secrets and self._settings.secrets_configured and (
-                    origin_of(current) == origin_of(self._settings.base_url or "")
-                )
-                response = self._send(current, secrets)
-                location = response.headers.get("Location")
-                if response.status_code in REDIRECT_STATUS and location:
-                    try:
-                        target = urljoin(current, location)
-                    except ValueError as e:
-                        raise BlockedUrlError(f"refusing malformed redirect {location!r}: {e}") from e
-                    response.close()
-                    if same_host is not None and netloc_of(target) != same_host:
-                        return FetchResult(url=target, status=response.status_code, content_type=None,
-                                           etag=None, last_modified=None, body=b"", too_large=False)
-                    current = target
-                    continue
-                try:
-                    body, too_large = _read_capped(response, max_bytes)
-                except requests.RequestException as e:
-                    raise FetchError(f"reading {current} failed: {e}") from e
-                finally:
-                    response.close()
-                return FetchResult(
-                    url=current,
-                    status=response.status_code,
-                    content_type=response.headers.get("Content-Type"),
-                    etag=response.headers.get("ETag"),
-                    last_modified=response.headers.get("Last-Modified"),
-                    body=body,
-                    too_large=too_large,
-                )
-            raise FetchError(f"more than {MAX_REDIRECTS} redirects starting at {url}")
-
-        def _send(self, url: str, with_secrets: bool):
-            headers = {"Accept": PAGE_ACCEPT}
-            auth = None
-            if with_secrets:
-                headers.update(dict(self._settings.extra_headers))
-                if self._settings.auth_type == "bearer":
-                    headers["Authorization"] = f"Bearer {self._settings.token}"
-                elif self._settings.auth_type == "basic":
-                    auth = (self._settings.username, self._settings.password)
-
-            attempt = 0
-            max_retries = self._settings.max_retries
-            while True:
-                self._pace(origin_of(url))
-                try:
-                    response = self._session.get(
-                        url,
-                        headers=headers,
-                        auth=auth,
-                        timeout=self._settings.timeout_seconds,
-                        stream=True,
-                        allow_redirects=False,
-                    )
-                except requests.exceptions.InvalidURL as e:
-                    raise BlockedUrlError(f"malformed URL {url!r}: {e}") from e
-                except ValueError as e:
-                    # requests parses Location headers even when it does not follow them.
-                    raise BlockedUrlError(f"malformed URL {url!r}: {e}") from e
-                except requests.RequestException as e:
-                    if attempt >= max_retries:
-                        raise FetchError(f"GET {url} failed: {e}") from e
-                    self._backoff(attempt, None, url, type(e).__name__)
-                    attempt += 1
-                    continue
-                if response.status_code in RETRIABLE_STATUS and attempt < max_retries:
-                    retry_after = response.headers.get("Retry-After")
-                    response.close()
-                    self._backoff(attempt, retry_after, url, f"HTTP {response.status_code}")
-                    attempt += 1
-                    continue
-                return response
-
-        def get_sitemap_bytes(self, url: str) -> bytes:
-            """Fetch one sitemap file, gunzipping it when it is gzip-compressed."""
-            result = self.get(url, max_bytes=MAX_SITEMAP_BYTES)
-            if result.too_large:
-                raise FetchError(f"sitemap {url} exceeds {MAX_SITEMAP_BYTES} bytes")
-            if result.status != 200:
-                raise FetchError(f"sitemap {url} returned HTTP {result.status}", status=result.status)
-            body = result.body
-            if body[:2] == GZIP_MAGIC:
-                body = gunzip_capped(body, MAX_SITEMAP_BYTES)
-            return body
-
-        def _backoff(self, attempt: int, retry_after: Optional[str], url: str, reason: str) -> None:
-            wait = _retry_after_seconds(retry_after)
-            if wait is None:
-                wait = min(MAX_BACKOFF_SECONDS, float(2**attempt))
-            logger.warning("sitemap connector: retrying %s in %.1fs after %s (attempt %d of %d)",
-                           url, wait, reason, attempt + 1, self._settings.max_retries)
-            time.sleep(wait)
-
-
-    def _read_capped(response: requests.Response, max_bytes: int) -> tuple:
-        chunks = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=65536):
-            total += len(chunk)
-            if total > max_bytes:
-                return b"", True
-            chunks.append(chunk)
-        return b"".join(chunks), False
 
 
     ########################################################
@@ -1505,7 +1192,14 @@ def register_lakeflow_source(spark):
 
 
     def decode_html(body: bytes, content_type: Optional[str]) -> str:
-        """Decode with the charset from the Content-Type header, then <meta charset>, then UTF-8."""
+        """Decode with the charset from the Content-Type header, then <meta charset>, then UTF-8.
+
+        A byte-order mark is authoritative and wins over a header that names another charset.
+        """
+        if body.startswith(codecs.BOM_UTF8):
+            return body.decode("utf-8-sig", errors="replace")
+        if body.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            return body.decode("utf-16", errors="replace")
         candidates = []
         if content_type:
             header_match = _CHARSET_HEADER.search(content_type)
@@ -1613,7 +1307,7 @@ def register_lakeflow_source(spark):
                 scheme = urlsplit(absolute).scheme
             except ValueError:
                 return  # malformed link: skip it, keep the page
-            if scheme not in ("http", "https"):
+            if scheme not in HTTP_SCHEMES:
                 return
             if absolute not in self._seen_links:
                 self._seen_links.add(absolute)
@@ -1642,6 +1336,472 @@ def register_lakeflow_source(spark):
             "text": extractor.visible_text,
             "links": extractor.links,
         }
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/sitemap/_robots.py
+    ########################################################
+
+    @dataclass
+    class _Group:
+        agents: list = field(default_factory=list)  # lowercased product tokens, "*" included
+        rules: list = field(default_factory=list)  # (is_allow, pattern) in file order
+        crawl_delay: Optional[float] = None
+
+
+    @lru_cache(maxsize=4096)
+    def _compile(pattern: str):
+        anchored = pattern.endswith("$")
+        body = pattern[:-1] if anchored else pattern
+        regex = ".*".join(re.escape(part) for part in body.split("*"))
+        return re.compile(regex + (r"\Z" if anchored else ""))
+
+
+    def _path_of(url: str) -> str:
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        return f"{path}?{parts.query}" if parts.query else path
+
+
+    class RobotsRules:
+        """The rules of one robots.txt file, with the groups and Sitemap lines it holds."""
+
+        def __init__(self, groups: list, sitemaps: list):
+            self._groups = groups
+            self.sitemaps = sitemaps
+
+        @classmethod
+        def parse(cls, text: str) -> "RobotsRules":
+            groups: list = []
+            sitemaps: list = []
+            current: Optional[_Group] = None
+            in_agent_lines = False
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if ":" not in line:
+                    continue
+                name, value = (part.strip() for part in line.split(":", 1))
+                name = name.lower()
+                if name == "user-agent":
+                    # Consecutive user-agent lines share a group; one after rules starts a new group.
+                    if current is None or not in_agent_lines:
+                        current = _Group()
+                        groups.append(current)
+                    current.agents.append(value.lower())
+                    in_agent_lines = True
+                    continue
+                in_agent_lines = False
+                if name == "sitemap":
+                    if value:
+                        sitemaps.append(value)
+                    continue
+                if current is None:
+                    continue
+                if name in ("allow", "disallow"):
+                    # An empty Disallow allows everything, so it adds no rule.
+                    if value:
+                        current.rules.append((name == "allow", value))
+                elif name == "crawl-delay":
+                    try:
+                        seconds = float(value)
+                    except ValueError:
+                        continue
+                    if math.isfinite(seconds) and seconds >= 0:
+                        current.crawl_delay = seconds
+            return cls(groups, sitemaps)
+
+        def _selected(self, token: str) -> list:
+            """The groups that apply to ``token``: the most specific named group, else ``*``."""
+            token = token.lower()
+            named = [
+                agent
+                for group in self._groups
+                for agent in group.agents
+                if agent != "*" and agent in token
+            ]
+            if named:
+                best = max(named, key=len)
+                return [group for group in self._groups if best in group.agents]
+            return [group for group in self._groups if "*" in group.agents]
+
+        def can_fetch(self, token: str, url: str) -> bool:
+            path = _path_of(url)
+            best_length = -1
+            allowed = True
+            for group in self._selected(token):
+                for is_allow, pattern in group.rules:
+                    if not _compile(pattern).match(path):
+                        continue
+                    length = len(pattern)
+                    if length > best_length or (length == best_length and is_allow):
+                        best_length = length
+                        allowed = is_allow
+            return allowed
+
+        def crawl_delay(self, token: str) -> Optional[float]:
+            for group in self._selected(token):
+                if group.crawl_delay is not None:
+                    return group.crawl_delay
+            return None
+
+
+    ########################################################
+    # src/databricks/labs/community_connector/sources/sitemap/_http.py
+    ########################################################
+
+    logger = logging.getLogger(__name__)
+
+    RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+    REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
+    MAX_REDIRECTS = 5
+    MAX_BACKOFF_SECONDS = 30.0
+    MAX_RETRY_AFTER_SECONDS = 60.0
+    MAX_CRAWL_DELAY_SECONDS = 60.0
+    MAX_SITEMAP_BYTES = 50 * 1024 * 1024  # sitemaps.org limit for one uncompressed sitemap file
+    MAX_ROBOTS_BYTES = 512 * 1024
+    GZIP_MAGIC = b"\x1f\x8b"
+    # Statuses that say the page exists but this request was refused or throttled.
+    ACCESS_OR_THROTTLE_STATUS = frozenset({401, 403, 407, 408, 425, 429})
+    PAGE_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
+
+
+    class FetchError(RuntimeError):
+        """A request failed after retries, or the response cannot be used safely."""
+
+        def __init__(self, message: str, status: Optional[int] = None):
+            super().__init__(message)
+            self.status = status
+
+
+    class BlockedUrlError(FetchError):
+        """The URL uses a non-http(s) scheme or resolves to a non-public address."""
+
+
+    class RobotsDisallowedError(BlockedUrlError):
+        """robots.txt disallows the URL, so it is not requested."""
+
+
+    class OversizedBodyError(FetchError):
+        """A compressed body would expand past its size limit."""
+
+
+    @dataclass
+    class FetchResult:
+        url: str
+        status: int
+        content_type: Optional[str]
+        etag: Optional[str]
+        last_modified: Optional[str]
+        body: bytes
+        too_large: bool
+
+
+    def resolve_host(host: str) -> list:
+        """Every address the host resolves to. Kept as a module function so tests can stub DNS."""
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as e:
+            raise FetchError(f"cannot resolve {host}: {e}") from e
+        return [info[4][0] for info in infos]
+
+
+    def parse_http_date(value: Optional[str]) -> Optional[datetime]:
+        """An HTTP date as an aware UTC datetime, or None when absent or not a date."""
+        if not value:
+            return None
+        try:
+            parsed = parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+    def gunzip_capped(data: bytes, limit: int) -> bytes:
+        """Decompress gzip data, including concatenated members, refusing output over ``limit``."""
+        out = []
+        total = 0
+        rest = data
+        while rest:
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                chunk = decoder.decompress(rest, limit + 1 - total)
+            except zlib.error as e:
+                raise FetchError(f"corrupt gzip body: {e}") from e
+            total += len(chunk)
+            if total > limit or decoder.unconsumed_tail:
+                raise OversizedBodyError(
+                    f"decompressed body exceeds {limit} bytes; refusing to expand it"
+                )
+            if not decoder.eof:
+                raise FetchError("truncated gzip body")
+            out.append(chunk)
+            rest = decoder.unused_data.lstrip(b"\x00")  # gzip allows zero padding after a member
+        return b"".join(out)
+
+
+    def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
+        if not value:
+            return None
+        try:
+            seconds = float(value)
+        except ValueError:
+            seconds = None
+        if seconds is not None:
+            if not math.isfinite(seconds):
+                return None
+            return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
+        when = parse_http_date(value)
+        if when is None:
+            return None
+        delta = (when - datetime.now(timezone.utc)).total_seconds()
+        return min(max(delta, 0.0), MAX_RETRY_AFTER_SECONDS)
+
+
+    class SitemapHttp:
+        """Shared HTTP client for one connector instance.
+
+        Caches robots.txt per origin (including a failed fetch, so one bad robots.txt is
+        not retried for every URL) and paces requests per origin.
+        """
+
+        def __init__(self, settings: ConnectionSettings, session: Optional[requests.Session] = None):
+            self._settings = settings
+            self._session = session or requests.Session()
+            self._session.headers.update({"User-Agent": settings.user_agent, "Accept-Encoding": "gzip"})
+            self._robots: dict = {}
+            self._last_request: dict = {}
+            self._resolved: dict = {}
+            self._warned_crawl_delay: set = set()
+
+        # ------------------------------------------------------------------ robots
+
+        def robots_for(self, url: str) -> RobotsRules:
+            """Parsed robots.txt for the origin of ``url``.
+
+            Only a confirmed absence (404 or 410) means no restrictions. Any other status,
+            a network failure or an oversized file raises, because the crawl rules and the
+            Sitemap lines are then unknown and the run must not guess.
+            """
+            origin = origin_of(url)
+            cached = self._robots.get(origin)
+            if isinstance(cached, FetchError):
+                raise cached
+            if cached is not None:
+                return cached
+            try:
+                parser = self._fetch_robots(origin)
+            except FetchError as e:
+                self._robots[origin] = e
+                raise
+            self._robots[origin] = parser
+            return parser
+
+        def _fetch_robots(self, origin: str) -> RobotsRules:
+            result = self.get(f"{origin}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, with_secrets=False)
+            if result.too_large:
+                raise FetchError(f"robots.txt for {origin} is larger than {MAX_ROBOTS_BYTES} bytes")
+            if result.status == 200:
+                # utf-8-sig drops a byte-order mark; left in, it hides the first user-agent line.
+                text = result.body.decode("utf-8-sig", errors="replace")
+                return RobotsRules.parse(text)
+            if result.status in (404, 410):
+                logger.info("robots.txt for %s returned HTTP %d; no restrictions",
+                            origin, result.status)
+                return RobotsRules.parse("")
+            raise FetchError(
+                f"robots.txt for {origin} returned HTTP {result.status}; cannot crawl safely",
+                status=result.status,
+            )
+
+        def sitemap_hints(self, origin_url: str) -> list:
+            """The ``Sitemap:`` lines from an origin's robots.txt."""
+            return list(self.robots_for(origin_url).sitemaps)
+
+        def allowed(self, url: str) -> bool:
+            if not self._settings.respect_robots_txt:
+                return True
+            return self.robots_for(url).can_fetch(self._user_agent_token(), url)
+
+        def _user_agent_token(self) -> str:
+            return self._settings.user_agent.split("/", 1)[0].strip()
+
+        def _pace(self, origin: str) -> None:
+            delay = self._settings.request_delay_seconds
+            rules = self._robots.get(origin)
+            if self._settings.respect_robots_txt and isinstance(rules, RobotsRules):
+                crawl_delay = rules.crawl_delay(self._user_agent_token())
+                if crawl_delay:
+                    if crawl_delay > MAX_CRAWL_DELAY_SECONDS and origin not in self._warned_crawl_delay:
+                        self._warned_crawl_delay.add(origin)
+                        logger.warning(
+                            "robots.txt for %s asks for Crawl-delay %.0fs; capping the wait at %.0fs",
+                            origin, crawl_delay, MAX_CRAWL_DELAY_SECONDS,
+                        )
+                    delay = max(delay, min(crawl_delay, MAX_CRAWL_DELAY_SECONDS))
+            last = self._last_request.get(origin)
+            if last is not None and delay > 0:
+                wait = delay - (time.monotonic() - last)
+                if wait > 0:
+                    time.sleep(wait)
+            self._last_request[origin] = time.monotonic()
+
+        # ------------------------------------------------------------------ destinations
+
+        def check_destination(self, url: str) -> None:
+            """Refuse URLs that are not http(s) or whose host resolves to a non-public address.
+
+            Blocks the cloud metadata service (169.254.169.254), loopback and private ranges.
+            """
+            try:
+                parts = urlsplit(url)
+                host = parts.hostname
+            except ValueError as e:
+                raise BlockedUrlError(f"refusing malformed URL {url!r}: {e}") from e
+            if parts.scheme not in HTTP_SCHEMES or not host:
+                raise BlockedUrlError(f"refusing non-http(s) URL {url!r}")
+            try:
+                addresses = [str(ipaddress.ip_address(host))]
+            except ValueError:
+                addresses = self._resolved.get(host)
+                if addresses is None:
+                    addresses = resolve_host(host)
+                    self._resolved[host] = addresses
+            for address in addresses:
+                if not ipaddress.ip_address(address).is_global:
+                    raise BlockedUrlError(
+                        f"refusing {url!r}: host resolves to non-public address {address}"
+                    )
+
+        # ------------------------------------------------------------------ fetch
+
+        def get(
+            self,
+            url: str,
+            max_bytes: int,
+            with_secrets: bool = True,
+            same_host: Optional[str] = None,
+            allow: Optional[Callable[[str], bool]] = None,
+        ) -> FetchResult:
+            """GET with redirects checked hop by hop, retries on 429/5xx and network errors.
+
+            Non-2xx responses are returned, not raised. The body is read up to ``max_bytes``;
+            a longer body sets ``too_large``. Secrets are attached only to hops whose host is
+            ``base_url``'s host. With ``same_host`` set, a redirect to another host is not
+            followed: the 3xx response is returned with ``url`` set to the redirect target.
+            ``allow`` is asked about each hop and a False answer raises RobotsDisallowedError.
+            """
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                self.check_destination(current)
+                if allow is not None and not allow(current):
+                    raise RobotsDisallowedError(f"robots.txt disallows {current}")
+                secrets = with_secrets and self._settings.secrets_configured and (
+                    origin_of(current) == origin_of(self._settings.base_url or "")
+                )
+                response = self._send(current, secrets)
+                location = response.headers.get("Location")
+                if response.status_code in REDIRECT_STATUS and location:
+                    try:
+                        target = urljoin(current, location)
+                    except ValueError as e:
+                        raise BlockedUrlError(f"refusing malformed redirect {location!r}: {e}") from e
+                    response.close()
+                    if same_host is not None and netloc_of(target) != same_host:
+                        return FetchResult(url=target, status=response.status_code, content_type=None,
+                                           etag=None, last_modified=None, body=b"", too_large=False)
+                    current = target
+                    continue
+                try:
+                    body, too_large = _read_capped(response, max_bytes)
+                except requests.RequestException as e:
+                    raise FetchError(f"reading {current} failed: {e}") from e
+                finally:
+                    response.close()
+                return FetchResult(
+                    url=current,
+                    status=response.status_code,
+                    content_type=response.headers.get("Content-Type"),
+                    etag=response.headers.get("ETag"),
+                    last_modified=response.headers.get("Last-Modified"),
+                    body=body,
+                    too_large=too_large,
+                )
+            raise FetchError(f"more than {MAX_REDIRECTS} redirects starting at {url}")
+
+        def _send(self, url: str, with_secrets: bool):
+            headers = {"Accept": PAGE_ACCEPT}
+            auth = None
+            if with_secrets:
+                headers.update(dict(self._settings.extra_headers))
+                if self._settings.auth_type == "bearer":
+                    headers["Authorization"] = f"Bearer {self._settings.token}"
+                elif self._settings.auth_type == "basic":
+                    auth = (self._settings.username, self._settings.password)
+
+            attempt = 0
+            max_retries = self._settings.max_retries
+            while True:
+                self._pace(origin_of(url))
+                try:
+                    response = self._session.get(
+                        url,
+                        headers=headers,
+                        auth=auth,
+                        timeout=self._settings.timeout_seconds,
+                        stream=True,
+                        allow_redirects=False,
+                    )
+                except requests.exceptions.InvalidURL as e:
+                    raise BlockedUrlError(f"malformed URL {url!r}: {e}") from e
+                except ValueError as e:
+                    # requests parses Location headers even when it does not follow them.
+                    raise BlockedUrlError(f"malformed URL {url!r}: {e}") from e
+                except requests.RequestException as e:
+                    if attempt >= max_retries:
+                        raise FetchError(f"GET {url} failed: {e}") from e
+                    self._backoff(attempt, None, url, type(e).__name__)
+                    attempt += 1
+                    continue
+                if response.status_code in RETRIABLE_STATUS and attempt < max_retries:
+                    retry_after = response.headers.get("Retry-After")
+                    response.close()
+                    self._backoff(attempt, retry_after, url, f"HTTP {response.status_code}")
+                    attempt += 1
+                    continue
+                return response
+
+        def get_sitemap_bytes(self, url: str) -> bytes:
+            """Fetch one sitemap file, gunzipping it when it is gzip-compressed."""
+            result = self.get(url, max_bytes=MAX_SITEMAP_BYTES)
+            if result.too_large:
+                raise FetchError(f"sitemap {url} exceeds {MAX_SITEMAP_BYTES} bytes")
+            if result.status != 200:
+                raise FetchError(f"sitemap {url} returned HTTP {result.status}", status=result.status)
+            body = result.body
+            if body[:2] == GZIP_MAGIC:
+                body = gunzip_capped(body, MAX_SITEMAP_BYTES)
+            return body
+
+        def _backoff(self, attempt: int, retry_after: Optional[str], url: str, reason: str) -> None:
+            wait = _retry_after_seconds(retry_after)
+            if wait is None:
+                wait = min(MAX_BACKOFF_SECONDS, float(2**attempt))
+            logger.warning("sitemap connector: retrying %s in %.1fs after %s (attempt %d of %d)",
+                           url, wait, reason, attempt + 1, self._settings.max_retries)
+            time.sleep(wait)
+
+
+    def _read_capped(response: requests.Response, max_bytes: int) -> tuple:
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            total += len(chunk)
+            if total > max_bytes:
+                return b"", True
+            chunks.append(chunk)
+        return b"".join(chunks), False
 
 
     ########################################################
@@ -1725,9 +1885,9 @@ def register_lakeflow_source(spark):
     HTML_TYPES = ("text/html", "application/xhtml+xml")
     PRIMARY_KEYS = ["sitemap_root", "url"]
     GONE_STATUS = (404, 410)
-    # A snapshot that loses this share of its pages to transient failures would blank the table.
-    MAX_FAILED_PAGE_RATIO = 0.25
-    MIN_PAGES_FOR_FAILURE_RATIO = 20
+    # Page outcomes that say nothing about the page's content, so a run must not write them
+    # over stored content: the fetch failed, or the page was refused in a way that may pass later.
+    FAILURE_REASONS = frozenset({"fetch_error", "blocked_url", "redirected_off_host"})
 
 
     @dataclass
@@ -1747,22 +1907,28 @@ def register_lakeflow_source(spark):
 
     @dataclass
     class _Catalog:
-        """One run's URLs, sorted by URL. ``keys`` mirrors ``rows`` for bisect."""
+        """One run's URLs, sorted by URL. ``keys`` mirrors ``rows`` for bisect.
+
+        ``attempted`` is the number of URLs a page read tries to fetch (the listing less the
+        robots-disallowed ones). It is the denominator of the failure ratio, so the ratio is
+        judged over the whole run and not over the batches read so far.
+        """
 
         rows: list = field(default_factory=list)
         keys: list = field(default_factory=list)
-        pages_processed: int = 0
+        attempted: int = 0
         pages_failed: int = 0
 
 
-    def _is_transient(reason: Optional[str]) -> bool:
-        """A failure that a later run may not see: network error, throttling or a server error."""
-        if reason == "fetch_error":
+    def _is_failure(record: dict) -> bool:
+        """True when a page failed in a way that must not replace its stored content."""
+        reason = record["skipped_reason"]
+        if reason is None:
+            return False
+        if reason in FAILURE_REASONS:
             return True
-        if reason and reason.startswith("http_"):
-            status = reason[len("http_"):]
-            return status == "429" or (status.isdigit() and int(status) >= 500)
-        return False
+        status = record["http_status"]
+        return status is not None and (status >= 500 or status in ACCESS_OR_THROTTLE_STATUS)
 
 
     def _slice(catalog: _Catalog, start_offset: Optional[dict], size: int) -> list:
@@ -1858,7 +2024,7 @@ def register_lakeflow_source(spark):
             """The run's URL list. A read with no offset starts a new run and rebuilds it."""
             key = (table_name, opts.cache_key)
             if start is None:
-                self._catalogs[key] = self._build_catalog(opts)
+                self._catalogs[key] = self._build_catalog(table_name, opts)
             elif key not in self._catalogs:
                 # Rebuilding here could list the site differently from the batches already read,
                 # and the keyset would then skip rows. Fail the run instead.
@@ -1868,39 +2034,78 @@ def register_lakeflow_source(spark):
                 )
             return self._catalogs[key]
 
-        def _build_catalog(self, opts: SiteOptions) -> _Catalog:
+        def _build_catalog(self, table_name: str, opts: SiteOptions) -> _Catalog:
+            """The run's URLs, sorted by URL and cut to ``max_urls``.
+
+            Sorting before the cut keeps the same URLs whatever order the sitemaps list them in.
+            Refuses an empty snapshot before any row is read, unless the table allows one.
+            """
             rows = sorted(self._enumerate(opts).values(), key=lambda row: row.url)
-            return _Catalog(rows=rows, keys=[row.url for row in rows])
+            if opts.max_urls:
+                rows = rows[:opts.max_urls]
+            attempted = len(rows)
+            if table_name == "pages":
+                disallowed = sum(1 for row in rows if self._robots_disallows(row.url))
+                if disallowed:
+                    logger.warning("robots.txt disallows %d of %d listed URLs; they are left out "
+                                   "of pages", disallowed, len(rows))
+                attempted -= disallowed
+            if not opts.allow_empty_snapshot:
+                if not rows:
+                    raise FetchError(
+                        f"the sitemaps for {opts.sitemap_root} list no URL that this table reads "
+                        "(an empty sitemap, or include and exclude patterns that match nothing); "
+                        "refusing to write an empty snapshot, which would delete every row. Set "
+                        "allow_empty_snapshot=true to write an empty table."
+                    )
+                if attempted == 0:
+                    raise FetchError(
+                        f"robots.txt disallows every one of the {len(rows)} listed URLs, so pages "
+                        "would be empty; refusing to write an empty snapshot, which would delete "
+                        "every row. Set allow_empty_snapshot=true to write an empty table."
+                    )
+            return _Catalog(rows=rows, keys=[row.url for row in rows], attempted=attempted)
 
         # ------------------------------------------------------------------ enumeration
 
         def _discover_roots(self, opts: SiteOptions) -> list:
+            """(sitemap URL, listed) pairs. Listed means an index or robots.txt names the sitemap.
+
+            An unreadable robots.txt raises even when robots rules are not enforced, because its
+            Sitemap lines are the shard list; it never falls back to a guessed /sitemap.xml.
+            """
             if opts.sitemap_url:
-                return [urldefrag(opts.sitemap_url)[0]]
+                return [(urldefrag(opts.sitemap_url)[0], False)]
+            hints = [clean_http_url(h) for h in self._client.sitemap_hints(opts.site_url)]
+            listed = [(hint, True) for hint in hints if hint]
+            return listed or [(f"{origin_of(opts.site_url)}/sitemap.xml", False)]
+
+        def _robots_disallows(self, url: str) -> bool:
+            """Whether robots.txt disallows ``url``. An address that is refused is not counted as
+            disallowed: its page fails with ``blocked_url`` when it is fetched, as it always has."""
             try:
-                hints = [clean_http_url(h) for h in self._client.sitemap_hints(opts.site_url)]
-            except FetchError:
-                if self._settings.respect_robots_txt:
-                    raise
-                # robots.txt only supplies sitemap hints; with robots handling off, use /sitemap.xml.
-                hints = []
-            roots = [h for h in hints if h] or [f"{origin_of(opts.site_url)}/sitemap.xml"]
-            return list(dict.fromkeys(roots))
+                return not self._client.allowed(url)
+            except BlockedUrlError:
+                return False
 
         def _enumerate(self, opts: SiteOptions) -> dict:
             """Walk the sitemap indexes breadth-first; collect the URLs that pass the table's filters.
 
-            Raises when a sitemap cannot be read (other than 404/410 or a blocked address), so
-            a partial listing never reaches the snapshot.
+            Raises when a sitemap cannot be read. A 404/410 is the one exception, and only for a
+            sitemap that is not listed by an index or robots.txt, or with
+            ``skip_missing_child_sitemaps``. When one URL is listed twice, the row kept is the
+            one from the sitemap whose URL sorts first, so the result does not depend on order.
             """
-            queue = deque((root, 0) for root in self._discover_roots(opts))
+            queue = deque((url, 0, listed) for url, listed in self._discover_roots(opts))
             seen_sitemaps: set = set()
             collected: dict = {}
+            off_host: list = []
             fetched = 0
             leaf_readable = 0
+            skipped_listed = 0
 
-            while queue and not (opts.max_urls and len(collected) >= opts.max_urls):
-                sitemap_url, depth = queue.popleft()
+            while queue:
+                sitemap_url, depth, listed = queue.popleft()
                 if sitemap_url in seen_sitemaps:
                     continue
                 seen_sitemaps.add(sitemap_url)
@@ -1910,16 +2115,19 @@ def register_lakeflow_source(spark):
                     )
                 if opts.same_host_only and netloc_of(sitemap_url) != opts.root_host:
                     logger.warning("skipping sitemap on another host: %s", sitemap_url)
+                    off_host.append(sitemap_url)
                     continue
                 if fetched >= MAX_SITEMAP_FILES:
                     raise ValueError(
                         f"the site has more than {MAX_SITEMAP_FILES} sitemap files; "
-                        "narrow it with max_urls"
+                        "narrow it with include_patterns"
                     )
                 fetched += 1
 
-                document = self._load_sitemap(sitemap_url)
+                document = self._load_sitemap(sitemap_url, listed, opts)
                 if document is None:
+                    if listed:
+                        skipped_listed += 1
                     continue
 
                 if document.kind == "index":
@@ -1929,54 +2137,81 @@ def register_lakeflow_source(spark):
                             logger.warning("skipping sitemap entry that is not an http(s) URL: %s",
                                            entry.loc)
                         else:
-                            queue.append((child, depth + 1))
+                            queue.append((child, depth + 1, True))
                     continue
                 leaf_readable += 1
+                self._collect(document, sitemap_url, opts, collected)
 
-                for entry in document.url_entries:
-                    url = clean_http_url(entry.loc)
-                    if url is None:
-                        continue
-                    if opts.same_host_only and netloc_of(url) != opts.root_host:
-                        continue
-                    if not self._matches(url, opts) or url in collected:
-                        continue
-                    collected[url] = _UrlRow(
-                        sitemap_root=opts.sitemap_root,
-                        url=url,
-                        loc=entry.loc,
-                        lastmod=entry.lastmod,
-                        changefreq=entry.changefreq,
-                        priority=entry.priority,
-                        source_sitemap=sitemap_url,
-                        images=entry.images or None,
-                        news=entry.news,
-                        videos=entry.videos or None,
-                        alternates=entry.alternates or None,
-                    )
-                    if opts.max_urls and len(collected) >= opts.max_urls:
-                        break
-
+            if skipped_listed:
+                logger.warning("%d sitemap(s) listed by an index or robots.txt returned 404/410 and "
+                               "were treated as removed (skip_missing_child_sitemaps)", skipped_listed)
             if leaf_readable == 0:
-                # An index whose children are all gone would otherwise produce an empty snapshot.
+                detail = ""
+                if off_host:
+                    detail = (
+                        f" The only sitemaps named are on other hosts ({', '.join(off_host[:3])}); "
+                        "set same_host_only=false, or name the sitemap with sitemap_url."
+                    )
                 raise FetchError(
-                    f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty snapshot"
+                    f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty "
+                    f"snapshot.{detail}"
                 )
             logger.info("sitemap enumeration: %d URLs from %d sitemap files",
                         len(collected), leaf_readable)
             return collected
 
-        def _load_sitemap(self, url: str) -> Optional[SitemapDocument]:
-            """One sitemap file. None when the file is gone (404/410) or its address is blocked."""
+        def _collect(self, document: SitemapDocument, sitemap_url: str, opts: SiteOptions,
+                     collected: dict) -> None:
+            """Add the URLs of one urlset that pass the table's filters to ``collected``."""
+            for entry in document.url_entries:
+                url = clean_http_url(entry.loc)
+                if url is None:
+                    continue
+                if opts.same_host_only and netloc_of(url) != opts.root_host:
+                    continue
+                if not self._matches(url, opts):
+                    continue
+                row = _UrlRow(
+                    sitemap_root=opts.sitemap_root,
+                    url=url,
+                    loc=entry.loc,
+                    lastmod=entry.lastmod,
+                    changefreq=entry.changefreq,
+                    priority=entry.priority,
+                    source_sitemap=sitemap_url,
+                    images=entry.images or None,
+                    news=entry.news,
+                    videos=entry.videos or None,
+                    alternates=entry.alternates or None,
+                )
+                existing = collected.get(url)
+                if existing is None or (row.source_sitemap, row.loc) < (
+                    existing.source_sitemap, existing.loc
+                ):
+                    collected[url] = row
+
+        def _load_sitemap(self, url: str, listed: bool, opts: SiteOptions) -> Optional[SitemapDocument]:
+            """One sitemap file. None when a 404/410 is allowed to drop it from the run.
+
+            A blocked address or any other failure raises, so the run cannot drop the URLs of a
+            sitemap it could not read.
+            """
             try:
                 body = self._client.get_sitemap_bytes(url)
             except FetchError as e:
-                if e.status in GONE_STATUS:
-                    logger.warning(
-                        "sitemap %s returned HTTP %d; its URLs are not in this run", url, e.status
-                    )
-                    return None
-                raise
+                if e.status not in GONE_STATUS:
+                    raise
+                if not listed:
+                    return None  # The only root is gone; the caller reports "no readable sitemap".
+                if not opts.skip_missing_child_sitemaps:
+                    raise FetchError(
+                        f"sitemap {url} returned HTTP {e.status}, but an index or robots.txt lists it. "
+                        "Failing the run rather than deleting its URLs. Set "
+                        "skip_missing_child_sitemaps=true to treat it as removed.",
+                        status=e.status,
+                    ) from e
+                logger.warning("sitemap %s returned HTTP %d; treating it as removed", url, e.status)
+                return None
             return parse_sitemap(body)
 
         @staticmethod
@@ -2012,29 +2247,28 @@ def register_lakeflow_source(spark):
                     reasons["robots_disallowed"] += 1
                     continue
                 records.append(record)
-                reason = record["skipped_reason"]
-                if reason:
-                    reasons[reason] += 1
-                catalog.pages_processed += 1
-                if _is_transient(reason):
+                if record["skipped_reason"]:
+                    reasons[record["skipped_reason"]] += 1
+                if _is_failure(record):
                     catalog.pages_failed += 1
             logger.info("sitemap pages: %d URLs, %d records, not fetched: %s",
                         len(batch), len(records), dict(reasons))
-            if (catalog.pages_processed >= MIN_PAGES_FOR_FAILURE_RATIO
-                    and catalog.pages_failed > MAX_FAILED_PAGE_RATIO * catalog.pages_processed):
+            if catalog.pages_failed > opts.max_failed_page_ratio * catalog.attempted:
                 raise FetchError(
-                    f"{catalog.pages_failed} of {catalog.pages_processed} pages failed transiently "
-                    "in this run; refusing to write a snapshot that would replace good content "
-                    "with failures. "
-                    "Retry later."
+                    f"{catalog.pages_failed} of {catalog.attempted} pages failed transiently or were "
+                    "refused (network or server errors, 401/403/407/408/425/429, a redirect off the "
+                    "host, or a blocked address). The run fails rather than write rows that blank "
+                    "their stored content. Retry later, or raise max_failed_page_ratio to accept some "
+                    "failed pages."
                 )
             return records
 
         def _fetch_page(self, row: _UrlRow, opts: SiteOptions) -> Optional[dict]:
             """Fetch one page. None when robots.txt disallows it (the page is left out of the snapshot).
 
-            Every other failure returns a record with ``skipped_reason`` set, so the row stays in the
-            snapshot and is retried by the next run.
+            A permanent outcome (404/410, another non-2xx status, non-HTML, too large) returns a
+            record with ``skipped_reason`` set. A transient or refused outcome also returns a
+            record, so the caller can count it against ``max_failed_page_ratio``.
             """
             fetched_at = format_timestamp(datetime.now(timezone.utc))
             if self._settings.respect_robots_txt:
@@ -2069,6 +2303,15 @@ def register_lakeflow_source(spark):
             if not 200 <= result.status < 300:
                 base["skipped_reason"] = f"http_{result.status}"
                 return base
+            if not result.too_large and result.body[:2] == GZIP_MAGIC:
+                # Some servers send gzip without Content-Encoding; undecoded, the text is garbage.
+                try:
+                    result = replace(result, body=gunzip_capped(result.body, opts.max_page_bytes))
+                except OversizedBodyError:
+                    result = replace(result, body=b"", too_large=True)
+                except FetchError as e:
+                    logger.warning("page %s is not valid gzip: %s", row.url, e)
+                    return self._failed_page(row, fetched_at, "fetch_error")
             return self._finish_success(base, result)
 
         @staticmethod

@@ -1,5 +1,6 @@
 """Stdlib parsing for sitemap XML, W3C datetimes and HTML pages."""
 
+import codecs
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -7,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Optional
 from urllib.parse import urldefrag, urljoin, urlsplit
+
+from databricks.labs.community_connector.sources.sitemap._options import HTTP_SCHEMES
 
 MAX_LINKS_PER_PAGE = 1000
 _XHTML_NS = "{http://www.w3.org/1999/xhtml}"
@@ -216,7 +219,14 @@ _CHARSET_META = re.compile(rb"<meta[^>]+charset=[\"']?([\w.:-]+)", re.IGNORECASE
 
 
 def decode_html(body: bytes, content_type: Optional[str]) -> str:
-    """Decode with the charset from the Content-Type header, then <meta charset>, then UTF-8."""
+    """Decode with the charset from the Content-Type header, then <meta charset>, then UTF-8.
+
+    A byte-order mark is authoritative and wins over a header that names another charset.
+    """
+    if body.startswith(codecs.BOM_UTF8):
+        return body.decode("utf-8-sig", errors="replace")
+    if body.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return body.decode("utf-16", errors="replace")
     candidates = []
     if content_type:
         header_match = _CHARSET_HEADER.search(content_type)
@@ -324,7 +334,7 @@ class _PageExtractor(HTMLParser):
             scheme = urlsplit(absolute).scheme
         except ValueError:
             return  # malformed link: skip it, keep the page
-        if scheme not in ("http", "https"):
+        if scheme not in HTTP_SCHEMES:
             return
         if absolute not in self._seen_links:
             self._seen_links.add(absolute)

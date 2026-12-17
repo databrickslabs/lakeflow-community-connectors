@@ -20,6 +20,9 @@ DEFAULT_MAX_RETRIES = 3
 DEFAULT_MAX_PAGE_BYTES = 5 * 1024 * 1024
 DEFAULT_URLS_BATCH = 1000
 DEFAULT_PAGES_BATCH = 100
+# Any page that fails transiently, or is refused, fails the run: a snapshot cannot keep
+# the stored content of a page it failed to fetch, so the default is to write nothing.
+DEFAULT_MAX_FAILED_PAGE_RATIO = 0.0
 AUTH_TYPES = ("none", "basic", "bearer")
 HTTP_SCHEMES = ("http", "https")
 _TRUE = {"true", "1", "yes"}
@@ -37,10 +40,12 @@ def origin_of(url: str) -> str:
 
 
 def clean_http_url(url: str) -> Optional[str]:
-    """``url`` without its fragment when it is an absolute http(s) URL, else None.
+    """``url`` without its fragment and with its host lowercased, when it is an absolute
+    http(s) URL, else None.
 
-    Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket) that
-    make urlsplit raise; those are not URLs the connector can use, so they are skipped.
+    The host is case-insensitive, so ``WWW.Example.com`` and ``www.example.com`` must be one
+    row. Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket)
+    that make urlsplit raise; those are not URLs the connector can use, so they are skipped.
     """
     try:
         cleaned, _ = urldefrag(url)
@@ -49,6 +54,10 @@ def clean_http_url(url: str) -> Optional[str]:
         return None
     if parts.scheme not in HTTP_SCHEMES or not parts.netloc:
         return None
+    if "@" not in parts.netloc:
+        # Userinfo is case-sensitive, so a URL that carries it keeps its netloc as written.
+        start = cleaned.index("//") + 2
+        cleaned = cleaned[:start] + parts.netloc.lower() + cleaned[start + len(parts.netloc):]
     return cleaned
 
 
@@ -94,6 +103,9 @@ class SiteOptions:
     max_page_bytes: int
     same_host_only: bool
     max_records_per_batch: int
+    max_failed_page_ratio: float
+    skip_missing_child_sitemaps: bool
+    allow_empty_snapshot: bool
 
     @property
     def root_host(self) -> str:
@@ -107,6 +119,7 @@ class SiteOptions:
             tuple(p.pattern for p in self.exclude_patterns),
             self.max_urls,
             self.same_host_only,
+            self.skip_missing_child_sitemaps,
         )
 
 
@@ -142,6 +155,18 @@ def _float(name: str, raw: Optional[str], default: float) -> float:
         raise ValueError(f"'{name}' must be a number, got {raw!r}") from e
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"'{name}' must be a finite number >= 0, got {raw!r}")
+    return value
+
+
+def _ratio(name: str, raw: Optional[str], default: float) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError as e:
+        raise ValueError(f"'{name}' must be a number from 0 to 1, got {raw!r}") from e
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"'{name}' must be a number from 0 to 1, got {raw!r}")
     return value
 
 
@@ -265,5 +290,16 @@ def parse_site_options(table_options: dict, default_batch: int) -> SiteOptions:
             table_options.get("max_records_per_batch"),
             default_batch,
             minimum=1,
+        ),
+        max_failed_page_ratio=_ratio(
+            "max_failed_page_ratio",
+            table_options.get("max_failed_page_ratio"),
+            DEFAULT_MAX_FAILED_PAGE_RATIO,
+        ),
+        skip_missing_child_sitemaps=_bool(
+            "skip_missing_child_sitemaps", table_options.get("skip_missing_child_sitemaps"), False
+        ),
+        allow_empty_snapshot=_bool(
+            "allow_empty_snapshot", table_options.get("allow_empty_snapshot"), False
         ),
     )

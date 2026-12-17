@@ -292,11 +292,12 @@ def test_failed_child_sitemap_fails_the_run(rsps):
         read_all(connector(max_retries="0"), "urls", {"sitemap_url": SITEMAP})
 
 
-def test_gone_child_sitemap_is_dropped_and_the_rest_is_read(rsps):
+def test_gone_child_sitemap_is_dropped_when_the_table_opts_in(rsps):
     rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/gone.xml", f"{SITE}/ok.xml"))
     rsps.add(responses.GET, f"{SITE}/gone.xml", status=404)
     rsps.add(responses.GET, f"{SITE}/ok.xml", body=urlset(url_entry(f"{SITE}/ok")))
-    rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+    opts = {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "true"}
+    rows, _ = read_all(connector(), "urls", opts)
     assert [r["url"] for r in rows] == [f"{SITE}/ok"]
 
 
@@ -305,8 +306,9 @@ def test_index_whose_children_are_all_gone_refuses_an_empty_snapshot(rsps):
     rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/a.xml", f"{SITE}/b.xml"))
     rsps.add(responses.GET, f"{SITE}/a.xml", status=404)
     rsps.add(responses.GET, f"{SITE}/b.xml", status=404)
+    opts = {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "true"}
     with pytest.raises(FetchError, match="no readable sitemap"):
-        read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+        read_all(connector(), "urls", opts)
 
 
 def test_child_sitemap_on_a_non_public_address_fails_the_run(rsps, monkeypatch):
@@ -387,7 +389,8 @@ def test_malformed_redirect_and_unresolvable_host_are_recorded_per_page(rsps):
     rsps.add(responses.GET, f"{SITE}/bad-redirect", status=302,
              headers={"Location": "http://[::1/x"})
     rsps.add(responses.GET, f"{SITE}/long", status=200, body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP, "same_host_only": "false"})
+    opts = {"sitemap_url": SITEMAP, "same_host_only": "false", "max_failed_page_ratio": "1"}
+    rows, _ = read_all(connector(), "pages", opts)
     by_url = {r["url"]: r for r in rows}
     assert by_url[f"{SITE}/bad-redirect"]["skipped_reason"] == "blocked_url"
 
@@ -457,7 +460,8 @@ def test_redirect_loop_on_a_sitemap_fails_the_run(rsps):
 def test_redirect_loop_on_a_page_is_recorded_as_fetch_error(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/loop")))
     rsps.add(responses.GET, f"{SITE}/loop", status=302, headers={"Location": f"{SITE}/loop"})
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    rows, _ = read_all(connector(), "pages",
+                       {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"})
     assert rows[0]["skipped_reason"] == "fetch_error"
 
 
@@ -610,7 +614,8 @@ def test_transient_page_failure_is_recorded_and_retried_next_run(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/flaky", "2024-01-01")))
     rsps.add(responses.GET, f"{SITE}/flaky", status=500)
     conn = connector(max_retries="1")
-    rows, _ = read_all(conn, "pages", {"sitemap_url": SITEMAP})
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"}
+    rows, _ = read_all(conn, "pages", opts)
     assert [r["url"] for r in rows] == [f"{SITE}/flaky"]
     assert rows[0]["skipped_reason"] == "http_500"
     assert rows[0]["http_status"] == 500
@@ -620,7 +625,7 @@ def test_transient_page_failure_is_recorded_and_retried_next_run(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/flaky", "2024-01-01")))
     rsps.add(responses.GET, f"{SITE}/flaky", body=html_page(title="recovered"),
              content_type="text/html")
-    rows, _ = read_all(conn, "pages", {"sitemap_url": SITEMAP})
+    rows, _ = read_all(conn, "pages", opts)
     assert len(fetched(rsps, f"{SITE}/flaky")) == 1
     assert rows[0]["title"] == "recovered" and rows[0]["skipped_reason"] is None
 
@@ -628,7 +633,8 @@ def test_transient_page_failure_is_recorded_and_retried_next_run(rsps):
 def test_network_error_on_a_page_is_recorded_as_fetch_error(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/net")))
     rsps.add(responses.GET, f"{SITE}/net", body=requests.ConnectionError("reset by peer"))
-    rows, _ = read_all(connector(max_retries="1"), "pages", {"sitemap_url": SITEMAP})
+    rows, _ = read_all(connector(max_retries="1"), "pages",
+                       {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"})
     assert [r["url"] for r in rows] == [f"{SITE}/net"]
     assert rows[0]["skipped_reason"] == "fetch_error"
     assert rows[0]["http_status"] is None
@@ -657,7 +663,8 @@ def test_redirect_off_host_is_recorded_and_not_fetched(rsps):
              headers={"Location": "https://elsewhere.example.org/page"})
     rsps.add(responses.GET, "https://elsewhere.example.org/page", body=html_page(),
              content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    rows, _ = read_all(connector(), "pages",
+                       {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"})
     assert rows[0]["skipped_reason"] == "redirected_off_host"
     assert rows[0]["final_url"] == "https://elsewhere.example.org/page"
     assert rows[0]["text"] is None
@@ -695,7 +702,8 @@ def test_pages_on_non_public_addresses_are_blocked_without_a_request(rsps, monke
         _http, "resolve_host",
         lambda host: ["10.0.0.5"] if host == "internal.example.com" else [PUBLIC_IP],
     )
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP, "same_host_only": "false"})
+    opts = {"sitemap_url": SITEMAP, "same_host_only": "false", "max_failed_page_ratio": "1"}
+    rows, _ = read_all(connector(), "pages", opts)
     by_url = {r["url"]: r for r in rows}
     assert by_url["http://169.254.169.254/latest/meta-data/"]["skipped_reason"] == "blocked_url"
     assert by_url["https://internal.example.com/secret"]["skipped_reason"] == "blocked_url"
@@ -706,7 +714,8 @@ def test_redirect_to_metadata_address_is_refused_before_it_is_requested(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/r")))
     rsps.add(responses.GET, f"{SITE}/r", status=302,
              headers={"Location": "http://169.254.169.254/latest/meta-data/"})
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP, "same_host_only": "false"})
+    opts = {"sitemap_url": SITEMAP, "same_host_only": "false", "max_failed_page_ratio": "1"}
+    rows, _ = read_all(connector(), "pages", opts)
     assert rows[0]["skipped_reason"] == "blocked_url"
     assert not any("169.254" in c.request.url for c in rsps.calls)
 
@@ -777,7 +786,8 @@ def test_transient_failure_ratio_boundary(rsps):
         rsps.add(responses.GET, f"{SITE}/b{i}", status=500)
     for i in range(5, 20):
         rsps.add(responses.GET, f"{SITE}/b{i}", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.25"}
+    rows, _ = read_all(connector(max_retries="0"), "pages", opts)
     assert len(rows) == 20
 
     rsps.reset()
@@ -788,11 +798,13 @@ def test_transient_failure_ratio_boundary(rsps):
     for i in range(6, 20):
         rsps.add(responses.GET, f"{SITE}/b{i}", body=html_page(), content_type="text/html")
     with pytest.raises(FetchError, match="transiently"):
-        read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
+        read_all(connector(max_retries="0"), "pages", opts)
 
 
 def test_offset_round_trips_through_json_and_pickle(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/x"), url_entry(f"{SITE}/y")))
+    for page in ("x", "y"):
+        rsps.add(responses.GET, f"{SITE}/{page}", body=html_page(), content_type="text/html")
     opts = {"sitemap_url": SITEMAP, "max_records_per_batch": "1"}
     _, offset = connector().read_table("pages", None, opts)
     assert json.loads(json.dumps(offset)) == offset
@@ -899,11 +911,12 @@ def test_mixed_case_host_still_gets_the_secrets(rsps):
     assert page_call.request.headers["Authorization"] == "Bearer secret-token"
 
 
-def test_robots_outage_falls_back_to_sitemap_xml_when_robots_is_off(rsps):
+def test_robots_outage_fails_even_when_robots_is_not_enforced(rsps):
+    """robots.txt also names the shards, so an unreadable one must not fall back to /sitemap.xml."""
     rsps.replace(responses.GET, ROBOTS, status=503)
     rsps.add(responses.GET, f"{SITE}/sitemap.xml", body=urlset(url_entry(f"{SITE}/fb")))
-    rows, _ = read_all(connector(respect_robots_txt="false"), "urls", {"site_url": SITE})
-    assert [r["url"] for r in rows] == [f"{SITE}/fb"]
+    with pytest.raises(FetchError, match="cannot crawl safely"):
+        read_all(connector(respect_robots_txt="false"), "urls", {"site_url": SITE})
 
 
 def test_table_host_must_be_the_base_url_host_when_secrets_are_set():
@@ -964,3 +977,270 @@ def test_rows_convert_to_declared_schemas(rsps):
     news = urls_rows[0]["news"]
     assert news["publication_date"] == "2024-04-03T00:00:00.000000Z"
     assert urls_rows[0]["videos"][0]["duration"] == 120
+
+
+# ------------------------------------------------------- data integrity
+#
+# Each test pins one way a run could write a snapshot that deletes or blanks stored rows
+# because of a transient or ambiguous condition. The snapshot apply cannot tell a removed
+# row from a failed one, so these runs must fail instead.
+
+
+@pytest.mark.parametrize("status", [500, 503, 429, 403, 401])
+def test_a_single_failed_page_fails_a_small_run_by_default(rsps, status):
+    rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/s{i}") for i in range(3)]))
+    rsps.add(responses.GET, f"{SITE}/s0", body=html_page(), content_type="text/html")
+    rsps.add(responses.GET, f"{SITE}/s1", status=status)
+    rsps.add(responses.GET, f"{SITE}/s2", body=html_page(), content_type="text/html")
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_nineteen_pages_all_unavailable_fail_the_run(rsps):
+    """The old guard needed 20 pages; a 19-page site wrote 19 null rows and stayed green."""
+    entries = [url_entry(f"{SITE}/p{i}") for i in range(19)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(19):
+        rsps.add(responses.GET, f"{SITE}/p{i}", status=503)
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_failed_pages_within_the_ratio_are_recorded_with_their_error(rsps):
+    entries = [url_entry(f"{SITE}/r{i:02d}") for i in range(40)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(40):
+        if i < 4:
+            rsps.add(responses.GET, f"{SITE}/r{i:02d}", status=500)
+        else:
+            rsps.add(responses.GET, f"{SITE}/r{i:02d}", body=html_page(), content_type="text/html")
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.1"}
+    rows, _ = read_all(connector(max_retries="0"), "pages", opts)
+    assert len(rows) == 40
+    failed = [r for r in rows if r["skipped_reason"]]
+    assert len(failed) == 4 and all(r["text"] is None for r in failed)
+
+
+def test_failure_ratio_is_judged_against_the_whole_run(rsps):
+    """Five failures in the first batch of forty pages are 12.5%, over a 10% limit."""
+    entries = [url_entry(f"{SITE}/w{i:02d}") for i in range(40)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(40):
+        if i < 5:
+            rsps.add(responses.GET, f"{SITE}/w{i:02d}", status=500)
+        else:
+            rsps.add(responses.GET, f"{SITE}/w{i:02d}", body=html_page(), content_type="text/html")
+    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "0.1", "max_records_per_batch": "10"}
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(max_retries="0"), "pages", opts)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_access_denied_pages_fail_the_run_by_default(rsps, status):
+    """An expired token or a WAF block would otherwise replace every page with a null row."""
+    entries = [url_entry(f"{SITE}/q{i}") for i in range(30)]
+    rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+    for i in range(30):
+        if i < 10:
+            rsps.add(responses.GET, f"{SITE}/q{i}", status=status)
+        else:
+            rsps.add(responses.GET, f"{SITE}/q{i}", body=html_page(), content_type="text/html")
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_page_redirected_off_host_fails_the_run_by_default(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/moved")))
+    rsps.add(responses.GET, f"{SITE}/moved", status=301,
+             headers={"Location": "https://elsewhere.example.org/page"})
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_page_on_a_non_public_address_fails_the_run_by_default(rsps, monkeypatch):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry("https://internal.example.com/x")))
+    monkeypatch.setattr(
+        _http, "resolve_host",
+        lambda host: ["10.0.0.5"] if host == "internal.example.com" else [PUBLIC_IP],
+    )
+    with pytest.raises(FetchError, match="transiently"):
+        read_all(connector(), "pages",
+                 {"sitemap_url": SITEMAP, "same_host_only": "false"})
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_gone_child_sitemap_fails_the_run_by_default(rsps, status):
+    """A 404 on a listed shard would otherwise delete that shard's URLs from both tables."""
+    rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/gone.xml", f"{SITE}/ok.xml"))
+    rsps.add(responses.GET, f"{SITE}/gone.xml", status=status)
+    rsps.add(responses.GET, f"{SITE}/ok.xml", body=urlset(url_entry(f"{SITE}/ok")))
+    with pytest.raises(FetchError, match="skip_missing_child_sitemaps"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+
+
+def test_empty_urlset_fails_the_run_instead_of_deleting_every_row(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset())
+    with pytest.raises(FetchError, match="empty snapshot"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+
+
+def test_empty_urlset_is_written_only_when_the_table_allows_it(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset())
+    rows, _ = read_all(connector(), "urls",
+                       {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
+    assert not rows
+
+
+def test_include_filter_matching_nothing_fails_the_run(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a")))
+    with pytest.raises(FetchError, match="empty snapshot"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP, "include_patterns": "/nomatch/"})
+
+
+def test_robots_that_disallows_every_page_fails_the_pages_run(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/d{i}") for i in range(25)]))
+    with pytest.raises(FetchError, match="robots.txt disallows"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+
+
+def test_robots_that_disallows_every_page_is_written_only_when_allowed(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/d{i}") for i in range(25)]))
+    rows, _ = read_all(connector(), "pages",
+                       {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
+    assert not rows
+
+
+def test_robots_403_fails_instead_of_reading_only_the_fallback_sitemap(rsps):
+    """The robots-listed shard must not be dropped (and deleted) because robots.txt was denied."""
+    rsps.replace(responses.GET, ROBOTS, status=403)
+    rsps.add(responses.GET, f"{SITE}/sitemap.xml", body=urlset(url_entry(f"{SITE}/x/1")))
+    with pytest.raises(FetchError, match="cannot crawl safely"):
+        read_all(connector(max_retries="0"), "urls", {"site_url": SITE})
+
+
+def test_robots_allow_under_disallow_keeps_the_allowed_pages(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\nAllow: /blog/\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/blog/a"),
+                                                 url_entry(f"{SITE}/shop/b")))
+    rsps.add(responses.GET, f"{SITE}/blog/a", body=html_page(title="blog"),
+             content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert [r["url"] for r in rows] == [f"{SITE}/blog/a"]
+
+
+def test_robots_wildcards_and_end_anchor_are_enforced(rsps):
+    rsps.replace(responses.GET, ROBOTS,
+                 body="User-agent: *\nDisallow: /*.pdf$\nDisallow: /tmp/*/private\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(
+        url_entry(f"{SITE}/doc.pdf"),
+        url_entry(f"{SITE}/doc.pdf.html"),
+        url_entry(f"{SITE}/tmp/x/private"),
+        url_entry(f"{SITE}/tmp/x/public"),
+    ))
+    rsps.add(responses.GET, f"{SITE}/doc.pdf.html", body=html_page(), content_type="text/html")
+    rsps.add(responses.GET, f"{SITE}/tmp/x/public", body=html_page(), content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert sorted(r["url"] for r in rows) == [f"{SITE}/doc.pdf.html", f"{SITE}/tmp/x/public"]
+    assert not fetched(rsps, f"{SITE}/doc.pdf") and not fetched(rsps, f"{SITE}/tmp/x/private")
+
+
+def test_robots_parser_longest_match_and_allow_wins_ties():
+    from databricks.labs.community_connector.sources.sitemap._robots import RobotsRules
+
+    rules = RobotsRules.parse(
+        "User-agent: *\nDisallow: /a\nAllow: /a/b\nAllow: /t\nDisallow: /t\n"
+    )
+    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/a/b/c")
+    assert not rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/a/c")
+    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/t")
+    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/other")
+
+
+def test_bom_before_robots_user_agent_does_not_drop_the_group(rsps):
+    rsps.replace(responses.GET, ROBOTS, body=b"\xef\xbb\xbfUser-agent: *\nDisallow: /private/\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/public"),
+                                                 url_entry(f"{SITE}/private/secret")))
+    rsps.add(responses.GET, f"{SITE}/public", body=html_page(), content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert [r["url"] for r in rows] == [f"{SITE}/public"]
+
+
+def test_max_urls_keeps_the_lowest_urls_whatever_the_sitemap_order(rsps):
+    urls = [f"{SITE}/m/{c}" for c in "abcde"]
+
+    def run(entries):
+        rsps.reset()
+        rsps.add(responses.GET, ROBOTS, status=404)
+        rsps.add(responses.GET, SITEMAP, body=urlset(*entries))
+        rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP, "max_urls": "3"})
+        return sorted(r["url"] for r in rows)
+
+    expected = [f"{SITE}/m/a", f"{SITE}/m/b", f"{SITE}/m/c"]
+    assert run([url_entry(u) for u in urls]) == expected
+    assert run([url_entry(u) for u in reversed(urls)]) == expected
+    assert run([url_entry(f"{SITE}/m/new")] + [url_entry(u) for u in urls]) == expected
+
+
+def test_url_listed_in_two_sitemaps_takes_the_same_row_in_either_order(rsps):
+    def run(children):
+        rsps.reset()
+        rsps.add(responses.GET, ROBOTS, status=404)
+        rsps.add(responses.GET, SITEMAP, body=index(*children))
+        rsps.add(responses.GET, f"{SITE}/a.xml",
+                 body=urlset(url_entry(f"{SITE}/dup", "2024-01-01")))
+        rsps.add(responses.GET, f"{SITE}/b.xml",
+                 body=urlset(url_entry(f"{SITE}/dup", "2024-06-01")))
+        rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+        assert len(rows) == 1
+        return rows[0]["source_sitemap"], rows[0]["lastmod"]
+
+    a, b = f"{SITE}/a.xml", f"{SITE}/b.xml"
+    assert run([a, b]) == run([b, a])
+
+
+def test_urls_differing_only_in_host_case_are_one_row(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/x"),
+                                                 url_entry("https://WWW.Example.com/x")))
+    rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+    assert len(rows) == 1
+
+
+def test_gzip_page_without_content_encoding_is_decoded(rsps):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/z")))
+    rsps.add(responses.GET, f"{SITE}/z", body=gzip.compress(html_page(title="zipped")),
+             content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert rows[0]["title"] == "zipped" and rows[0]["skipped_reason"] is None
+
+
+def test_robots_sitemap_lines_on_another_host_name_the_remedy(rsps):
+    rsps.replace(responses.GET, ROBOTS, body="Sitemap: https://other.example.org/s.xml\n")
+    with pytest.raises(FetchError, match="same_host_only"):
+        read_all(connector(), "urls", {"site_url": SITE})
+
+
+def test_bom_in_a_html_page_overrides_a_wrong_header_charset():
+    body = b"\xef\xbb\xbf<html>caf\xc3\xa9</html>"
+    assert decode_html(body, "text/html; charset=iso-8859-1") == "<html>café</html>"
+
+
+def test_crawl_delay_warning_is_logged_once_per_origin(rsps, _no_sleep, caplog):
+    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nCrawl-delay: 120\n")
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/c1"), url_entry(f"{SITE}/c2"),
+                                                 url_entry(f"{SITE}/c3")))
+    for i in (1, 2, 3):
+        rsps.add(responses.GET, f"{SITE}/c{i}", body=html_page(), content_type="text/html")
+    with caplog.at_level("WARNING"):
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert sum("Crawl-delay" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_new_table_options_are_validated():
+    conn = connector()
+    for name, value in (("max_failed_page_ratio", "2"), ("max_failed_page_ratio", "nan")):
+        with pytest.raises(ValueError, match="max_failed_page_ratio"):
+            conn.read_table("pages", None, {"sitemap_url": SITEMAP, name: value})
+    with pytest.raises(ValueError, match="allow_empty_snapshot"):
+        conn.read_table("urls", None, {"sitemap_url": SITEMAP, "allow_empty_snapshot": "maybe"})

@@ -16,7 +16,6 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
 from urllib.parse import urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
 
 import requests
 
@@ -26,6 +25,7 @@ from databricks.labs.community_connector.sources.sitemap._options import (
     netloc_of,
     origin_of,
 )
+from databricks.labs.community_connector.sources.sitemap._robots import RobotsRules
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,8 @@ MAX_CRAWL_DELAY_SECONDS = 60.0
 MAX_SITEMAP_BYTES = 50 * 1024 * 1024  # sitemaps.org limit for one uncompressed sitemap file
 MAX_ROBOTS_BYTES = 512 * 1024
 GZIP_MAGIC = b"\x1f\x8b"
+# Statuses that say the page exists but this request was refused or throttled.
+ACCESS_OR_THROTTLE_STATUS = frozenset({401, 403, 407, 408, 425, 429})
 PAGE_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
 
 
@@ -55,6 +57,10 @@ class BlockedUrlError(FetchError):
 
 class RobotsDisallowedError(BlockedUrlError):
     """robots.txt disallows the URL, so it is not requested."""
+
+
+class OversizedBodyError(FetchError):
+    """A compressed body would expand past its size limit."""
 
 
 @dataclass
@@ -103,7 +109,9 @@ def gunzip_capped(data: bytes, limit: int) -> bytes:
             raise FetchError(f"corrupt gzip body: {e}") from e
         total += len(chunk)
         if total > limit or decoder.unconsumed_tail:
-            raise FetchError(f"decompressed body exceeds {limit} bytes; refusing to expand it")
+            raise OversizedBodyError(
+                f"decompressed body exceeds {limit} bytes; refusing to expand it"
+            )
         if not decoder.eof:
             raise FetchError("truncated gzip body")
         out.append(chunk)
@@ -143,15 +151,16 @@ class SitemapHttp:
         self._robots: dict = {}
         self._last_request: dict = {}
         self._resolved: dict = {}
+        self._warned_crawl_delay: set = set()
 
     # ------------------------------------------------------------------ robots
 
-    def robots_for(self, url: str) -> RobotFileParser:
+    def robots_for(self, url: str) -> RobotsRules:
         """Parsed robots.txt for the origin of ``url``.
 
-        4xx (except 429) means no restrictions. 429, 5xx, a network failure or an
-        oversized file raise, because the crawl rules are then unknown and the run
-        must not guess.
+        Only a confirmed absence (404 or 410) means no restrictions. Any other status,
+        a network failure or an oversized file raises, because the crawl rules and the
+        Sitemap lines are then unknown and the run must not guess.
         """
         origin = origin_of(url)
         cached = self._robots.get(origin)
@@ -167,27 +176,26 @@ class SitemapHttp:
         self._robots[origin] = parser
         return parser
 
-    def _fetch_robots(self, origin: str) -> RobotFileParser:
-        parser = RobotFileParser()
+    def _fetch_robots(self, origin: str) -> RobotsRules:
         result = self.get(f"{origin}/robots.txt", max_bytes=MAX_ROBOTS_BYTES, with_secrets=False)
         if result.too_large:
             raise FetchError(f"robots.txt for {origin} is larger than {MAX_ROBOTS_BYTES} bytes")
         if result.status == 200:
-            parser.parse(result.body.decode("utf-8", errors="replace").splitlines())
-        elif 400 <= result.status < 500 and result.status != 429:
-            logger.warning("robots.txt for %s returned HTTP %d; treating it as no restrictions",
-                           origin, result.status)
-            parser.allow_all = True
-        else:
-            raise FetchError(
-                f"robots.txt for {origin} returned HTTP {result.status}; cannot crawl safely",
-                status=result.status,
-            )
-        return parser
+            # utf-8-sig drops a byte-order mark; left in, it hides the first user-agent line.
+            text = result.body.decode("utf-8-sig", errors="replace")
+            return RobotsRules.parse(text)
+        if result.status in (404, 410):
+            logger.info("robots.txt for %s returned HTTP %d; no restrictions",
+                        origin, result.status)
+            return RobotsRules.parse("")
+        raise FetchError(
+            f"robots.txt for {origin} returned HTTP {result.status}; cannot crawl safely",
+            status=result.status,
+        )
 
     def sitemap_hints(self, origin_url: str) -> list:
         """The ``Sitemap:`` lines from an origin's robots.txt."""
-        return list(self.robots_for(origin_url).site_maps() or [])
+        return list(self.robots_for(origin_url).sitemaps)
 
     def allowed(self, url: str) -> bool:
         if not self._settings.respect_robots_txt:
@@ -199,16 +207,17 @@ class SitemapHttp:
 
     def _pace(self, origin: str) -> None:
         delay = self._settings.request_delay_seconds
-        parser = self._robots.get(origin)
-        if self._settings.respect_robots_txt and isinstance(parser, RobotFileParser):
-            crawl_delay = parser.crawl_delay(self._user_agent_token())
+        rules = self._robots.get(origin)
+        if self._settings.respect_robots_txt and isinstance(rules, RobotsRules):
+            crawl_delay = rules.crawl_delay(self._user_agent_token())
             if crawl_delay:
-                if float(crawl_delay) > MAX_CRAWL_DELAY_SECONDS:
+                if crawl_delay > MAX_CRAWL_DELAY_SECONDS and origin not in self._warned_crawl_delay:
+                    self._warned_crawl_delay.add(origin)
                     logger.warning(
                         "robots.txt for %s asks for Crawl-delay %.0fs; capping the wait at %.0fs",
-                        origin, float(crawl_delay), MAX_CRAWL_DELAY_SECONDS,
+                        origin, crawl_delay, MAX_CRAWL_DELAY_SECONDS,
                     )
-                delay = max(delay, min(float(crawl_delay), MAX_CRAWL_DELAY_SECONDS))
+                delay = max(delay, min(crawl_delay, MAX_CRAWL_DELAY_SECONDS))
         last = self._last_request.get(origin)
         if last is not None and delay > 0:
             wait = delay - (time.monotonic() - last)

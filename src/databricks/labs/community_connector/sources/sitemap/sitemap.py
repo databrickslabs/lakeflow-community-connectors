@@ -8,11 +8,23 @@ Tables
 
 Snapshot model
 --------------
-Each run reads the complete sitemap listing, and ``pages`` fetches every listed URL.
-A snapshot apply deletes the rows a read does not return, so a read must never return a
-partial listing: an unreadable sitemap fails the run rather than being skipped. A page
-that cannot be fetched is recorded with ``skipped_reason`` set and is retried by the next
-run. The connector keeps no state between runs.
+Each run reads the complete sitemap listing, and ``pages`` fetches every listed URL. A
+snapshot apply deletes the rows a read does not return and replaces the stored values of
+the rows it does return, so the connector must never write a read that is incomplete or
+blanked by a transient or ambiguous condition. Those conditions fail the run:
+
+- a sitemap that cannot be read, including a 404/410 on a sitemap an index or robots.txt
+  lists (unless ``skip_missing_child_sitemaps``);
+- a page that fails transiently or is refused (5xx, 429, 408, network error, 401/403/407,
+  a redirect off the host, a blocked address), above ``max_failed_page_ratio``;
+- robots.txt that cannot be read (anything but 200, 404 or 410);
+- an empty listing or a ``pages`` run that robots.txt disallows entirely, unless
+  ``allow_empty_snapshot``.
+
+Permanent page conditions are kept as rows with ``skipped_reason`` set: 404/410, other
+non-2xx responses, non-HTML bodies and bodies over ``max_page_bytes``. A page that
+robots.txt disallows is left out. The connector keeps no state between runs, so it cannot
+tell that a listing has shrunk; a shrink is not guarded.
 
 Offsets
 -------
@@ -26,7 +38,7 @@ import bisect
 import hashlib
 import logging
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Iterator, Optional
 from urllib.parse import urldefrag
@@ -35,10 +47,14 @@ from pyspark.sql.types import StructType
 
 from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sources.sitemap._http import (
+    ACCESS_OR_THROTTLE_STATUS,
+    GZIP_MAGIC,
     BlockedUrlError,
     FetchError,
+    OversizedBodyError,
     RobotsDisallowedError,
     SitemapHttp,
+    gunzip_capped,
     parse_http_date,
 )
 from databricks.labs.community_connector.sources.sitemap._options import (
@@ -54,7 +70,6 @@ from databricks.labs.community_connector.sources.sitemap._options import (
 )
 from databricks.labs.community_connector.sources.sitemap._parsing import (
     SitemapDocument,
-    SitemapParseError,
     decode_html,
     extract_page,
     format_timestamp,
@@ -70,9 +85,9 @@ MAX_SITEMAP_FILES = 1000
 HTML_TYPES = ("text/html", "application/xhtml+xml")
 PRIMARY_KEYS = ["sitemap_root", "url"]
 GONE_STATUS = (404, 410)
-# A snapshot that loses this share of its pages to transient failures would blank the table.
-MAX_FAILED_PAGE_RATIO = 0.25
-MIN_PAGES_FOR_FAILURE_RATIO = 20
+# Page outcomes that say nothing about the page's content, so a run must not write them
+# over stored content: the fetch failed, or the page was refused in a way that may pass later.
+FAILURE_REASONS = frozenset({"fetch_error", "blocked_url", "redirected_off_host"})
 
 
 @dataclass
@@ -92,22 +107,28 @@ class _UrlRow:
 
 @dataclass
 class _Catalog:
-    """One run's URLs, sorted by URL. ``keys`` mirrors ``rows`` for bisect."""
+    """One run's URLs, sorted by URL. ``keys`` mirrors ``rows`` for bisect.
+
+    ``attempted`` is the number of URLs a page read tries to fetch (the listing less the
+    robots-disallowed ones). It is the denominator of the failure ratio, so the ratio is
+    judged over the whole run and not over the batches read so far.
+    """
 
     rows: list = field(default_factory=list)
     keys: list = field(default_factory=list)
-    pages_processed: int = 0
+    attempted: int = 0
     pages_failed: int = 0
 
 
-def _is_transient(reason: Optional[str]) -> bool:
-    """A failure that a later run may not see: network error, throttling or a server error."""
-    if reason == "fetch_error":
+def _is_failure(record: dict) -> bool:
+    """True when a page failed in a way that must not replace its stored content."""
+    reason = record["skipped_reason"]
+    if reason is None:
+        return False
+    if reason in FAILURE_REASONS:
         return True
-    if reason and reason.startswith("http_"):
-        status = reason[len("http_"):]
-        return status == "429" or (status.isdigit() and int(status) >= 500)
-    return False
+    status = record["http_status"]
+    return status is not None and (status >= 500 or status in ACCESS_OR_THROTTLE_STATUS)
 
 
 def _slice(catalog: _Catalog, start_offset: Optional[dict], size: int) -> list:
@@ -203,7 +224,7 @@ class SitemapLakeflowConnect(LakeflowConnect):
         """The run's URL list. A read with no offset starts a new run and rebuilds it."""
         key = (table_name, opts.cache_key)
         if start is None:
-            self._catalogs[key] = self._build_catalog(opts)
+            self._catalogs[key] = self._build_catalog(table_name, opts)
         elif key not in self._catalogs:
             # Rebuilding here could list the site differently from the batches already read,
             # and the keyset would then skip rows. Fail the run instead.
@@ -213,39 +234,78 @@ class SitemapLakeflowConnect(LakeflowConnect):
             )
         return self._catalogs[key]
 
-    def _build_catalog(self, opts: SiteOptions) -> _Catalog:
+    def _build_catalog(self, table_name: str, opts: SiteOptions) -> _Catalog:
+        """The run's URLs, sorted by URL and cut to ``max_urls``.
+
+        Sorting before the cut keeps the same URLs whatever order the sitemaps list them in.
+        Refuses an empty snapshot before any row is read, unless the table allows one.
+        """
         rows = sorted(self._enumerate(opts).values(), key=lambda row: row.url)
-        return _Catalog(rows=rows, keys=[row.url for row in rows])
+        if opts.max_urls:
+            rows = rows[:opts.max_urls]
+        attempted = len(rows)
+        if table_name == "pages":
+            disallowed = sum(1 for row in rows if self._robots_disallows(row.url))
+            if disallowed:
+                logger.warning("robots.txt disallows %d of %d listed URLs; they are left out "
+                               "of pages", disallowed, len(rows))
+            attempted -= disallowed
+        if not opts.allow_empty_snapshot:
+            if not rows:
+                raise FetchError(
+                    f"the sitemaps for {opts.sitemap_root} list no URL that this table reads "
+                    "(an empty sitemap, or include and exclude patterns that match nothing); "
+                    "refusing to write an empty snapshot, which would delete every row. Set "
+                    "allow_empty_snapshot=true to write an empty table."
+                )
+            if attempted == 0:
+                raise FetchError(
+                    f"robots.txt disallows every one of the {len(rows)} listed URLs, so pages "
+                    "would be empty; refusing to write an empty snapshot, which would delete "
+                    "every row. Set allow_empty_snapshot=true to write an empty table."
+                )
+        return _Catalog(rows=rows, keys=[row.url for row in rows], attempted=attempted)
 
     # ------------------------------------------------------------------ enumeration
 
     def _discover_roots(self, opts: SiteOptions) -> list:
+        """(sitemap URL, listed) pairs. Listed means an index or robots.txt names the sitemap.
+
+        An unreadable robots.txt raises even when robots rules are not enforced, because its
+        Sitemap lines are the shard list; it never falls back to a guessed /sitemap.xml.
+        """
         if opts.sitemap_url:
-            return [urldefrag(opts.sitemap_url)[0]]
+            return [(urldefrag(opts.sitemap_url)[0], False)]
+        hints = [clean_http_url(h) for h in self._client.sitemap_hints(opts.site_url)]
+        listed = [(hint, True) for hint in hints if hint]
+        return listed or [(f"{origin_of(opts.site_url)}/sitemap.xml", False)]
+
+    def _robots_disallows(self, url: str) -> bool:
+        """Whether robots.txt disallows ``url``. An address that is refused is not counted as
+        disallowed: its page fails with ``blocked_url`` when it is fetched, as it always has."""
         try:
-            hints = [clean_http_url(h) for h in self._client.sitemap_hints(opts.site_url)]
-        except FetchError:
-            if self._settings.respect_robots_txt:
-                raise
-            # robots.txt only supplies sitemap hints; with robots handling off, use /sitemap.xml.
-            hints = []
-        roots = [h for h in hints if h] or [f"{origin_of(opts.site_url)}/sitemap.xml"]
-        return list(dict.fromkeys(roots))
+            return not self._client.allowed(url)
+        except BlockedUrlError:
+            return False
 
     def _enumerate(self, opts: SiteOptions) -> dict:
         """Walk the sitemap indexes breadth-first; collect the URLs that pass the table's filters.
 
-        Raises when a sitemap cannot be read (other than 404/410 or a blocked address), so
-        a partial listing never reaches the snapshot.
+        Raises when a sitemap cannot be read. A 404/410 is the one exception, and only for a
+        sitemap that is not listed by an index or robots.txt, or with
+        ``skip_missing_child_sitemaps``. When one URL is listed twice, the row kept is the
+        one from the sitemap whose URL sorts first, so the result does not depend on order.
         """
-        queue = deque((root, 0) for root in self._discover_roots(opts))
+        queue = deque((url, 0, listed) for url, listed in self._discover_roots(opts))
         seen_sitemaps: set = set()
         collected: dict = {}
+        off_host: list = []
         fetched = 0
         leaf_readable = 0
+        skipped_listed = 0
 
-        while queue and not (opts.max_urls and len(collected) >= opts.max_urls):
-            sitemap_url, depth = queue.popleft()
+        while queue:
+            sitemap_url, depth, listed = queue.popleft()
             if sitemap_url in seen_sitemaps:
                 continue
             seen_sitemaps.add(sitemap_url)
@@ -255,16 +315,19 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 )
             if opts.same_host_only and netloc_of(sitemap_url) != opts.root_host:
                 logger.warning("skipping sitemap on another host: %s", sitemap_url)
+                off_host.append(sitemap_url)
                 continue
             if fetched >= MAX_SITEMAP_FILES:
                 raise ValueError(
                     f"the site has more than {MAX_SITEMAP_FILES} sitemap files; "
-                    "narrow it with max_urls"
+                    "narrow it with include_patterns"
                 )
             fetched += 1
 
-            document = self._load_sitemap(sitemap_url)
+            document = self._load_sitemap(sitemap_url, listed, opts)
             if document is None:
+                if listed:
+                    skipped_listed += 1
                 continue
 
             if document.kind == "index":
@@ -274,54 +337,81 @@ class SitemapLakeflowConnect(LakeflowConnect):
                         logger.warning("skipping sitemap entry that is not an http(s) URL: %s",
                                        entry.loc)
                     else:
-                        queue.append((child, depth + 1))
+                        queue.append((child, depth + 1, True))
                 continue
             leaf_readable += 1
+            self._collect(document, sitemap_url, opts, collected)
 
-            for entry in document.url_entries:
-                url = clean_http_url(entry.loc)
-                if url is None:
-                    continue
-                if opts.same_host_only and netloc_of(url) != opts.root_host:
-                    continue
-                if not self._matches(url, opts) or url in collected:
-                    continue
-                collected[url] = _UrlRow(
-                    sitemap_root=opts.sitemap_root,
-                    url=url,
-                    loc=entry.loc,
-                    lastmod=entry.lastmod,
-                    changefreq=entry.changefreq,
-                    priority=entry.priority,
-                    source_sitemap=sitemap_url,
-                    images=entry.images or None,
-                    news=entry.news,
-                    videos=entry.videos or None,
-                    alternates=entry.alternates or None,
-                )
-                if opts.max_urls and len(collected) >= opts.max_urls:
-                    break
-
+        if skipped_listed:
+            logger.warning("%d sitemap(s) listed by an index or robots.txt returned 404/410 and "
+                           "were treated as removed (skip_missing_child_sitemaps)", skipped_listed)
         if leaf_readable == 0:
-            # An index whose children are all gone would otherwise produce an empty snapshot.
+            detail = ""
+            if off_host:
+                detail = (
+                    f" The only sitemaps named are on other hosts ({', '.join(off_host[:3])}); "
+                    "set same_host_only=false, or name the sitemap with sitemap_url."
+                )
             raise FetchError(
-                f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty snapshot"
+                f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty "
+                f"snapshot.{detail}"
             )
         logger.info("sitemap enumeration: %d URLs from %d sitemap files",
                     len(collected), leaf_readable)
         return collected
 
-    def _load_sitemap(self, url: str) -> Optional[SitemapDocument]:
-        """One sitemap file. None when the file is gone (404/410) or its address is blocked."""
+    def _collect(self, document: SitemapDocument, sitemap_url: str, opts: SiteOptions,
+                 collected: dict) -> None:
+        """Add the URLs of one urlset that pass the table's filters to ``collected``."""
+        for entry in document.url_entries:
+            url = clean_http_url(entry.loc)
+            if url is None:
+                continue
+            if opts.same_host_only and netloc_of(url) != opts.root_host:
+                continue
+            if not self._matches(url, opts):
+                continue
+            row = _UrlRow(
+                sitemap_root=opts.sitemap_root,
+                url=url,
+                loc=entry.loc,
+                lastmod=entry.lastmod,
+                changefreq=entry.changefreq,
+                priority=entry.priority,
+                source_sitemap=sitemap_url,
+                images=entry.images or None,
+                news=entry.news,
+                videos=entry.videos or None,
+                alternates=entry.alternates or None,
+            )
+            existing = collected.get(url)
+            if existing is None or (row.source_sitemap, row.loc) < (
+                existing.source_sitemap, existing.loc
+            ):
+                collected[url] = row
+
+    def _load_sitemap(self, url: str, listed: bool, opts: SiteOptions) -> Optional[SitemapDocument]:
+        """One sitemap file. None when a 404/410 is allowed to drop it from the run.
+
+        A blocked address or any other failure raises, so the run cannot drop the URLs of a
+        sitemap it could not read.
+        """
         try:
             body = self._client.get_sitemap_bytes(url)
         except FetchError as e:
-            if e.status in GONE_STATUS:
-                logger.warning(
-                    "sitemap %s returned HTTP %d; its URLs are not in this run", url, e.status
-                )
-                return None
-            raise
+            if e.status not in GONE_STATUS:
+                raise
+            if not listed:
+                return None  # The only root is gone; the caller reports "no readable sitemap".
+            if not opts.skip_missing_child_sitemaps:
+                raise FetchError(
+                    f"sitemap {url} returned HTTP {e.status}, but an index or robots.txt lists it. "
+                    "Failing the run rather than deleting its URLs. Set "
+                    "skip_missing_child_sitemaps=true to treat it as removed.",
+                    status=e.status,
+                ) from e
+            logger.warning("sitemap %s returned HTTP %d; treating it as removed", url, e.status)
+            return None
         return parse_sitemap(body)
 
     @staticmethod
@@ -357,29 +447,28 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 reasons["robots_disallowed"] += 1
                 continue
             records.append(record)
-            reason = record["skipped_reason"]
-            if reason:
-                reasons[reason] += 1
-            catalog.pages_processed += 1
-            if _is_transient(reason):
+            if record["skipped_reason"]:
+                reasons[record["skipped_reason"]] += 1
+            if _is_failure(record):
                 catalog.pages_failed += 1
         logger.info("sitemap pages: %d URLs, %d records, not fetched: %s",
                     len(batch), len(records), dict(reasons))
-        if (catalog.pages_processed >= MIN_PAGES_FOR_FAILURE_RATIO
-                and catalog.pages_failed > MAX_FAILED_PAGE_RATIO * catalog.pages_processed):
+        if catalog.pages_failed > opts.max_failed_page_ratio * catalog.attempted:
             raise FetchError(
-                f"{catalog.pages_failed} of {catalog.pages_processed} pages failed transiently "
-                "in this run; refusing to write a snapshot that would replace good content "
-                "with failures. "
-                "Retry later."
+                f"{catalog.pages_failed} of {catalog.attempted} pages failed transiently or were "
+                "refused (network or server errors, 401/403/407/408/425/429, a redirect off the "
+                "host, or a blocked address). The run fails rather than write rows that blank "
+                "their stored content. Retry later, or raise max_failed_page_ratio to accept some "
+                "failed pages."
             )
         return records
 
     def _fetch_page(self, row: _UrlRow, opts: SiteOptions) -> Optional[dict]:
         """Fetch one page. None when robots.txt disallows it (the page is left out of the snapshot).
 
-        Every other failure returns a record with ``skipped_reason`` set, so the row stays in the
-        snapshot and is retried by the next run.
+        A permanent outcome (404/410, another non-2xx status, non-HTML, too large) returns a
+        record with ``skipped_reason`` set. A transient or refused outcome also returns a
+        record, so the caller can count it against ``max_failed_page_ratio``.
         """
         fetched_at = format_timestamp(datetime.now(timezone.utc))
         if self._settings.respect_robots_txt:
@@ -414,6 +503,15 @@ class SitemapLakeflowConnect(LakeflowConnect):
         if not 200 <= result.status < 300:
             base["skipped_reason"] = f"http_{result.status}"
             return base
+        if not result.too_large and result.body[:2] == GZIP_MAGIC:
+            # Some servers send gzip without Content-Encoding; undecoded, the text is garbage.
+            try:
+                result = replace(result, body=gunzip_capped(result.body, opts.max_page_bytes))
+            except OversizedBodyError:
+                result = replace(result, body=b"", too_large=True)
+            except FetchError as e:
+                logger.warning("page %s is not valid gzip: %s", row.url, e)
+                return self._failed_page(row, fetched_at, "fetch_error")
         return self._finish_success(base, result)
 
     @staticmethod
