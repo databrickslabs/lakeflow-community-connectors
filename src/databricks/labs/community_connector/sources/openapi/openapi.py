@@ -499,6 +499,7 @@ class _Walk:
         # moves the cursor re-reads them, and a second version of one must not reach the batch.
         self.emitted_rows: set[str] = set()
         self.changed: dict[str, int] = {}
+        self.batch_position: dict[str, int] = {}
         self.replaced: set[str] = set()
         self.warned_rows: set[str] = set()
         self.warned_example: Optional[dict] = None
@@ -510,7 +511,7 @@ def _emit(walk: _Walk, record: dict) -> None:
     walk.emitted.add(_digest(record))
 
 
-def _admit_changed(walk: _Walk, record: dict, row: str) -> bool:
+def _admit_changed(walk: _Walk, record: dict, row: str, entry: str) -> bool:
     """Whether a changed version of a row already at the boundary is emitted.
 
     A row may be re-emitted in two reads in a row at one cursor value. After that its
@@ -518,6 +519,12 @@ def _admit_changed(walk: _Walk, record: dict, row: str) -> bool:
     table from converging. Other rows are not affected by that row's count.
     """
     if row in walk.emitted_rows:
+        # A later page of this read returned a newer version of a row already in the batch
+        # at this cursor value. Replace the record: if the cursor moves past this value
+        # later in the read, no later read asks for the row again.
+        walk.batch[walk.batch_position[row]] = record
+        walk.replaced.add(row)
+        walk.boundary[entry] = walk.seen_here[entry]
         return False
     count = walk.rechecks_in.get(row, 0)
     if count > _CHANGE_REEMITS:
@@ -568,6 +575,8 @@ def _take(walk: _Walk, record: dict) -> None:
         walk.boundary, walk.seen_here = Counter(), Counter()
         walk.idents, walk.replaced, walk.emitted_rows = set(), set(), set()
         walk.changed, walk.rechecks_in = {}, {}
+        walk.warned_rows, walk.warned_example = set(), None
+        walk.batch_position = {}
         walk.moves += 1
     entry = _entry(table, record)
     walk.seen_here[entry] += 1
@@ -575,10 +584,11 @@ def _take(walk: _Walk, record: dict) -> None:
         return
     if table.ingestion_type == "cdc":
         row = _row_of(entry)
-        if row in walk.idents and not _admit_changed(walk, record, row):
+        if row in walk.idents and not _admit_changed(walk, record, row, entry):
             return
         walk.idents.add(row)
         walk.emitted_rows.add(row)
+        walk.batch_position[row] = len(walk.batch)
     walk.boundary[entry] = walk.seen_here[entry]
     _emit(walk, record)
 
@@ -603,7 +613,14 @@ def _rechecks_out(walk: _Walk) -> dict:
     a row that is clean in a read starts again from zero."""
     if walk.moves:
         return {}
-    return {row: count for row, count in walk.changed.items() if count > 0}
+    counts = {row: count for row, count in walk.changed.items() if count > 0}
+    # A warned row keeps its count until the cursor moves. A clean read of its stored version
+    # must not restart its budget, or a field that alternates between two values is
+    # re-emitted indefinitely.
+    for row, count in walk.rechecks_in.items():
+        if count == _CHANGE_WARNED:
+            counts.setdefault(row, count)
+    return counts
 
 
 def _batch_result(walk: _Walk, empty_end: dict) -> tuple[Iterator[dict], Optional[dict]]:
@@ -1184,7 +1201,10 @@ def _check_digest_exclude(
     names = {name for name, _ in node.fields}
     unknown = [name for name in fields if name not in names]
     if unknown:
-        raise ValueError(f"{table_name}: digest_exclude names {unknown}, which are not columns")
+        raise ValueError(
+            f"{table_name}: digest_exclude names {unknown}, which are not top-level columns. "
+            "For a field inside a nested object, exclude its top-level parent column."
+        )
 
 
 def _query_defaults(parameters: tuple) -> dict[str, Any]:

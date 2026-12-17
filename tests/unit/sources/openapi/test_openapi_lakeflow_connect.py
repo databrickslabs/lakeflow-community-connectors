@@ -2215,12 +2215,60 @@ def test_a_paginated_restart_does_not_emit_a_changed_row_twice_in_one_batch():
         records, _ = connector.read_table("listItems", {"cursor": _T1, "seen": []}, _OFFSET_CDC)
         batch = [(r["id"], r["url"]) for r in list(records)]
     # Row 2 moves the cursor, so the walk restarts at T2 and reads row 2 again with a new
-    # url. That second version is not emitted in the same batch.
+    # url. The newer version replaces the one already in the batch, so each id appears once.
     assert batch == [
         (1, "https://cdn.test/x?s=1"),
-        (2, "https://cdn.test/x?s=1"),
+        (2, "https://cdn.test/x?s=2"),
         (3, "https://cdn.test/x?s=2"),
     ]
+
+
+def test_a_newer_version_read_before_the_cursor_moves_replaces_the_batch_record():
+    # Request 1 holds row 2 at T2 and moves the cursor there. Request 2 returns row 2 again
+    # with a newer total, then row 3 moves the cursor on to T3. A later read starts at T3, so
+    # the batch must carry the newest version of row 2.
+    served = {
+        1: [
+            {"id": 1, "updated_at": _T1, "total": 5.0, "url": "x"},
+            {"id": 2, "updated_at": _T2, "total": 6.0, "url": "x"},
+        ],
+        2: [
+            {"id": 2, "updated_at": _T2, "total": 7.0, "url": "x"},
+            {"id": 3, "updated_at": "2026-03-01T12:00:00Z", "total": 8.0, "url": "x"},
+        ],
+    }
+    connector = _versioned_connector()
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET,
+            API + "/items",
+            callback=_rows_server(lambda n: served.get(n, []), honour_paging=True),
+        )
+        records, end = connector.read_table("listItems", {"cursor": _T1, "seen": []}, _OFFSET_CDC)
+        batch = [(r["id"], r["total"]) for r in list(records)]
+    assert batch == [(1, 5.0), (2, 7.0), (3, 8.0)]
+    assert end["cursor"] == "2026-03-01T12:00:00Z"
+
+
+def test_a_field_that_alternates_between_two_values_converges_after_the_warning():
+    urls = iter(["a", "b", "a", "b", "a", "b", "a", "b", "a", "b"])
+
+    def rows(_n):
+        return [{"id": 1, "updated_at": _T1, "total": 5.0, "url": next(urls)}]
+
+    connector = _versioned_connector()
+    emitted = []
+    offset = None
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET, API + "/items", callback=_rows_server(rows, honour_paging=True)
+        )
+        for _ in range(10):
+            records, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
+            emitted.extend(r["url"] for r in list(records))
+    # Three emissions (the first version and two re-emits), then the row is warned about and
+    # its changes are no longer read at this cursor value.
+    assert emitted == ["a", "b", "a"]
 
 
 def test_a_row_changed_after_the_cursor_moved_is_read_even_when_another_row_used_its_budget():

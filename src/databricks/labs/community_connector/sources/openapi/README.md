@@ -220,7 +220,9 @@ A `cdc` table logs `changed again on every read ... Add the fields that change o
 read to digest_exclude` when a row keeps changing at one cursor value. The warning gives
 an example primary key. Compare two responses for that row, list the fields that differ
 in `digest_exclude`, and the warning stops. Until then, changes to that row at that cursor
-value are not read.
+value are not read. `digest_exclude` takes top-level columns only: for a field inside a nested
+object, list its top-level parent column. A `digest_exclude` on a `snapshot` table, or on an
+`append` table with a primary key, is refused.
 
 ## Data Type Mapping
 
