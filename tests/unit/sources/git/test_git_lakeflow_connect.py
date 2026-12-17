@@ -14,6 +14,7 @@ import os
 import pickle
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -854,6 +855,25 @@ def test_consumer_time_between_blobs_does_not_count_against_the_git_timeout(
 
     assert sorted(r["path"] for r in rows) == ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
     assert all(r["content_skipped_reason"] is None for r in rows)
+
+
+def test_closing_a_stream_early_stops_git_instead_of_waiting_on_it(monkeypatch):
+    # More than one 64 KiB read of records, then a stall: the first read returns before EOF,
+    # so the consumer can close the stream while git is still running.
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    monkeypatch.setattr(repo, "_ensure_mirror", lambda: None)
+    producer = (
+        "import sys, time; sys.stdout.buffer.write(b'a\\0' * 40000); "
+        "sys.stdout.buffer.flush(); time.sleep(30)"
+    )
+    monkeypatch.setattr(repo, "_argv", lambda args: [sys.executable, "-c", producer])
+
+    stream = repo.stream_nul_records(["ls-tree"])
+    assert next(stream) == b"a"
+    started = time.monotonic()
+    stream.close()
+
+    assert time.monotonic() - started < 5
 
 
 def test_blob_read_stops_at_the_timeout_with_a_timeout_error(monkeypatch):
