@@ -22,7 +22,7 @@ This connector ingests the URLs listed in a website's sitemaps (sitemaps.org pro
 | `token` | Bearer token (`auth_type=bearer`) | |
 | `user_agent` | User-Agent sent with every request | Identifies the connector |
 | `timeout_seconds` | Per-request timeout | `30` |
-| `max_retries` | Retries for 429, 5xx and network errors | `3` |
+| `max_retries` | Retries for 408, 425, 429, 5xx, network errors and body reads that fail mid-stream | `3` |
 | `extra_headers` | JSON object of extra request headers | none |
 | `respect_robots_txt` | Skip URLs disallowed by `robots.txt` | `true` |
 | `request_delay_seconds` | Pause between requests to a site (a larger `Crawl-delay` in `robots.txt` wins) | `0.5` |
@@ -63,7 +63,7 @@ Each table reads one site. To ingest several sites, add the same table several t
 | `max_failed_page_ratio` | Share of a run's pages (from 0 to 1) that may fail transiently or be refused before the run fails. The default fails the run on the first such page. See "What each run does". | `0` |
 | `max_unfetched_page_ratio` | Share of a run's pages (from 0 to 1) that may answer with a permanent HTTP error (404, 410 or another non-2xx status) before the run fails. A run in which most pages are 404 usually means a broken deploy. | `0.5` |
 | `skip_missing_child_sitemaps` | Treat a sitemap that an index or robots.txt lists and that returns 404 or 410 as removed, instead of failing the run. Its URLs leave the table. | `false` |
-| `allow_empty_snapshot` | Write the table even when the run lists no URL, or robots.txt disallows every page. By default such a run fails. | `false` |
+| `allow_empty_snapshot` | Write the table even when the run lists no URL, a listed sitemap has no URLs, or robots.txt disallows every page. By default such a run fails. It does not cover a run where no sitemap can be read. | `false` |
 
 Example `table_configuration` for `pages`:
 
@@ -82,7 +82,7 @@ Example `table_configuration` for `pages`:
 - `pages` lists the same URLs, then fetches each one. The table is rebuilt from that run, so a page that changed is simply fetched again. The connector keeps no state between runs, so there is no change detection to get wrong: a new, changed or removed URL is reflected by the next run, whatever its `lastmod`.
 - A page whose fetch fails for a reason that may pass on a later run fails the run. These pages count toward `max_failed_page_ratio` (default `0`, so any such page fails the run):
   - `fetch_error`: a network failure, a timeout or an unreadable body after retries.
-  - `http_5xx`, `http_429`, `http_408`: the server failed or throttled the request after retries.
+  - `http_5NN` (for example `http_503`), `http_408`, `http_425`, `http_429`: the server failed or throttled the request after retries.
   - `http_401`, `http_403`, `http_407`: the request was refused. An expired token or a WAF block would otherwise replace every page with an empty row.
   - `redirected_off_host`: a redirect left the site's host (with `same_host_only=true`).
   - `redirected_robots_disallowed`: a redirect led to a URL that robots.txt disallows, often a login page. The listed URL itself was allowed.
@@ -94,7 +94,7 @@ Example `table_configuration` for `pages`:
 - Pages that robots.txt disallows are left out of the table. A run fails when robots.txt disallows every listed page, unless `allow_empty_snapshot` is set.
 - A run fails when the listing is empty: an empty sitemap, or include and exclude patterns that match nothing. `allow_empty_snapshot` writes the empty table instead.
 - A sitemap that an index or robots.txt lists and that returns 404 or 410 fails the run, because its URLs would be deleted. `skip_missing_child_sitemaps=true` treats it as removed. A sitemap that is not listed (the `sitemap_url` you gave) fails the run too, because nothing else is left to read.
-- robots.txt must return 200, 404 or 410. Any other status (403, 5xx, 429) fails the run, even with `respect_robots_txt=false`, because robots.txt is also where the shard list comes from. The connector never falls back to `/sitemap.xml` after an unreadable robots.txt.
+- robots.txt must return 200, 404 or 410. Any other status (403, 5xx, 429) fails the run, and so does a 200 whose body is markup. With `site_url` set this holds even with `respect_robots_txt=false`, because robots.txt is also where the shard list comes from. With `sitemap_url` set robots.txt is not read for discovery. The connector never falls back to `/sitemap.xml` after an unreadable robots.txt.
 - `sitemap_lastmod` records the sitemap's `lastmod`. It is not used to decide what to fetch.
 - The connector cannot tell that a listing has shrunk, because it keeps no previous count. The empty-listing and disallow-all checks above are the only size guards.
 
@@ -139,6 +139,8 @@ Schedule the pipeline periodically. Each run reads the whole listing, so its dur
 - **`sitemap ... returned HTTP 5xx`, `unreadable sitemap`, `non-public address` or `no readable sitemap`**: a sitemap failed to download or parse, or resolves to a non-public address. Retry later. A run never writes a partial listing.
 - **`no readable sitemap ... The only sitemaps named are on other hosts`**: robots.txt or a sitemap index names sitemaps on another host. Set `same_host_only=false` to read them, or name the sitemap with `sitemap_url`.
 - **`list no URL that this table reads` or `robots.txt disallows every one of the listed URLs`**: the run would write an empty table and delete every row. Check the sitemap, the patterns and robots.txt. Set `allow_empty_snapshot` to write an empty table on purpose.
+- **`is listed by an index or robots.txt but has no URLs`**: a shard that answers with no URLs would delete its rows. Check whether the shard was emptied on purpose; set `allow_empty_snapshot=true` if so.
+- **`no readable sitemap`**: `allow_empty_snapshot` does not apply. The root sitemap, or every sitemap it lists, could not be read; the message gives the cause.
 - **`N of M pages answered with a permanent HTTP error`**: most pages returned 404, 410 or another non-2xx status. Check the deploy and the URLs in the sitemap. Raise `max_unfetched_page_ratio` only if the site really removed that many pages.
 - **`robots.txt names a sitemap that is not an http(s) URL`**: a `Sitemap:` line in robots.txt is not an http(s) address after resolving relative paths. Fix robots.txt; the connector does not skip a listed sitemap.
 - **`N of M pages failed transiently or were refused`**: too many pages failed in this run. Retry later. If the site throttles or blocks the connector on purpose, slow it down with `request_delay_seconds` or narrow the table. Raise `max_failed_page_ratio` only if you accept that the failed pages will be empty until the next run fetches them.
@@ -156,7 +158,8 @@ Schedule the pipeline periodically. Each run reads the whole listing, so its dur
 - Credentials and `extra_headers` are sent only to `base_url`'s host, and `base_url` must be https. A table on a different host is rejected.
 - Hosts that resolve to non-public addresses are not fetched. A site served only from a private network cannot be crawled, and any page that links to one fails the run until it is excluded with `exclude_patterns`.
 - robots.txt matching follows RFC 9309: the longest matching rule wins, `Allow` wins a tie, and `*` and `$` are supported. The group for the connector is picked by an exact match of its product token. Percent-encoding of paths is not normalised before matching.
-- A robots.txt that returns 200 is parsed whatever its content type. A challenge or login page served with 200 has no `Sitemap:` lines, so the connector falls back to `/sitemap.xml` for that run and the shards robots.txt would list are missing from it.
+- A robots.txt that returns 200 is parsed whatever its content type, unless its body is markup: then the run fails. A challenge or login page with a 404 status is indistinguishable from a site with no robots.txt, so the connector reads `/sitemap.xml` for that run.
+- A failed run is handed to the pipeline's retry policy, if one applies. Each retry re-crawls the site from the start, and a 429 burst can repeat on each attempt.
 - A login redirect that stays on the same host, and whose target returns 200 HTML, is read as page content. Only a 401/403, or a redirect that leaves the path robots.txt allows, is treated as a refusal.
 - `DOCTYPE` and `ENTITY` declarations are rejected in sitemaps (in UTF-8, UTF-16 or UTF-32), as a defence against XML entity attacks. Valid sitemaps do not use them.
 - HTML text extraction is simple: it skips `script`, `style`, `noscript`, `template`, `svg` and `head`, but keeps navigation and footer text.

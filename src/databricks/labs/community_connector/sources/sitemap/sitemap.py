@@ -122,6 +122,21 @@ class _Catalog:
     attempted: int = 0
     pages_failed: int = 0
     pages_unfetched: int = 0
+    failure_reasons: Counter = field(default_factory=Counter)
+    first_failures: list = field(default_factory=list)
+
+
+def _note_failure(catalog: _Catalog, record: dict) -> None:
+    """Keep the run-wide reasons, so a failure message says what to look at."""
+    reason = record.get("skipped_reason") or "unknown"
+    catalog.failure_reasons[reason] += 1
+    if len(catalog.first_failures) < 5:
+        catalog.first_failures.append(f"{record['url']} ({reason})")
+
+
+def _failure_detail(catalog: _Catalog) -> str:
+    return (f" Reasons so far: {dict(catalog.failure_reasons)}. "
+            f"First: {', '.join(catalog.first_failures)}.")
 
 
 def _is_unfetched(record: dict) -> bool:
@@ -309,7 +324,7 @@ class SitemapLakeflowConnect(LakeflowConnect):
 
     def _robots_disallows(self, url: str) -> bool:
         """Whether robots.txt disallows ``url``. An address that is refused is not counted as
-        disallowed: its page fails with ``blocked_url`` when it is fetched, as it always has."""
+        disallowed: its page fails with ``blocked_url`` when it is fetched."""
         try:
             return not self._client.allowed(url)
         except BlockedUrlError:
@@ -368,6 +383,13 @@ class SitemapLakeflowConnect(LakeflowConnect):
                         )
                     queue.append((child, depth + 1, True))
                 continue
+            if listed and not document.url_entries and not opts.allow_empty_snapshot:
+                # Same failure as a 404 shard: its rows would be deleted with no error.
+                raise FetchError(
+                    f"sitemap {sitemap_url} is listed by an index or robots.txt but has no URLs; "
+                    "failing the run rather than delete its rows. Set allow_empty_snapshot=true "
+                    "if the sitemap is meant to be empty."
+                )
             leaf_readable += 1
             self._collect(document, sitemap_url, opts, collected)
 
@@ -383,7 +405,8 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 )
             raise FetchError(
                 f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty "
-                f"snapshot.{detail}"
+                "snapshot. allow_empty_snapshot does not apply here: the root sitemap, or every "
+                f"sitemap it lists, could not be read.{detail}"
             )
         logger.info("sitemap enumeration: %d URLs from %d sitemap files",
                     len(collected), leaf_readable)
@@ -480,8 +503,10 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 reasons[record["skipped_reason"]] += 1
             if _is_failure(record):
                 catalog.pages_failed += 1
+                _note_failure(catalog, record)
             elif _is_unfetched(record):
                 catalog.pages_unfetched += 1
+                _note_failure(catalog, record)
         logger.info("sitemap pages: %d URLs, %d records, not fetched: %s",
                     len(batch), len(records), dict(reasons))
         if catalog.pages_unfetched > opts.max_unfetched_page_ratio * catalog.attempted:
@@ -490,6 +515,7 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 "HTTP error (404, 410 or another non-2xx status). That is the pattern of a broken "
                 "deploy, so the run fails rather than write rows that blank the stored content. "
                 "Retry later, or raise max_unfetched_page_ratio if the site really removed them."
+                + _failure_detail(catalog)
             )
         if catalog.pages_failed > opts.max_failed_page_ratio * catalog.attempted:
             raise FetchError(
@@ -497,7 +523,7 @@ class SitemapLakeflowConnect(LakeflowConnect):
                 "refused (network or server errors, 401/403/407/408/425/429, a redirect off the "
                 "host, or a blocked address). The run fails rather than write rows that blank "
                 "their stored content. Retry later, or raise max_failed_page_ratio to accept some "
-                "failed pages."
+                "failed pages." + _failure_detail(catalog)
             )
         return records
 

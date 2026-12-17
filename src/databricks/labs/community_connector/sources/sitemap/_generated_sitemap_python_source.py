@@ -52,6 +52,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib3.util import parse_url as parse_connect_target
 import base64
 import bisect
 import codecs
@@ -723,6 +724,9 @@ def register_lakeflow_source(spark):
         row. Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket)
         that make urlsplit raise; those are not URLs the connector can use, so they are skipped.
         """
+        if any(char in url for char in "\t\r\n"):
+            # urlsplit strips these, so the spliced netloc would name a different host or port.
+            return None
         try:
             cleaned, _ = urldefrag(url)
             parts = urlsplit(cleaned)
@@ -741,8 +745,9 @@ def register_lakeflow_source(spark):
     class ConnectionSettings:
         """Connection-level options shared by every table read.
 
-        Secrets (password, token, extra_headers) are sent only to ``base_url``'s host, so a
-        table option cannot send them to a host the connection owner did not choose.
+        Secrets (password, token, extra_headers) are sent only to ``base_url``'s origin (scheme,
+        host and port), so a table option cannot send them to a host the connection owner did not
+        choose.
         """
 
         auth_type: str
@@ -835,6 +840,14 @@ def register_lakeflow_source(spark):
         return value
 
 
+    def _positive(name: str, raw: Optional[str], default: float) -> float:
+        # requests rejects a zero timeout with an error that reads as a bad URL, so refuse it here.
+        value = _float(name, raw, default)
+        if value <= 0:
+            raise ValueError(f"'{name}' must be > 0, got {raw!r}")
+        return value
+
+
     def _ratio(name: str, raw: Optional[str], default: float) -> float:
         if raw is None or str(raw).strip() == "":
             return default
@@ -890,7 +903,7 @@ def register_lakeflow_source(spark):
             token=token,
             base_url=base_url,
             user_agent=(options.get("user_agent") or DEFAULT_USER_AGENT).strip(),
-            timeout_seconds=_float(
+            timeout_seconds=_positive(
                 "timeout_seconds", options.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
             ),
             max_retries=_int("max_retries", options.get("max_retries"), DEFAULT_MAX_RETRIES),
@@ -1352,7 +1365,7 @@ def register_lakeflow_source(spark):
     @dataclass
     class _Group:
         agents: list = field(default_factory=list)  # lowercased product tokens, "*" included
-        rules: list = field(default_factory=list)  # (is_allow, pattern) in file order
+        rules: list = field(default_factory=list)  # (is_allow, pattern, compiled) in file order
         crawl_delay: Optional[float] = None
 
 
@@ -1408,7 +1421,7 @@ def register_lakeflow_source(spark):
                 if name in ("allow", "disallow"):
                     # An empty Disallow allows everything, so it adds no rule.
                     if value:
-                        current.rules.append((name == "allow", value))
+                        current.rules.append((name == "allow", value, _compile(value)))
                 elif name == "crawl-delay":
                     try:
                         seconds = float(value)
@@ -1432,8 +1445,8 @@ def register_lakeflow_source(spark):
             best_length = -1
             allowed = True
             for group in self._selected(token):
-                for is_allow, pattern in group.rules:
-                    if not _compile(pattern).match(path):
+                for is_allow, pattern, regex in group.rules:
+                    if not regex.match(path):
                         continue
                     length = len(pattern)
                     if length > best_length or (length == best_length and is_allow):
@@ -1454,7 +1467,7 @@ def register_lakeflow_source(spark):
 
     logger = logging.getLogger(__name__)
 
-    RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+    RETRIABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
     REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
     MAX_REDIRECTS = 5
     MAX_BACKOFF_SECONDS = 30.0
@@ -1606,6 +1619,14 @@ def register_lakeflow_source(spark):
             if result.too_large:
                 raise FetchError(f"robots.txt for {origin} is larger than {MAX_ROBOTS_BYTES} bytes")
             if result.status == 200:
+                # A markup page (WAF challenge, login) has no rules and no Sitemap lines; treating it
+                # as an empty robots.txt would narrow the listing. Plain-text robots never starts
+                # with "<".
+                if result.body.lstrip()[:1] == b"<":
+                    raise FetchError(
+                        f"robots.txt for {origin} looks like an HTML page (challenge or login?); "
+                        "cannot trust its Sitemap lines"
+                    )
                 # utf-8-sig drops a byte-order mark; left in, it hides the first user-agent line.
                 text = result.body.decode("utf-8-sig", errors="replace")
                 return RobotsRules.parse(text)
@@ -1660,10 +1681,18 @@ def register_lakeflow_source(spark):
             try:
                 parts = urlsplit(url)
                 host = parts.hostname
+                # requests connects to the host urllib3 parses, which can differ from urlsplit's
+                # (a backslash before "@" moves the authority). Check the host that is connected to.
+                connect_host = parse_connect_target(url).host
             except ValueError as e:
                 raise BlockedUrlError(f"refusing malformed URL {url!r}: {e}") from e
             if parts.scheme not in HTTP_SCHEMES or not host:
                 raise BlockedUrlError(f"refusing non-http(s) URL {url!r}")
+            if not connect_host or connect_host.strip("[]").lower() != host.lower():
+                raise BlockedUrlError(
+                    f"refusing {url!r}: the URL parsers disagree on its host ({host!r} vs {connect_host!r})"
+                )
+            host = connect_host.strip("[]")
             try:
                 addresses = [str(ipaddress.ip_address(host))]
             except ValueError:
@@ -1690,8 +1719,8 @@ def register_lakeflow_source(spark):
             """GET with redirects checked hop by hop, retries on 429/5xx and network errors.
 
             Non-2xx responses are returned, not raised. The body is read up to ``max_bytes``;
-            a longer body sets ``too_large``. Secrets are attached only to hops whose host is
-            ``base_url``'s host. With ``same_host`` set, a redirect to another host is not
+            a longer body sets ``too_large``. Secrets are attached only to hops whose origin is
+            ``base_url``'s origin. With ``same_host`` set, a redirect to another host is not
             followed: the 3xx response is returned with ``url`` set to the redirect target.
             ``allow`` is asked about each hop and a False answer raises RobotsDisallowedError.
             """
@@ -1716,12 +1745,7 @@ def register_lakeflow_source(spark):
                                            etag=None, last_modified=None, body=b"", too_large=False)
                     current = target
                     continue
-                try:
-                    body, too_large = _read_capped(response, max_bytes)
-                except requests.RequestException as e:
-                    raise FetchError(f"reading {current} failed: {e}") from e
-                finally:
-                    response.close()
+                response, body, too_large = self._read_body(response, current, secrets, max_bytes)
                 return FetchResult(
                     url=current,
                     status=response.status_code,
@@ -1732,6 +1756,27 @@ def register_lakeflow_source(spark):
                     too_large=too_large,
                 )
             raise FetchError(f"more than {MAX_REDIRECTS} redirects starting at {url}")
+
+        def _read_body(self, response, url: str, with_secrets: bool, max_bytes: int):
+            """Read one response body. A read that fails mid-stream re-requests the hop.
+
+            Headers are checked on every attempt, so the returned response is the one whose
+            body was read. A connection reset is as transient as a refused connection.
+            """
+            attempt = 0
+            while True:
+                try:
+                    body, too_large = _read_capped(response, max_bytes)
+                except requests.RequestException as e:
+                    response.close()
+                    if attempt >= self._settings.max_retries:
+                        raise FetchError(f"reading {url} failed: {e}") from e
+                    self._backoff(attempt, None, url, type(e).__name__)
+                    attempt += 1
+                    response = self._send(url, with_secrets)
+                    continue
+                response.close()
+                return response, body, too_large
 
         def _send(self, url: str, with_secrets: bool):
             headers = {"Accept": PAGE_ACCEPT}
@@ -1924,6 +1969,21 @@ def register_lakeflow_source(spark):
         attempted: int = 0
         pages_failed: int = 0
         pages_unfetched: int = 0
+        failure_reasons: Counter = field(default_factory=Counter)
+        first_failures: list = field(default_factory=list)
+
+
+    def _note_failure(catalog: _Catalog, record: dict) -> None:
+        """Keep the run-wide reasons, so a failure message says what to look at."""
+        reason = record.get("skipped_reason") or "unknown"
+        catalog.failure_reasons[reason] += 1
+        if len(catalog.first_failures) < 5:
+            catalog.first_failures.append(f"{record['url']} ({reason})")
+
+
+    def _failure_detail(catalog: _Catalog) -> str:
+        return (f" Reasons so far: {dict(catalog.failure_reasons)}. "
+                f"First: {', '.join(catalog.first_failures)}.")
 
 
     def _is_unfetched(record: dict) -> bool:
@@ -2111,7 +2171,7 @@ def register_lakeflow_source(spark):
 
         def _robots_disallows(self, url: str) -> bool:
             """Whether robots.txt disallows ``url``. An address that is refused is not counted as
-            disallowed: its page fails with ``blocked_url`` when it is fetched, as it always has."""
+            disallowed: its page fails with ``blocked_url`` when it is fetched."""
             try:
                 return not self._client.allowed(url)
             except BlockedUrlError:
@@ -2170,6 +2230,13 @@ def register_lakeflow_source(spark):
                             )
                         queue.append((child, depth + 1, True))
                     continue
+                if listed and not document.url_entries and not opts.allow_empty_snapshot:
+                    # Same failure as a 404 shard: its rows would be deleted with no error.
+                    raise FetchError(
+                        f"sitemap {sitemap_url} is listed by an index or robots.txt but has no URLs; "
+                        "failing the run rather than delete its rows. Set allow_empty_snapshot=true "
+                        "if the sitemap is meant to be empty."
+                    )
                 leaf_readable += 1
                 self._collect(document, sitemap_url, opts, collected)
 
@@ -2185,7 +2252,8 @@ def register_lakeflow_source(spark):
                     )
                 raise FetchError(
                     f"no readable sitemap for {opts.sitemap_root}; refusing to write an empty "
-                    f"snapshot.{detail}"
+                    "snapshot. allow_empty_snapshot does not apply here: the root sitemap, or every "
+                    f"sitemap it lists, could not be read.{detail}"
                 )
             logger.info("sitemap enumeration: %d URLs from %d sitemap files",
                         len(collected), leaf_readable)
@@ -2282,8 +2350,10 @@ def register_lakeflow_source(spark):
                     reasons[record["skipped_reason"]] += 1
                 if _is_failure(record):
                     catalog.pages_failed += 1
+                    _note_failure(catalog, record)
                 elif _is_unfetched(record):
                     catalog.pages_unfetched += 1
+                    _note_failure(catalog, record)
             logger.info("sitemap pages: %d URLs, %d records, not fetched: %s",
                         len(batch), len(records), dict(reasons))
             if catalog.pages_unfetched > opts.max_unfetched_page_ratio * catalog.attempted:
@@ -2292,6 +2362,7 @@ def register_lakeflow_source(spark):
                     "HTTP error (404, 410 or another non-2xx status). That is the pattern of a broken "
                     "deploy, so the run fails rather than write rows that blank the stored content. "
                     "Retry later, or raise max_unfetched_page_ratio if the site really removed them."
+                    + _failure_detail(catalog)
                 )
             if catalog.pages_failed > opts.max_failed_page_ratio * catalog.attempted:
                 raise FetchError(
@@ -2299,7 +2370,7 @@ def register_lakeflow_source(spark):
                     "refused (network or server errors, 401/403/407/408/425/429, a redirect off the "
                     "host, or a blocked address). The run fails rather than write rows that blank "
                     "their stored content. Retry later, or raise max_failed_page_ratio to accept some "
-                    "failed pages."
+                    "failed pages." + _failure_detail(catalog)
                 )
             return records
 

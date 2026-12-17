@@ -49,6 +49,9 @@ def clean_http_url(url: str) -> Optional[str]:
     row. Untrusted sitemap entries can hold malformed hosts (such as an unclosed IPv6 bracket)
     that make urlsplit raise; those are not URLs the connector can use, so they are skipped.
     """
+    if any(char in url for char in "\t\r\n"):
+        # urlsplit strips these, so the spliced netloc would name a different host or port.
+        return None
     try:
         cleaned, _ = urldefrag(url)
         parts = urlsplit(cleaned)
@@ -67,8 +70,9 @@ def clean_http_url(url: str) -> Optional[str]:
 class ConnectionSettings:
     """Connection-level options shared by every table read.
 
-    Secrets (password, token, extra_headers) are sent only to ``base_url``'s host, so a
-    table option cannot send them to a host the connection owner did not choose.
+    Secrets (password, token, extra_headers) are sent only to ``base_url``'s origin (scheme,
+    host and port), so a table option cannot send them to a host the connection owner did not
+    choose.
     """
 
     auth_type: str
@@ -161,6 +165,14 @@ def _float(name: str, raw: Optional[str], default: float) -> float:
     return value
 
 
+def _positive(name: str, raw: Optional[str], default: float) -> float:
+    # requests rejects a zero timeout with an error that reads as a bad URL, so refuse it here.
+    value = _float(name, raw, default)
+    if value <= 0:
+        raise ValueError(f"'{name}' must be > 0, got {raw!r}")
+    return value
+
+
 def _ratio(name: str, raw: Optional[str], default: float) -> float:
     if raw is None or str(raw).strip() == "":
         return default
@@ -216,7 +228,7 @@ def parse_connection_settings(options: dict) -> ConnectionSettings:
         token=token,
         base_url=base_url,
         user_agent=(options.get("user_agent") or DEFAULT_USER_AGENT).strip(),
-        timeout_seconds=_float(
+        timeout_seconds=_positive(
             "timeout_seconds", options.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS
         ),
         max_retries=_int("max_retries", options.get("max_retries"), DEFAULT_MAX_RETRIES),

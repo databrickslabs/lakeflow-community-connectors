@@ -2,7 +2,7 @@
 
 Retries, politeness, robots.txt, redirect handling, a destination check that refuses
 non-public addresses, and size caps. Redirects are followed by hand so every hop is
-checked before it is requested and secrets are attached only to the base host.
+checked before it is requested and secrets are attached only to the base origin.
 """
 
 import ipaddress
@@ -18,6 +18,7 @@ from typing import Callable, Optional
 from urllib.parse import urljoin, urlsplit
 
 import requests
+from urllib3.util import parse_url as parse_connect_target
 
 from databricks.labs.community_connector.sources.sitemap._options import (
     HTTP_SCHEMES,
@@ -29,7 +30,7 @@ from databricks.labs.community_connector.sources.sitemap._robots import RobotsRu
 
 logger = logging.getLogger(__name__)
 
-RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+RETRIABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECTS = 5
 MAX_BACKOFF_SECONDS = 30.0
@@ -181,6 +182,14 @@ class SitemapHttp:
         if result.too_large:
             raise FetchError(f"robots.txt for {origin} is larger than {MAX_ROBOTS_BYTES} bytes")
         if result.status == 200:
+            # A markup page (WAF challenge, login) has no rules and no Sitemap lines; treating it
+            # as an empty robots.txt would narrow the listing. Plain-text robots never starts
+            # with "<".
+            if result.body.lstrip()[:1] == b"<":
+                raise FetchError(
+                    f"robots.txt for {origin} looks like an HTML page (challenge or login?); "
+                    "cannot trust its Sitemap lines"
+                )
             # utf-8-sig drops a byte-order mark; left in, it hides the first user-agent line.
             text = result.body.decode("utf-8-sig", errors="replace")
             return RobotsRules.parse(text)
@@ -235,10 +244,18 @@ class SitemapHttp:
         try:
             parts = urlsplit(url)
             host = parts.hostname
+            # requests connects to the host urllib3 parses, which can differ from urlsplit's
+            # (a backslash before "@" moves the authority). Check the host that is connected to.
+            connect_host = parse_connect_target(url).host
         except ValueError as e:
             raise BlockedUrlError(f"refusing malformed URL {url!r}: {e}") from e
         if parts.scheme not in HTTP_SCHEMES or not host:
             raise BlockedUrlError(f"refusing non-http(s) URL {url!r}")
+        if not connect_host or connect_host.strip("[]").lower() != host.lower():
+            raise BlockedUrlError(
+                f"refusing {url!r}: the URL parsers disagree on its host ({host!r} vs {connect_host!r})"
+            )
+        host = connect_host.strip("[]")
         try:
             addresses = [str(ipaddress.ip_address(host))]
         except ValueError:
@@ -265,8 +282,8 @@ class SitemapHttp:
         """GET with redirects checked hop by hop, retries on 429/5xx and network errors.
 
         Non-2xx responses are returned, not raised. The body is read up to ``max_bytes``;
-        a longer body sets ``too_large``. Secrets are attached only to hops whose host is
-        ``base_url``'s host. With ``same_host`` set, a redirect to another host is not
+        a longer body sets ``too_large``. Secrets are attached only to hops whose origin is
+        ``base_url``'s origin. With ``same_host`` set, a redirect to another host is not
         followed: the 3xx response is returned with ``url`` set to the redirect target.
         ``allow`` is asked about each hop and a False answer raises RobotsDisallowedError.
         """
@@ -291,12 +308,7 @@ class SitemapHttp:
                                        etag=None, last_modified=None, body=b"", too_large=False)
                 current = target
                 continue
-            try:
-                body, too_large = _read_capped(response, max_bytes)
-            except requests.RequestException as e:
-                raise FetchError(f"reading {current} failed: {e}") from e
-            finally:
-                response.close()
+            response, body, too_large = self._read_body(response, current, secrets, max_bytes)
             return FetchResult(
                 url=current,
                 status=response.status_code,
@@ -307,6 +319,27 @@ class SitemapHttp:
                 too_large=too_large,
             )
         raise FetchError(f"more than {MAX_REDIRECTS} redirects starting at {url}")
+
+    def _read_body(self, response, url: str, with_secrets: bool, max_bytes: int):
+        """Read one response body. A read that fails mid-stream re-requests the hop.
+
+        Headers are checked on every attempt, so the returned response is the one whose
+        body was read. A connection reset is as transient as a refused connection.
+        """
+        attempt = 0
+        while True:
+            try:
+                body, too_large = _read_capped(response, max_bytes)
+            except requests.RequestException as e:
+                response.close()
+                if attempt >= self._settings.max_retries:
+                    raise FetchError(f"reading {url} failed: {e}") from e
+                self._backoff(attempt, None, url, type(e).__name__)
+                attempt += 1
+                response = self._send(url, with_secrets)
+                continue
+            response.close()
+            return response, body, too_large
 
     def _send(self, url: str, with_secrets: bool):
         headers = {"Accept": PAGE_ACCEPT}

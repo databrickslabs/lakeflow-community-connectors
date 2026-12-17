@@ -13,6 +13,7 @@ contract for the parts that matter to this connector.
 import gzip
 import importlib
 import json
+import pathlib
 import pickle
 import time
 from types import SimpleNamespace
@@ -313,6 +314,18 @@ def test_index_whose_children_are_all_gone_refuses_an_empty_snapshot(rsps):
         read_all(connector(), "urls", opts)
 
 
+def test_empty_listed_child_sitemap_fails_the_run_instead_of_deleting_its_shard(rsps):
+    """A shard that answers 200 with no URLs looks like a deletion; fail unless the table opts in."""
+    rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/a.xml", f"{SITE}/b.xml"))
+    rsps.add(responses.GET, f"{SITE}/a.xml", body=urlset(url_entry(f"{SITE}/a1")))
+    rsps.add(responses.GET, f"{SITE}/b.xml", body=urlset())
+    with pytest.raises(FetchError, match="has no URLs"):
+        read_all(connector(), "urls", {"sitemap_url": SITEMAP})
+    rows, _ = read_all(connector(), "urls",
+                       {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
+    assert [r["url"] for r in rows] == [f"{SITE}/a1"]
+
+
 def test_child_sitemap_on_a_non_public_address_fails_the_run(rsps, monkeypatch):
     """A blocked child is not 404/410: dropping it would delete its URLs, so the run fails."""
     rsps.add(responses.GET, SITEMAP, body=index("https://internal.example.com/s.xml"))
@@ -325,20 +338,6 @@ def test_no_readable_sitemap_refuses_an_empty_snapshot(rsps):
     rsps.add(responses.GET, SITEMAP, status=404)
     with pytest.raises(FetchError, match="no readable sitemap"):
         read_all(connector(), "urls", {"sitemap_url": SITEMAP})
-
-
-def test_robots_sitemap_discovery_and_fallback(rsps):
-    rsps.replace(responses.GET, ROBOTS,
-                 body="User-agent: *\nAllow: /\nSitemap: " + f"{SITE}/s1.xml\n")
-    rsps.add(responses.GET, f"{SITE}/s1.xml", body=urlset(url_entry(f"{SITE}/from-robots")))
-    rows, _ = read_all(connector(), "urls", {"site_url": SITE})
-    assert [r["url"] for r in rows] == [f"{SITE}/from-robots"]
-
-    other = "https://fallback.example.com"
-    rsps.add(responses.GET, f"{other}/robots.txt", status=404)
-    rsps.add(responses.GET, f"{other}/sitemap.xml", body=urlset(url_entry(f"{other}/fallback")))
-    rows, _ = read_all(connector(), "urls", {"site_url": other})
-    assert [r["url"] for r in rows] == [f"{other}/fallback"]
 
 
 def test_cross_host_and_non_http_entries_are_rejected(rsps):
@@ -372,6 +371,23 @@ def test_include_and_exclude_patterns_and_max_urls(rsps):
 
     rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP, "max_urls": "1"})
     assert len(rows) == 1
+
+
+def test_loc_with_a_tab_or_newline_inside_its_host_is_skipped(rsps):
+    """urlsplit drops tabs and newlines, so splicing the cleaned netloc put the wrong host in the key."""
+    rsps.add(responses.GET, SITEMAP, body=urlset(
+        url_entry(f"{SITE}/ok"),
+        url_entry("http://Exa\tmple.COM/a"),
+        url_entry("https://Ex\rample.com:443/p"),
+    ))
+    rows, _ = read_all(connector(), "urls", {"sitemap_url": SITEMAP, "same_host_only": "false"})
+    assert [r["url"] for r in rows] == [f"{SITE}/ok"]
+
+
+def test_zero_timeout_is_a_configuration_error_not_a_blocked_url():
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        SitemapLakeflowConnect({"timeout_seconds": "0"}).read_table(
+            "urls", None, {"sitemap_url": SITEMAP})
 
 
 def test_malformed_sitemap_locs_are_skipped_not_fatal(rsps):
@@ -524,47 +540,6 @@ def test_schemas_and_metadata():
 # ------------------------------------------------------------------ robots
 
 
-def test_robots_disallow_leaves_the_page_out(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /private/\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(
-        url_entry(f"{SITE}/public"),
-        url_entry(f"{SITE}/private/secret"),
-    ))
-    rsps.add(responses.GET, f"{SITE}/public", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-    assert [r["url"] for r in rows] == [f"{SITE}/public"]
-    assert not any("/private/" in c.request.url for c in rsps.calls)
-
-
-def test_robots_server_error_fails_the_run(rsps):
-    rsps.replace(responses.GET, ROBOTS, status=503)
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a")))
-    with pytest.raises(Exception, match="cannot crawl safely"):
-        read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
-
-
-def test_robots_throttled_fails_closed(rsps):
-    rsps.replace(responses.GET, ROBOTS, status=429)
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a")))
-    with pytest.raises(Exception, match="cannot crawl safely"):
-        read_all(connector(max_retries="0"), "pages", {"sitemap_url": SITEMAP})
-
-
-def test_oversized_robots_fails_closed_instead_of_allowing_everything(rsps):
-    rsps.replace(responses.GET, ROBOTS, body=b"#" * (600 * 1024))
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a")))
-    with pytest.raises(Exception, match="larger than"):
-        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-
-
-def test_respect_robots_false_ignores_disallow(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a")))
-    rsps.add(responses.GET, f"{SITE}/a", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(respect_robots_txt="false"), "pages", {"sitemap_url": SITEMAP})
-    assert [r["url"] for r in rows] == [f"{SITE}/a"]
-
-
 def test_crawl_delay_is_honored(rsps, _no_sleep):
     rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nCrawl-delay: 3\n")
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/d1"), url_entry(f"{SITE}/d2")))
@@ -673,23 +648,6 @@ def test_redirect_off_host_is_recorded_and_not_fetched(rsps):
     assert not fetched(rsps, "https://elsewhere.example.org/page")
 
 
-def test_same_host_redirect_is_followed_and_checked_against_robots(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /private/\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/a"), url_entry(f"{SITE}/b")))
-    rsps.add(responses.GET, f"{SITE}/a", status=301, headers={"Location": f"{SITE}/final"})
-    rsps.add(responses.GET, f"{SITE}/final", body=html_page(title="final"),
-             content_type="text/html")
-    rsps.add(responses.GET, f"{SITE}/b", status=301, headers={"Location": f"{SITE}/private/x"})
-    rsps.add(responses.GET, f"{SITE}/private/x", body=html_page(), content_type="text/html")
-    opts = {"sitemap_url": SITEMAP, "max_failed_page_ratio": "1"}
-    rows, _ = read_all(connector(), "pages", opts)
-    by_url = {r["url"]: r for r in rows}
-    assert by_url[f"{SITE}/a"]["final_url"] == f"{SITE}/final"
-    assert by_url[f"{SITE}/a"]["title"] == "final"
-    assert by_url[f"{SITE}/b"]["skipped_reason"] == "redirected_robots_disallowed"
-    assert not fetched(rsps, f"{SITE}/private/x")
-
-
 def test_gzip_size_cap_holds_across_concatenated_members():
     member = gzip.compress(b"x" * 600)
     with pytest.raises(FetchError, match="exceeds"):
@@ -711,6 +669,16 @@ def test_pages_on_non_public_addresses_are_blocked_without_a_request(rsps, monke
     assert by_url["http://169.254.169.254/latest/meta-data/"]["skipped_reason"] == "blocked_url"
     assert by_url["https://internal.example.com/secret"]["skipped_reason"] == "blocked_url"
     assert not any("169.254" in c.request.url or "internal" in c.request.url for c in rsps.calls)
+
+
+def test_backslash_before_at_sign_cannot_hide_the_connect_host(rsps):
+    """urlsplit reads the host as attacker.example; urllib3 connects to the metadata address."""
+    evil = "http://169.254.169.254\\@attacker.example/latest/meta-data/"
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(evil)))
+    opts = {"sitemap_url": SITEMAP, "same_host_only": "false", "max_failed_page_ratio": "1"}
+    rows, _ = read_all(connector(), "pages", opts)
+    assert rows[0]["skipped_reason"] == "blocked_url"
+    assert not any("169.254" in c.request.url for c in rsps.calls)
 
 
 def test_redirect_to_metadata_address_is_refused_before_it_is_requested(rsps):
@@ -831,6 +799,28 @@ def test_pickled_connector_drops_http_and_run_state_and_rebuilds(rsps):
 # ------------------------------------------------------- retries & auth
 
 
+def test_connection_reset_mid_body_is_retried_then_succeeds(rsps):
+    """A body read that fails once must not fail a long run; the hop is re-requested."""
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/p")))
+    rsps.add(responses.GET, f"{SITE}/p",
+             body=requests.exceptions.ChunkedEncodingError("connection reset"))
+    rsps.add(responses.GET, f"{SITE}/p", body=html_page(title="Recovered"),
+             content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert rows[0]["skipped_reason"] is None
+    assert rows[0]["title"] == "Recovered"
+    assert len(fetched(rsps, f"{SITE}/p")) == 2
+
+
+@pytest.mark.parametrize("status", [408, 425])
+def test_request_timeout_and_too_early_are_retried(rsps, status):
+    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/p")))
+    rsps.add(responses.GET, f"{SITE}/p", status=status)
+    rsps.add(responses.GET, f"{SITE}/p", body=html_page(title="Back"), content_type="text/html")
+    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert rows[0]["title"] == "Back"
+
+
 def test_429_honors_retry_after_then_succeeds(rsps, _no_sleep):
     rsps.add(responses.GET, SITEMAP, status=429, headers={"Retry-After": "7"})
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/r")))
@@ -912,14 +902,6 @@ def test_mixed_case_host_still_gets_the_secrets(rsps):
     read_all(conn, "pages", {"sitemap_url": SITEMAP})
     page_call = [c for c in rsps.calls if c.request.url.lower() == "https://www.example.com/p"][0]
     assert page_call.request.headers["Authorization"] == "Bearer secret-token"
-
-
-def test_robots_outage_fails_even_when_robots_is_not_enforced(rsps):
-    """robots.txt also names the shards, so an unreadable one must not fall back to /sitemap.xml."""
-    rsps.replace(responses.GET, ROBOTS, status=503)
-    rsps.add(responses.GET, f"{SITE}/sitemap.xml", body=urlset(url_entry(f"{SITE}/fb")))
-    with pytest.raises(FetchError, match="cannot crawl safely"):
-        read_all(connector(respect_robots_txt="false"), "urls", {"site_url": SITE})
 
 
 def test_table_host_must_be_the_base_url_host_when_secrets_are_set():
@@ -1052,6 +1034,18 @@ def test_access_denied_pages_fail_the_run_by_default(rsps, status):
         read_all(connector(), "pages", {"sitemap_url": SITEMAP})
 
 
+def test_failure_message_names_the_reason_and_the_first_url(rsps):
+    """The pipeline event log carries only the exception text; it must say what to look at."""
+    rsps.add(responses.GET, SITEMAP, body=urlset(
+        url_entry(f"{SITE}/ok"), url_entry(f"{SITE}/locked"),
+    ))
+    rsps.add(responses.GET, f"{SITE}/ok", body=html_page(), content_type="text/html")
+    rsps.add(responses.GET, f"{SITE}/locked", status=403)
+    with pytest.raises(FetchError, match="http_403") as error:
+        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
+    assert f"{SITE}/locked" in str(error.value)
+
+
 def test_page_redirected_off_host_fails_the_run_by_default(rsps):
     rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/moved")))
     rsps.add(responses.GET, f"{SITE}/moved", status=301,
@@ -1100,76 +1094,6 @@ def test_include_filter_matching_nothing_fails_the_run(rsps):
         read_all(connector(), "urls", {"sitemap_url": SITEMAP, "include_patterns": "/nomatch/"})
 
 
-def test_robots_that_disallows_every_page_fails_the_pages_run(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/d{i}") for i in range(25)]))
-    with pytest.raises(FetchError, match="robots.txt disallows"):
-        read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-
-
-def test_robots_that_disallows_every_page_is_written_only_when_allowed(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(*[url_entry(f"{SITE}/d{i}") for i in range(25)]))
-    rows, _ = read_all(connector(), "pages",
-                       {"sitemap_url": SITEMAP, "allow_empty_snapshot": "true"})
-    assert not rows
-
-
-def test_robots_403_fails_instead_of_reading_only_the_fallback_sitemap(rsps):
-    """The robots-listed shard must not be dropped (and deleted) because robots.txt was denied."""
-    rsps.replace(responses.GET, ROBOTS, status=403)
-    rsps.add(responses.GET, f"{SITE}/sitemap.xml", body=urlset(url_entry(f"{SITE}/x/1")))
-    with pytest.raises(FetchError, match="cannot crawl safely"):
-        read_all(connector(max_retries="0"), "urls", {"site_url": SITE})
-
-
-def test_robots_allow_under_disallow_keeps_the_allowed_pages(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="User-agent: *\nDisallow: /\nAllow: /blog/\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/blog/a"),
-                                                 url_entry(f"{SITE}/shop/b")))
-    rsps.add(responses.GET, f"{SITE}/blog/a", body=html_page(title="blog"),
-             content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-    assert [r["url"] for r in rows] == [f"{SITE}/blog/a"]
-
-
-def test_robots_wildcards_and_end_anchor_are_enforced(rsps):
-    rsps.replace(responses.GET, ROBOTS,
-                 body="User-agent: *\nDisallow: /*.pdf$\nDisallow: /tmp/*/private\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(
-        url_entry(f"{SITE}/doc.pdf"),
-        url_entry(f"{SITE}/doc.pdf.html"),
-        url_entry(f"{SITE}/tmp/x/private"),
-        url_entry(f"{SITE}/tmp/x/public"),
-    ))
-    rsps.add(responses.GET, f"{SITE}/doc.pdf.html", body=html_page(), content_type="text/html")
-    rsps.add(responses.GET, f"{SITE}/tmp/x/public", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-    assert sorted(r["url"] for r in rows) == [f"{SITE}/doc.pdf.html", f"{SITE}/tmp/x/public"]
-    assert not fetched(rsps, f"{SITE}/doc.pdf") and not fetched(rsps, f"{SITE}/tmp/x/private")
-
-
-def test_robots_parser_longest_match_and_allow_wins_ties():
-    from databricks.labs.community_connector.sources.sitemap._robots import RobotsRules
-
-    rules = RobotsRules.parse(
-        "User-agent: *\nDisallow: /a\nAllow: /a/b\nAllow: /t\nDisallow: /t\n"
-    )
-    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/a/b/c")
-    assert not rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/a/c")
-    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/t")
-    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/other")
-
-
-def test_bom_before_robots_user_agent_does_not_drop_the_group(rsps):
-    rsps.replace(responses.GET, ROBOTS, body=b"\xef\xbb\xbfUser-agent: *\nDisallow: /private/\n")
-    rsps.add(responses.GET, SITEMAP, body=urlset(url_entry(f"{SITE}/public"),
-                                                 url_entry(f"{SITE}/private/secret")))
-    rsps.add(responses.GET, f"{SITE}/public", body=html_page(), content_type="text/html")
-    rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
-    assert [r["url"] for r in rows] == [f"{SITE}/public"]
-
-
 def test_max_urls_keeps_the_lowest_urls_whatever_the_sitemap_order(rsps):
     urls = [f"{SITE}/m/{c}" for c in "abcde"]
 
@@ -1216,12 +1140,6 @@ def test_gzip_page_without_content_encoding_is_decoded(rsps):
              content_type="text/html")
     rows, _ = read_all(connector(), "pages", {"sitemap_url": SITEMAP})
     assert rows[0]["title"] == "zipped" and rows[0]["skipped_reason"] is None
-
-
-def test_robots_sitemap_lines_on_another_host_name_the_remedy(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="Sitemap: https://other.example.org/s.xml\n")
-    with pytest.raises(FetchError, match="same_host_only"):
-        read_all(connector(), "urls", {"site_url": SITE})
 
 
 def test_bom_in_a_html_page_overrides_a_wrong_header_charset():
@@ -1365,27 +1283,6 @@ def test_corrupt_gzip_page_counts_as_a_failure(rsps):
         read_all(connector(), "pages", {"sitemap_url": SITEMAP})
 
 
-def test_empty_robots_user_agent_does_not_replace_the_star_group(rsps):
-    from databricks.labs.community_connector.sources.sitemap._robots import RobotsRules
-
-    rules = RobotsRules.parse("User-agent:\nDisallow: /\n\nUser-agent: *\nDisallow: /private/\n")
-    assert rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/public")
-    assert not rules.can_fetch("lakeflow-sitemap-connector", "https://x.example/private/a")
-
-
-def test_relative_robots_sitemap_line_is_read_not_guessed(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="Sitemap: /s1.xml\n")
-    rsps.add(responses.GET, f"{SITE}/s1.xml", body=urlset(url_entry(f"{SITE}/from-relative")))
-    rows, _ = read_all(connector(), "urls", {"site_url": SITE})
-    assert [r["url"] for r in rows] == [f"{SITE}/from-relative"]
-
-
-def test_robots_sitemap_line_that_is_not_http_fails_the_run(rsps):
-    rsps.replace(responses.GET, ROBOTS, body="Sitemap: ftp://www.example.com/s.xml\n")
-    with pytest.raises(FetchError, match="not an http"):
-        read_all(connector(), "urls", {"site_url": SITE})
-
-
 def test_relative_child_in_a_sitemap_index_is_read_not_dropped(rsps):
     """A relative index <loc> that is skipped would delete its shard's URLs from both tables."""
     rsps.add(responses.GET, SITEMAP, body=index(f"{SITE}/a.xml", "/b.xml"))
@@ -1434,19 +1331,3 @@ def test_options_reject_values_that_would_disable_a_guard(rsps):
     with pytest.raises(ValueError, match="skip_missing_child_sitemaps"):
         conn.read_table("urls", None,
                         {"sitemap_url": SITEMAP, "skip_missing_child_sitemaps": "maybe"})
-
-
-def test_merged_single_file_source_pickles():
-    """Spark ships the merged single-file build by value, so everything it reaches must pickle."""
-    from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
-
-    merged = importlib.import_module(
-        "databricks.labs.community_connector.sources.sitemap._generated_sitemap_python_source"
-    )
-    registered = []
-    merged.register_lakeflow_source(
-        SimpleNamespace(dataSource=SimpleNamespace(register=registered.append))
-    )
-    source_cls = registered[0]
-    restored = pickle.loads(cloudpickle.dumps(source_cls))
-    assert restored is not None

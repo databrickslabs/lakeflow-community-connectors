@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 @dataclass
 class _Group:
     agents: list = field(default_factory=list)  # lowercased product tokens, "*" included
-    rules: list = field(default_factory=list)  # (is_allow, pattern) in file order
+    rules: list = field(default_factory=list)  # (is_allow, pattern, compiled) in file order
     crawl_delay: Optional[float] = None
 
 
@@ -72,7 +72,7 @@ class RobotsRules:
             if name in ("allow", "disallow"):
                 # An empty Disallow allows everything, so it adds no rule.
                 if value:
-                    current.rules.append((name == "allow", value))
+                    current.rules.append((name == "allow", value, _compile(value)))
             elif name == "crawl-delay":
                 try:
                     seconds = float(value)
@@ -96,8 +96,8 @@ class RobotsRules:
         best_length = -1
         allowed = True
         for group in self._selected(token):
-            for is_allow, pattern in group.rules:
-                if not _compile(pattern).match(path):
+            for is_allow, pattern, regex in group.rules:
+                if not regex.match(path):
                     continue
                 length = len(pattern)
                 if length > best_length or (length == best_length and is_allow):
