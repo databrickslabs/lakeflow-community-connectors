@@ -1077,7 +1077,12 @@ class TestDataQualityTables:
         )
         ids = {r["assetId"] for r in _read(conn, "dq_assets", domain_id=_SUB)}
         assert ids == {_CAT, "a1", "a2"}
-        tokens = [p.get("continuationToken") for _, p in conn._session.to("/assets$")]
+        calls = list(conn._session.to("/assets$"))
+        assert all(
+            p["api-version"] == "2026-01-12-preview" and p["dataProductId"] == _ZERO
+            for _, p in calls
+        )
+        tokens = [p.get("continuationToken") for _, p in calls]
         assert tokens == [None, "t1", "t2"]
 
     def test_repeated_continuation_token_raises(self):
