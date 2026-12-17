@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-17T11:19:54.125210Z",
+  "endpoints": [
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/businessdomains",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/businessdomains?api-version=2026-03-20-preview",
+      "status": "validated",
+      "calls": 16,
+      "matched": 16,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataAssets/{dataAssetId}",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000001?api-version=2026-03-20-preview&includeExtendedProperties=false&includeLineage=false",
+      "status": "mismatched",
+      "calls": 8,
+      "matched": 0,
+      "mismatched": 8,
+      "no_spec": 0,
+      "issues": [
+        "status_code: live=200 spec=404",
+        "top-level keys in live missing from spec: ['id', 'isMigrated', 'name', 'source', 'systemData']"
+      ]
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataProducts",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts?api-version=2026-03-20-preview&top=100&domainId=00000000-0000-0000-0000-000000000002&skip=0",
+      "status": "validated",
+      "calls": 27,
+      "matched": 27,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataProducts/{dataProductId}/relationships",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000003/relationships?api-version=2026-03-20-preview&entityType=DATAASSET",
+      "status": "validated",
+      "calls": 24,
+      "matched": 24,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/terms",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/terms?api-version=2026-03-20-preview&top=100&domainId=00000000-0000-0000-0000-000000000002&skip=0",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/assets",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000002/assets?api-version=2026-01-12-preview&dataProductId=00000000-0000-0000-0000-000000000004",
+      "status": "validated",
+      "calls": 24,
+      "matched": 24,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/rules",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/rules?api-version=2026-01-12-preview",
+      "status": "validated",
+      "calls": 8,
+      "matched": 8,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/snapshots",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/snapshots?api-version=2026-01-12-preview",
+      "status": "validated",
+      "calls": 8,
+      "matched": 8,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 8,
+    "endpoints_validated": 7,
+    "endpoints_mismatched": 1,
+    "endpoints_missing_spec": 0
+  }
+}

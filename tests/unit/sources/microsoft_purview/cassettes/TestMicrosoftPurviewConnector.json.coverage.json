@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/businessdomains",
+      "count": 16,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000001",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version",
+          "includeExtendedProperties",
+          "includeLineage"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000006",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version",
+          "includeExtendedProperties",
+          "includeLineage"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts",
+      "count": 27,
+      "param_shapes": [
+        [
+          "api-version",
+          "domainId",
+          "skip",
+          "top"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000007/relationships",
+      "count": 12,
+      "param_shapes": [
+        [
+          "api-version",
+          "entityType"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000003/relationships",
+      "count": 12,
+      "param_shapes": [
+        [
+          "api-version",
+          "entityType"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/terms",
+      "count": 3,
+      "param_shapes": [
+        [
+          "api-version",
+          "domainId",
+          "skip",
+          "top"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/assets",
+      "count": 12,
+      "param_shapes": [
+        [
+          "api-version",
+          "dataProductId"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000007/data-assets/00000000-0000-0000-0000-000000000006/rules",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000007/data-assets/00000000-0000-0000-0000-000000000006/snapshots",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/rules",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/snapshots",
+      "count": 4,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000002/assets",
+      "count": 12,
+      "param_shapes": [
+        [
+          "api-version",
+          "dataProductId"
+        ]
+      ]
+    }
+  ]
+}
