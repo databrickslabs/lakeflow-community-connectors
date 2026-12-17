@@ -1603,4 +1603,3 @@ class TestSimulatorMatchesLiveShapes:
             assert set(resp.json()["error"]) == {
                 "code", "message", "details", "target", "innererror"
             }
-
