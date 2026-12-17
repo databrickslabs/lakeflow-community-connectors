@@ -1273,25 +1273,51 @@ def register_lakeflow_source(spark):
         return refs, head_target, head_sha
 
 
-    @contextmanager
-    def _git_deadline(proc: subprocess.Popen, fired: threading.Event) -> Iterator[None]:
-        """Kill git if one read from it stays blocked for GIT_TIMEOUT_SECONDS.
+    class _GitWatchdog:
+        """Kills git when one blocking read from it stays blocked for GIT_TIMEOUT_SECONDS.
 
-        Armed only around the read: the time a consumer spends between reads is not git's time,
-        and a slow consumer must not get a healthy git killed.
+        One thread per git process, armed only around each read. The time a consumer spends
+        between reads is not git's time, and a slow consumer must not get a healthy git killed.
         """
 
-        def _kill() -> None:
-            fired.set()
-            proc.kill()
+        def __init__(self, proc: subprocess.Popen, fired: threading.Event) -> None:
+            self._proc = proc
+            self._fired = fired
+            self._cond = threading.Condition()
+            self._due: Optional[float] = None
+            self._closed = False
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
 
-        timer = threading.Timer(GIT_TIMEOUT_SECONDS, _kill)
-        timer.daemon = True
-        timer.start()
-        try:
-            yield
-        finally:
-            timer.cancel()
+        def _run(self) -> None:
+            with self._cond:
+                while not self._closed:
+                    if self._due is None:
+                        self._cond.wait()
+                        continue
+                    remaining = self._due - time.monotonic()
+                    if remaining > 0:
+                        self._cond.wait(remaining)
+                        continue
+                    self._due = None
+                    self._fired.set()
+                    self._proc.kill()
+
+        def __enter__(self) -> None:
+            with self._cond:
+                self._due = time.monotonic() + GIT_TIMEOUT_SECONDS
+                self._cond.notify()
+
+        def __exit__(self, *exc_info) -> None:
+            with self._cond:
+                self._due = None
+                self._cond.notify()
+
+        def close(self) -> None:
+            with self._cond:
+                self._closed = True
+                self._cond.notify()
+            self._thread.join()
 
 
     class GitRepo:
@@ -1452,16 +1478,24 @@ def register_lakeflow_source(spark):
                     self._argv(args), stdout=subprocess.PIPE, stderr=stderr_file, env=self._env
                 )
                 timed_out = threading.Event()
+                watchdog = _GitWatchdog(proc, timed_out)
                 pending = b""
+                finished = False
                 try:
                     while True:
-                        with _git_deadline(proc, timed_out):
+                        with watchdog:
                             chunk = proc.stdout.read(1 << 16)
                         if not chunk:
+                            finished = True
                             break
                         *complete, pending = (pending + chunk).split(b"\0")
                         yield from complete
                 finally:
+                    watchdog.close()
+                    if not finished:
+                        # The consumer stopped early. Git may be blocked on a full pipe, and
+                        # waiting for it would have no time limit.
+                        proc.kill()
                     proc.stdout.close()
                     return_code = proc.wait()
                 # Decided after the process ends, so a timeout or a git failure is reported as such
@@ -1496,11 +1530,10 @@ def register_lakeflow_source(spark):
                     env=self._env,
                 )
                 timed_out = threading.Event()
+                watchdog = _GitWatchdog(proc, timed_out)
 
                 def read(sha: str) -> bytes:
-                    # Each blocking call is bounded on its own; the consumer's time between blobs
-                    # is not counted.
-                    with _git_deadline(proc, timed_out):
+                    with watchdog:
                         try:
                             proc.stdin.write(f"{sha}\n".encode("ascii"))
                             proc.stdin.flush()
@@ -1533,6 +1566,7 @@ def register_lakeflow_source(spark):
                 try:
                     yield read
                 finally:
+                    watchdog.close()
                     try:
                         proc.stdin.close()
                     except OSError:

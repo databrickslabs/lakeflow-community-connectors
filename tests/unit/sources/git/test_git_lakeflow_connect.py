@@ -826,13 +826,13 @@ def test_pinned_pages_after_the_first_do_not_fetch_again(tmp_path, monkeypatch):
 def test_consumer_time_between_records_does_not_count_against_the_git_timeout(monkeypatch):
     # The timeout bounds git, not the consumer. Spark writing rows is slower than git here.
     repo = GitRepo("https://example.com/org/repo.git", GitAuth())
-    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(repo, "_ensure_mirror", lambda: None)
     monkeypatch.setattr(repo, "_argv", lambda args: ["sh", "-c", "printf 'a\\0b\\0c\\0d\\0'"])
 
     records = []
     for record in repo.stream_nul_records(["ls-tree"]):
-        time.sleep(0.3)
+        time.sleep(0.4)  # four records take 1.6 s, longer than the timeout
         records.append(record)
 
     assert records == [b"a", b"b", b"c", b"d"]
@@ -844,16 +844,27 @@ def test_consumer_time_between_blobs_does_not_count_against_the_git_timeout(
     source = _init_repo(tmp_path / "src")
     for i in range(4):
         _commit(source, f"blob {i}", files={f"f{i}.txt": f"content {i}"})
-    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 1.0)
     options = {"repo_url": _url(source), "include_content": "true"}
 
     rows = []
     for row in GitLakeflowConnect({}).read_table("files", {}, options)[0]:
-        time.sleep(0.3)  # the consumer is slower than git, and the total exceeds the timeout
+        time.sleep(0.4)  # four rows take 1.6 s, longer than the timeout
         rows.append(row)
 
     assert sorted(r["path"] for r in rows) == ["f0.txt", "f1.txt", "f2.txt", "f3.txt"]
     assert all(r["content_skipped_reason"] is None for r in rows)
+
+
+def test_blob_read_stops_at_the_timeout_with_a_timeout_error(monkeypatch):
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    monkeypatch.setattr(_git_cli, "GIT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(repo, "_ensure_mirror", lambda: None)
+    monkeypatch.setattr(repo, "_argv", lambda args: ["sleep", "5"])
+
+    with pytest.raises(GitCommandError, match="cat-file timed out"):
+        with repo.blob_reader() as read:
+            read("0" * 40)
 
 
 def test_streaming_git_read_stops_at_the_timeout_with_a_timeout_error(monkeypatch):

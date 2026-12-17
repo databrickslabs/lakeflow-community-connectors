@@ -174,7 +174,7 @@ git rev-parse --verify --quiet --end-of-options <ref>^{commit}
 git ls-tree -r -l -z <commit>
 ```
 
-Each entry is `<mode> SP <type> SP <sha> SP+ <size>\t<path>\0`, with `-` as the size for submodules. The output is streamed through a pipe and split on NUL, so the whole listing is never held in memory. The process is killed after the 900-second timeout. Paths that fail `include_paths` or `exclude_paths` are dropped here, before any blob is requested.
+Each entry is `<mode> SP <type> SP <sha> SP+ <size>\t<path>\0`, with `-` as the size for submodules. The output is streamed through a pipe and split on NUL, so the whole listing is never held in memory. The process is killed when one read from it waits longer than the 900-second timeout; the time a consumer spends between rows is not counted. Paths that fail `include_paths` or `exclude_paths` are dropped here, before any blob is requested.
 
 ### File contents
 
@@ -186,7 +186,7 @@ With `include_content`, one `git cat-file --batch` process serves every blob of 
 
 ### Errors and timeouts
 
-Each git command has a 900-second timeout. A non-zero exit raises `GitCommandError` with the exit code and stderr. Stderr passes through the redaction filter, which replaces the token, its Basic-encoded form, and the SSH key with `***`. Git is not retried: a failed fetch or walk raises. An empty repository (no branches or tags) produces no rows and converges.
+Each `fetch`, `ls-remote` and history walk has a 900-second timeout. A streamed `ls-tree` or `cat-file` is bounded by 900 seconds per read from git, not in total. A non-zero exit raises `GitCommandError` with the exit code and stderr. Stderr passes through the redaction filter, which replaces the token, its Basic-encoded form, and the SSH key with `***`. Git is not retried: a failed fetch or walk raises. An empty repository (no branches or tags) produces no rows and converges.
 
 ## **Field Type Mapping**
 

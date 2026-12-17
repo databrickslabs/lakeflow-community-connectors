@@ -226,7 +226,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - `returned error: 301` (or 302, 307, 308) with `auth_type = https_token`: the repository was moved, and redirects are refused so the token stays on `base_url`. Set `repo_url` to the new address.
 - `Host key verification failed`: add the host's current `known_hosts` line to `ssh_known_hosts`.
 - `does not resolve to a commit`: the `ref` option names something that is not a commit in the repository.
-- A git command that runs longer than 15 minutes is stopped and raises a timeout error. A fetch pulls every branch and tag of its mirror, so `branches` does not shorten it. A slow history walk can be narrowed with `branches` or split across tables.
+- A `fetch`, `ls-remote` or history walk that runs longer than 15 minutes is stopped and raises a timeout error. A fetch pulls every branch and tag of its mirror, so `branches` does not shorten it. A slow history walk can be narrowed with `branches` or split across tables. A streamed `files` listing is stopped only when one read from git waits longer than 15 minutes, so the listing as a whole has no limit.
 - `is missing from the mirror` or `not a tree object`: a mirror lacks an object it needs. Mirrors are rebuilt in every process, so rerun the pipeline. If the error recurs, report it with the repository URL.
 
 ## Performance
@@ -290,7 +290,7 @@ Example table configuration:
 - `ssh_key` has not been tested against a live SSH server in this release; the unit tests cover its URL validation, key-file permissions and host-key settings only.
 - A commit or tag message that contains a NUL byte is read only up to that byte. Git's own porcelain never writes one, but plumbing commands such as `git hash-object` can, and the connector does not flag the shortened message.
 - A branch or tag whose name is not valid UTF-8 makes every `refs`, `tags` and history read fail with an error that says so. Rename the ref to read the repository.
-- A git command that runs longer than 15 minutes is stopped as a whole, including the time the pipeline takes to consume its rows. A very large first fetch, or a `files` read with `include_content` on a very large tree, can therefore never finish within that limit.
+- A `fetch`, `ls-remote` or history walk that runs longer than 15 minutes is stopped as a whole. A streamed `files` listing and its blob reads are stopped only when one read from git waits longer than 15 minutes; the time the pipeline spends between rows is not counted. A very large first fetch still cannot finish within that limit.
 
 ## References
 
