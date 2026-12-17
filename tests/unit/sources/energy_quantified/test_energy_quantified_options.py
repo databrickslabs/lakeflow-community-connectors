@@ -73,17 +73,31 @@ def test_invalid_partition_days_raises_instead_of_using_default():
 # --------------------------------------------------------------------------- #
 
 
-def test_naive_datetime_start_date_is_taken_as_utc():
-    # Arrange: a datetime with no offset used to raise TypeError
-    # (naive vs aware comparison) in the partition split.
-    options = {**RANGE_OPTIONS, "start_date": "2026-05-01T00:00:00"}
+@pytest.mark.parametrize("start_date", ["2026-05-01T00:00:00", "2024-01-01T00:00:00+01:00"])
+def test_range_tables_reject_a_start_date_with_a_time(start_date):
+    # Arrange: range windows are whole days, so a time would be dropped
+    # (``+01:00`` midnight would be read from the day before).
+    options = {**RANGE_OPTIONS, "start_date": start_date}
+
+    # Act / Assert: on both paths.
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().get_partitions("timeseries", options)
+    with pytest.raises(ValueError, match="start_date"):
+        _make_connector().read_table("ohlc", {}, options)
+
+
+def test_instances_accepts_a_naive_datetime_start_date_as_utc(monkeypatch):
+    # Arrange: a datetime with no offset used to raise TypeError.
+    fake = FakeInstancesApi([])
+    monkeypatch.setattr(eq_module, "api_get", fake)
 
     # Act
-    partitions = _make_connector().get_partitions("timeseries", options)
+    _make_connector().read_table(
+        "instances", {}, {"curve_name": CURVE, "start_date": "2026-05-01T06:00:00"}
+    )
 
     # Assert
-    assert partitions[0]["begin"] == "2026-05-01"
-    assert partitions[-1]["end"] == INIT_DATE
+    assert fake.calls[0]["issued-at-earliest"] == "2026-05-01 06:00:00+00:00"
 
 
 @pytest.mark.parametrize("end_date", ["2026-05-10T12:00:00Z", "2026-05-10 12:00"])
@@ -127,7 +141,7 @@ def _patch_range_fetch(monkeypatch, table_name: str, calls: list) -> None:
     monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, f"_fetch_{table_name}", fake_fetch)
 
 
-@pytest.mark.parametrize("table_name", ["timeseries", "srmc"])
+@pytest.mark.parametrize("table_name", ["ohlc", "srmc"])
 def test_range_table_resumed_from_middle_cursor_reads_only_newer_days(monkeypatch, table_name):
     # Arrange
     calls: list[tuple[str, str]] = []

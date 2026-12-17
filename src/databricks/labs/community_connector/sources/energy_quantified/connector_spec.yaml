@@ -35,6 +35,7 @@ external_options_allowlist: >
   end_date,
   timezone,
   lookback_days,
+  tag_max_age_days,
   partition_days,
   max_records_per_batch,
   limit,

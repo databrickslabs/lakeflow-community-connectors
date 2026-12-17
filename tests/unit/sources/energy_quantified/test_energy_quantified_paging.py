@@ -366,7 +366,7 @@ def _daily_rows(begin: str, end: str) -> list[dict]:
     return rows
 
 
-@pytest.mark.parametrize("table_name", ["timeseries", "ohlc", "srmc"])
+@pytest.mark.parametrize("table_name", ["ohlc", "srmc"])
 def test_range_table_cap_does_not_skip_rest_of_window(monkeypatch, table_name):
     # Arrange: 10-day windows, cap of 3 rows -> the cap lands mid-window.
     cursor_field = TABLE_METADATA[table_name]["cursor_field"]

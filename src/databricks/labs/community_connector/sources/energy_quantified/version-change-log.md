@@ -9,7 +9,7 @@ Newest releases first. Versions match `version` in `sources/energy_quantified/py
 - **Source:** Energy Quantified (REST API at `https://app.energyquantified.com/api`).
 - **Connection:** API key, sent as the `X-API-Key` header.
 - **Tables (6):** `curves`, `instances`, `ohlc`, `periods`, `srmc` and `timeseries`.
-- **Ingestion types:** `append` (4), `cdc` (1), `snapshot` (1).
+- **Ingestion types:** `append` (3), `cdc` (2), `snapshot` (1).
 
 ### Compatibility
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.

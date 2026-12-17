@@ -285,3 +285,134 @@ def test_range_tables_have_a_finite_default_batch_cap(monkeypatch):
 
     # Assert: the batch stopped after the first window instead of reading them all.
     assert offset == {"cursor": "2026-04-11"}
+
+
+# --------------------------------------------------------------------------- #
+# Round 4: stale tag marks, response shapes, timeseries cdc, periods lookback
+# --------------------------------------------------------------------------- #
+
+
+def test_a_stopped_tag_no_longer_holds_the_floor_back(monkeypatch):
+    # Arrange: tag ``old`` stopped on 2026-04-01; ``ec`` runs to 2026-05-17.
+    published = [_instance("2026-04-01 00:00:00+00:00", tag="old")] + [
+        _instance(f"2026-05-{day:02d} 00:00:00+00:00", tag="ec") for day in range(1, 18)
+    ]
+    fake = FakeInstancesApi(published)
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    _, offset = _drain(_make_connector(), "instances", {**OPTIONS, "start_date": "2026-03-01"})
+
+    # Act: a second sync with no new data.
+    fake.calls.clear()
+    rows, again = _drain(_make_connector(), "instances", OPTIONS, offset)
+
+    # Assert: the stale mark was dropped, so the floor is within 7 days
+    # of the newest mark and the empty sync is one cheap request.
+    assert set(offset["tags"]) == {"ec"}
+    assert offset["issued"] == "2026-05-17 00:00:00+00:00"
+    assert not rows and again == offset
+    assert len(fake.calls) == 1
+
+
+def test_tag_max_age_days_keeps_older_marks(monkeypatch):
+    # Arrange
+    published = [
+        _instance("2026-05-01 00:00:00+00:00", tag="slow"),
+        _instance("2026-05-17 00:00:00+00:00", tag="ec"),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+
+    # Act
+    _, offset = _drain(_make_connector(), "instances", {**OPTIONS, "tag_max_age_days": "30"})
+
+    # Assert
+    assert set(offset["tags"]) == {"slow", "ec"}
+
+
+def test_non_list_instances_body_raises(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", lambda *a, **k: {"message": "unexpected"})
+
+    # Act / Assert: never treated as an empty page that moves the cursor.
+    with pytest.raises(RuntimeError, match="JSON array"):
+        _make_connector().read_table("instances", {}, OPTIONS)
+
+
+def test_timeseries_is_cdc_sequenced_by_fetched_at(monkeypatch):
+    # Arrange
+    body = {"curve": {"name": CURVE}, "data": [{"d": "2026-05-01 00:00Z", "v": 1.0}]}
+    monkeypatch.setattr(eq_module, "api_get", lambda *a, **k: body)
+
+    # Act
+    rows = _make_connector()._fetch_timeseries(  # pylint: disable=protected-access
+        {"curve_name": CURVE}, "2026-05-01", "2026-05-02"
+    )
+
+    # Assert
+    meta = EnergyQuantifiedLakeflowConnect({"api_key": "k"}).read_table_metadata("timeseries", {})
+    assert meta["ingestion_type"] == "cdc"
+    assert meta["cursor_field"] == "fetched_at"
+    assert rows[0]["fetched_at"]
+
+
+@pytest.mark.parametrize("table_name", ["timeseries", "periods"])
+def test_lookback_applies_from_a_saved_cursor_only(table_name):
+    # Arrange
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "lookback_days": "7"}
+    connector = _make_connector()
+
+    # Act: the first streaming batch (``initialOffset`` is ``{}``) and a resumed one.
+    first = connector.get_partitions(table_name, options, {}, {"cursor": INIT_DATE})
+    resumed = connector.get_partitions(
+        table_name, options, {"cursor": "2026-05-15"}, {"cursor": INIT_DATE}
+    )
+
+    # Assert
+    assert first[0]["begin"] == "2026-05-01"
+    assert resumed[0]["begin"] == "2026-05-08"
+
+
+def test_range_fetchers_cover_exactly_the_range_tables():
+    # Arrange
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
+        RANGE_TABLE_TIME_FIELDS,
+    )
+
+    # Act / Assert: the dispatch map and the range-table list stay in step.
+    connector = _make_connector()
+    for table in RANGE_TABLE_TIME_FIELDS:
+        assert callable(connector._range_fetcher(table))  # pylint: disable=protected-access
+    with pytest.raises(ValueError):
+        connector._range_fetcher("instances")  # pylint: disable=protected-access
+
+
+def test_retry_warning_names_the_url(monkeypatch, caplog):
+    # Arrange
+    from databricks.labs.community_connector.sources.energy_quantified import (  # pylint: disable=import-outside-toplevel
+        energy_quantified_utils as eq_utils,
+    )
+    import requests  # pylint: disable=import-outside-toplevel
+
+    ok = requests.Response()
+    ok.status_code = 200
+    ok._content = b"[]"  # pylint: disable=protected-access
+    throttled = requests.Response()
+    throttled.status_code = 429
+    responses = [throttled, ok]
+
+    class Session:
+        def get(self, *_a, **_k):
+            return responses.pop(0)
+
+    class Limiter:
+        def wait(self):
+            return None
+
+    monkeypatch.setattr(eq_utils.time, "sleep", lambda _s: None)
+    url = "https://app.energyquantified.com/api/metadata/curves/"
+
+    # Act
+    with caplog.at_level("WARNING", logger=eq_utils.__name__):
+        eq_utils.request_with_retry(Session(), "GET", url, rate_limiter=Limiter())
+
+    # Assert
+    assert url in caplog.text

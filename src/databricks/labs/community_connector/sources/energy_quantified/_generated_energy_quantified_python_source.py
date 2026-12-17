@@ -777,6 +777,7 @@ def register_lakeflow_source(spark):
                 StructField("frequency", StringType(), True),
                 StructField("timezone", StringType(), True),
                 StructField("curve", EMBEDDED_CURVE_STRUCT, True),
+                StructField("fetched_at", StringType(), False),
             ]
         ),
         # ---- /instances/{curve_name}/ ----
@@ -888,8 +889,11 @@ def register_lakeflow_source(spark):
         },
         "timeseries": {
             "primary_keys": ["curve_name", "datetime"],
-            "cursor_field": "datetime",
-            "ingestion_type": "append",
+            # cdc with a lookback, like ``periods``: forecast and actual
+            # values can be revised or published late, so recent days are
+            # re-read and the newest read (``fetched_at``) wins.
+            "cursor_field": "fetched_at",
+            "ingestion_type": "cdc",
         },
         "instances": {
             "primary_keys": ["curve_name", "issued", "tag", "datetime"],
@@ -981,6 +985,14 @@ def register_lakeflow_source(spark):
     # (notably outages), so we re-scan a small recent window to catch
     # updates.  Seven days matches the recommendation in the api_doc.
     DEFAULT_LOOKBACK_DAYS = 7
+
+    # CDC range tables re-read ``lookback_days`` before a saved cursor.
+    LOOKBACK_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+
+    # ``instances`` per-tag marks: a mark more than this many days behind the
+    # newest one is dropped, so the query floor never trails further than
+    # this.  Tune with the ``tag_max_age_days`` table option.
+    DEFAULT_TAG_MAX_AGE_DAYS = 7
 
     # Default partition window for range-query tables.  Each partition
     # covers up to this many days of data; tune via the
@@ -1421,7 +1433,7 @@ def register_lakeflow_source(spark):
 
 
     def _sleep_with_retry_after(
-        resp: requests.Response | None, attempt: int, backoff: float, reason: str
+        resp: requests.Response | None, attempt: int, backoff: float, reason: str, url: str
     ) -> float:
         """Sleep before retrying, honouring ``Retry-After`` when present.
 
@@ -1439,7 +1451,9 @@ def register_lakeflow_source(spark):
         # Hard cap so a misbehaving Retry-After header can't stall the run.
         wait = min(wait, 64.0)
         _LOG.warning(
-            "Energy Quantified request failed (%s); retry %d of %d in %.2fs",
+            # The API key is sent in a header, so the URL is safe to log.
+            "Energy Quantified request to %s failed (%s); retry %d of %d in %.2fs",
+            url,
             reason,
             attempt + 1,
             MAX_RETRIES - 1,
@@ -1489,12 +1503,14 @@ def register_lakeflow_source(spark):
             ) as exc:
                 if is_last_attempt:
                     raise
-                backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__)
+                backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__, url)
                 continue
             if resp.status_code not in RETRIABLE_STATUS_CODES:
                 return resp
             if not is_last_attempt:
-                backoff = _sleep_with_retry_after(resp, attempt, backoff, f"HTTP {resp.status_code}")
+                backoff = _sleep_with_retry_after(
+                    resp, attempt, backoff, f"HTTP {resp.status_code}", url
+                )
 
         # Exhausted retries — return the last response so the caller can
         # surface the failure detail in its RuntimeError.
@@ -1802,8 +1818,8 @@ def register_lakeflow_source(spark):
             max_records_per_batch (optional)
                 Admission-control cap on records returned per call, for
                 ``instances`` (default 50,000; ``0`` removes it) and for
-                range tables on the single-driver path (``read_table``, no
-                default).  Batches are cut only between whole instances /
+                range tables on the single-driver path (``read_table``,
+                default 50,000).  Batches are cut only between whole instances /
                 windows.  Partitioned reads ignore it; their batch size is
                 set by ``partition_days``.
         """
@@ -1945,12 +1961,12 @@ def register_lakeflow_source(spark):
             if start_offset is None and end_offset is None:
                 # Batch mode — cover the full user-supplied range, clamped
                 # at the init-time cap.
-                start = self._resolve_start_date(table_options)
+                start = self._resolve_range_start_date(table_options)
                 end = min(self._resolve_end_date(table_options), self._init_date)
             else:
                 start = (start_offset or {}).get("cursor")
                 if not start:
-                    start = self._resolve_start_date(table_options)
+                    start = self._resolve_range_start_date(table_options)
                 end = (end_offset or {}).get("cursor", self._init_date)
                 # Spark's micro-batch loop terminates by feeding the prior
                 # end_offset back as start_offset. When the two match,
@@ -1960,11 +1976,12 @@ def register_lakeflow_source(spark):
                 if start == end:
                     return []
                 # CDC tables widen the window backward by ``lookback_days``
-                # to catch revisions to recently opened intervals.
-                if table_name == "periods":
+                # to catch revisions, but only from a saved cursor: a first
+                # sync starts at ``start_date`` (``initialOffset`` is ``{}``).
+                if table_name in LOOKBACK_TABLES and (start_offset or {}).get("cursor"):
                     lookback = parse_bounded_int_option(
-                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
-                )
+                        table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+                    )
                     start = _subtract_days_iso_date(start, lookback)
 
             if not start or not end or start >= end:
@@ -2171,22 +2188,42 @@ def register_lakeflow_source(spark):
                     "highs": _format_marks(highs),
                 }
                 return iter(walk.records), offset
-            return self._finish_instances_window(start_offset, since_dt, marks, highs, walk.records)
+            return self._finish_instances_window(
+                start_offset,
+                since_dt,
+                _merge_marks(marks, highs),
+                walk.records,
+                max_age=timedelta(days=self._tag_max_age_days(table_options)),
+            )
+
+        @staticmethod
+        def _tag_max_age_days(table_options: dict[str, str]) -> int:
+            return parse_bounded_int_option(
+                table_options, "tag_max_age_days", DEFAULT_TAG_MAX_AGE_DAYS, minimum=1
+            )
 
         @staticmethod
         def _finish_instances_window(
             start_offset: dict,
             since_dt: datetime,
-            marks: dict[str, datetime],
-            highs: dict[str, datetime],
+            new_marks: dict[str, datetime],
             records: list[dict],
+            *,
+            max_age: timedelta,
         ) -> tuple[Iterator[dict], dict]:
             """Advance the per-tag marks once a whole window has been read.
 
             ``issued`` becomes the oldest tag mark: it is the query's lower
-            bound, so every known tag is re-checked from its own mark.
+            bound, so every known tag is re-checked from its own mark.  A
+            mark more than ``max_age`` behind the newest one (a tag that
+            stopped, or was filtered out with ``tags`` / ``exclude_tags``)
+            is dropped, so the floor never trails by more than ``max_age``
+            and syncs don't re-download every other tag since then.  If such
+            a tag comes back, it is read from the floor onward.
             """
-            new_marks = _merge_marks(marks, highs)
+            if new_marks:
+                newest = max(new_marks.values())
+                new_marks = {tag: m for tag, m in new_marks.items() if m >= newest - max_age}
             floor = min(new_marks.values()) if new_marks else since_dt
             next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
             if next_offset == start_offset:
@@ -2265,7 +2302,12 @@ def register_lakeflow_source(spark):
                     rate_limiter=self._rate_limiter,
                     params={**params, "issued-at-latest": upper},
                 )
-                page = body if isinstance(body, list) else []
+                if not isinstance(body, list):
+                    raise RuntimeError(
+                        "Energy Quantified instances returned an unexpected response shape "
+                        f"({type(body).__name__}); expected a JSON array"
+                    )
+                page = body
                 oldest: datetime | None = None
                 new_in_page = 0
                 for ts_obj in page:
@@ -2367,8 +2409,8 @@ def register_lakeflow_source(spark):
             if since and since >= self._init_date:
                 return iter([]), start_offset
 
-            start = since or self._resolve_start_date(table_options)
-            if table_name == "periods" and since:
+            start = since or self._resolve_range_start_date(table_options)
+            if table_name in LOOKBACK_TABLES and since:
                 lookback = parse_bounded_int_option(
                     table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
                 )
@@ -2450,7 +2492,11 @@ def register_lakeflow_source(spark):
                 rate_limiter=self._rate_limiter,
                 params=params,
             )
-            return explode_timeseries_response(curve_name, body)
+            fetched_at = to_iso_datetime(datetime.now(timezone.utc))
+            return [
+                {**row, "fetched_at": fetched_at}
+                for row in explode_timeseries_response(curve_name, body)
+            ]
 
         def _fetch_ohlc(
             self,
@@ -2614,6 +2660,21 @@ def register_lakeflow_source(spark):
                     f"Table option 'start_date' is not an ISO 8601 date or datetime: {explicit!r}"
                 )
             return explicit
+
+        def _resolve_range_start_date(self, table_options: dict[str, str]) -> str:
+            """``start_date`` for the range tables: a date, not a datetime.
+
+            Range windows are whole days, so a time of day would be dropped
+            (``2024-01-01T00:00:00+01:00`` would be read from 2023-12-31).
+            ``instances`` still accepts a datetime (it bounds issue times).
+            """
+            start = self._resolve_start_date(table_options)
+            if not is_date_only(start):
+                raise ValueError(
+                    f"Table option 'start_date' must be a date (YYYY-MM-DD) for range tables, "
+                    f"got {start!r}. Range reads use whole days."
+                )
+            return start
 
         def _resolve_end_date(self, table_options: dict[str, str]) -> str:
             """Return ``end_date`` (exclusive, ``YYYY-MM-DD``), default today.

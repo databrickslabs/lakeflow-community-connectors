@@ -11,12 +11,15 @@ and four use range queries that map naturally to partitioned reads:
     | Table       | Ingestion  | Cursor   | Partitioned?                |
     +-------------+------------+----------+-----------------------------+
     | curves      | snapshot   | -        | No (single page sequence)   |
-    | timeseries  | append     | datetime | Yes (begin/end range)       |
+    | timeseries  | cdc        | datetime*| Yes (begin/end range)       |
     | instances   | append     | issued   | No (cursor walk-backward)   |
-    | periods     | cdc        | begin    | Yes (begin/end range)       |
+    | periods     | cdc        | begin*   | Yes (begin/end range)       |
     | ohlc        | append     | traded_at| Yes (begin/end range)       |
     | srmc        | append     | date     | Yes (begin/end range)       |
     +-------------+------------+----------+-----------------------------+
+
+    * The read range follows this field; the CDC sequence column
+      (``cursor_field``) is ``fetched_at``, the time the row was read.
 
 For partitioned tables the connector implements
 ``SupportsPartitionedStream`` so Spark can split a date range across
@@ -51,6 +54,8 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_PARTITION_DAYS,
     DEFAULT_RANGE_MAX_RECORDS,
+    DEFAULT_TAG_MAX_AGE_DAYS,
+    LOOKBACK_TABLES,
     MAX_CURVES_PAGE_SIZE,
     MAX_INSTANCES_LIMIT,
     MIN_CURVES_PAGE_SIZE,
@@ -188,8 +193,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         max_records_per_batch (optional)
             Admission-control cap on records returned per call, for
             ``instances`` (default 50,000; ``0`` removes it) and for
-            range tables on the single-driver path (``read_table``, no
-            default).  Batches are cut only between whole instances /
+            range tables on the single-driver path (``read_table``,
+            default 50,000).  Batches are cut only between whole instances /
             windows.  Partitioned reads ignore it; their batch size is
             set by ``partition_days``.
     """
@@ -331,12 +336,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if start_offset is None and end_offset is None:
             # Batch mode — cover the full user-supplied range, clamped
             # at the init-time cap.
-            start = self._resolve_start_date(table_options)
+            start = self._resolve_range_start_date(table_options)
             end = min(self._resolve_end_date(table_options), self._init_date)
         else:
             start = (start_offset or {}).get("cursor")
             if not start:
-                start = self._resolve_start_date(table_options)
+                start = self._resolve_range_start_date(table_options)
             end = (end_offset or {}).get("cursor", self._init_date)
             # Spark's micro-batch loop terminates by feeding the prior
             # end_offset back as start_offset. When the two match,
@@ -346,11 +351,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             if start == end:
                 return []
             # CDC tables widen the window backward by ``lookback_days``
-            # to catch revisions to recently opened intervals.
-            if table_name == "periods":
+            # to catch revisions, but only from a saved cursor: a first
+            # sync starts at ``start_date`` (``initialOffset`` is ``{}``).
+            if table_name in LOOKBACK_TABLES and (start_offset or {}).get("cursor"):
                 lookback = parse_bounded_int_option(
-                table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
-            )
+                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+                )
                 start = _subtract_days_iso_date(start, lookback)
 
         if not start or not end or start >= end:
@@ -557,22 +563,42 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 "highs": _format_marks(highs),
             }
             return iter(walk.records), offset
-        return self._finish_instances_window(start_offset, since_dt, marks, highs, walk.records)
+        return self._finish_instances_window(
+            start_offset,
+            since_dt,
+            _merge_marks(marks, highs),
+            walk.records,
+            max_age=timedelta(days=self._tag_max_age_days(table_options)),
+        )
+
+    @staticmethod
+    def _tag_max_age_days(table_options: dict[str, str]) -> int:
+        return parse_bounded_int_option(
+            table_options, "tag_max_age_days", DEFAULT_TAG_MAX_AGE_DAYS, minimum=1
+        )
 
     @staticmethod
     def _finish_instances_window(
         start_offset: dict,
         since_dt: datetime,
-        marks: dict[str, datetime],
-        highs: dict[str, datetime],
+        new_marks: dict[str, datetime],
         records: list[dict],
+        *,
+        max_age: timedelta,
     ) -> tuple[Iterator[dict], dict]:
         """Advance the per-tag marks once a whole window has been read.
 
         ``issued`` becomes the oldest tag mark: it is the query's lower
-        bound, so every known tag is re-checked from its own mark.
+        bound, so every known tag is re-checked from its own mark.  A
+        mark more than ``max_age`` behind the newest one (a tag that
+        stopped, or was filtered out with ``tags`` / ``exclude_tags``)
+        is dropped, so the floor never trails by more than ``max_age``
+        and syncs don't re-download every other tag since then.  If such
+        a tag comes back, it is read from the floor onward.
         """
-        new_marks = _merge_marks(marks, highs)
+        if new_marks:
+            newest = max(new_marks.values())
+            new_marks = {tag: m for tag, m in new_marks.items() if m >= newest - max_age}
         floor = min(new_marks.values()) if new_marks else since_dt
         next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
         if next_offset == start_offset:
@@ -651,7 +677,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 rate_limiter=self._rate_limiter,
                 params={**params, "issued-at-latest": upper},
             )
-            page = body if isinstance(body, list) else []
+            if not isinstance(body, list):
+                raise RuntimeError(
+                    "Energy Quantified instances returned an unexpected response shape "
+                    f"({type(body).__name__}); expected a JSON array"
+                )
+            page = body
             oldest: datetime | None = None
             new_in_page = 0
             for ts_obj in page:
@@ -753,8 +784,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if since and since >= self._init_date:
             return iter([]), start_offset
 
-        start = since or self._resolve_start_date(table_options)
-        if table_name == "periods" and since:
+        start = since or self._resolve_range_start_date(table_options)
+        if table_name in LOOKBACK_TABLES and since:
             lookback = parse_bounded_int_option(
                 table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
             )
@@ -836,7 +867,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             rate_limiter=self._rate_limiter,
             params=params,
         )
-        return explode_timeseries_response(curve_name, body)
+        fetched_at = to_iso_datetime(datetime.now(timezone.utc))
+        return [
+            {**row, "fetched_at": fetched_at}
+            for row in explode_timeseries_response(curve_name, body)
+        ]
 
     def _fetch_ohlc(
         self,
@@ -1000,6 +1035,21 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 f"Table option 'start_date' is not an ISO 8601 date or datetime: {explicit!r}"
             )
         return explicit
+
+    def _resolve_range_start_date(self, table_options: dict[str, str]) -> str:
+        """``start_date`` for the range tables: a date, not a datetime.
+
+        Range windows are whole days, so a time of day would be dropped
+        (``2024-01-01T00:00:00+01:00`` would be read from 2023-12-31).
+        ``instances`` still accepts a datetime (it bounds issue times).
+        """
+        start = self._resolve_start_date(table_options)
+        if not is_date_only(start):
+            raise ValueError(
+                f"Table option 'start_date' must be a date (YYYY-MM-DD) for range tables, "
+                f"got {start!r}. Range reads use whole days."
+            )
+        return start
 
     def _resolve_end_date(self, table_options: dict[str, str]) -> str:
         """Return ``end_date`` (exclusive, ``YYYY-MM-DD``), default today.

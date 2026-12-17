@@ -105,7 +105,7 @@ class RateLimiter:
 
 
 def _sleep_with_retry_after(
-    resp: requests.Response | None, attempt: int, backoff: float, reason: str
+    resp: requests.Response | None, attempt: int, backoff: float, reason: str, url: str
 ) -> float:
     """Sleep before retrying, honouring ``Retry-After`` when present.
 
@@ -123,7 +123,9 @@ def _sleep_with_retry_after(
     # Hard cap so a misbehaving Retry-After header can't stall the run.
     wait = min(wait, 64.0)
     _LOG.warning(
-        "Energy Quantified request failed (%s); retry %d of %d in %.2fs",
+        # The API key is sent in a header, so the URL is safe to log.
+        "Energy Quantified request to %s failed (%s); retry %d of %d in %.2fs",
+        url,
         reason,
         attempt + 1,
         MAX_RETRIES - 1,
@@ -173,12 +175,14 @@ def request_with_retry(
         ) as exc:
             if is_last_attempt:
                 raise
-            backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__)
+            backoff = _sleep_with_retry_after(None, attempt, backoff, type(exc).__name__, url)
             continue
         if resp.status_code not in RETRIABLE_STATUS_CODES:
             return resp
         if not is_last_attempt:
-            backoff = _sleep_with_retry_after(resp, attempt, backoff, f"HTTP {resp.status_code}")
+            backoff = _sleep_with_retry_after(
+                resp, attempt, backoff, f"HTTP {resp.status_code}", url
+            )
 
     # Exhausted retries — return the last response so the caller can
     # surface the failure detail in its RuntimeError.

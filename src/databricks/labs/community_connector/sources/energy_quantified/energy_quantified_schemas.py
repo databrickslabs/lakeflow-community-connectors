@@ -135,6 +135,7 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("frequency", StringType(), True),
             StructField("timezone", StringType(), True),
             StructField("curve", EMBEDDED_CURVE_STRUCT, True),
+            StructField("fetched_at", StringType(), False),
         ]
     ),
     # ---- /instances/{curve_name}/ ----
@@ -246,8 +247,11 @@ TABLE_METADATA: dict[str, dict] = {
     },
     "timeseries": {
         "primary_keys": ["curve_name", "datetime"],
-        "cursor_field": "datetime",
-        "ingestion_type": "append",
+        # cdc with a lookback, like ``periods``: forecast and actual
+        # values can be revised or published late, so recent days are
+        # re-read and the newest read (``fetched_at``) wins.
+        "cursor_field": "fetched_at",
+        "ingestion_type": "cdc",
     },
     "instances": {
         "primary_keys": ["curve_name", "issued", "tag", "datetime"],
@@ -339,6 +343,14 @@ API_BASE_URL = "https://app.energyquantified.com/api"
 # (notably outages), so we re-scan a small recent window to catch
 # updates.  Seven days matches the recommendation in the api_doc.
 DEFAULT_LOOKBACK_DAYS = 7
+
+# CDC range tables re-read ``lookback_days`` before a saved cursor.
+LOOKBACK_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+
+# ``instances`` per-tag marks: a mark more than this many days behind the
+# newest one is dropped, so the query floor never trails further than
+# this.  Tune with the ``tag_max_age_days`` table option.
+DEFAULT_TAG_MAX_AGE_DAYS = 7
 
 # Default partition window for range-query tables.  Each partition
 # covers up to this many days of data; tune via the

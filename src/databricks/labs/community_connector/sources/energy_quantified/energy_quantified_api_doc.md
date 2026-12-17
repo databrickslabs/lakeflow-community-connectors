@@ -91,7 +91,7 @@ Curves are **not static** — Energy Quantified publishes new curves as new data
 | Table | curve_type filter | Ingestion type | Notes |
 |---|---|---|---|
 | `curves` | (all) | `snapshot` | Catalog of available curves |
-| `timeseries` | `TIMESERIES`, `SCENARIO_TIMESERIES` | `append` | Main time-series fact data |
+| `timeseries` | `TIMESERIES`, `SCENARIO_TIMESERIES` | `cdc` | Main time-series fact data (re-read over `lookback_days`) |
 | `instances` | `INSTANCE` | `append` | Forecast instances (latest-first list) |
 | `periods` | `PERIOD` | `append` | Open-interval data |
 | `ohlc` | `OHLC` | `append` | Market OHLC records |
@@ -275,6 +275,7 @@ For `SCENARIO_TIMESERIES` curves (40 weather-year ensembles), `data` items use t
 | `unit` | string | From top-level `unit` |
 | `frequency` | string | From `resolution.frequency` |
 | `timezone` | string | Original timezone from response |
+| `fetched_at` | timestamp (UTC) | Added by the connector, not the API: when the row was read. Used as the CDC sequence column. |
 
 Scenario columns (`s[0]`…`s[39]`) should be deferred or handled as a separate sub-table; they bloat schema significantly.
 
@@ -282,10 +283,10 @@ Scenario columns (`s[0]`…`s[39]`) should be deferred or handled as a separate 
 `(curve_name, datetime)`
 
 ### Cursor Field
-`datetime` — append incrementally by advancing `begin` to the last successfully ingested timestamp + 1 period.
+`datetime` drives the read range: each sync advances `begin` from the saved cursor, re-reading `lookback_days` (default 7) before it. The connector adds `fetched_at` (UTC read time) and uses it as the CDC sequence column, so the newest read of a value wins.
 
 ### Ingestion Type
-`append` — values for a given timestamp do not change after publication (actuals). For forecast curves (`data_type=FORECAST`), values can be revised, so treat as `cdc` if revision tracking matters. Most production use cases treat timeseries as append-only.
+`cdc` — forecast curves (`data_type=FORECAST`) are revised, and actuals can be published late, so the connector re-reads a recent window each sync and merges on `(curve_name, datetime)`.
 
 ### Required `table_options`
 `curve_name` (string) — the exact curve name, e.g. `"DE Wind Power Production GWh H Actual"`.
@@ -747,7 +748,7 @@ The following objects were identified but are not documented in detail in this b
 
 3. **No explicit 429 handling in SDK:** The official Python SDK retries on 5xx and connection errors but does not specifically handle HTTP 429. A connector implementation should add explicit 429 handling with `Retry-After` header respect.
 
-4. **Trial accounts:** Limited to 30 days of historical data. Full historical depth requires a paying subscription. Out-of-range requests behave differently per endpoint (verified 2026-12-09): `/srmc/.../timeseries/` returns `400 VALIDATION ERROR` ("…a date range outside your subscription"), while `/ohlc/` returns `200` with an empty `data` array — indistinguishable from a window with no trades. The connector therefore probes the first 7 days of an `ohlc` first sync and raises if they are empty.
+4. **Trial accounts:** Limited to 30 days of historical data. Full historical depth requires a paying subscription. Out-of-range requests behave differently per endpoint (verified 2026-12-09): `/srmc/.../timeseries/` returns `400 VALIDATION ERROR` ("…a date range outside your subscription"), while `/ohlc/` returns `200` with an empty `data` array — indistinguishable from a window with no trades. The connector therefore probes the first 7 days of an `ohlc` first sync and logs a warning if they are empty; the sync carries on (an illiquid curve can legitimately have a quiet week). The fix for a `start_date` before the history is a later `start_date` plus a full refresh of the table.
 
 5. **Instance list direction:** `/instances/{curve}/list/` returns instances in reverse chronological order (newest first). Pagination by cursor (`issued-at-latest`) walks backward in time.
 
