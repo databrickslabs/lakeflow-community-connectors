@@ -1347,7 +1347,17 @@ class TestDataQualityTables:
         queried = dict.fromkeys(p["domainId"] for _, p in conn._session.to("dataProducts$"))
         assert list(queried) == [_DOM, _SUB, "grand-1"]
 
-    def test_overlapping_roots_query_each_domain_once_in_the_order_given(self):
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            # Child before parent: the child first, then the parent's remaining subtree.
+            (f"other-1,{_SUB},{_DOM}", ["other-1", "other-sub", _SUB, _DOM]),
+            # Parent before child: the child, already reached under its parent, isn't
+            # walked again as a root.
+            (f"{_DOM},{_SUB}", [_DOM, _SUB]),
+        ],
+    )
+    def test_overlapping_roots_query_each_domain_once_in_the_order_given(self, value, expected):
         domains = [
             {"id": _DOM},
             {"id": _SUB, "parentId": _DOM},
@@ -1355,9 +1365,13 @@ class TestDataQualityTables:
             {"id": "other-sub", "parentId": "other-1"},
         ]
         conn = _dq(_routes(**{"businessdomains": _ok({"value": domains})}))
-        _read(conn, "dq_rules", domain_id=f"other-1,{_SUB},{_DOM}")
-        queried = [p["domainId"] for _, p in conn._session.to("dataProducts$")]
-        assert queried == ["other-1", "other-sub", _SUB, _DOM]
+        _read(conn, "dq_rules", domain_id=value)
+        products = [p["domainId"] for _, p in conn._session.to("dataProducts$")]
+        asset_lists = [
+            u.split("/business-domains/")[1].split("/")[0] for u, _ in conn._session.to("/assets$")
+        ]
+        assert products == expected
+        assert asset_lists == expected
 
     @pytest.mark.parametrize("value", ["no-such-domain", f"{_DOM},no-such-domain"])
     def test_an_unknown_root_raises(self, value):
