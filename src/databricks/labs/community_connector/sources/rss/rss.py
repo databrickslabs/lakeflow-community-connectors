@@ -148,6 +148,10 @@ class RssLakeflowConnect(LakeflowConnect):
         )
         return self._read_items(feed_url, start_offset, max_records, max_feed_bytes)
 
+    def batch_read_follows_offsets(self, table_name: str, table_options: dict[str, str]) -> bool:
+        # Without this a batch read returns only the first max_records_per_batch entries.
+        return table_name == TABLE_ITEMS
+
     # ------------------------------------------------------------------
     # Tables
     # ------------------------------------------------------------------
@@ -312,6 +316,12 @@ class RssLakeflowConnect(LakeflowConnect):
                 )
                 time.sleep(wait)
                 continue
+            except requests.RequestException as exc:
+                # Not retried: a malformed URL fails the same way each time. Requests'
+                # own messages can carry the full URL, query string included.
+                raise RuntimeError(
+                    f"Feed request to {redacted} failed: {type(exc).__name__}"
+                ) from None
 
             try:
                 status = response.status_code
@@ -333,7 +343,10 @@ class RssLakeflowConnect(LakeflowConnect):
                 if status >= 400:
                     raise RuntimeError(f"Feed {redacted} returned HTTP {status}")
 
-                body = _read_bounded(response, max_feed_bytes)
+                try:
+                    body = _read_bounded(response, max_feed_bytes)
+                except ValueError as exc:
+                    raise ValueError(f"Feed {redacted}: {exc}") from None
                 return _FetchResult(
                     status=status,
                     body=body,
@@ -520,6 +533,12 @@ def _feed_url_option(table_options: Optional[dict[str, str]]) -> str:
     if not value:
         raise ValueError("Table option 'feed_url' is required: set it to the feed's http(s) URL.")
     parts = urlsplit(value)
+    try:
+        parts.port  # urlsplit reads the port lazily; a bad one raises here
+    except ValueError:
+        raise ValueError(
+            "Table option 'feed_url' must be an absolute http(s) URL with a valid port."
+        ) from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(
             f"Table option 'feed_url' must be an absolute http(s) URL, got {_redact_url(value)!r}."
@@ -552,8 +571,12 @@ def _base_origin_option(options: dict, auth_type: str, has_extra_headers: bool) 
 
 
 def _origin(url: str) -> tuple:
-    """(scheme, host, port) of a URL. Userinfo and path are left out of the comparison."""
-    parts = urlsplit(url)
+    """(scheme, host, port) of the URL requests connects to. Userinfo and path are left out.
+
+    Read from the prepared URL: urlsplit can name a different host than requests does for
+    a backslash before an '@', and credentials must follow the connection, not the parse.
+    """
+    parts = urlsplit(requests.Request("GET", url).prepare().url)
     return parts.scheme, parts.hostname, parts.port
 
 

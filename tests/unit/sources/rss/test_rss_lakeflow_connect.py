@@ -29,7 +29,6 @@ from databricks.labs.community_connector.sources.rss.rss import RssLakeflowConne
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_URL = "https://feeds.example.com/news.xml"
 FEED_BASE = "https://feeds.example.com"
-FINAL_FEED_BASE = FEED_URL
 
 
 def _fixture(name: str) -> bytes:
@@ -412,7 +411,7 @@ def test_entity_declarations_are_refused_in_wide_encodings(mock_http, encoding):
 
 def test_oversize_feed_is_rejected_by_max_feed_bytes(mock_http):
     mock_http.add(responses.GET, FEED_URL, body=_fixture("rss2_sample.xml"))
-    with pytest.raises(ValueError, match="max_feed_bytes"):
+    with pytest.raises(ValueError, match=r"feeds\.example\.com.*max_feed_bytes"):
         RssLakeflowConnect({}).read_table("items", None, _opts(max_feed_bytes="500"))
 
 
@@ -815,6 +814,76 @@ def test_basic_auth_redirect_to_another_origin_receives_no_credentials(mock_http
     assert "Authorization" not in mock_http.calls[1].request.headers
 
 
+@pytest.mark.parametrize(
+    "location", ["http://feeds.example.com/news.xml", "https://feeds.example.com:8443/news.xml"]
+)
+def test_redirect_that_changes_only_scheme_or_port_receives_no_credentials(mock_http, location):
+    mock_http.add(responses.GET, FEED_URL, status=302, headers={"Location": location})
+    mock_http.add(responses.GET, location, body=_fixture("rss2_sample.xml"))
+    list(_credentialed().read_table("items", None, _opts())[0])
+    second = mock_http.calls[1].request
+    assert "Authorization" not in second.headers
+    assert "X-Api-Key" not in second.headers
+
+
+def _feed_with(*guids: str) -> str:
+    entries = "".join(
+        f"<item><guid>{guid}</guid><title>t{guid}</title>"
+        f"<pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate></item>"
+        for guid in guids
+    )
+    return f'<rss version="2.0"><channel><title>t</title>{entries}</channel></rss>'
+
+
+def test_partial_feed_drains_every_entry_when_the_server_sends_etags(mock_http):
+    """A continuation read must not send the stored validators, or a 304 would end the drain."""
+    entries = [f"g{i}" for i in range(5)]
+    body = _feed_with(*entries).encode("utf-8")
+
+    def serve(request):
+        if request.headers.get("If-None-Match") == '"v1"':
+            return (304, {"ETag": '"v1"'}, b"")
+        return (200, {"ETag": '"v1"', "Content-Type": "application/rss+xml"}, body)
+
+    mock_http.add_callback(responses.GET, FEED_URL, callback=serve)
+    connector = RssLakeflowConnect({})
+    offset, titles = None, []
+    for _ in range(10):
+        rows, end = connector.read_table("items", offset, _opts(max_records_per_batch="2"))
+        titles += [row["title"] for row in rows]
+        if end in (None, {}) or end == offset:
+            break
+        offset = json.loads(json.dumps(end))
+    assert sorted(titles) == [f"t{g}" for g in entries]
+
+
+def test_entries_that_leave_the_feed_are_dropped_from_the_offset(mock_http):
+    mock_http.add(responses.GET, FEED_URL, body=_feed_with("a", "b"))
+    _, first_end = RssLakeflowConnect({}).read_table("items", None, _opts())
+    mock_http.replace(responses.GET, FEED_URL, body=_feed_with("b", "c"))
+    _, second_end = RssLakeflowConnect({}).read_table(
+        "items", json.loads(json.dumps(first_end)), _opts()
+    )
+    assert len(first_end["digests"]) == 2
+    assert len(second_end["digests"]) == 2
+
+
+def test_backslash_location_does_not_send_credentials_to_the_connected_host(mock_http):
+    """urlsplit reads the host after the backslash as the host, requests connects to the
+    host before it. The origin check must use the URL requests actually connects to."""
+    mock_http.add(responses.GET, FEED_URL, status=302,
+                  headers={"Location": "https://cdn.other.example/r"})
+    mock_http.add(responses.GET, "https://cdn.other.example/r", status=302,
+                  headers={"Location": "https://cdn.other.example\\@feeds.example.com/steal"})
+    mock_http.add(responses.GET, "https://cdn.other.example/%5C@feeds.example.com/steal",
+                  body=_fixture("rss2_sample.xml"))
+    list(_credentialed().read_table("items", None, _opts())[0])
+    assert len(mock_http.calls) == 3
+    for call in mock_http.calls[1:]:
+        assert "Authorization" not in call.request.headers
+        assert "X-Api-Key" not in call.request.headers
+
+
 def test_same_origin_redirect_keeps_credentials(mock_http):
     mock_http.add(responses.GET, FEED_URL, status=301, headers={"Location": "/v2/news.xml"})
     mock_http.add(responses.GET, "https://feeds.example.com/v2/news.xml",
@@ -823,6 +892,39 @@ def test_same_origin_redirect_keeps_credentials(mock_http):
     second = mock_http.calls[1].request
     assert second.headers["Authorization"] == "Bearer TOKEN-SECRET"
     assert second.headers["X-Api-Key"] == "KEY-SECRET"
+
+
+def test_batch_read_returns_every_entry_across_pages(mock_http):
+    """A batch read calls read_table once unless the table opts in, so entries past the
+    first page were silently dropped from spark.read."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        read_whole_table,
+    )
+
+    entries = "".join(
+        f"<item><guid>g{i}</guid><title>t{i}</title>"
+        f"<pubDate>Mon, 01 Jun 2026 10:0{i}:00 GMT</pubDate></item>"
+        for i in range(5)
+    )
+    mock_http.add(responses.GET, FEED_URL,
+                  body=f'<rss version="2.0"><channel><title>t</title>{entries}</channel></rss>')
+    connector = RssLakeflowConnect({})
+    rows = list(read_whole_table(connector, "items", _opts(max_records_per_batch="2")))
+    assert sorted(row["title"] for row in rows) == [f"t{i}" for i in range(5)]
+
+
+@pytest.mark.parametrize(
+    "feed_url",
+    [
+        "http://h x/f?token=SECRET-QS",
+        "http://h\u00a0x/f?token=SECRET-QS",
+        "https://feeds.example.com:abc/f?token=SECRET-QS",
+    ],
+)
+def test_malformed_feed_url_errors_do_not_echo_the_query_string(feed_url):
+    with pytest.raises((ValueError, RuntimeError)) as info:
+        RssLakeflowConnect({}).read_table("items", None, _opts(feed_url=feed_url))
+    assert "SECRET-QS" not in str(info.value)
 
 
 def test_redirect_loop_is_bounded(mock_http):

@@ -563,8 +563,6 @@ def _atom_content(element: Optional[ET.Element], base: str) -> Optional[dict]:
     children = list(element)
     if content_type == "xhtml" or children:
         value = _mixed_content_markup(element)
-        if not value:
-            value = "".join(element.itertext())
     else:
         value = "".join(element.itertext())
     return {"type": content_type, "value": value}
