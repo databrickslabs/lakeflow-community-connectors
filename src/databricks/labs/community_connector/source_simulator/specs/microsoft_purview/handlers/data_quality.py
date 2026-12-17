@@ -9,14 +9,16 @@ Pages hold ``PAGE_SIZE`` records.
   ``{"value": [...], "nextLink"?}``: the ``data_product_relationships`` rows
   of product ``p``, paged by an absolute ``nextLink``.
 * ``GET /datagovernance/catalog/dataAssets/{a}`` -> the ``data_assets`` record,
-  or 404.
+  or a 404 with the live ``DataCatalogNotFoundError`` body.
 * ``GET .../business-domains/{d}/assets`` -> ``{"continuationToken": ...,
   "response": [...]}``, the live shape (Microsoft documents ``{value,
   nextLink}``): the ``dq_assets`` rows of domain ``d`` and ``dataProductId``.
   The token is the next offset; null on the last page.
-* ``.../rules`` -> a bare list of ``dq_rules`` rows; ``.../snapshots`` -> the
-  ``dq_snapshots`` record, or 404. Both for ``.../data-products/{p}/data-assets/{a}/``
-  (data-product path) and ``.../data-assets/{a}/?dataProductId=`` (domain path).
+* ``.../rules`` -> a bare list of ``dq_rules`` rows, ``[]`` when there are none
+  (live, not a 404); ``.../snapshots`` -> the ``dq_snapshots`` record, or a 404
+  with the live ``DataQualityNotFoundError`` body. Both for
+  ``.../data-products/{p}/data-assets/{a}/`` (data-product path) and
+  ``.../data-assets/{a}/?dataProductId=`` (domain path).
 """
 
 from __future__ import annotations
@@ -48,8 +50,9 @@ def _respond(prep: PreparedRequest, body: Any, status: int = 200) -> Response:
     return response_from_record(rec, prep)
 
 
-def _not_found(prep: PreparedRequest) -> Response:
-    return _respond(prep, {"error": {"code": "NotFound", "message": "Not found"}}, 404)
+def _not_found(prep: PreparedRequest, code: str, message: str) -> Response:
+    """A 404 with the live "not found" body: ``error.code`` ends in NotFoundError."""
+    return _respond(prep, {"error": {"code": code, "message": message}}, 404)
 
 
 def _query(prep: PreparedRequest) -> dict[str, str]:
@@ -88,7 +91,9 @@ def serve_data_asset(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: 
     for row in corpus.get("data_assets") or []:
         if row["id"] == asset:
             return _respond(prep, row)
-    return _not_found(prep)
+    return _not_found(
+        prep, "DataCatalogNotFoundError", f"DataAsset with id {asset} does not exist."
+    )
 
 
 def serve_assets(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
@@ -127,4 +132,8 @@ def serve_snapshot(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: AR
     for snap in corpus.get("dq_snapshots") or []:
         if (snap["businessDomainId"], snap["dataProductId"], snap["assetId"]) == scope:
             return _respond(prep, snap)
-    return _not_found(prep)
+    return _not_found(
+        prep,
+        "DataQualityNotFoundError",
+        f'DataGovernanceDQAssetSnapshotScore with id "{scope[2]}" does not exist.',
+    )

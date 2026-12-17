@@ -57,9 +57,11 @@ API ``2026-01-12-preview``):
       (``.../business-domains/{d}/assets``, paged by ``continuationToken``),
       then ``.../data-assets/{a}/rules`` and ``/snapshots``.
 
-    Rows are deduplicated on the primary key. A 404 on a rules or snapshots
-    call means the asset has no rules or no run yet. A 404 on a product asset's
-    catalog lookup (a deleted data asset) gives a null ``fqn``.
+    Rows are deduplicated on the primary key. Live, an asset with no rules
+    answers ``200 []``. A 404 counts as "not found" only with an ``error.code``
+    ending in ``NotFoundError``: no run yet on a snapshots call (no rows), or a
+    deleted data asset on a product asset's catalog lookup (a null ``fqn``).
+    Any other 404, such as a wrong route's empty body, fails the read.
 """
 
 import json

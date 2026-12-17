@@ -80,18 +80,27 @@ def api_get(
 ) -> Any:
     """GET and return parsed JSON, raising RuntimeError on non-200 responses.
 
-    With ``missing_ok``, a 404 returns ``None``: the Data Quality API answers
-    404 for an asset with no rules or no run yet. A 401 or 403 also names the
+    With ``missing_ok``, a 404 whose body has an ``error.code`` ending in
+    ``NotFoundError`` returns ``None``: live, the Data Quality API answers
+    ``DataQualityNotFoundError`` for an asset with no run yet, and the catalog
+    ``DataCatalogNotFoundError`` for a deleted data asset. Any other 404 (live,
+    a wrong route answers with an empty body) raises, because reading it as
+    empty would delete a snapshot's rows. A 401, a 403 and that 404 name the
     URL, without its query string, and the likely cause.
     """
     response = request_with_retry(session, url, params, timeout=timeout)
     if missing_ok and response.status_code == 404:
-        return None
+        if _not_found_code(response).endswith("NotFoundError"):
+            return None
+        raise RuntimeError(
+            f"Microsoft Purview API error for {label}: 404 from {_without_query(url)}. "
+            "The response has no NotFoundError code, so the route may be wrong. "
+            f"{response.text}"
+        )
     if response.status_code in (401, 403):
-        parts = urlsplit(url)
         raise RuntimeError(
             f"Microsoft Purview API error for {label}: {response.status_code} from "
-            f"{parts.scheme}://{parts.netloc}{parts.path}. The token may have expired or "
+            f"{_without_query(url)}. The token may have expired or "
             f"may lack a Data Quality role on the governance domain. {response.text}"
         )
     if response.status_code != 200:
@@ -100,6 +109,23 @@ def api_get(
             f"{response.status_code} {response.text}"
         )
     return response.json()
+
+
+def _without_query(url: str) -> str:
+    """The URL without its query string, for error messages."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _not_found_code(response: requests.Response) -> str:
+    """``error.code`` of a JSON error body, or ``""`` for any other body."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else ""
 
 
 def page_records(body: Any, records_key: str | None, label: str) -> list:

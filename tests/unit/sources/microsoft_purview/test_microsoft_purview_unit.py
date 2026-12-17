@@ -848,8 +848,28 @@ def _ok(body):
     return lambda url, params: _Resp(json_body=body)
 
 
+def _not_found(code):
+    """A 404 with the live "not found" body."""
+    body = {"error": {"code": code, "message": "... does not exist."}}
+    return _Resp(status=404, json_body=body, text=json.dumps(body))
+
+
 def _missing(url, params):
-    return _Resp(status=404, text="not found")
+    return _not_found("DataQualityNotFoundError")
+
+
+class _EmptyResp(_Resp):
+    """The live 404 for a wrong route: no body, so ``.json()`` fails."""
+
+    def __init__(self, status):
+        super().__init__(status=status)
+
+    def json(self):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+
+def _wrong_route(url, params):
+    return _EmptyResp(404)
 
 
 def _routes(**overrides):
@@ -1081,7 +1101,7 @@ class TestDataQualityTables:
         # A stale relationship can point at a data asset deleted from the catalog.
         def data_asset(url, params):
             if url.endswith("/cat-gone"):
-                return _Resp(status=404, text="not found")
+                return _not_found("DataCatalogNotFoundError")
             return _Resp(json_body={"id": _CAT, "source": {"fqn": _FQN}})
 
         relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-gone"}]}
@@ -1104,7 +1124,7 @@ class TestDataQualityTables:
     def test_the_log_counts_catalog_404s_and_says_all_without_domain_id(self, caplog):
         def data_asset(url, params):
             if url.endswith("/cat-gone"):
-                return _Resp(status=404, text="not found")
+                return _not_found("DataCatalogNotFoundError")
             return _Resp(json_body={"id": _CAT, "source": {"fqn": _FQN}})
 
         relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-gone"}]}
@@ -1188,6 +1208,39 @@ class TestDataQualityTables:
         routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/(rules|snapshots)$": _missing})
         assert _read(_dq(routes), "dq_rules") == []
         assert _read(_dq(routes), "dq_rule_results") == []
+
+    def test_a_404_without_a_not_found_code_raises(self):
+        # Live, a wrong route answers 404 with an empty body; a snapshot read
+        # as empty there would delete the table's rows.
+        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/snapshots$": _wrong_route})
+        with pytest.raises(RuntimeError) as err:
+            _read(_dq(routes), "dq_rule_results")
+        url = (
+            f"{DEFAULT_ENDPOINT}/datagovernance/quality/business-domains/{_SUB}"
+            f"/data-products/{_PROD}/data-assets/{_CAT}/snapshots"
+        )
+        assert str(err.value).startswith(
+            f"Microsoft Purview API error for dq_snapshots: 404 from {url}."
+        )
+        assert "?" not in str(err.value)
+
+    def test_a_catalog_404_without_a_not_found_code_raises(self):
+        with pytest.raises(RuntimeError, match=r"data_asset: 404 from https://\S+/dataAssets/cat-1\."):
+            _read(_dq(_routes(**{"dataAssets/": _wrong_route})), "dq_assets")
+
+    @pytest.mark.parametrize(
+        "body",
+        [{}, {"error": {"code": "NotFound"}}, {"error": "DataQualityNotFoundError"}, []],
+    )
+    def test_missing_ok_needs_a_not_found_error_code(self, body):
+        session = _Session([_Resp(status=404, json_body=body)])
+        with pytest.raises(RuntimeError, match="404 from https://x/a/rules"):
+            api_get(session, "https://x/a/rules?x=1", None, "dq_rules", missing_ok=True)
+
+    @pytest.mark.parametrize("code", ["DataQualityNotFoundError", "DataCatalogNotFoundError"])
+    def test_missing_ok_returns_none_for_a_not_found_error(self, code):
+        session = _Session([_not_found(code)])
+        assert api_get(session, "https://x/a", None, "t", missing_ok=True) is None
 
     def test_other_errors_raise(self, monkeypatch):
         monkeypatch.setattr(mp_utils.time, "sleep", lambda _s: None)
