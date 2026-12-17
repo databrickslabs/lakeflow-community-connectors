@@ -26,6 +26,7 @@ exponential backoff (honouring ``Retry-After`` when present).
 import json
 import time
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 import requests
 from pyspark.sql.types import ArrayType, StructType
@@ -80,11 +81,19 @@ def api_get(
     """GET and return parsed JSON, raising RuntimeError on non-200 responses.
 
     With ``missing_ok``, a 404 returns ``None``: the Data Quality API answers
-    404 for an asset with no rules or no run yet.
+    404 for an asset with no rules or no run yet. A 401 or 403 also names the
+    URL, without its query string, and the likely cause.
     """
     response = request_with_retry(session, url, params, timeout=timeout)
     if missing_ok and response.status_code == 404:
         return None
+    if response.status_code in (401, 403):
+        parts = urlsplit(url)
+        raise RuntimeError(
+            f"Microsoft Purview API error for {label}: {response.status_code} from "
+            f"{parts.scheme}://{parts.netloc}{parts.path}. The token may have expired or "
+            f"may lack a Data Quality role on the governance domain. {response.text}"
+        )
     if response.status_code != 200:
         raise RuntimeError(
             f"Microsoft Purview API error for {label}: "

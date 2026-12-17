@@ -379,6 +379,24 @@ class TestRetryAndErrors:
         with pytest.raises(RuntimeError, match="404"):
             api_get(session, "https://x", None, "terms")
 
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_error_names_the_url_and_the_likely_cause(self, status):
+        url = "https://x/datagovernance/quality/business-domains/d1/data-assets/a1/rules"
+        session = _Session([_Resp(status=status, text='{"error": "Forbidden"}')])
+        with pytest.raises(RuntimeError) as err:
+            api_get(session, f"{url}?skipToken=secret-ish", {"api-version": "v"}, "dq_rules")
+        message = str(err.value)
+        assert message.startswith(f"Microsoft Purview API error for dq_rules: {status} from {url}.")
+        assert "The token may have expired or may lack a Data Quality role" in message
+        assert message.endswith('{"error": "Forbidden"}')
+        assert "?" not in message and "skipToken" not in message and "api-version" not in message
+
+    def test_other_errors_keep_the_status_and_text_only(self):
+        session = _Session([_Resp(status=400, text="bad request")])
+        with pytest.raises(RuntimeError) as err:
+            api_get(session, "https://x/terms?skip=0", None, "terms")
+        assert str(err.value) == "Microsoft Purview API error for terms: 400 bad request"
+
 
 # --------------------------------------------------------------------------- #
 # Incremental cursor engine: _incremental_from_iter
