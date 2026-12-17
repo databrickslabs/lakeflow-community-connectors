@@ -23,3 +23,4 @@ Newest releases first. Versions match `version` in `sources/sitemap/pyproject.to
 
 ### References
 - Connector API research: `sources/sitemap/sitemap_api_doc.md`
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/393
