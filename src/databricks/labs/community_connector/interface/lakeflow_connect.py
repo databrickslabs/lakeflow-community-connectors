@@ -96,6 +96,11 @@ class LakeflowConnect(ABC):
         read the entire table in one batch. Non-checkpointable synthetic offsets can
         be used to split the data into multiple batches.
 
+        A batch read (used for snapshot tables) calls read_table once with
+        start_offset None, and a snapshot apply deletes every row it does not
+        return. A table that pages across calls must opt in through
+        :meth:`batch_read_follows_offsets`.
+
         Args:
             table_name: The name of the table to read.
             start_offset: The offset to start reading from. None only on the
@@ -113,6 +118,25 @@ class LakeflowConnect(ABC):
                 values according to get_table_schema(); the framework handles that.
             offset: A dict representing the position after this batch.
         """
+
+    def batch_read_follows_offsets(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
+        """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+        The default False makes a batch read call read_table once with
+        start_offset None. Return True for a table whose read_table returns the
+        table across several calls: the batch read then keeps calling it with
+        the previous end offset, keeping every call's records, until the
+        returned offset is None, {} or equal to its start_offset.
+
+        Args:
+            table_name: The name of the table being read.
+            table_options: The read's table options.
+        Returns:
+            True to follow offsets in batch reads of the table.
+        """
+        return False
 
     def read_table_deletes(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]

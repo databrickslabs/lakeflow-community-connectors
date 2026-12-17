@@ -2,26 +2,43 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_purview/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 1.0.2 — 2026-12-10 - PATCH
+## 1.0.3 — 2026-12-17 - PATCH
 
 ### Changes
 - Compare `systemData.lastModifiedAt` cursors as parsed timestamps with 100-ns precision, not as strings. Purview writes `Z` with 7 fractional digits, which compares wrongly as a string against other ISO-8601 spellings, and Python 3.10's `datetime.fromisoformat` rejects 7 digits.
-- A batch in which no record has a parseable cursor now fails the read with an error that names the table and an example value, instead of Spark's `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`. It means Purview changed its timestamp format, so the run stops rather than drop the rows.
+- A read in which no record has a parseable cursor now fails with an error that names the table and an example value, instead of Spark's `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`: it means Purview changed its timestamp format. A few records without a parseable cursor beside normal ones are skipped with a warning until a later batch advances the offset, and are emitted with it.
 - README: note Microsoft's announcement that Purview Data Governance support ends Nov 12, 2027; correct where table options go for managed and `ingest.py` pipelines.
 
 ### Compatibility
 - Affects `data_products` and `terms`. `business_domains` keeps its behavior.
-- Offsets saved by 1.0.1 (raw Purview `Z` strings) resume unchanged.
+- Offsets saved by 1.0.2 and earlier (raw Purview `Z` strings) resume unchanged.
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
 
 ### Upgrade instructions
 - No action required.
 
 ### Rollback
-- Downgrading to 1.0.1 is safe and brings back the string compare.
+- Downgrading to 1.0.2 is safe and brings back the string compare.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/286
+
+## 1.0.2 — 2026-12-16 - PATCH
+
+### Changes
+- Picks up the framework's data-loss fixes (framework 0.2.0): micro-batch replay no longer leaves a gap, the delete stream always reads deletes, and binary and large integer values are no longer corrupted.
+
+### Compatibility
+- No configuration change.
+
+### Upgrade instructions
+- No action required. To repair rows ingested with corrupted values, run a full refresh of the affected tables.
+
+### Rollback
+- Safe. Downgrading brings back the framework issues listed above.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/387
 
 ## 1.0.1 — 2026-11-13 - PATCH
 

@@ -203,7 +203,7 @@ Because the Purview Unified Catalog list endpoints have **no server-side modifie
 - The `data_products` and `terms` readers page through the full collection and apply the saved cursor as a strict `> since` filter (so the boundary record is not re-emitted on resume).
 - At startup the connector records an upper-bound timestamp (`_init_ts`) and skips any record modified after it. This caps a single `Trigger.AvailableNow` microbatch so it terminates; records modified after startup are picked up on the next trigger with a fresh bound.
 - When no new records are emitted, the offset is returned unchanged so the framework sees `end_offset == start_offset` and converges.
-- A non-empty batch always advances the offset. In the anomalous case where no record in a batch has a parseable `lastModifiedAt` (a Purview timestamp format change), the read fails with an error naming the table and an example value, so no rows are silently skipped. Please report it if you see it.
+- A non-empty batch always advances the offset. If no record in a read has a parseable `lastModifiedAt` (a Purview timestamp format change), the read fails with an error naming the table and an example value; please report it if you see it. A few records without a parseable `lastModifiedAt` beside normal ones are skipped with a warning and emitted with the next batch that advances.
 
 Because records are not guaranteed to arrive in cursor order (`orderBy` on the nested `systemData/lastModifiedAt` path is not yet verified against a live tenant), the connector drains the full collection per run rather than truncating by count. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
 

@@ -521,11 +521,11 @@ class TestIncrementalEngine:
         assert end_offset == {"cursor": "2026-09-22T20:32:33.4438882Z"}
 
     def test_batch_without_parseable_cursor_fails_the_read(self):
-        """A non-empty batch must advance the offset. If no record has a usable
-        cursor the offset can't move; rather than drop the rows (never
-        ingested) or return them against an unchanged offset (Spark's obscure
-        SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE), the read fails with an
-        error that names the table and an example value."""
+        """A non-empty batch must advance the offset. If no record in the read
+        has a usable cursor (a Purview format change), the offset can't move;
+        rather than drop the rows or return them against an unchanged offset
+        (Spark's obscure SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE), the read
+        fails with an error that names the table and an example value."""
         conn = _connector()
         start = {"cursor": "2026-05-01T00:00:00Z"}
         arrival = [_rec("nocursor", None), _rec("garbage", "not-a-timestamp")]
@@ -533,6 +533,32 @@ class TestIncrementalEngine:
                                                r"parseable systemData.lastModifiedAt \(e.g. None\)"):
             conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
                                         label="terms")
+
+    def test_odd_rows_beside_parseable_ones_do_not_fail_the_read(self, caplog):
+        """One record without a parseable cursor, and the rest already ingested:
+        the read must not fail on every trigger. The odd row is skipped with a
+        warning, and the offset is echoed so the read converges."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("old", "2026-04-01T00:00:00Z"), _rec("nocursor", None)]
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            records, end_offset = _drain(
+                conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
+                                            label="terms")
+            )
+        assert records == []
+        assert end_offset == start
+        assert "terms: skipping 1 record(s) with no parseable" in caplog.text
+
+    def test_odd_rows_ride_along_with_a_batch_that_advances(self):
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("nocursor", None), _rec("new", "2026-05-02T00:00:00Z")]
+        records, end_offset = _drain(
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
+        )
+        assert sorted(r["id"] for r in records) == ["new", "nocursor"]
+        assert end_offset == {"cursor": "2026-05-02T00:00:00Z"}
 
     def test_old_records_without_progress_still_converge(self):
         """No new records is not an error: the offset is echoed and the read converges."""

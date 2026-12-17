@@ -76,7 +76,7 @@ _LOG = logging.getLogger(__name__)
 # survives being copied into a workspace or merged into a single file, where
 # package metadata isn't available. Must equal `version` in pyproject.toml; a
 # unit test enforces that. Answers "which version is my pipeline running?"
-CONNECTOR_VERSION = "1.0.2"
+CONNECTOR_VERSION = "1.0.3"
 
 DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
@@ -327,9 +327,11 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         max_seen = since
         max_seen_dt = since_dt
         unparsed: list[Any] = []  # cursors of emitted records that didn't parse
+        any_parsed = False  # did any record, emitted or skipped, have a cursor?
         for raw in record_iter:
             cursor = self._record_cursor(raw)
             cursor_dt = self._parse_ts(cursor)
+            any_parsed = any_parsed or cursor_dt is not None
             # Strict `>` boundary: skip records at or below the watermark so a
             # resumed run never re-emits the boundary record. This is required by
             # the SimpleDataSourceStreamReader contract — a non-empty batch MUST
@@ -357,10 +359,20 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             # framework sees end_offset == start_offset and terminates. The
             # batch must be empty too: a non-empty batch that doesn't advance
             # the offset aborts the pipeline (SimpleDataSourceStreamReader
-            # contract). That only happens when no emitted record had a
-            # parseable cursor, i.e. Purview changed its timestamp format, so
-            # fail with a clear error instead of dropping the rows.
-            if records:
+            # contract). That only happens when every emitted record lacks a
+            # parseable cursor. If no record at all had one, Purview changed
+            # its timestamp format: fail with a clear error. If others did,
+            # these are a few odd rows; failing would stop the pipeline on
+            # every trigger, so skip them now. They're emitted with the next
+            # batch that advances (they pass both cursor filters).
+            if records and any_parsed:
+                _LOG.warning(
+                    "Microsoft Purview %s: skipping %d record(s) with no parseable "
+                    "systemData.lastModifiedAt (e.g. %r) until a later batch advances "
+                    "the offset",
+                    label, len(records), unparsed[0],
+                )
+            elif records:
                 raise RuntimeError(
                     f"Microsoft Purview {label}: {len(records)} record(s) have no "
                     f"parseable systemData.lastModifiedAt (e.g. {unparsed[0]!r}), so the "
