@@ -23,7 +23,7 @@ connection option:
 | HTTP bearer | `auth_type=bearer`, `token` |
 | HTTP basic | `auth_type=basic`, `username`, `password` |
 | API key in header | `auth_type=api_key`, `api_key_in=header`, `api_key_name`, `api_key` |
-| API key in query | `auth_type=api_key`, `api_key_in=query`, `api_key_name`, `api_key` |
+| API key in query (use only when the API accepts no header) | `auth_type=api_key`, `api_key_in=query`, `api_key_name`, `api_key` |
 | OAuth 2.0 | Not handled by the connector. Use `auth_type=bearer` with a token obtained out of band. |
 
 The document itself is downloaded without credentials (`spec_url`). Credentials
@@ -208,7 +208,11 @@ stored unquoted.
 - Not retried: other 4xx and 3xx responses. They raise immediately.
 - Exhausted retries raise. They never return empty data.
 - Error messages show the URL without its query string, so an `api_key` in the
-  query never appears in logs or errors.
+  query never appears in logs or errors. The key is also kept out of retry logs, next-page
+  error messages and stored offsets. A query key still sits in the request URL, which
+  proxies and server logs can record.
+- An empty response on a snapshot table fails the read, because the snapshot apply would
+  delete every row. `allow_empty_snapshot=true` writes the empty table instead.
 
 ## **Known limits of this research**
 

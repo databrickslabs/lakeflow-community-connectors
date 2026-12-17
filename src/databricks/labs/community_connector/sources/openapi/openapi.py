@@ -77,6 +77,11 @@ INGESTION_TYPES = ("snapshot", "cdc", "append")
 # Primary key of a snapshot table that has none of its own. See _row_key.
 ROW_KEY_COLUMN = "_row_key"
 _AUTH_TYPES = ("none", "bearer", "basic", "api_key")
+_QUERY_KEY_WARNING = (
+    "api_key_in=query sends the API key in the request URL, where proxies, load balancers and "
+    "server access logs can keep it. Use api_key_in=header wherever the API accepts the key in "
+    "a header. The connector keeps the key out of its own errors and logs."
+)
 _TABLE_OPTION_KEYS = frozenset(
     {
         "path_params",
@@ -100,6 +105,7 @@ _TABLE_OPTION_KEYS = frozenset(
         "start_cursor",
         "max_records_per_batch",
         "digest_exclude",
+        "allow_empty_snapshot",
     }
 )
 
@@ -126,6 +132,16 @@ def _int(options: dict, key: str, default: Optional[int], minimum: int) -> Optio
     if value < minimum:
         raise ValueError(f"Invalid {key}={raw!r}: must be >= {minimum}.")
     return value
+
+
+def _flag(options: dict, key: str) -> bool:
+    raw = options.get(key)
+    if raw is None or str(raw).strip() == "":
+        return False
+    value = str(raw).strip().lower()
+    if value in ("true", "false"):
+        return value == "true"
+    raise ValueError(f"Invalid {key}={raw!r}: expected true or false.")
 
 
 def _choice(options: dict, key: str, choices: tuple, default: str) -> str:
@@ -252,6 +268,7 @@ class _TableOptions:
     start_cursor: str
     max_records: int
     digest_exclude: tuple
+    allow_empty_snapshot: bool
 
 
 # The framework passes the connection options and its own keys in the table
@@ -328,6 +345,7 @@ def _parse_table_options(options: dict) -> _TableOptions:
         digest_exclude=tuple(
             name.strip() for name in _text(options, "digest_exclude").split(",") if name.strip()
         ),
+        allow_empty_snapshot=_flag(options, "allow_empty_snapshot"),
     )
 
 
@@ -687,6 +705,7 @@ class _Table:
     start_cursor: str = ""
     max_records: int = DEFAULT_MAX_RECORDS_PER_BATCH
     digest_exclude: frozenset = frozenset()
+    allow_empty_snapshot: bool = False
 
 
 class _Loaded:
@@ -706,6 +725,8 @@ class OpenApiLakeflowConnect(LakeflowConnect):
     def __init__(self, options: dict[str, str]) -> None:
         super().__init__(options)
         self._conn = _parse_connection(options)
+        if self._conn.auth.auth_type == "api_key" and self._conn.auth.api_key_in == "query":
+            _LOG.warning(_QUERY_KEY_WARNING)
         self._loaded: Optional[_Loaded] = None
         # Incremental reads stop at this instant, so a trigger never chases data
         # that keeps arriving while it runs.
@@ -804,6 +825,11 @@ class OpenApiLakeflowConnect(LakeflowConnect):
         ingestion, keys, cursor_field, cursor_param, start_cursor = self._incremental_settings(
             table_name, opts, node
         )
+        if opts.allow_empty_snapshot and ingestion != "snapshot":
+            raise ValueError(
+                f"{table_name}: allow_empty_snapshot applies only to snapshot tables; "
+                f"{ingestion} tables never delete rows"
+            )
         if opts.digest_exclude:
             _check_digest_exclude(table_name, opts.digest_exclude, ingestion, keys, node)
         row_key = ingestion == "snapshot" and not keys
@@ -839,6 +865,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
             start_cursor=start_cursor,
             max_records=opts.max_records,
             digest_exclude=frozenset(opts.digest_exclude),
+            allow_empty_snapshot=opts.allow_empty_snapshot,
         )
 
     @staticmethod
@@ -965,6 +992,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
         # One generator per read, so the row-key ordinals count across every page of it.
         seen_counts: dict[str, int] = {}
         pages = 0
+        emitted = 0
         for records, step in self._request_pages(table, None):
             for record in records:
                 # Before normalize_record, which rewrites the record in place.
@@ -972,6 +1000,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
                     record[ROW_KEY_COLUMN] = _row_key(
                         project_record(table.node, record), seen_counts
                     )
+                emitted += 1
                 yield normalize_record(table.node, record)
             pages += 1
             if step is not None and pages >= self._conn.max_pages:
@@ -980,6 +1009,14 @@ class OpenApiLakeflowConnect(LakeflowConnect):
                     "read would be partial, and a partial snapshot deletes the missing rows. "
                     "Raise max_pages if the table is really this large."
                 )
+        # An empty response is indistinguishable from an emptied source, and the snapshot
+        # apply would delete every row. The table must opt in to writing an empty table.
+        if emitted == 0 and not table.allow_empty_snapshot:
+            raise RuntimeError(
+                f"{table.name}: the snapshot read returned no records. Refusing to write an empty "
+                "snapshot, which would delete every row of the target table. If the source is "
+                "really empty, set allow_empty_snapshot=true for this table."
+            )
 
     # -- incremental reads -------------------------------------------------
 

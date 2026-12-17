@@ -15,6 +15,7 @@ Two layers:
 
 import hashlib
 import json
+import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -557,6 +558,74 @@ def test_snapshot_reads_fail_instead_of_returning_a_partial_table_at_max_pages()
 
 
 # ---------------------------------------------------------------------------
+# Empty snapshots. A snapshot apply deletes every target row the read does not
+# return, so a read that returns no records fails unless allow_empty_snapshot is set.
+# ---------------------------------------------------------------------------
+
+
+def test_an_empty_snapshot_page_fails_naming_the_table_and_the_option():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[])
+        iterator, _ = connector.read_table("listPets", None, NO_PAGING)
+        with pytest.raises(RuntimeError) as failure:
+            list(iterator)
+    assert "listPets" in str(failure.value)
+    assert "allow_empty_snapshot" in str(failure.value)
+
+
+def test_an_empty_snapshot_of_a_paginated_table_fails():
+    connector = _connector(PETSTORE_OPENAPI3)
+    options = {"page_size": "2", "limit_param": "limit"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, PETS_URL, callback=_offset_callback([]))
+        iterator, _ = connector.read_table("listPets", None, options)
+        with pytest.raises(RuntimeError, match="allow_empty_snapshot"):
+            list(iterator)
+
+
+def test_an_empty_keyless_snapshot_fails_naming_the_table():
+    connector = _terms_connector()
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, TERMS_URL, json=[])
+        iterator, _ = connector.read_table("listItems", None, NO_PAGING)
+        with pytest.raises(RuntimeError, match="listItems"):
+            list(iterator)
+
+
+def test_allow_empty_snapshot_writes_an_empty_table_on_purpose():
+    options = {**NO_PAGING, "allow_empty_snapshot": "true"}
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[])
+        iterator, offset = connector.read_table("listPets", None, options)
+        assert list(iterator) == []
+    assert offset is None
+
+    connector = _terms_connector()
+    assert _read_terms(connector, [], options) == []
+
+
+def test_allow_empty_snapshot_does_not_change_a_read_with_records():
+    connector = _connector(PETSTORE_OPENAPI3)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 7}])
+        records = list(
+            connector.read_table("listPets", None, {**NO_PAGING, "allow_empty_snapshot": "true"})[0]
+        )
+    assert records == [{"id": 7}]
+
+
+def test_allow_empty_snapshot_is_refused_on_cdc_and_append_tables():
+    cdc = {"cursor_field": "updated_at", "cursor_param": "updated_since"}
+    for ingestion in ("cdc", "append"):
+        connector = _connector(PETSTORE_OPENAPI3)
+        options = {**cdc, "ingestion_type": ingestion, "allow_empty_snapshot": "true"}
+        with pytest.raises(ValueError, match="allow_empty_snapshot"):
+            connector.read_table("list_orders", None, options)
+
+
+# ---------------------------------------------------------------------------
 # Incremental (cdc) reads
 # ---------------------------------------------------------------------------
 
@@ -826,6 +895,182 @@ def test_api_key_in_the_query_never_appears_in_an_error_message():
     assert "api_key" not in str(excinfo.value)
 
 
+# A key sent in the query string. The tests below check that it reaches no error
+# message, log line or stored offset, including retries and next-page links.
+_QUERY_KEY = {"auth_type": "api_key", "api_key_name": "api_key", "api_key_in": "query"}
+
+
+def _chain_text(exc: BaseException) -> str:
+    """The message of an exception and of every cause a traceback would show for it."""
+    parts, seen = [], set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        parts.append(f"{type(exc).__name__}: {exc}")
+        if exc.__cause__ is not None:
+            exc = exc.__cause__
+        elif not exc.__suppress_context__:
+            exc = exc.__context__
+        else:
+            exc = None
+    return "\n".join(parts)
+
+
+def test_a_query_key_echoed_in_encoded_form_is_redacted_from_an_error_body():
+    secret = "key with space/1"
+    connector = _connector(PETSTORE_OPENAPI3, max_retries="0", api_key=secret, **_QUERY_KEY)
+    echo = "bad request for ?api_key=key+with+space%2F1 and key%20with%20space%2F1"
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=400, body=echo)
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert "HTTP 400" in str(failure.value)
+    assert "key+with" not in str(failure.value)
+    assert "%20" not in str(failure.value)
+
+
+def test_api_key_in_the_query_is_kept_out_of_retry_logs_and_the_final_error(caplog, no_sleep):
+    secret = "key-query-retry-7"
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="2", **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=503)
+        rsps.add(responses.GET, PETS_URL, status=429)
+        rsps.add(responses.GET, PETS_URL, status=503, body=f"rejected {secret}")
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+        assert len(rsps.calls) == 3
+        assert "api_key" in rsps.calls[0].request.url  # the key was sent
+    assert secret not in _chain_text(failure.value)
+    assert secret not in caplog.text
+    assert any("retrying" in r.getMessage() for r in caplog.records)
+
+
+def test_api_key_in_the_query_is_kept_out_of_a_recovered_retry_log(caplog, no_sleep):
+    secret = "key-query-recover-8"
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="2", **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, status=503)
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        records = list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert records == [{"id": 1}]
+    assert secret not in caplog.text
+
+
+def test_api_key_in_the_query_is_kept_out_of_connection_error_messages(caplog, no_sleep):
+    secret = "key-query-conn-9"
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, max_retries="1", **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    # requests puts the full URL, query string included, into its connection error text.
+    reset = requests.ConnectionError(f"Max retries exceeded with url: /v1/pets?api_key={secret}")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, body=reset)
+        rsps.add(responses.GET, PETS_URL, body=reset)
+        with pytest.raises(RuntimeError) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert secret not in _chain_text(failure.value)
+    assert secret not in caplog.text
+
+
+def test_api_key_in_the_query_is_kept_out_of_a_request_error_that_is_not_retried(caplog):
+    secret = "key-query-lib-3"
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    # A malformed URL error from requests is not retried, and its text carries the URL.
+    invalid = requests.exceptions.InvalidURL(f"Invalid URL '{PETS_URL}?api_key={secret}': port")
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, body=invalid)
+        with pytest.raises(Exception) as failure:
+            list(connector.read_table("listPets", None, NO_PAGING)[0])
+    assert secret not in _chain_text(failure.value)
+    assert secret not in caplog.text
+
+
+def test_api_key_in_the_query_is_kept_out_of_next_link_errors(caplog):
+    secret = "key-query-next-5"
+    items_url = API + "/items"
+    document = _op(list_path="/items", op_id="listItems")
+    envelope = {
+        "type": "object",
+        "properties": {
+            "data": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "integer"}}},
+            },
+            "next": {"type": "string"},
+        },
+    }
+    content = document["paths"]["/items"]["get"]["responses"]["200"]["content"]
+    content["application/json"]["schema"] = envelope
+    # The server echoes the key into its next link, and echoes it again in the error body.
+    next_link = f"{items_url}?cursor=two&api_key={secret}"
+    first_page = json.dumps({"data": [{"id": 1}], "next": next_link})
+
+    def server(request):
+        if "cursor=two" in request.url:
+            return (500, {}, f"server echoed {secret}")
+        return (200, {"Content-Type": "application/json"}, first_page)
+
+    connector = _connector(document, api_key=secret, **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    options = {"pagination": "next_url", "next_url_path": "next", "records_path": "data"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, items_url, callback=server)
+        iterator, _ = connector.read_table("listItems", None, options)
+        with pytest.raises(RuntimeError) as failure:
+            list(iterator)
+        assert "cursor=two" in rsps.calls[-1].request.url
+    assert "HTTP 500" in str(failure.value)
+    assert secret not in _chain_text(failure.value)
+    assert secret not in caplog.text
+
+
+def test_api_key_in_the_query_is_not_stored_in_the_incremental_offset(caplog):
+    secret = "key-query-offset-4"
+    rows = [
+        {"id": 1, "updated_at": "2026-03-01T09:00:00Z"},
+        {"id": 2, "updated_at": "2026-03-01T10:00:00Z"},
+    ]
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    caplog.set_level(logging.DEBUG)
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(responses.GET, ORDERS_URL, callback=_orders_server(rows))
+        records, end = _drain(connector, "list_orders", {**_CDC, "max_records_per_batch": "10"})
+        assert _ids(records) == [1, 2]
+        assert secret in rsps.calls[0].request.url
+    assert secret not in json.dumps(end)
+    assert secret not in caplog.text
+
+
+def test_query_placement_logs_one_warning_per_connector_instance(caplog):
+    secret = "key-query-warn-2"
+    caplog.set_level(logging.WARNING)
+    connector = _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
+        list(connector.read_table("listPets", None, NO_PAGING)[0])
+
+    def warnings():
+        return [
+            r for r in caplog.records if r.levelno == logging.WARNING and "query" in r.getMessage()
+        ]
+
+    assert len(warnings()) == 1
+    assert "api_key_in=header" in warnings()[0].getMessage()
+    assert secret not in caplog.text
+
+    _connector(PETSTORE_OPENAPI3, api_key=secret, **_QUERY_KEY)
+    assert len(warnings()) == 2
+
+
+def test_header_placement_logs_no_query_warning(caplog):
+    caplog.set_level(logging.WARNING)
+    _connector(PETSTORE_OPENAPI3, auth_type="api_key", api_key="key-header-1")
+    assert not [r for r in caplog.records if "query" in r.getMessage()]
+
+
 def test_too_many_429_responses_back_off_honouring_retry_after(no_sleep):
     connector = _connector(PETSTORE_OPENAPI3, max_retries="2")
     with responses.RequestsMock() as rsps:
@@ -951,6 +1196,7 @@ def test_a_document_source_is_required():
         ),
         ({"pagination": "sideways"}, "pagination"),
         ({"query_params": "[1]"}, "query_params"),
+        ({"allow_empty_snapshot": "maybe"}, "allow_empty_snapshot"),
     ],
 )
 def test_bad_table_options_raise_naming_the_option(table_options, option_name):
@@ -994,6 +1240,7 @@ def test_query_params_cannot_override_what_the_connector_manages():
 def test_query_params_are_sent_on_every_page():
     connector = _connector(PETSTORE_OPENAPI3)
     with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PETS_URL, json=[{"id": 1}])
         rsps.add(responses.GET, PETS_URL, json=[])
         list(connector.read_table("listPets", None, {"query_params": '{"status": "sold"}'})[0])
         assert "status=sold" in rsps.calls[0].request.url

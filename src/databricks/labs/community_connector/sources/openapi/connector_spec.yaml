@@ -69,7 +69,12 @@ connection:
     - name: api_key_in
       type: string
       required: false
-      description: "Where the API key is sent: header (default) or query."
+      description: >
+        Where the API key is sent: header (default) or query. Use header wherever the
+        API accepts it. A query key is part of the request URL, so proxies, load balancers
+        and server logs can record it, and the connector logs a warning each time it is
+        set to query. Use query only for an API that accepts no other form, and read
+        the README's security note first.
 
     - name: extra_headers
       type: string
@@ -98,4 +103,4 @@ connection:
         Safety cap on pages fetched per read. Defaults to 1000. A snapshot that
         hits the cap fails, because a partial snapshot would delete rows.
 
-external_options_allowlist: "path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude"
+external_options_allowlist: "path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude,allow_empty_snapshot"

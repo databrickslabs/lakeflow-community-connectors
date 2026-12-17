@@ -32,7 +32,7 @@ required for a particular `auth_type`.
 | `password` | string | When `auth_type` is `basic` | Password for HTTP basic authentication |
 | `api_key` | string | When `auth_type` is `api_key` | The API key |
 | `api_key_name` | string | No | Header or query parameter name for the key. Default `X-API-Key`. |
-| `api_key_in` | string | No | `header` (default) or `query` |
+| `api_key_in` | string | No | `header` (default) or `query`. Use `header` wherever the API accepts it. A `query` key is part of the request URL; see the security note below. |
 | `extra_headers` | string | No | JSON object of extra headers, for example `{"X-Tenant": "acme"}`. Sent only to the API's own host. If the document names another host and `base_url` is not set, the connector refuses to start, as it does for credentials. |
 | `timeout_seconds` | string | No | Per-request timeout in seconds. Default `60`. |
 | `max_retries` | string | No | Retries for transient failures. Default `5`. |
@@ -68,7 +68,7 @@ so **`externalOptionsAllowList` is a required connection option**. Set it to thi
 full list of options:
 
 ```
-path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude
+path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude,allow_empty_snapshot
 ```
 
 ## Supported Objects
@@ -142,6 +142,7 @@ These options are set on each table. Include them in `externalOptionsAllowList`.
 | `digest_exclude` | none | Comma-separated top-level columns to leave out of the record content of a `cdc` table, or of an `append` table without a primary key, for example `url,fetched_at`. Use it for fields that change on every request. |
 | `start_cursor` | none | The first cursor value to read from when no previous run has stored one. A value without a time zone is read as UTC. A timestamp is sent to the server in ISO 8601 with an explicit offset, for example `2024-01-01T00:00:00+00:00`. |
 | `max_records_per_batch` | `10000` | Maximum records returned by one read. Must be at least 1. |
+| `allow_empty_snapshot` | `false` | Snapshot tables only. Write the table when a read returns no records. By default such a read fails, because the snapshot apply would delete every row. Set `true` only when the source is really empty. |
 
 ### How pagination works
 
@@ -199,6 +200,26 @@ continues from the stored position.
 
 A snapshot read that hits `max_pages` fails rather than returning part of the
 table, because a partial snapshot would delete the rows it did not return.
+
+A snapshot read that returns no records fails too, and the error names the table and
+`allow_empty_snapshot`. An empty response cannot be told apart from an emptied source, and
+the snapshot apply would delete every row. Set `allow_empty_snapshot=true` on that table to
+write an empty table on purpose. The option is refused on `cdc` and `append` tables, which
+never delete rows.
+
+### API keys in the query string
+
+`api_key_in=query` is supported for APIs that accept no other form, but it has a cost. The
+key is added to every request URL, so a proxy, load balancer or access log on the path can
+record it. The connector logs one warning per
+connector instance when this placement is set. Use `api_key_in=header` (the default, with
+`api_key_name` set to the header the API reads) wherever the API accepts it.
+
+The connector keeps the key out of its own output. It is not in error messages, in the
+retry log lines, in the stored offset, or in next-page error messages, and an API that echoes
+the key back in an error body has it replaced by `***`. One limit remains: setting the
+`urllib3` or `requests` loggers to DEBUG prints every request URL, query string included,
+and that logging is configured outside this connector.
 
 ### Retries and errors
 
@@ -302,6 +323,9 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   needs the next_url_path option"**: set the named option.
 - **"cursor options ignored"** in the log: the table has no primary key, so it was read
   as a snapshot. See the ingestion types above.
+- **"the snapshot read returned no records"**: the table is empty at the source, or its
+  filters or path parameters match nothing. Check the table options. Set
+  `allow_empty_snapshot=true` only if the empty table is correct.
 - **HTTP 401 or 403**: check the credentials and `auth_type`.
 
 ## Limitations

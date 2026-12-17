@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -81,7 +81,9 @@ def _secret_forms(auth: AuthConfig, extra_headers: dict[str, str]) -> tuple[str,
     """
     forms = {auth.token, auth.password, auth.api_key, *extra_headers.values()}
     if auth.api_key:
+        # A query key is percent-encoded by requests, and a server may echo it either way.
         forms.add(quote(auth.api_key, safe=""))
+        forms.add(quote_plus(auth.api_key))
     if auth.auth_type == "basic" and auth.username:
         # requests encodes basic credentials as Latin-1, so both encodings are covered.
         for encoding in ("utf-8", "latin-1"):
@@ -140,7 +142,11 @@ def _retrying(
     for attempt in range(attempts):
         try:
             response = send()
-        except RETRIABLE_EXCEPTIONS as exc:
+        except requests.RequestException as exc:
+            # Other requests errors, such as a malformed URL, carry the full URL with its
+            # query string in their text, so only the type and the redacted label are kept.
+            if not isinstance(exc, RETRIABLE_EXCEPTIONS):
+                raise RuntimeError(f"GET {label} failed ({type(exc).__name__})") from None
             if attempt + 1 >= attempts:
                 raise RuntimeError(
                     f"GET {label} failed after {attempts} attempts ({type(exc).__name__})"
