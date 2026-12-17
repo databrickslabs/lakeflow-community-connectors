@@ -1753,17 +1753,14 @@ def register_lakeflow_source(spark):
                 ``self._init_ts``) so Trigger.AvailableNow terminates.
 
             The Unified Catalog list endpoints do not accept a server-side
-            modified-since filter, and ``orderBy`` on the nested
-            ``systemData/lastModifiedAt`` path is unverified against a live tenant,
-            so records are treated as **not** cursor-sorted: we drain the full
-            collection per run (bounded only by the ``self._init_ts`` cap) rather
-            than truncating by count on an unordered slice. Count-based truncation
-            of an unordered slice would advance the watermark to an arbitrary max
-            and silently drop not-yet-seen records at or below it. CDC upsert on
-            the primary key tolerates the resulting re-reads. (needs-live-testing:
-            once ``orderBy=systemData/lastModifiedAt asc`` is confirmed, this can
-            switch to a soft, tie-group-aware count cap like Collibra's sorted
-            path.)
+            modified-since filter, and they can't sort by ``lastModifiedAt``: live
+            on 2026-12-17, ``orderBy`` on it answered 400 ``Invalid sorter field``.
+            So records are **not** cursor-sorted: we drain the full collection per
+            run (bounded only by the ``self._init_ts`` cap) rather than truncating
+            by count on an unordered slice. Count-based truncation of an unordered
+            slice would advance the watermark to an arbitrary max and silently
+            drop not-yet-seen records at or below it. CDC upsert on the primary key
+            tolerates the resulting re-reads.
 
             Returns ``(records, end_offset)``. When nothing new is emitted, the
             offset is returned unchanged so ``end_offset == start_offset`` and the
