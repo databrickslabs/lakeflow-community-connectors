@@ -12,11 +12,11 @@ This connector ingests the URLs listed in a website's sitemaps (sitemaps.org pro
 
 ### Required Connection Parameters
 
-`base_url` is required when `auth_type` or `extra_headers` is set, because those secrets are sent only to `base_url`'s host. Every other connection parameter is optional:
+A public site needs no credentials. A site that needs credentials, or that receives `extra_headers`, needs `base_url` on the same connection as those secrets, because they are sent only to `base_url`'s host. The table lists every connection option:
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `base_url` | Https URL of the site the credentials belong to, for example `https://www.example.com`. Required with `auth_type` or `extra_headers`. Table URLs for that site must be on this host. | |
+| `base_url` | Https URL of the site that receives the credentials and `extra_headers`, for example `https://www.example.com`. Required with `auth_type` `basic` or `bearer`, and with `extra_headers`. Table URLs for that site must be on this host. | |
 | `auth_type` | `none`, `basic` or `bearer` | `none` |
 | `username`, `password` | Basic authentication (`auth_type=basic`) | |
 | `token` | Bearer token (`auth_type=bearer`) | |
@@ -156,6 +156,7 @@ Schedule the pipeline periodically. Each run reads the whole listing, so its dur
 - `fetched_at` changes on every row on every run. With SCD type 2 that adds a history version for every page each run, so use SCD type 1 (the default) for `pages`.
 - `content_sha256` hashes the response body bytes. Markup that changes on every request (such as a CSRF token) changes the hash on every run.
 - Credentials and `extra_headers` are sent only to `base_url`'s host, and `base_url` must be https. A table on a different host is rejected.
+- Set `base_url` on the connection itself, in the same connection as the credentials. The platform refuses any pipeline option that tries to override a connection option, so a table cannot send the password or token to another host. An option that is not set on the connection can be supplied by any pipeline spec, so never rely on a table-level default for a security setting.
 - Hosts that resolve to non-public addresses are not fetched. A site served only from a private network cannot be crawled, and any page that links to one fails the run until it is excluded with `exclude_patterns`.
 - robots.txt matching follows RFC 9309: the longest matching rule wins, `Allow` wins a tie, and `*` and `$` are supported. The group for the connector is picked by an exact match of its product token. Percent-encoding of paths is not normalised before matching.
 - A robots.txt that returns 200 is parsed whatever its content type, unless its body is markup: then the run fails. A challenge or login page with a 404 status is indistinguishable from a site with no robots.txt, so the connector reads `/sitemap.xml` for that run.

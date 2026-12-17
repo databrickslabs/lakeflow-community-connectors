@@ -5,44 +5,90 @@
 # ============================================================================
 # Connection Parameters
 # These are provided when creating the Unity Catalog connection.
-# Only base_url is conditionally required: it is required with auth_type, token, or
-# extra_headers, because those secrets are sent only to base_url's host.
-# A public website needs no credentials.
+# A public website needs no credentials. Every method that sends a credential or
+# extra_headers requires base_url, because those secrets are sent only to base_url's host.
 # ============================================================================
 display_name: Sitemap
 connection:
-  parameters:
-    - name: base_url
-      type: string
-      required: false
+  auth_methods:
+    - name: none
       description: >
-        Https URL of the site that the credentials and extra_headers belong to, for example
-        https://www.example.com. Required when auth_type or extra_headers is set. Sitemap
-        tables for that site must use this host. Credentials are never sent to other hosts,
-        including redirect targets and sitemap entries on other hosts.
+        No credentials. Use for public websites.
+      parameters:
+        - name: base_url
+          type: string
+          required: false
+          description: >
+            Not used without credentials. Leave it unset.
+
+    - name: basic
+      description: >
+        HTTP Basic authentication (auth_type = basic) for a site that needs a username and
+        password.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Https URL of the site that receives the username and password, for example
+            https://www.example.com. Sitemap tables for that site must use this host.
+            Credentials are never sent to other hosts, including redirect targets and sitemap
+            entries on other hosts. Set it on the connection, in the same connection as the
+            credentials: a pipeline option cannot override a connection option.
+        - name: username
+          type: string
+          required: true
+          description: Username for HTTP basic authentication.
+        - name: password
+          type: string
+          required: true
+          secret: true
+          description: Password for HTTP basic authentication.
+
+    - name: bearer
+      description: >
+        Bearer token (auth_type = bearer), sent in the Authorization header.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Https URL of the site that receives the token, for example https://www.example.com.
+            Sitemap tables for that site must use this host. Set it on the connection, in the
+            same connection as the token: a pipeline option cannot override a connection option.
+        - name: token
+          type: string
+          required: true
+          secret: true
+          description: Bearer token sent in the Authorization header.
+
+    - name: extra_headers
+      description: >
+        Extra request headers, for header-based credentials. Works with any auth_type.
+      parameters:
+        - name: base_url
+          type: string
+          required: true
+          description: >
+            Https URL of the site that receives the extra headers, for example
+            https://www.example.com. Sitemap tables for that site must use this host. Set it on
+            the connection, in the same connection as the extra headers: a pipeline option
+            cannot override a connection option.
+        - name: extra_headers
+          type: string
+          required: true
+          secret: true
+          description: >
+            Additional request headers as a JSON object of string to string, for example
+            {"Accept-Language": "en"}.
+
+  parameters:
     - name: auth_type
       type: string
       required: false
       description: >
-        How to authenticate to the website: none (default, public sites),
-        basic (username and password) or bearer (token).
-    - name: username
-      type: string
-      required: false
-      description: >
-        Username for HTTP basic authentication. Used when auth_type is basic.
-    - name: password
-      type: string
-      required: false
-      secret: true
-      description: >
-        Password for HTTP basic authentication. Used when auth_type is basic.
-    - name: token
-      type: string
-      required: false
-      secret: true
-      description: >
-        Bearer token sent in the Authorization header. Used when auth_type is bearer.
+        How to authenticate to the website: none (default, public sites), basic or bearer.
+        Set it with the matching method's parameters.
     - name: user_agent
       type: string
       required: false
@@ -60,13 +106,6 @@ connection:
       description: >
         Retries for 408, 425, 429, 500, 502, 503, 504 and network errors, with exponential
         backoff and Retry-After honored. Default 3.
-    - name: extra_headers
-      type: string
-      required: false
-      secret: true
-      description: >
-        Additional request headers as a JSON object of string to string,
-        for example {"Accept-Language": "en"}.
     - name: respect_robots_txt
       type: string
       required: false
