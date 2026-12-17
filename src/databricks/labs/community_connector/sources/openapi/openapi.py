@@ -499,6 +499,8 @@ class _Walk:
         self.emitted_rows: set[str] = set()
         self.changed: dict[str, int] = {}
         self.batch_position: dict[str, int] = {}
+        # Batch position of each row this read emitted, at any cursor value.
+        self.read_position: dict[str, int] = {}
         self.replaced: set[str] = set()
         self.warned_rows: set[str] = set()
         self.warned_example: Optional[dict] = None
@@ -562,7 +564,13 @@ def _take(walk: _Walk, record: dict) -> None:
             digest = _digest(record)
             if digest not in walk.emitted:
                 walk.emitted.add(digest)
-                walk.batch.append(record)
+                row = _row_of(_entry(table, record))
+                if row in walk.read_position:
+                    # The walk read this row earlier in the batch; its newer version replaces it.
+                    walk.batch[walk.read_position[row]] = record
+                else:
+                    walk.read_position[row] = len(walk.batch)
+                    walk.batch.append(record)
         return
     if walk.advancing >= table.max_records:
         walk.finished = True
@@ -586,6 +594,7 @@ def _take(walk: _Walk, record: dict) -> None:
         walk.idents.add(row)
         walk.emitted_rows.add(row)
         walk.batch_position[row] = len(walk.batch)
+        walk.read_position[row] = len(walk.batch)
     walk.boundary[entry] = walk.seen_here[entry]
     _emit(walk, record)
 

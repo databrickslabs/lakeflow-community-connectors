@@ -2418,3 +2418,29 @@ def test_generated_bundle_registers_and_connector_survives_cloudpickle_after_a_r
     clone = cloudpickle.loads(cloudpickle.dumps(connector))
     assert type(clone).__name__ == "OpenApiLakeflowConnect"
     assert clone._conn.spec_url == connector._conn.spec_url
+
+
+def test_a_lookback_re_read_of_a_row_changed_mid_read_replaces_the_batch_record():
+    # The walk restarts below the cursor value that moved, so the lookback window re-reads
+    # id 1 on the late path. Its newer version must replace the record already in the batch
+    # rather than be appended beside it.
+    def rows(n):
+        total = 1.0 if n == 1 else 2.0
+        return [
+            {"id": 1, "updated_at": "2026-03-01T10:01:00Z", "total": total, "url": "x"},
+            {"id": 2, "updated_at": "2026-03-01T10:02:00Z", "total": 6.0, "url": "x"},
+            {"id": 3, "updated_at": "2026-03-01T10:03:00Z", "total": 7.0, "url": "x"},
+        ]
+
+    connector = _versioned_connector()
+    options = {**_OFFSET_CDC, "cursor_lookback_seconds": "120"}
+    with responses.RequestsMock() as rsps:
+        rsps.add_callback(
+            responses.GET, API + "/items", callback=_rows_server(rows, honour_paging=True)
+        )
+        records, _ = connector.read_table(
+            "listItems", {"cursor": "2026-03-01T10:00:00Z", "seen": []}, options
+        )
+        batch = [(r["id"], r["total"]) for r in list(records)]
+    assert sorted(i for i, _ in batch) == [1, 2, 3]
+    assert dict(batch)[1] == 2.0
