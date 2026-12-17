@@ -14,6 +14,7 @@ import pytest
 import responses
 
 from databricks.labs.community_connector.sources.ical import ical as ical_module
+from databricks.labs.community_connector.sources.ical._calendar import CalendarIntegrityError
 from databricks.labs.community_connector.sources.ical._schemas import (
     CALENDARS_SCHEMA,
     EVENTS_SCHEMA,
@@ -761,3 +762,219 @@ def test_series_outside_the_window_that_cannot_expand_is_counted(mock_http, capl
         _rows("occurrences", now=datetime(2026, 12, 17, tzinfo=timezone.utc),
               expand_past_days="0", expand_future_days="2")
     assert "1 series could not be expanded" in caplog.text
+
+
+# ----------------------------------------------------------------------
+# 11. Review round 2: damage, overflow, zones, ordering and scope
+# ----------------------------------------------------------------------
+
+BROKEN_RECURRENCE_ID_FEED = _ics(
+    "BEGIN:VCALENDAR", "VERSION:2.0",
+    *_vevent("s@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+             "RRULE:FREQ=DAILY;COUNT=5"),
+    # The unbalanced quote makes this RECURRENCE-ID line unreadable. Kept without it, the
+    # override would be a second master and replace the whole series.
+    *_vevent("s@t", 'RECURRENCE-ID;TZID="Europe/Berlin:20260303T090000',
+             "DTSTART:20260303T100000Z", "DTEND:20260303T110000Z", "SUMMARY:moved"),
+    "END:VCALENDAR",
+)
+
+
+def test_malformed_line_inside_a_vevent_fails_the_read_by_default(mock_http):
+    mock_http.add(responses.GET, CAL_URL, body=BROKEN_RECURRENCE_ID_FEED)
+    with pytest.raises(ValueError, match="damaged component"):
+        _rows("occurrences", now=UTC_MAR_1)
+
+
+def test_malformed_line_inside_a_vevent_drops_it_under_partial_without_a_second_master(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("s@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+                 "RRULE:FREQ=DAILY;COUNT=5"),
+        *_vevent("s@t", 'RECURRENCE-ID;TZID="Europe/Berlin:20260303T090000',
+                 "DTSTART:20260303T100000Z", "DTEND:20260303T110000Z", "SUMMARY:moved"),
+        *_vevent("other@t", "DTSTART:20260304T090000Z", "DTEND:20260304T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_MAR_1, allow_partial_calendar="true")
+    # The intact master keeps its instances; the damaged override is dropped, so the
+    # 2026-03-03 instance is the master's, not the moved one.
+    instance = [
+        row for row in rows
+        if row["uid"] == "s@t" and row["recurrence_id"] == "2026-03-03T09:00:00Z"
+    ]
+    assert len(instance) == 1
+    assert instance[0]["start_at"] == "2026-03-03T09:00:00+00:00"
+    events = _rows("events", now=UTC_MAR_1, allow_partial_calendar="true")
+    assert "other@t" in {row["uid"] for row in events}
+
+
+def test_event_whose_times_overflow_is_rejected_without_failing_a_partial_read(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("good@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        *_vevent("huge@t", "DTSTART:20260302T090000Z", "DURATION:P9999999999W"),
+        *_vevent("edge@t", "DTSTART;TZID=Asia/Tokyo:00010101T000000", "DTEND:20260302T100000Z"),
+        *_vevent("end@t", "DTSTART:99991231T000000Z", "DURATION:P2D"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("events", now=UTC_MAR_1, allow_partial_calendar="true")
+    assert [row["uid"] for row in rows] == ["good@t"]
+
+
+def test_malformed_duration_rejects_the_event_instead_of_keeping_it_without_an_end(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("d@t", "DTSTART:20260302T090000Z", "DURATION:P9999999999W"),
+        *_vevent("ok@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("events", now=UTC_MAR_1, allow_partial_calendar="true")
+    assert [row["uid"] for row in rows] == ["ok@t"]
+
+
+def test_series_whose_span_overflows_is_rejected_and_the_rest_still_read(mock_http):
+    # The series' end (start plus span) is past datetime.max, so the series is rejected
+    # as one event rather than failing the read.
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("far@t", "DTSTART:99991230T090000Z", "DURATION:P2D",
+                 "RRULE:FREQ=WEEKLY;COUNT=3"),
+        *_vevent("ok@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="could not be read"):
+        _rows("occurrences", now=UTC_MAR_1)
+    rows = _rows("events", now=UTC_MAR_1, allow_partial_calendar="true")
+    assert {row["uid"] for row in rows} == {"ok@t"}
+
+
+def test_empty_until_is_a_malformed_rule_not_an_open_series(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("u@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+                 "RRULE:FREQ=DAILY;UNTIL="),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_MAR_1)
+    assert len(rows) == 1
+    assert "UNTIL" in rows[0]["expansion_error"]
+
+
+def test_outlook_central_europe_zone_name_is_mapped_not_read_as_utc(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("z@t", 'DTSTART;TZID="Central Europe Standard Time":20250106T090000',
+                 'DTEND;TZID="Central Europe Standard Time":20250106T100000'),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    (row,) = _rows("events", now=UTC_JAN_1)
+    assert row["start_at"] == "2025-01-06T08:00:00+00:00"
+
+
+def test_two_closed_vcalendars_contribute_all_their_events(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("a@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("b@t", "DTSTART:20260303T090000Z", "DTEND:20260303T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("events", now=UTC_MAR_1)
+    assert sorted(row["uid"] for row in rows) == ["a@t", "b@t"]
+
+
+def test_multi_day_instance_in_progress_at_window_start_survives_the_lookback(mock_http):
+    # The instance starting 2026-03-09 runs until 2026-03-13 11:00, so it overlaps the
+    # window start at 2026-03-13 00:00. Its span is longer than the lookback margin.
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("run@t", "DTSTART:20260301T090000Z", "DTEND:20260305T110000Z",
+                 "RRULE:FREQ=DAILY"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=datetime(2026, 3, 13, tzinfo=timezone.utc),
+                 expand_past_days="0", expand_future_days="1")
+    assert "2026-03-09T09:00:00Z" in _occurrence_ids(rows, "run@t")
+
+
+def test_newer_copy_listed_first_wins_on_dtstamp(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("dup@t", "DTSTART:20260302T090000Z", "DTSTAMP:20260310T000000Z",
+                 "SUMMARY:new"),
+        *_vevent("dup@t", "DTSTART:20260302T090000Z", "DTSTAMP:20260301T000000Z",
+                 "SUMMARY:old"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    (row,) = _rows("events")
+    assert row["summary"] == "new"
+
+
+def test_newer_last_modified_listed_first_wins_at_equal_sequence(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("dup@t", "DTSTART:20260302T090000Z", "SEQUENCE:2",
+                 "LAST-MODIFIED:20260310T000000Z", "SUMMARY:new"),
+        *_vevent("dup@t", "DTSTART:20260302T090000Z", "SEQUENCE:2",
+                 "LAST-MODIFIED:20260301T000000Z", "SUMMARY:old"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    (row,) = _rows("events")
+    assert row["summary"] == "new"
+
+
+def test_all_day_until_on_the_last_instance_keeps_that_instance(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("allday@t", "DTSTART;VALUE=DATE:20260302", "DTEND;VALUE=DATE:20260303",
+                 "RRULE:FREQ=WEEKLY;UNTIL=20260316"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_JAN_1)
+    assert _occurrence_ids(rows, "allday@t") == ["2026-03-02", "2026-03-09", "2026-03-16"]
+
+
+def test_override_moved_out_of_the_window_removes_its_original_instance(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("mv@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+                 "RRULE:FREQ=WEEKLY;COUNT=5"),
+        *_vevent("mv@t", "RECURRENCE-ID:20260309T090000Z", "DTSTART:20260601T090000Z",
+                 "DTEND:20260601T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("occurrences", now=UTC_MAR_1, expand_future_days="30")
+    assert _occurrence_ids(rows, "mv@t") == [
+        "2026-03-02T09:00:00Z", "2026-03-16T09:00:00Z",
+        "2026-03-23T09:00:00Z", "2026-03-30T09:00:00Z",
+    ]
+
+
+def test_unique_by_key_refuses_a_duplicate_key_instead_of_dropping_a_row():
+    rows = [{"uid": "a", "n": 1}, {"uid": "a", "n": 2}]
+    with pytest.raises(CalendarIntegrityError, match="primary key"):
+        ical_module._unique_by_key(rows, ["uid"], "k")
+
+
+def test_clean_read_logs_its_size_and_digest(mock_http, caplog):
+    body = _ics("BEGIN:VCALENDAR", "VERSION:2.0",
+                *_vevent("l@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+                "END:VCALENDAR")
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    caplog.set_level(logging.INFO, logger=ical_module.__name__)
+    _rows("events", now=UTC_MAR_1)
+    assert any("table events: 1 VEVENT(s), 1 row(s)" in r.getMessage() for r in caplog.records)
