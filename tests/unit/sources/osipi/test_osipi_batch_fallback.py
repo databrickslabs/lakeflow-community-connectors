@@ -322,6 +322,23 @@ def test_recorded_inverted_window_holds_offset_without_calling_server(monkeypatc
     assert offset == start_offset
 
 
+@pytest.mark.parametrize("start_offset", [None, {}], ids=["none", "empty"])
+def test_recorded_empty_window_without_offset_returns_end_as_offset(monkeypatch, start_offset):
+    """No saved offset yet and an empty window (startTime == endTime): no rows, offset = end."""
+    connector = OsipiLakeflowConnect(OPTIONS)
+    monkeypatch.setattr(connector, "_resolve_tag_webids", lambda opts: ["W1", "W2"])
+    monkeypatch.setattr(connector._client, "get_json", _should_not_call)
+    monkeypatch.setattr(connector._client, "batch_execute", _should_not_call)
+
+    edge = "2026-01-01T00:00:00Z"
+    records, offset = connector._read_timeseries(
+        start_offset, {"startTime": edge, "endTime": edge}
+    )
+
+    assert list(records) == []
+    assert offset == {"offset": edge}
+
+
 def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(monkeypatch):
     """End to end through LakeflowStreamReader and PySpark's simple-reader wrapper.
 
@@ -355,8 +372,11 @@ def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(mon
         "W2": [run_second - timedelta(seconds=29, milliseconds=750, minutes=m) for m in range(4)],
     }
 
+    calls = []
+
     def fake_get_json(path, params=None):
         """Minimal /streamsets/recorded with PI's inclusive (Inside) boundaries."""
+        calls.append(path)
         assert path == "/piwebapi/streamsets/recorded"
         pairs = list(params.items()) if isinstance(params, dict) else list(params)
         webids = [v for k, v in pairs if k == "webId"]
@@ -393,7 +413,9 @@ def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(mon
     first = wrapper.latestOffset(wrapper.initialOffset(), ReadAllAvailable())
     assert first == {"offset": "2026-01-01T13:03:00Z"}
     assert len(list(wrapper.cache[0].iterator)) == 8  # 4 values per tag, inclusive end
+    assert len(calls) == 1
 
     # Microbatch 2: caught up (start == end). Must signal "caught up", not fail.
     second = wrapper.latestOffset(first, ReadAllAvailable())
     assert second == first
+    assert len(calls) == 1  # the caught-up batch sends no request to PI
