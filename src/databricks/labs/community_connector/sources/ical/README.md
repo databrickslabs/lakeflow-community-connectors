@@ -12,11 +12,11 @@ This documentation provides setup instructions and reference information for the
 
 ### Required Connection Parameters
 
-All connection parameters are optional. A public calendar needs no connection at all. `base_url` is required when `auth_type` or `extra_headers` is set.
+A public calendar needs no connection at all. A calendar that needs credentials, or that receives `extra_headers`, needs `base_url` on the same connection as those secrets. The table lists every connection option.
 
 | Parameter | Type | Required | Secret | Description |
 |---|---|---|---|---|
-| `base_url` | string | When `auth_type` or `extra_headers` is set | No | `https://` URL of the calendar host that the credentials belong to, for example `https://calendar.example.com`. Each table's `calendar_url` must have the same origin (scheme, host and port). |
+| `base_url` | string | When `auth_type` is `basic` or `bearer`, and with `extra_headers` | No | `https://` URL of the calendar host that receives the credentials and `extra_headers`, for example `https://calendar.example.com`. Each table's `calendar_url` must have the same origin (scheme, host and port). |
 | `auth_type` | string | No | No | `none` (default), `basic` or `bearer`. |
 | `username` | string | When `auth_type` is `basic` | No | Username for basic authentication. |
 | `password` | string | When `auth_type` is `basic` | Yes | Password for basic authentication. |
@@ -25,6 +25,8 @@ All connection parameters are optional. A public calendar needs no connection at
 | `timeout_seconds` | string | No | No | Per-request timeout. Default `30`. |
 | `max_retries` | string | No | No | Retries for 429, 500, 502, 503, 504 and connection errors. Default `3`, at most `10`. |
 | `extra_headers` | string | No | Yes | JSON object of extra headers, for example `{"X-Api-Key": "..."}`. |
+
+Set `base_url` on the connection itself, in the same connection as the credentials. The platform refuses any pipeline option that tries to override a connection option, so a table cannot send the token or password to another host. An option that is not set on the connection can be supplied by any pipeline spec, so never rely on a table-level default for a security setting.
 
 Credentials and `extra_headers` are sent only to `base_url`'s origin, and a table whose `calendar_url` is on another origin is refused when they are set. Redirects are followed one hop at a time: a hop that leaves the origin gets no credentials. Calendars read without credentials can be on any host.
 
