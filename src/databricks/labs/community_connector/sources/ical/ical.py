@@ -24,6 +24,7 @@ from pyspark.sql.types import StructType
 
 from databricks.labs.community_connector.interface import LakeflowConnect
 from databricks.labs.community_connector.sources.ical._calendar import (
+    CalendarIntegrityError,
     Window,
     calendar_row,
     check_snapshot_safe,
@@ -199,7 +200,18 @@ class IcalLakeflowConnect(LakeflowConnect):
                 problems,
             )
             _log_expansion_problems(problems, settings.calendar_key)
-        return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
+        rows = _unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)
+        # Every clean read logs its size, so a feed that shrank shows up before the
+        # snapshot deletes the rows it no longer has.
+        logger.info(
+            "calendar_key %s table %s: %d VEVENT(s), %d row(s), content sha256 %s",
+            settings.calendar_key,
+            table_name,
+            calendar.vevent_count,
+            len(rows),
+            calendar.content_sha256,
+        )
+        return iter(rows), {}
 
     # ------------------------------------------------------------------
     # Helpers
@@ -297,18 +309,23 @@ def calendar_key(calendar_url: str) -> str:
 
 
 def _unique_by_key(rows: list, key_fields: list, calendar_key_value: str) -> list:
-    """Drop rows that repeat a primary key, keeping the first. Logs the count."""
-    seen: dict = {}
+    """Return the rows unchanged, or raise when two share a primary key.
+
+    Duplicates are settled upstream (one event per UID and RECURRENCE-ID, one row per
+    instance). A duplicate here means a keying bug, and dropping a row would delete it
+    from the snapshot without a trace.
+    """
+    seen: set = set()
     for row in rows:
         key = tuple(row[name] for name in key_fields)
-        seen.setdefault(key, row)
-    if len(seen) != len(rows):
-        logger.warning(
-            "calendar_key %s: dropped %d row(s) with a duplicate primary key",
-            calendar_key_value,
-            len(rows) - len(seen),
-        )
-    return list(seen.values())
+        if key in seen:
+            raise CalendarIntegrityError(
+                f"calendar_key {calendar_key_value}: two rows share the primary key {key}. "
+                "This is a keying bug in the connector; the read is refused rather than "
+                "dropping a row."
+            )
+        seen.add(key)
+    return rows
 
 
 # ----------------------------------------------------------------------

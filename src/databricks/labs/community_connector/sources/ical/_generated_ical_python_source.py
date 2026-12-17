@@ -969,6 +969,31 @@ def register_lakeflow_source(spark):
         "Arabian Standard Time": "Asia/Dubai",
         "Singapore Standard Time": "Asia/Singapore",
         "Korea Standard Time": "Asia/Seoul",
+        "Central Europe Standard Time": "Europe/Budapest",
+        "GTB Standard Time": "Europe/Bucharest",
+        "Turkey Standard Time": "Europe/Istanbul",
+        "Egypt Standard Time": "Africa/Cairo",
+        "South Africa Standard Time": "Africa/Johannesburg",
+        "W. Central Africa Standard Time": "Africa/Lagos",
+        "Greenwich Standard Time": "Atlantic/Reykjavik",
+        "Azores Standard Time": "Atlantic/Azores",
+        "Afghanistan Standard Time": "Asia/Kabul",
+        "Pakistan Standard Time": "Asia/Karachi",
+        "Sri Lanka Standard Time": "Asia/Colombo",
+        "Nepal Standard Time": "Asia/Kathmandu",
+        "Ekaterinburg Standard Time": "Asia/Yekaterinburg",
+        "SE Asia Standard Time": "Asia/Bangkok",
+        "Taipei Standard Time": "Asia/Taipei",
+        "W. Australia Standard Time": "Australia/Perth",
+        "AUS Central Standard Time": "Australia/Darwin",
+        "Cen. Australia Standard Time": "Australia/Adelaide",
+        "Tasmania Standard Time": "Australia/Hobart",
+        "Dateline Standard Time": "Etc/GMT+12",
+        "Canada Central Standard Time": "America/Regina",
+        "Newfoundland Standard Time": "America/St_Johns",
+        "Central America Standard Time": "America/Guatemala",
+        "Venezuela Standard Time": "America/Caracas",
+        "Pacific SA Standard Time": "America/Santiago",
     }
 
     _DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
@@ -996,6 +1021,7 @@ def register_lakeflow_source(spark):
         lines: list = field(default_factory=list)
         children: list = field(default_factory=list)
         closed: bool = False  # True once its END line was read
+        skipped: int = 0  # malformed lines inside this component; its content is not trusted
 
         def first(self, name: str) -> Optional[ContentLine]:
             for line in self.lines:
@@ -1025,14 +1051,18 @@ def register_lakeflow_source(spark):
 
 
     def unfold(text: str) -> list:
-        """Join continuation lines (CRLF followed by a space or tab) and split on line ends."""
-        lines: list = []
+        """Join continuation lines (CRLF followed by a space or tab) and split on line ends.
+
+        Pieces are joined once per logical line: appending to a string per continuation is
+        quadratic, and a long inline attachment has thousands of them.
+        """
+        pieces: list = []
         for raw in re.split(r"\r\n|\r|\n", text):
-            if raw[:1] in (" ", "\t") and lines:
-                lines[-1] += raw[1:]
+            if raw[:1] in (" ", "\t") and pieces:
+                pieces[-1].append(raw[1:])
             elif raw.strip():
-                lines.append(raw)
-        return lines
+                pieces.append([raw])
+        return ["".join(parts) for parts in pieces]
 
 
     def _split_head_value(line: str) -> tuple:
@@ -1089,6 +1119,7 @@ def register_lakeflow_source(spark):
             parsed = parse_content_line(line)
             if parsed is None:
                 skipped += 1
+                stack[-1].skipped += 1
                 continue
             if parsed.name == "BEGIN":
                 name = parsed.value.strip().upper()
@@ -1233,12 +1264,27 @@ def register_lakeflow_source(spark):
         return Temporal(False, wall, tzid, is_utc)
 
 
+    _ZONE_MEMO: dict = {}
+    _ZONE_MEMO_LIMIT = 512
+
+
     def resolve_zone(tzid: str) -> Optional[tzinfo]:
         """The zone for a TZID, or None when it is unknown.
 
         Accepts IANA ids, Windows names and the ``/vendor/Europe/Berlin`` form some
-        old clients emit (the trailing segments are tried in turn).
+        old clients emit (the trailing segments are tried in turn). Failed lookups are
+        memoised too: every instance of an unknown-zone series would otherwise retry them.
         """
+        if tzid in _ZONE_MEMO:
+            return _ZONE_MEMO[tzid]
+        zone = _lookup_zone(tzid)
+        if len(_ZONE_MEMO) >= _ZONE_MEMO_LIMIT:
+            _ZONE_MEMO.clear()
+        _ZONE_MEMO[tzid] = zone
+        return zone
+
+
+    def _lookup_zone(tzid: str) -> Optional[tzinfo]:
         name = tzid.strip().strip('"')
         name = WINDOWS_ZONES.get(name, name)
         parts = name.split("/")
@@ -1275,13 +1321,16 @@ def register_lakeflow_source(spark):
         if not match or not any(match.groups()[1:]):
             return None
         sign, weeks, days, hours, minutes, seconds = match.groups()
-        total = timedelta(
-            weeks=int(weeks or 0),
-            days=int(days or 0),
-            hours=int(hours or 0),
-            minutes=int(minutes or 0),
-            seconds=int(seconds or 0),
-        )
+        try:
+            total = timedelta(
+                weeks=int(weeks or 0),
+                days=int(days or 0),
+                hours=int(hours or 0),
+                minutes=int(minutes or 0),
+                seconds=int(seconds or 0),
+            )
+        except OverflowError:
+            return None
         return -total if sign == "-" else total
 
 
@@ -1300,7 +1349,7 @@ def register_lakeflow_source(spark):
         return to_utc(parsed, default_zone)
 
 
-    def parse_positive_int(value: str) -> Optional[int]:
+    def parse_non_negative_int(value: str) -> Optional[int]:
         try:
             number = int(value.strip())
         except ValueError:
@@ -1698,12 +1747,17 @@ def register_lakeflow_source(spark):
         default_zone = (resolve_zone(zone_name) if zone_name else None) or UTC
 
         vevents = [event for calendar in calendars for event in calendar.components("VEVENT")]
-        built, rejected = [], 0
+        built, rejected, damaged_vevents = [], 0, 0
         for component in vevents:
             if not component.closed:
                 # Damaged: counted by count_damaged, and its content is not trusted.
                 continue
-            event = _build_event(component, default_zone)
+            if component.skipped:
+                # A malformed line may be a RECURRENCE-ID: keeping the rest would turn an
+                # override into a second master that replaces the series.
+                damaged_vevents += 1
+                continue
+            event = _build_event_or_none(component, default_zone)
             if event is None:
                 rejected += 1
             else:
@@ -1721,7 +1775,7 @@ def register_lakeflow_source(spark):
             events=events,
             skipped_lines=skipped_lines,
             rejected_events=rejected,
-            damaged_components=count_damaged(root),
+            damaged_components=count_damaged(root) + damaged_vevents,
             vevent_count=len(vevents),
             duplicate_events=duplicates,
             unresolved_timezones=_unresolved_zones(zone_name, built),
@@ -1729,6 +1783,29 @@ def register_lakeflow_source(spark):
             charset=charset,
             charset_fallback=fallback,
         )
+
+
+    def _build_event_or_none(component: Component, zone: tzinfo) -> Optional[VEvent]:
+        """Build an event, or reject it when one of its times cannot be placed in UTC.
+
+        Times near year 1 or 9999 overflow when converted. That must reject one event, not
+        fail the read, because ``allow_partial_calendar`` is meant to cover exactly this.
+        """
+        try:
+            event = _build_event(component, zone)
+            if event is not None:
+                for value in _event_times(event):
+                    to_utc(value, zone)
+                # The row adds the span to the start, which can overflow on its own.
+                _timing(event.dtstart, _span(event, zone), zone)
+        except OverflowError:
+            return None
+        return event
+
+
+    def _event_times(event: VEvent) -> list:
+        times = [event.dtstart, event.dtend, event.recurrence_id, *event.exdates, *event.rdates]
+        return [value for value in times if value is not None and not value.is_date]
 
 
     def _require_calendar_start(text: str) -> None:
@@ -1834,6 +1911,9 @@ def register_lakeflow_source(spark):
         dtend = parse_temporal(dtend_line.value, dtend_line.params) if dtend_line else None
         duration_line = component.first("DURATION")
         duration = parse_duration(duration_line.value) if duration_line else None
+        if duration_line is not None and duration is None:
+            # Without its end the event would look complete with the wrong length.
+            return None
         rrule_line = component.first("RRULE")
 
         geo_line = component.first("GEO")
@@ -1869,7 +1949,7 @@ def register_lakeflow_source(spark):
             categories=categories,
             organizer=organizer,
             attendees=_people(component.all("ATTENDEE")),
-            sequence=parse_positive_int(sequence_line.value) if sequence_line else None,
+            sequence=parse_non_negative_int(sequence_line.value) if sequence_line else None,
             created=_utc_line(component, "CREATED", zone),
             last_modified=_utc_line(component, "LAST-MODIFIED", zone),
             dtstamp=_utc_line(component, "DTSTAMP", zone),
@@ -2198,10 +2278,14 @@ def register_lakeflow_source(spark):
         excluded = set(master.exdate_keys) | overridden
         try:
             rows, truncated = _expand(master, span, excluded, window, max_per_event, calendar_key)
-        except RecurrenceError as exc:
+        except (RecurrenceError, OverflowError) as exc:
             # Report the rule on the master instance alone rather than drop the series. An
             # override of that instance replaces it, so the master's row is left out.
-            message = str(exc)
+            message = (
+                str(exc)
+                if isinstance(exc, RecurrenceError)
+                else "series dates are outside the range this connector can represent"
+            )
             problems.append((master.uid, "failed"))
             for row in override_rows:
                 row["expansion_error"] = message
@@ -2234,7 +2318,7 @@ def register_lakeflow_source(spark):
         zone = master.series_zone
         rule = parse_rrule(master.rrule) if master.rrule else None
         until = None
-        if rule is not None and rule.until:
+        if rule is not None and rule.until is not None:
             # A floating UNTIL is read in the series' zone, like its DTSTART.
             until = parse_temporal(rule.until, {})
             if until is None:
@@ -2588,7 +2672,18 @@ def register_lakeflow_source(spark):
                     problems,
                 )
                 _log_expansion_problems(problems, settings.calendar_key)
-            return iter(_unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)), {}
+            rows = _unique_by_key(rows, PRIMARY_KEYS[table_name], settings.calendar_key)
+            # Every clean read logs its size, so a feed that shrank shows up before the
+            # snapshot deletes the rows it no longer has.
+            logger.info(
+                "calendar_key %s table %s: %d VEVENT(s), %d row(s), content sha256 %s",
+                settings.calendar_key,
+                table_name,
+                calendar.vevent_count,
+                len(rows),
+                calendar.content_sha256,
+            )
+            return iter(rows), {}
 
         # ------------------------------------------------------------------
         # Helpers
@@ -2686,18 +2781,23 @@ def register_lakeflow_source(spark):
 
 
     def _unique_by_key(rows: list, key_fields: list, calendar_key_value: str) -> list:
-        """Drop rows that repeat a primary key, keeping the first. Logs the count."""
-        seen: dict = {}
+        """Return the rows unchanged, or raise when two share a primary key.
+
+        Duplicates are settled upstream (one event per UID and RECURRENCE-ID, one row per
+        instance). A duplicate here means a keying bug, and dropping a row would delete it
+        from the snapshot without a trace.
+        """
+        seen: set = set()
         for row in rows:
             key = tuple(row[name] for name in key_fields)
-            seen.setdefault(key, row)
-        if len(seen) != len(rows):
-            logger.warning(
-                "calendar_key %s: dropped %d row(s) with a duplicate primary key",
-                calendar_key_value,
-                len(rows) - len(seen),
-            )
-        return list(seen.values())
+            if key in seen:
+                raise CalendarIntegrityError(
+                    f"calendar_key {calendar_key_value}: two rows share the primary key {key}. "
+                    "This is a keying bug in the connector; the read is refused rather than "
+                    "dropping a row."
+                )
+            seen.add(key)
+        return rows
 
 
     # ----------------------------------------------------------------------

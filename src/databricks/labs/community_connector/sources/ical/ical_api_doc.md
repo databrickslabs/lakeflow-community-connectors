@@ -13,8 +13,9 @@ the parser implements.
   - `basic`: `Authorization: Basic base64(username:password)`.
   - `bearer`: `Authorization: Bearer <token>`.
   - Extra headers may be supplied as a JSON object (for header-based API keys).
-- Credentials go only to the host of `calendar_url`. A redirect to another host is followed without
-  them. The connector follows at most 5 redirects.
+- Credentials go only to the origin of `base_url`, and `calendar_url` must be on that origin when
+  `auth_type` or `extra_headers` is set. A redirect to another host is followed without them.
+  The connector follows at most 5 redirects.
 - Example request:
 
 ```http
@@ -50,7 +51,7 @@ Property-to-column mapping for `events`:
 
 | Column | RFC property | Notes |
 |---|---|---|
-| `uid` | UID | required; a VEVENT without UID is skipped |
+| `uid` | UID | required; a VEVENT without UID is rejected and counted in `calendars.rejected_events` |
 | `recurrence_id` | RECURRENCE-ID | canonical text; `''` for masters |
 | `summary`, `description`, `location`, `url` | SUMMARY, DESCRIPTION, LOCATION, URL | TEXT is unescaped |
 | `status`, `transp`, `class` | STATUS, TRANSP, CLASS | upper-cased |
@@ -198,9 +199,11 @@ All three tables are `snapshot`. Reasons:
 
 ### Calendar-level rules
 
-- A document with no `VCALENDAR` raises. A valid `VCALENDAR` with no events is an empty snapshot,
-  which removes every previously ingested row. This is the correct meaning of an empty feed, but it
-  is worth knowing for feeds that publish an empty calendar during an outage.
+- A document with no `VCALENDAR` raises. A valid `VCALENDAR` with no usable events also raises,
+  unless `allow_empty_calendar` is set, because the snapshot would delete every previously ingested
+  row. The same applies to a damaged or rejected component (see `allow_partial_calendar`). A
+  malformed line inside a VEVENT counts that VEVENT as damaged, because the line may be the
+  RECURRENCE-ID that turns an override into a second master.
 
 ### Rate limits and politeness
 

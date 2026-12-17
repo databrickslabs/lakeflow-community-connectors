@@ -68,6 +68,31 @@ WINDOWS_ZONES = {
     "Arabian Standard Time": "Asia/Dubai",
     "Singapore Standard Time": "Asia/Singapore",
     "Korea Standard Time": "Asia/Seoul",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "GTB Standard Time": "Europe/Bucharest",
+    "Turkey Standard Time": "Europe/Istanbul",
+    "Egypt Standard Time": "Africa/Cairo",
+    "South Africa Standard Time": "Africa/Johannesburg",
+    "W. Central Africa Standard Time": "Africa/Lagos",
+    "Greenwich Standard Time": "Atlantic/Reykjavik",
+    "Azores Standard Time": "Atlantic/Azores",
+    "Afghanistan Standard Time": "Asia/Kabul",
+    "Pakistan Standard Time": "Asia/Karachi",
+    "Sri Lanka Standard Time": "Asia/Colombo",
+    "Nepal Standard Time": "Asia/Kathmandu",
+    "Ekaterinburg Standard Time": "Asia/Yekaterinburg",
+    "SE Asia Standard Time": "Asia/Bangkok",
+    "Taipei Standard Time": "Asia/Taipei",
+    "W. Australia Standard Time": "Australia/Perth",
+    "AUS Central Standard Time": "Australia/Darwin",
+    "Cen. Australia Standard Time": "Australia/Adelaide",
+    "Tasmania Standard Time": "Australia/Hobart",
+    "Dateline Standard Time": "Etc/GMT+12",
+    "Canada Central Standard Time": "America/Regina",
+    "Newfoundland Standard Time": "America/St_Johns",
+    "Central America Standard Time": "America/Guatemala",
+    "Venezuela Standard Time": "America/Caracas",
+    "Pacific SA Standard Time": "America/Santiago",
 }
 
 _DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
@@ -95,6 +120,7 @@ class Component:
     lines: list = field(default_factory=list)
     children: list = field(default_factory=list)
     closed: bool = False  # True once its END line was read
+    skipped: int = 0  # malformed lines inside this component; its content is not trusted
 
     def first(self, name: str) -> Optional[ContentLine]:
         for line in self.lines:
@@ -124,14 +150,18 @@ class Temporal:
 
 
 def unfold(text: str) -> list:
-    """Join continuation lines (CRLF followed by a space or tab) and split on line ends."""
-    lines: list = []
+    """Join continuation lines (CRLF followed by a space or tab) and split on line ends.
+
+    Pieces are joined once per logical line: appending to a string per continuation is
+    quadratic, and a long inline attachment has thousands of them.
+    """
+    pieces: list = []
     for raw in re.split(r"\r\n|\r|\n", text):
-        if raw[:1] in (" ", "\t") and lines:
-            lines[-1] += raw[1:]
+        if raw[:1] in (" ", "\t") and pieces:
+            pieces[-1].append(raw[1:])
         elif raw.strip():
-            lines.append(raw)
-    return lines
+            pieces.append([raw])
+    return ["".join(parts) for parts in pieces]
 
 
 def _split_head_value(line: str) -> tuple:
@@ -188,6 +218,7 @@ def parse_document(text: str) -> tuple:
         parsed = parse_content_line(line)
         if parsed is None:
             skipped += 1
+            stack[-1].skipped += 1
             continue
         if parsed.name == "BEGIN":
             name = parsed.value.strip().upper()
@@ -332,12 +363,27 @@ def parse_temporal(value: str, params: dict) -> Optional[Temporal]:
     return Temporal(False, wall, tzid, is_utc)
 
 
+_ZONE_MEMO: dict = {}
+_ZONE_MEMO_LIMIT = 512
+
+
 def resolve_zone(tzid: str) -> Optional[tzinfo]:
     """The zone for a TZID, or None when it is unknown.
 
     Accepts IANA ids, Windows names and the ``/vendor/Europe/Berlin`` form some
-    old clients emit (the trailing segments are tried in turn).
+    old clients emit (the trailing segments are tried in turn). Failed lookups are
+    memoised too: every instance of an unknown-zone series would otherwise retry them.
     """
+    if tzid in _ZONE_MEMO:
+        return _ZONE_MEMO[tzid]
+    zone = _lookup_zone(tzid)
+    if len(_ZONE_MEMO) >= _ZONE_MEMO_LIMIT:
+        _ZONE_MEMO.clear()
+    _ZONE_MEMO[tzid] = zone
+    return zone
+
+
+def _lookup_zone(tzid: str) -> Optional[tzinfo]:
     name = tzid.strip().strip('"')
     name = WINDOWS_ZONES.get(name, name)
     parts = name.split("/")
@@ -374,13 +420,16 @@ def parse_duration(value: str) -> Optional[timedelta]:
     if not match or not any(match.groups()[1:]):
         return None
     sign, weeks, days, hours, minutes, seconds = match.groups()
-    total = timedelta(
-        weeks=int(weeks or 0),
-        days=int(days or 0),
-        hours=int(hours or 0),
-        minutes=int(minutes or 0),
-        seconds=int(seconds or 0),
-    )
+    try:
+        total = timedelta(
+            weeks=int(weeks or 0),
+            days=int(days or 0),
+            hours=int(hours or 0),
+            minutes=int(minutes or 0),
+            seconds=int(seconds or 0),
+        )
+    except OverflowError:
+        return None
     return -total if sign == "-" else total
 
 
@@ -399,7 +448,7 @@ def parse_utc_timestamp(value: str, params: dict, default_zone: tzinfo) -> Optio
     return to_utc(parsed, default_zone)
 
 
-def parse_positive_int(value: str) -> Optional[int]:
+def parse_non_negative_int(value: str) -> Optional[int]:
     try:
         number = int(value.strip())
     except ValueError:

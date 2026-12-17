@@ -96,7 +96,7 @@ These options are set inside `table_configuration` for each table.
 | `expand_past_days` | `occurrences` | No | `30` | Days before the run's time to include in the expansion window, from 0 to 36500. |
 | `expand_future_days` | `occurrences` | No | `365` | Days after the run's time to include in the expansion window, from 0 to 36500. |
 | `max_occurrences_per_event` | `occurrences` | No | `1000` | Most instances emitted for one series in one run. Excess instances are not emitted and every row of that series reports `expansion_error`. |
-| `allow_partial_calendar` | all | No | `false` | `true` ingests a feed that has damaged or rejected components. The skipped events are missing from the table until the feed is fixed. |
+| `allow_partial_calendar` | all | No | `false` | `true` ingests a feed that has damaged or rejected components, including a VEVENT with a malformed line. The skipped events are missing from the table until the feed is fixed. |
 | `allow_empty_calendar` | all | No | `false` | `true` accepts a feed with no usable events. The snapshot then deletes every row of the table. |
 
 A bad value fails the run with a message naming the option. Values are never clamped or ignored. `expand_*` and `max_occurrences_per_event` are validated for every table, even though only `occurrences` uses them.
@@ -167,8 +167,8 @@ Do not point two pipelines at one destination table either. Each snapshot delete
 - Not retried: other 4xx responses. A 403 or 404 fails the run.
 - Failures raise; they never produce an empty table. A response that is not an iCalendar document (for example a sign-in page returned with HTTP 200, or any body that does not start with `BEGIN:VCALENDAR`) fails the run for the same reason.
 - An oversize document fails the run. Raise `max_calendar_bytes` to read it.
-- Malformed property lines are skipped and counted in `calendars.skipped_lines`, and logged at WARNING. An `END` line with no matching `BEGIN` also counts in `calendars.damaged_components`, so one such line appears in both counters.
-- The run fails when the feed has a damaged component (a VEVENT, VALARM or VTIMEZONE whose END never arrives, an `END` line with no matching `BEGIN` such as a garbled `BEGIN:VEVENT`, or an event outside any `VCALENDAR`) or an event it cannot read (no `UID`, or a `DTSTART` or `RECURRENCE-ID` in a form it does not parse). Those events would be missing from the snapshot, and the next run would delete them. Set `allow_partial_calendar` to `true` to ingest the rest of the feed. The counts are in `calendars.rejected_events` and `calendars.damaged_components`.
+- Malformed property lines are skipped and counted in `calendars.skipped_lines`, and logged at WARNING. A malformed line inside a VEVENT also counts that VEVENT as damaged, so the read fails unless `allow_partial_calendar` is set: the line may be a RECURRENCE-ID that would otherwise turn an override into a second master. An `END` line with no matching `BEGIN` also counts in `calendars.damaged_components`, so one such line appears in both counters.
+- The run fails when the feed has a damaged component (a VEVENT, VALARM or VTIMEZONE whose END never arrives, an `END` line with no matching `BEGIN` such as a garbled `BEGIN:VEVENT`, or an event outside any `VCALENDAR`) or an event it cannot read (no `UID`, a `DTSTART`, `RECURRENCE-ID` or `DURATION` in a form it does not parse, or a time too close to year 1 or 9999 to convert to UTC). Those events would be missing from the snapshot, and the next run would delete them. Set `allow_partial_calendar` to `true` to ingest the rest of the feed. The counts are in `calendars.rejected_events` and `calendars.damaged_components`.
 - The run fails when the feed has no events to ingest: an empty `VCALENDAR`, or a feed in which every event was rejected. Set `allow_empty_calendar` to `true` only for a feed that can really be empty. The snapshot then removes every row from the previous run.
 - Duplicate events within one feed resolve to one row per key. For the same UID, or the same UID and RECURRENCE-ID, the highest `SEQUENCE` wins, then the later `LAST-MODIFIED` (or `DTSTAMP` when `LAST-MODIFIED` is absent), then the copy that appears later in the feed. `calendars.duplicate_events` counts the copies that were not kept.
 
@@ -183,7 +183,7 @@ Do not point two pipelines at one destination table either. Each snapshot delete
 - `has no events to ingest`: the feed has no events. Set `allow_empty_calendar` to `true` only if an empty calendar is expected.
 - `declared charset`: the body is not valid in the charset its server declared. The publisher's encoding is wrong; the connector does not guess it.
 - `unresolved_timezones` is not empty: some times were read in the calendar's zone instead of the named one. Check those values before relying on the times.
-- Rows with `expansion_error`: the series uses a rule outside the supported subset, or hit `max_occurrences_per_event`. The `events` table still has the master.
+- Rows with `expansion_error`: the series uses a rule outside the supported subset, a malformed `UNTIL`, or a rule that matched nothing within 400,000 candidate days (`RRULE expansion limit reached before the window ended`; not configurable). Or the series hit `max_occurrences_per_event`. The `events` table still has the master.
 - Times look shifted: check `tzid` and the calendar's `X-WR-TIMEZONE`. Floating times and unknown zones use that zone, or UTC.
 
 ## References

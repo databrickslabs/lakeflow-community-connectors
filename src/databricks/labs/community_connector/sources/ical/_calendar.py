@@ -32,7 +32,7 @@ from databricks.labs.community_connector.sources.ical._parser import (
     parse_document,
     parse_duration,
     parse_geo,
-    parse_positive_int,
+    parse_non_negative_int,
     parse_temporal,
     parse_utc_timestamp,
     resolve_zone,
@@ -144,12 +144,17 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
     default_zone = (resolve_zone(zone_name) if zone_name else None) or UTC
 
     vevents = [event for calendar in calendars for event in calendar.components("VEVENT")]
-    built, rejected = [], 0
+    built, rejected, damaged_vevents = [], 0, 0
     for component in vevents:
         if not component.closed:
             # Damaged: counted by count_damaged, and its content is not trusted.
             continue
-        event = _build_event(component, default_zone)
+        if component.skipped:
+            # A malformed line may be a RECURRENCE-ID: keeping the rest would turn an
+            # override into a second master that replaces the series.
+            damaged_vevents += 1
+            continue
+        event = _build_event_or_none(component, default_zone)
         if event is None:
             rejected += 1
         else:
@@ -167,7 +172,7 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
         events=events,
         skipped_lines=skipped_lines,
         rejected_events=rejected,
-        damaged_components=count_damaged(root),
+        damaged_components=count_damaged(root) + damaged_vevents,
         vevent_count=len(vevents),
         duplicate_events=duplicates,
         unresolved_timezones=_unresolved_zones(zone_name, built),
@@ -175,6 +180,29 @@ def parse_calendar(body: bytes, declared_charset: Optional[str] = None) -> Calen
         charset=charset,
         charset_fallback=fallback,
     )
+
+
+def _build_event_or_none(component: Component, zone: tzinfo) -> Optional[VEvent]:
+    """Build an event, or reject it when one of its times cannot be placed in UTC.
+
+    Times near year 1 or 9999 overflow when converted. That must reject one event, not
+    fail the read, because ``allow_partial_calendar`` is meant to cover exactly this.
+    """
+    try:
+        event = _build_event(component, zone)
+        if event is not None:
+            for value in _event_times(event):
+                to_utc(value, zone)
+            # The row adds the span to the start, which can overflow on its own.
+            _timing(event.dtstart, _span(event, zone), zone)
+    except OverflowError:
+        return None
+    return event
+
+
+def _event_times(event: VEvent) -> list:
+    times = [event.dtstart, event.dtend, event.recurrence_id, *event.exdates, *event.rdates]
+    return [value for value in times if value is not None and not value.is_date]
 
 
 def _require_calendar_start(text: str) -> None:
@@ -280,6 +308,9 @@ def _build_event(component: Component, zone: tzinfo) -> Optional[VEvent]:
     dtend = parse_temporal(dtend_line.value, dtend_line.params) if dtend_line else None
     duration_line = component.first("DURATION")
     duration = parse_duration(duration_line.value) if duration_line else None
+    if duration_line is not None and duration is None:
+        # Without its end the event would look complete with the wrong length.
+        return None
     rrule_line = component.first("RRULE")
 
     geo_line = component.first("GEO")
@@ -315,7 +346,7 @@ def _build_event(component: Component, zone: tzinfo) -> Optional[VEvent]:
         categories=categories,
         organizer=organizer,
         attendees=_people(component.all("ATTENDEE")),
-        sequence=parse_positive_int(sequence_line.value) if sequence_line else None,
+        sequence=parse_non_negative_int(sequence_line.value) if sequence_line else None,
         created=_utc_line(component, "CREATED", zone),
         last_modified=_utc_line(component, "LAST-MODIFIED", zone),
         dtstamp=_utc_line(component, "DTSTAMP", zone),
@@ -644,10 +675,14 @@ def _series_rows(
     excluded = set(master.exdate_keys) | overridden
     try:
         rows, truncated = _expand(master, span, excluded, window, max_per_event, calendar_key)
-    except RecurrenceError as exc:
+    except (RecurrenceError, OverflowError) as exc:
         # Report the rule on the master instance alone rather than drop the series. An
         # override of that instance replaces it, so the master's row is left out.
-        message = str(exc)
+        message = (
+            str(exc)
+            if isinstance(exc, RecurrenceError)
+            else "series dates are outside the range this connector can represent"
+        )
         problems.append((master.uid, "failed"))
         for row in override_rows:
             row["expansion_error"] = message
@@ -680,7 +715,7 @@ def _expand(
     zone = master.series_zone
     rule = parse_rrule(master.rrule) if master.rrule else None
     until = None
-    if rule is not None and rule.until:
+    if rule is not None and rule.until is not None:
         # A floating UNTIL is read in the series' zone, like its DTSTART.
         until = parse_temporal(rule.until, {})
         if until is None:
