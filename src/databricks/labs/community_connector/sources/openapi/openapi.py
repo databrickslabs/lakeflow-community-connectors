@@ -461,8 +461,7 @@ class _Walk:
     seen. ``seen_here`` counts what this read has observed at that value.
 
     The recheck state is per row: ``rechecks_in[row]`` counts the reads in a row at this
-    cursor value that re-emitted that row's changed version. A row that changes on every
-    request is re-emitted twice, then warned about, and other rows keep their own counts.
+    cursor value that re-emitted that row's changed version, up to ``_CHANGE_WARNED``.
     """
 
     def __init__(
@@ -514,9 +513,9 @@ def _emit(walk: _Walk, record: dict) -> None:
 def _admit_changed(walk: _Walk, record: dict, row: str, entry: str) -> bool:
     """Whether a changed version of a row already at the boundary is emitted.
 
-    A row may be re-emitted in two reads in a row at one cursor value. After that its
+    A row is re-emitted for ``_CHANGE_REEMITS`` reads in a row at one cursor value. Then its
     changes are treated as seen, so a field that changes on every request cannot keep the
-    table from converging. Other rows are not affected by that row's count.
+    table from converging.
     """
     if row in walk.emitted_rows:
         # A later page of this read returned a newer version of a row already in the batch
@@ -527,13 +526,11 @@ def _admit_changed(walk: _Walk, record: dict, row: str, entry: str) -> bool:
         walk.boundary[entry] = walk.seen_here[entry]
         return False
     count = walk.rechecks_in.get(row, 0)
-    if count > _CHANGE_REEMITS:
+    if count >= _CHANGE_REEMITS:
         walk.changed[row] = _CHANGE_WARNED
-        return False
-    if count == _CHANGE_REEMITS:
-        walk.changed[row] = _CHANGE_WARNED
-        walk.warned_rows.add(row)
-        walk.warned_example = walk.warned_example or record
+        if count == _CHANGE_REEMITS:
+            walk.warned_rows.add(row)
+            walk.warned_example = walk.warned_example or record
         return False
     walk.changed[row] = count + 1
     walk.replaced.add(row)
@@ -609,14 +606,12 @@ def _pruned_boundary(walk: _Walk) -> Counter:
 
 
 def _rechecks_out(walk: _Walk) -> dict:
-    """The recheck counts after this read: only rows that changed in it keep a count, so
-    a row that is clean in a read starts again from zero."""
-    if walk.moves:
-        return {}
-    counts = {row: count for row, count in walk.changed.items() if count > 0}
-    # A warned row keeps its count until the cursor moves. A clean read of its stored version
-    # must not restart its budget, or a field that alternates between two values is
-    # re-emitted indefinitely.
+    """The recheck counts after this read. A row that is clean in a read starts again from
+    zero, except a warned row, which keeps its count until the cursor moves: a clean read of
+    its stored version must not restart its budget, or a field that alternates between two
+    values is re-emitted indefinitely. A cursor move clears ``changed`` and ``rechecks_in``,
+    so the counts only describe the cursor value the read ends on."""
+    counts = dict(walk.changed)
     for row, count in walk.rechecks_in.items():
         if count == _CHANGE_WARNED:
             counts.setdefault(row, count)

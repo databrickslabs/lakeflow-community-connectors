@@ -2332,7 +2332,8 @@ def test_the_offset_holds_one_entry_per_row_while_several_rows_keep_changing():
             _, offset = connector.read_table("listItems", offset, _VERSIONED_CDC)
             ends.append(offset)
     assert all(len(end["seen"]) == 3 for end in ends)
-    assert all(len(end.get("rechecks", {})) <= 3 for end in ends)
+    assert ends[1]["rechecks"] == {row: 1 for row in ends[1]["rechecks"]}
+    assert len(ends[1]["rechecks"]) == 3
     assert ends[-1] == ends[-2] == ends[-3]
 
 

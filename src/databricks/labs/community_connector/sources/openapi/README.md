@@ -333,6 +333,10 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   re-reading changes to that row at that cursor value and logs a warning. Until the cursor
   moves, later changes to that row are not read. Put the changing field in
   `digest_exclude`.
+- A restart gives the connector a later read-time limit. A replay that starts from the
+  logged offset may read past the logged end offset, and an `append` table then holds the
+  rows read past it twice. Keep `append` tables on an API whose rows are not written after
+  the read starts, or accept the duplicates.
 - A `cdc` read whose offset holds a changing row cannot be replayed to the same end
   offset. The framework's replay then warns that it stopped short of the logged end. The
   next batch starts from the logged end, so the rows that changed are read once more.
