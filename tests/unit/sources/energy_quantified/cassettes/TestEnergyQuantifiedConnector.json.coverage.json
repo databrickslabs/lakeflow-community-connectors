@@ -4,7 +4,7 @@
     {
       "method": "GET",
       "url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/",
-      "count": 17,
+      "count": 16,
       "param_shapes": [
         [
           "issued-at-earliest",
@@ -17,7 +17,7 @@
     {
       "method": "GET",
       "url": "https://app.energyquantified.com/api/metadata/curves/",
-      "count": 222,
+      "count": 77,
       "param_shapes": [
         [
           "only-subscribed",

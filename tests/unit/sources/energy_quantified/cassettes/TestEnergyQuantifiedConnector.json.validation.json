@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generated_at": "2026-12-10T22:30:07.748599Z",
+  "generated_at": "2026-12-17T08:41:07.012912Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/instances/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-03+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-10+22%3A29%3A39%2B00%3A00",
+      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-10+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-17+08%3A40%3A49%2B00%3A00",
       "status": "validated",
-      "calls": 17,
-      "matched": 17,
+      "calls": 16,
+      "matched": 16,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -18,8 +18,8 @@
       "spec_path": "/api/metadata/curves/",
       "sample_url": "https://app.energyquantified.com/api/metadata/curves/?page-size=250&only-subscribed=true&page=1",
       "status": "validated",
-      "calls": 222,
-      "matched": 222,
+      "calls": 77,
+      "matched": 77,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -27,7 +27,7 @@
     {
       "method": "GET",
       "spec_path": "/api/ohlc/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/ohlc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/?begin=2026-11-20&end=2026-11-27&period=month&front=1",
+      "sample_url": "https://app.energyquantified.com/api/ohlc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/?begin=2026-11-27&end=2026-12-04&period=month&front=1",
       "status": "validated",
       "calls": 10,
       "matched": 10,
@@ -49,7 +49,7 @@
     {
       "method": "GET",
       "spec_path": "/api/srmc/{curve_name}/timeseries/",
-      "sample_url": "https://app.energyquantified.com/api/srmc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/timeseries/?begin=2026-11-20&end=2026-12-10&period=month&front=1",
+      "sample_url": "https://app.energyquantified.com/api/srmc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/timeseries/?begin=2026-11-27&end=2026-12-17&period=month&front=1",
       "status": "validated",
       "calls": 2,
       "matched": 2,
