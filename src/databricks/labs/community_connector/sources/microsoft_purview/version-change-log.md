@@ -15,6 +15,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### Compatibility
 - Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.2. A read that got an empty page with a `nextLink` now continues to the next page.
+- `business_domains`, `data_products` and `terms` now fail on a page without a records list, where 1.0.2 read it as empty, and on a `nextLink` they already followed, where 1.0.2 could follow it again.
 - `data_products` and `terms`: a read that got the same page twice used to stop quietly with the records read so far, and now fails. The live API pages by `skip`, so a correct read is not affected.
 - The allowlist in `connector_spec.yaml` drops `page_size`. Set it on the connection. A connection whose `externalOptionsAllowList` still lists it keeps working, and `page_size` as a table option is still ignored.
 - The `dq_*` tables need a data quality role on each governance domain they read. The read-only roles Microsoft documents are Data Quality Metadata Reader and Data Quality Reader, each with Governance Domain Reader and Global or Local Catalog Reader. Live, a user with only Data Catalog Reader got `DataQualityEntityAccessForbidden` on domains without a data quality role, and read everything with Data Quality Steward and Data Product Owner on the domain. The reader roles were not tried live.
