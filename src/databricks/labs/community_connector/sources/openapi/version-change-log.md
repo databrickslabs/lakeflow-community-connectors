@@ -23,4 +23,4 @@ Newest releases first. Versions match `version` in `sources/openapi/pyproject.to
 - Not applicable: first version.
 
 ### References
-- PR: to be added when the connector is submitted.
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/392
