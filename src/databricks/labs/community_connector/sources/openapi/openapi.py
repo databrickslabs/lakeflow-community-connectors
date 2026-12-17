@@ -69,7 +69,10 @@ _TIE_PAGE_FACTOR = 10
 # A row that changes again at the same cursor value is re-emitted by this many reads in a
 # row; the next read treats the change as seen and warns.
 _CHANGE_REEMITS = 2
-_CHANGE_SUPPRESSED = 3
+# Boundary entries carry 64-bit digests: a tie group is far smaller than the collision bound.
+_ENTRY_DIGEST_CHARS = 16
+# Count of a row that has been warned about: its changes are no longer re-emitted.
+_CHANGE_WARNED = _CHANGE_REEMITS + 1
 INGESTION_TYPES = ("snapshot", "cdc", "append")
 # Primary key of a snapshot table that has none of its own. See _row_key.
 ROW_KEY_COLUMN = "_row_key"
@@ -428,42 +431,26 @@ def _row_key(record: Any, seen_counts: dict[str, int]) -> str:
     return f"{digest}:{ordinal}"
 
 
-def _content(table: "_Table", record: dict) -> dict:
-    """The declared columns that take part in a record's content, less digest_exclude.
-    Undeclared fields are not stored, so they are left out as well."""
-    projected = project_record(table.node, record)
-    return {k: v for k, v in projected.items() if k not in table.digest_exclude}
-
-
-def _identity(table: "_Table", record: dict) -> str:
-    """Which row a record is. A primary key identifies a row, so a field that changes on
-    every request cannot make the boundary grow. Without one, the record's content
-    identifies it."""
-    if table.primary_keys:
-        projected = project_record(table.node, record)
-        return _digest([projected.get(k) for k in table.primary_keys])
-    return _digest(_content(table, record))
-
-
 def _entry(table: "_Table", record: dict) -> str:
-    """One boundary entry. A cdc entry is ``<row>:<content>``: the same row with changed
-    content is a different entry, so the connector can tell it is a new version. Other
+    """One boundary entry. A cdc entry is ``<row>:<content>``, so the same row with changed
+    content is a different entry and the connector can tell it is a new version. Both parts
+    are short digests: the offset carries one entry per record at the cursor value. Other
     tables keep the identity alone, because they cannot update a row."""
-    if table.ingestion_type == "cdc":
-        return f"{_identity(table, record)}:{_digest(_content(table, record))}"
-    return _identity(table, record)
+    projected = project_record(table.node, record)
+    content = {k: v for k, v in projected.items() if k not in table.digest_exclude}
+    if table.primary_keys:
+        row = _digest([projected.get(k) for k in table.primary_keys])
+    else:
+        row = _digest(content)
+    row = row[:_ENTRY_DIGEST_CHARS]
+    if table.ingestion_type != "cdc":
+        return row
+    return f"{row}:{_digest(content)[:_ENTRY_DIGEST_CHARS]}"
 
 
-def _field_digests(table: "_Table", record: dict) -> dict[str, str]:
-    """A short digest per content field. Stored only while a row keeps changing, so the
-    warning can name the fields that differ."""
-    return {k: _digest(v)[:12] for k, v in _content(table, record).items()}
-
-
-def _differing_fields(previous: Optional[dict], current: dict) -> set[str]:
-    if previous is None:
-        return set()
-    return {k for k in current if previous.get(k) != current[k]} | (set(previous) - set(current))
+def _row_of(entry: str) -> str:
+    """The row part of a boundary entry written by _entry."""
+    return entry.split(":", 1)[0]
 
 
 class _Walk:
@@ -473,10 +460,9 @@ class _Walk:
     counts the stored offset keeps, so a record is emitted only as often as it has been
     seen. ``seen_here`` counts what this read has observed at that value.
 
-    ``rechecks_in`` is how many reads in a row at this cursor value re-emitted a changed
-    row (0 to 3). The first two may re-emit; the third suppresses and the connector
-    warns. ``fields_in`` holds the per-field digests of rows that keep changing, so the
-    warning can name the fields.
+    The recheck state is per row: ``rechecks_in[row]`` counts the reads in a row at this
+    cursor value that re-emitted that row's changed version. A row that changes on every
+    request is re-emitted twice, then warned about, and other rows keep their own counts.
     """
 
     def __init__(
@@ -486,15 +472,14 @@ class _Walk:
         key: Optional[tuple],
         stored: list,
         cap: tuple,
-        rechecks: int = 0,
-        fields: Optional[dict] = None,
+        rechecks: Optional[dict] = None,
     ):
         self.table = table
         self.best_raw = raw
         self.best_key = key
         self.boundary = Counter(stored)
         self.idents = (
-            {entry.split(":", 1)[0] for entry in stored} if table.ingestion_type == "cdc" else set()
+            {_row_of(entry) for entry in stored} if table.ingestion_type == "cdc" else set()
         )
         self.seen_here: Counter = Counter()
         self.cap = cap
@@ -508,13 +493,15 @@ class _Walk:
         self.tie_requests = 0
         self.finished = False
         self.limit_hit = False
-        self.rechecks_in = rechecks
-        self.fields_in = dict(fields or {})
-        self.fields_now: dict[str, dict] = {}
+        self.rechecks_stored = dict(rechecks or {})
+        self.rechecks_in = dict(rechecks or {})
+        # Rows emitted at the current cursor value by this read. A restart after a page
+        # moves the cursor re-reads them, and a second version of one must not reach the batch.
+        self.emitted_rows: set[str] = set()
+        self.changed: dict[str, int] = {}
         self.replaced: set[str] = set()
-        self.reemitted = 0
-        self.suppressed = 0
-        self.named_fields: set[str] = set()
+        self.warned_rows: set[str] = set()
+        self.warned_example: Optional[dict] = None
 
 
 def _emit(walk: _Walk, record: dict) -> None:
@@ -523,21 +510,26 @@ def _emit(walk: _Walk, record: dict) -> None:
     walk.emitted.add(_digest(record))
 
 
-def _admit_changed(walk: _Walk, record: dict, ident: str) -> bool:
+def _admit_changed(walk: _Walk, record: dict, row: str) -> bool:
     """Whether a changed version of a row already at the boundary is emitted.
 
-    At most two reads in a row re-emit changed rows at one cursor value. After that the
-    row counts as seen, so a field that changes on every request cannot keep the table
-    from converging. The stored entries are left alone, so the offset stops moving.
+    A row may be re-emitted in two reads in a row at one cursor value. After that its
+    changes are treated as seen, so a field that changes on every request cannot keep the
+    table from converging. Other rows are not affected by that row's count.
     """
-    fresh = _field_digests(walk.table, record)
-    if walk.rechecks_in >= _CHANGE_REEMITS:
-        walk.suppressed += 1
-        walk.named_fields |= _differing_fields(walk.fields_in.get(ident), fresh)
+    if row in walk.emitted_rows:
         return False
-    walk.reemitted += 1
-    walk.replaced.add(ident)
-    walk.fields_now[ident] = fresh
+    count = walk.rechecks_in.get(row, 0)
+    if count > _CHANGE_REEMITS:
+        walk.changed[row] = _CHANGE_WARNED
+        return False
+    if count == _CHANGE_REEMITS:
+        walk.changed[row] = _CHANGE_WARNED
+        walk.warned_rows.add(row)
+        walk.warned_example = walk.warned_example or record
+        return False
+    walk.changed[row] = count + 1
+    walk.replaced.add(row)
     return True
 
 
@@ -574,17 +566,19 @@ def _take(walk: _Walk, record: dict) -> None:
     if walk.best_key is None or ckey > walk.best_key:
         walk.best_raw, walk.best_key = value, ckey
         walk.boundary, walk.seen_here = Counter(), Counter()
-        walk.idents, walk.replaced = set(), set()
+        walk.idents, walk.replaced, walk.emitted_rows = set(), set(), set()
+        walk.changed, walk.rechecks_in = {}, {}
         walk.moves += 1
     entry = _entry(table, record)
     walk.seen_here[entry] += 1
     if walk.seen_here[entry] <= walk.boundary[entry]:
         return
     if table.ingestion_type == "cdc":
-        ident = entry.split(":", 1)[0]
-        if ident in walk.idents and not _admit_changed(walk, record, ident):
+        row = _row_of(entry)
+        if row in walk.idents and not _admit_changed(walk, record, row):
             return
-        walk.idents.add(ident)
+        walk.idents.add(row)
+        walk.emitted_rows.add(row)
     walk.boundary[entry] = walk.seen_here[entry]
     _emit(walk, record)
 
@@ -599,33 +593,24 @@ def _pruned_boundary(walk: _Walk) -> Counter:
         {
             entry: count
             for entry, count in walk.boundary.items()
-            if entry.split(":", 1)[0] not in walk.replaced or entry in walk.seen_here
+            if _row_of(entry) not in walk.replaced or entry in walk.seen_here
         }
     )
 
 
-def _rechecks_out(walk: _Walk) -> int:
+def _rechecks_out(walk: _Walk) -> dict:
+    """The recheck counts after this read: only rows that changed in it keep a count, so
+    a row that is clean in a read starts again from zero."""
     if walk.moves:
-        return 0
-    if walk.suppressed:
-        return _CHANGE_SUPPRESSED
-    if walk.reemitted:
-        return walk.rechecks_in + 1
-    return 0
-
-
-def _tracked_fields(walk: _Walk, boundary: Counter) -> dict:
-    """Field digests of the rows still at the boundary, and only those."""
-    idents = {entry.split(":", 1)[0] for entry in boundary}
-    merged = {**walk.fields_in, **walk.fields_now}
-    return {ident: merged[ident] for ident in sorted(idents) if ident in merged}
+        return {}
+    return {row: count for row, count in walk.changed.items() if count > 0}
 
 
 def _batch_result(walk: _Walk, empty_end: dict) -> tuple[Iterator[dict], Optional[dict]]:
     """The records and the new offset of one incremental batch.
 
     A batch that moves nothing is empty, and its offset is the stored one unless the
-    recheck state changed. Late records are sent only with a batch that moves the cursor,
+    recheck counts changed. Late records are sent only with a batch that moves the cursor,
     because the framework rejects a batch whose offset did not advance. If the page walk
     stopped with nothing moved, the cursor value has more records than the walk may pass,
     which is an error.
@@ -636,24 +621,26 @@ def _batch_result(walk: _Walk, empty_end: dict) -> tuple[Iterator[dict], Optiona
             f"at cursor {walk.best_raw!r}; raise max_pages or narrow the query with "
             "query_params"
         )
-    if walk.suppressed and walk.rechecks_in == _CHANGE_REEMITS:
+    if walk.warned_rows:
+        example = {k: walk.warned_example.get(k) for k in walk.table.primary_keys}
         _LOG.warning(
-            "%s: a row at cursor %r changed again on every read, so the connector stopped "
-            "re-reading changed rows at this cursor value after %d reads. Changing fields: %s. "
-            "Add the changing fields to digest_exclude so the table converges.",
+            "%s: %d row(s) at cursor %r changed again on every read, so the connector stopped "
+            "re-reading changed rows at this cursor value after %d reads (for example "
+            "primary key %s). Add the fields that change on every read to digest_exclude so "
+            "the table converges. Compare two responses for the row to find them.",
             walk.table.name,
+            len(walk.warned_rows),
             walk.best_raw,
             _CHANGE_REEMITS,
-            ", ".join(sorted(walk.named_fields)) or "not identified",
+            json.dumps(example, sort_keys=True, default=str),
         )
     rechecks = _rechecks_out(walk)
-    if walk.advancing == 0 and rechecks == walk.rechecks_in:
+    if walk.advancing == 0 and rechecks == walk.rechecks_stored:
         return iter(()), empty_end
     boundary = _pruned_boundary(walk)
     end: dict = {"cursor": walk.best_raw, "seen": sorted(boundary.elements())}
     if rechecks:
-        end["rechecks"] = rechecks
-        end["fields"] = _tracked_fields(walk, boundary)
+        end["rechecks"] = dict(sorted(rechecks.items()))
     return iter([normalize_record(walk.table.node, r) for r in walk.batch]), end
 
 
@@ -995,8 +982,7 @@ class OpenApiLakeflowConnect(LakeflowConnect):
             key,
             stored,
             (1, self._init_ts),
-            rechecks=int(offset.get("rechecks") or 0),
-            fields=offset.get("fields"),
+            rechecks=offset.get("rechecks"),
         )
         anchor = _since_value(raw, table.lookback_seconds)
         while self._walk_anchor(walk, anchor):

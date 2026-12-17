@@ -74,8 +74,10 @@ connection:
     - name: extra_headers
       type: string
       required: false
+      secret: true
       description: >
-        JSON object of extra request headers, for example {"X-Tenant": "acme"}.
+        JSON object of extra request headers, for example {"X-Tenant": "acme"}. Values may
+        carry credentials, so they are stored as secrets and redacted from error messages.
 
     - name: timeout_seconds
       type: string
@@ -96,4 +98,4 @@ connection:
         Safety cap on pages fetched per read. Defaults to 1000. A snapshot that
         hits the cap fails, because a partial snapshot would delete rows.
 
-external_options_allowlist: "path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch"
+external_options_allowlist: "path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude"

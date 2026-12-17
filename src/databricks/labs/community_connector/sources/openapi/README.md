@@ -68,7 +68,7 @@ so **`externalOptionsAllowList` is a required connection option**. Set it to thi
 full list of options:
 
 ```
-path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch
+path_params,query_params,records_path,pagination,page_param,page_size_param,page_size,start_page,offset_param,limit_param,pagination_cursor_param,next_cursor_path,next_url_path,ingestion_type,primary_keys,cursor_field,cursor_param,cursor_lookback_seconds,start_cursor,max_records_per_batch,digest_exclude
 ```
 
 ## Supported Objects
@@ -177,10 +177,13 @@ A record is identified at the stored cursor value by its primary key when it has
 A `cdc` record is also compared by its content: its declared columns, less the
 `digest_exclude` columns. A changed version of a `cdc` row at the stored cursor value is
 read again. A row that changes on every request, such as one with a signed URL, is read
-again at most twice in a row at one cursor value. After that the connector stops
-re-reading changed rows at that value, logs a warning that names the table and the
-changing fields, and the table converges. List those fields in `digest_exclude` to stop
-the re-reads altogether.
+again at most twice in a row at one cursor value. The count is kept for each row, so one
+row's changes do not use up another row's budget. After that the connector stops
+re-reading changes to that row at that value, logs a warning that names the table and an
+example primary key, and the table converges. List the fields that change on every request
+in `digest_exclude` to stop the re-reads altogether. Adding `digest_exclude` to a table that
+already has rows re-reads the stored cursor value once, because the stored entries were
+built from the older content.
 
 An `append` table without a primary key identifies a record by its declared columns, less
 the `digest_exclude` columns. Fields the document does not declare are not stored, so they
@@ -210,6 +213,14 @@ table, because a partial snapshot would delete the rows it did not return.
 - A response that is not JSON, or that lacks the records array, fails.
 - A response that shows another page the connector does not follow fails (see
   "How pagination works").
+
+### Changing-row warning
+
+A `cdc` table logs `changed again on every read ... Add the fields that change on every
+read to digest_exclude` when a row keeps changing at one cursor value. The warning gives
+an example primary key. Compare two responses for that row, list the fields that differ
+in `digest_exclude`, and the warning stops. Until then, changes to that row at that cursor
+value are not read.
 
 ## Data Type Mapping
 
@@ -317,8 +328,12 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   `digest_exclude`. Without that, the same record is appended again on each read.
 - A `cdc` row that changes again at the same cursor value is read again, but only for two
   reads in a row. If a declared field changes on every request, the connector then stops
-  re-reading changed rows at that cursor value and logs a warning. Until the cursor moves,
-  later changes to that row are not read. Put the changing field in `digest_exclude`.
+  re-reading changes to that row at that cursor value and logs a warning. Until the cursor
+  moves, later changes to that row are not read. Put the changing field in
+  `digest_exclude`.
+- A `cdc` read whose offset holds a changing row cannot be replayed to the same end
+  offset. The framework's replay then warns that it stopped short of the logged end. The
+  next batch starts from the logged end, so the rows that changed are read once more.
 - Within one cursor value, an `append` table that uses offset or page pagination can
   read a record twice when a new record with that cursor value is inserted ahead of the
   current position during the walk. Cursor, next-link and next-URL walks are not
@@ -328,7 +343,7 @@ Run the pipeline. Incremental tables pick up where the previous run stopped.
   advance until the window or the budget is changed. Keep `cursor_lookback_seconds` small
   relative to the page size and `max_pages`.
 - A cursor value shared by more records than one batch is walked again from its start
-  on every batch, and its offset holds one identity per record. For a very large tie
+  on every batch, and its offset holds one entry per record. For a very large tie
   group, the cost grows with its size, and a read fails once the group needs more pages
   than `max_pages` allows.
 - A next-page property that the document does not declare is used as written, and a
