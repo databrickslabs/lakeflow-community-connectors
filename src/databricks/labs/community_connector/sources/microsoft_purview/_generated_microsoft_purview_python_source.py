@@ -1161,11 +1161,11 @@ def register_lakeflow_source(spark):
           continuation shape. A ``nextLink`` already followed raises.
         * Guard: if a page repeats the previous page record for record (a server
           ignoring ``skip``), raise rather than loop forever re-reading it or end
-          the read early as if the collection were complete. Only a whole page
-          counts: two pages that merely start with the same ID are read on.
+          the read early as if the collection were complete. Records are compared
+          whole: pages with the same IDs but other data are read on.
         """
         skip = 0
-        prev_ids: list[Any] | None = None
+        prev_batch: list[Any] | None = None
         next_url: str | None = None
         seen: set[str] = set()
         while True:
@@ -1186,13 +1186,12 @@ def register_lakeflow_source(spark):
                 if next_url:
                     continue
                 return
-            ids = [r.get("id") if isinstance(r, dict) else None for r in batch]
-            if ids == prev_ids and any(i is not None for i in ids):
+            if batch == prev_batch:
                 raise RuntimeError(
                     f"Microsoft Purview API repeated the previous page for {label}; "
                     "the server may be ignoring skip"
                 )
-            prev_ids = ids
+            prev_batch = batch
 
             yield from batch
             skip += len(batch)
