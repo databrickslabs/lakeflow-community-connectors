@@ -15,7 +15,7 @@ Ingest blockchain data from the **Alchemy Portfolio**, **Prices**, and **NFT v3*
 
 | Name | Type | Required | Description | Example |
 |------|------|----------|-------------|---------|
-| `api_key` | string (secret) | yes | Alchemy API key for authenticating requests. Obtain from the [Alchemy Dashboard](https://dashboard.alchemy.com). **The key appears in the URL path** — store it as a secret and apply per-key IP / referrer allowlists in the Dashboard. | `alch_AbC123…` |
+| `api_key` | string (secret) | yes | Alchemy API key for authenticating requests. Obtain from the [Alchemy Dashboard](https://dashboard.alchemy.com). **For the Portfolio and Prices APIs the key appears in the URL path** (Alchemy documents no other form for them; NFT v3 calls send it as an `Authorization: Bearer` header) — store it as a secret and apply per-key IP / referrer allowlists in the Dashboard. | `alch_AbC123…` |
 | `network` | string | no | Network applied to every table on this connection. Defaults to `eth-mainnet`. Databricks does not permit table-level overrides of connection parameters, so **use one UC connection per network** — there is no per-table `network` override. Common values: `eth-mainnet`, `base-mainnet`, `polygon-mainnet`, `arb-mainnet`, `opt-mainnet`, `sol-mainnet`. | `eth-mainnet` |
 | `externalOptionsAllowList` | string | **yes** | Comma-separated list of allowed table-specific options. Because every table in this connector requires per-table options (wallet address, contract address, symbols, etc.), this field is required. Use the full allowlist below verbatim. | see below |
 
@@ -32,7 +32,7 @@ wallet_address,contract_address,token_id,symbols,addresses,start_time,end_time,i
 1. Sign up at [alchemy.com](https://www.alchemy.com) (free).
 2. Open the [Alchemy Dashboard](https://dashboard.alchemy.com) → **Apps** → **Create new app**. Pick any name; the App is just a key + usage container.
 3. Open the App detail page → copy the **API Key**.
-4. **Strongly recommended**: still on the App detail page, configure **Security** → set IP / referrer allowlists, or rotate the key on a schedule. Because the key is embedded in the URL path (not an `Authorization` header), it appears in any HTTP-level logs your traffic passes through. Treat it as a high-value secret.
+4. **Strongly recommended**: still on the App detail page, configure **Security** → set IP / referrer allowlists, or rotate the key on a schedule. Because the Portfolio and Prices APIs take the key in the URL path (not an `Authorization` header), it appears in any HTTP-level logs your traffic passes through. Treat it as a high-value secret.
 
 ### Create a Unity Catalog Connection
 
@@ -102,7 +102,7 @@ Per-table options go in the `table_options` map for each `table` entry in the pi
 | `end_time` | string | `token_prices_historical` | ISO 8601 end of range. Defaults to "now". The cursor stops at `end_time`, so a later run without it continues from there. |
 | `interval` | string | `token_prices_historical` | `5m` (max 7-day window), `1h` (max 30-day window), or `1d` (max 365-day window). Default `1d`. |
 | `with_market_data` | string | `token_prices_historical` | `true` or `false`. When `true`, includes `marketCap` and `totalVolume` columns. Default `false`. |
-| `partition_days` | string | `token_prices_historical` | Override the per-partition window size (default = the interval's maximum window). Use smaller values for higher executor parallelism at the cost of more API calls. |
+| `partition_days` | string | `token_prices_historical` | Override the per-partition window size (default = the interval's maximum window). Use smaller values for higher executor parallelism at the cost of more API calls. A value above the interval's maximum is reduced to it, with a warning. |
 | `categories` | string | `wallet_transfers` | Comma-separated transfer categories: `external`, `internal`, `erc20`, `erc721`, `erc1155`, `specialnft`. Default: every category the connection's network serves (`internal` is only on some networks, `specialnft` only on `eth-mainnet`). |
 | `direction` | string | `wallet_transfers` | `both` (default), `from`, or `to` the wallet. |
 | `page_size` | string | `nfts_by_wallet` | Page size, max 100, default 100. |
@@ -183,7 +183,7 @@ Snapshot tables fully re-fetch each run. Append tables (`wallet_transfers`, `tok
 
 ## Authentication notes
 
-- **API key in the URL path.** Alchemy embeds the API key directly in the request URL (`https://api.g.alchemy.com/data/v1/{apiKey}/...`). It is not an `Authorization` header. Any infrastructure that logs full URLs (load balancers, proxies, application logs) will log the key. Always:
+- **API key in the URL path (Portfolio and Prices).** These two APIs take the key in the request URL (`https://api.g.alchemy.com/data/v1/{apiKey}/...`); Alchemy documents no header form for them. NFT v3 calls send it as an `Authorization: Bearer` header instead, so those URLs carry no key. The connector redacts the key from its own errors and logs, but any infrastructure that logs full URLs (load balancers, proxies) will log it. Always:
   - Store the key as a secret (Databricks Secret Manager or equivalent).
   - Configure **per-key IP / referrer allowlists** on the Alchemy Dashboard → App → Security tab to limit blast radius.
   - Rotate the key periodically; the same key works across Portfolio / Prices / NFT v3, so rotation is a single update.
@@ -282,6 +282,8 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 ## Limitations
 
+- **Invalid options fail fast** — a non-integer or non-positive `max_records_per_batch`, `page_size` or `partition_days`, an `interval` other than `5m` / `1h` / `1d`, or a `with_market_data` other than `true` / `false` raises an error naming the option instead of falling back to a default.
+
 - **`wallet_transfers` is Beta.** Alchemy describes Transfers By Wallet as production-ready, but breaking changes are possible while it is in beta. It replaces the older Transaction History endpoint (`transactions/history/by-address`, ETH + Base only), whose documentation page now points to Transfers By Wallet; rows are transfers, not full transaction records (no gas, logs, or internal-call traces).
 - **`nft_floor_prices` is Ethereum mainnet only.** OpenSea and LooksRare are the only supported marketplaces; no floor data for Polygon / Base / Arbitrum NFTs.
 - **`openseaMetadata` is ETH + Polygon only.** On other networks expect `null` for the entire struct on `nft_collections_by_wallet`, `nfts_by_wallet`, `nft_metadata`, and `nft_contract_metadata`.
@@ -306,6 +308,6 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 - **Source**: Alchemy Portfolio, Prices, and NFT v3 APIs
 - **Hosts**: `api.g.alchemy.com` (Portfolio + Prices), `{network}.g.alchemy.com` (NFT v3)
 - **Supported Objects**: 11 tables — 4 Portfolio, 3 Prices, 4 NFT v3
-- **Authentication**: API key embedded in URL path
+- **Authentication**: API key (URL path for Portfolio / Prices; `Authorization: Bearer` header for NFT v3)
 - **Supported Ingestion Types**: snapshot, append (no native CDC)
 - **Partitioned reads**: `token_prices_historical` only

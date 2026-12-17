@@ -505,11 +505,14 @@ PRICES_PATHS: dict[str, str] = {
     "token_prices_historical": "/prices/v1/{api_key}/tokens/historical",
 }
 
+# NFT v3 takes the key in an ``Authorization: Bearer`` header, so these
+# paths carry no key.  The Prices and Portfolio APIs above document only
+# the key-in-path form.
 NFT_V3_PATHS: dict[str, str] = {
-    "nfts_by_wallet": "/nft/v3/{api_key}/getNFTsForOwner",
-    "nft_metadata": "/nft/v3/{api_key}/getNFTMetadata",
-    "nft_contract_metadata": "/nft/v3/{api_key}/getContractMetadata",
-    "nft_floor_prices": "/nft/v3/{api_key}/getFloorPrice",
+    "nfts_by_wallet": "/nft/v3/getNFTsForOwner",
+    "nft_metadata": "/nft/v3/getNFTMetadata",
+    "nft_contract_metadata": "/nft/v3/getContractMetadata",
+    "nft_floor_prices": "/nft/v3/getFloorPrice",
 }
 
 

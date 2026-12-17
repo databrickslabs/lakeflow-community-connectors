@@ -80,18 +80,47 @@ NFTS_DEFAULT_PAGE_SIZE = 100
 
 
 def _interval(table_options: dict[str, str]) -> str:
-    return table_options.get("interval", _DEFAULT_INTERVAL)
+    """The historical ``interval`` option (``5m`` / ``1h`` / ``1d``, default ``1d``)."""
+    interval = table_options.get("interval") or _DEFAULT_INTERVAL
+    if interval not in _HISTORICAL_INTERVAL_DAYS:
+        raise ValueError(
+            f"Table option 'interval' must be one of {sorted(_HISTORICAL_INTERVAL_DAYS)}, "
+            f"got {interval!r}"
+        )
+    return interval
+
+
+def _with_market_data(table_options: dict[str, str]) -> bool:
+    """The ``with_market_data`` option (``true`` / ``false``, default false)."""
+    raw = (table_options.get("with_market_data") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise ValueError(f"Table option 'with_market_data' must be true or false, got {raw!r}")
+    return raw == "true"
 
 
 def _interval_window_days(table_options: dict[str, str]) -> int:
     """Maximum days Alchemy serves in one historical request for the interval."""
-    return _HISTORICAL_INTERVAL_DAYS.get(_interval(table_options), _HISTORICAL_INTERVAL_DAYS["1d"])
+    return _HISTORICAL_INTERVAL_DAYS[_interval(table_options)]
 
 
 def _historical_partition_days(table_options: dict[str, str]) -> int:
-    """Window size in days: ``partition_days``, capped at the interval maximum."""
+    """Window size in days: ``partition_days``, capped at the interval maximum.
+
+    Alchemy serves at most the interval's maximum window per request, so
+    a larger value is reduced to it, with a warning.
+    """
     max_days = _interval_window_days(table_options)
-    return max(1, min(parse_int_option(table_options, "partition_days", max_days), max_days))
+    days = parse_int_option(table_options, "partition_days", max_days)
+    if days > max_days:
+        _LOG.warning(
+            "partition_days=%d is more than the %d-day maximum for interval %r; using %d",
+            days,
+            max_days,
+            _interval(table_options),
+            max_days,
+        )
+        return max_days
+    return days
 
 
 def _historical_max_records(table_options: dict[str, str]) -> int:
@@ -101,7 +130,7 @@ def _historical_max_records(table_options: dict[str, str]) -> int:
 
 def _historical_windows_per_batch(table_options: dict[str, str], days_per_window: int) -> int:
     """Whole windows that fit in one micro-batch under the record cap."""
-    points_per_day = _HISTORICAL_POINTS_PER_DAY.get(_interval(table_options), 1)
+    points_per_day = _HISTORICAL_POINTS_PER_DAY[_interval(table_options)]
     points_per_window = max(1, days_per_window * points_per_day)
     return max(1, _historical_max_records(table_options) // points_per_window)
 
@@ -680,7 +709,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             "startTime": start_time,
             "endTime": end_time,
             "interval": _interval(table_options),
-            "withMarketData": (table_options.get("with_market_data", "false").lower() == "true"),
+            "withMarketData": _with_market_data(table_options),
         }
         symbol = table_options.get("symbol")
         address = table_options.get("contract_address")
@@ -726,8 +755,16 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     # ================================================================== #
 
     def _nft_v3_url(self, table_name: str, network: str) -> str:
-        path = NFT_V3_PATHS[table_name].format(api_key=self._api_key)
-        return f"{_nft_v3_base_url(network)}{path}"
+        """NFT v3 URL; the key goes in the header (``_nft_headers``), not the path."""
+        return f"{_nft_v3_base_url(network)}{NFT_V3_PATHS[table_name]}"
+
+    def _nft_headers(self) -> dict[str, str]:
+        """Per-request auth for NFT v3, which accepts the key as a Bearer token.
+
+        Sent only on NFT v3 calls (the ``<network>.g.alchemy.com`` hosts),
+        not set on the shared session.
+        """
+        return {"Authorization": f"Bearer {self._api_key}"}
 
     def _resolve_nft_network(self, table_name: str) -> str:
         # ``network`` is a connection-level parameter — Databricks strips
@@ -766,7 +803,14 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             }
             if page_key:
                 params["pageKey"] = page_key
-            body = api_call(self._session, "GET", url, "nfts_by_wallet", params=params)
+            body = api_call(
+                self._session,
+                "GET",
+                url,
+                "nfts_by_wallet",
+                params=params,
+                headers=self._nft_headers(),
+            )
             for nft in body.get("ownedNfts", []) or []:
                 rec = normalise_nft_record(dict(nft))
                 rec["owner"] = wallet
@@ -790,7 +834,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if token_type:
             params["tokenType"] = token_type
 
-        body = api_call(self._session, "GET", url, "nft_metadata", params=params)
+        body = api_call(
+            self._session, "GET", url, "nft_metadata", params=params, headers=self._nft_headers()
+        )
         rec = normalise_nft_record(dict(body))
         rec["network"] = network
         # Ensure ``contract`` shape is consistent (sometimes empty
@@ -815,6 +861,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             url,
             "nft_contract_metadata",
             params={"contractAddress": contract},
+            headers=self._nft_headers(),
         )
         normalised = normalise_contract(dict(body)) or {}
         rec = {
@@ -842,7 +889,14 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if slug:
             params["collectionSlug"] = slug
 
-        body = api_call(self._session, "GET", url, "nft_floor_prices", params=params)
+        body = api_call(
+            self._session,
+            "GET",
+            url,
+            "nft_floor_prices",
+            params=params,
+            headers=self._nft_headers(),
+        )
         # Response is a dynamic object keyed by marketplace name.
         records: list[dict] = []
         for marketplace, payload in (body or {}).items():

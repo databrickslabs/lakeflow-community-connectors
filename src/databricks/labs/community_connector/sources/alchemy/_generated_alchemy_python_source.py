@@ -1141,11 +1141,14 @@ def register_lakeflow_source(spark):
         "token_prices_historical": "/prices/v1/{api_key}/tokens/historical",
     }
 
+    # NFT v3 takes the key in an ``Authorization: Bearer`` header, so these
+    # paths carry no key.  The Prices and Portfolio APIs above document only
+    # the key-in-path form.
     NFT_V3_PATHS: dict[str, str] = {
-        "nfts_by_wallet": "/nft/v3/{api_key}/getNFTsForOwner",
-        "nft_metadata": "/nft/v3/{api_key}/getNFTMetadata",
-        "nft_contract_metadata": "/nft/v3/{api_key}/getContractMetadata",
-        "nft_floor_prices": "/nft/v3/{api_key}/getFloorPrice",
+        "nfts_by_wallet": "/nft/v3/getNFTsForOwner",
+        "nft_metadata": "/nft/v3/getNFTMetadata",
+        "nft_contract_metadata": "/nft/v3/getContractMetadata",
+        "nft_floor_prices": "/nft/v3/getFloorPrice",
     }
 
 
@@ -1186,7 +1189,9 @@ def register_lakeflow_source(spark):
     # the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
     # ``/nft/v3/{key}/``).  Anything that might reach logs or exception
     # messages is scrubbed with this pattern first.
-    _KEY_SEGMENT = re.compile(r"(/v\d+/)([^/?#]+)")
+    # The Prices and Portfolio APIs take the key as the path segment after
+    # ``/v1/``; NFT v3 sends it in a header, so its paths are left alone.
+    _KEY_SEGMENT = re.compile(r"(/(?:prices|data)/v\d+/)([^/?#]+)")
     _REDACTED = "<redacted>"
 
 
@@ -1226,6 +1231,7 @@ def register_lakeflow_source(spark):
         label: str = "request",
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> requests.Response:
         """Issue a request, retrying retriable statuses and connection errors.
 
@@ -1242,9 +1248,11 @@ def register_lakeflow_source(spark):
             resp: requests.Response | None = None
             try:
                 if method == "GET":
-                    resp = session.get(url, params=params, timeout=_TIMEOUT)
+                    resp = session.get(url, params=params, headers=headers, timeout=_TIMEOUT)
                 else:
-                    resp = session.post(url, params=params, json=json_body, timeout=_TIMEOUT)
+                    resp = session.post(
+                        url, params=params, json=json_body, headers=headers, timeout=_TIMEOUT
+                    )
             except requests.RequestException as exc:
                 failure = type(exc).__name__
             else:
@@ -1282,13 +1290,16 @@ def register_lakeflow_source(spark):
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Issue a request and return the decoded JSON body.
 
         Raises ``RuntimeError`` on any non-2xx status with the response
         body included for debugging, after removing the API key from it.
         """
-        resp = request_with_retry(session, method, url, label=label, params=params, json_body=json_body)
+        resp = request_with_retry(
+            session, method, url, label=label, params=params, json_body=json_body, headers=headers
+        )
         if resp.status_code in AUTH_ERROR_STATUS_CODES:
             body = _scrub(resp.text[:500], url)
             raise RuntimeError(
@@ -1311,30 +1322,33 @@ def register_lakeflow_source(spark):
     # --------------------------------------------------------------------------- #
 
 
-    def parse_max_records(table_options: dict[str, str]) -> int | None:
-        """Parse the optional ``max_records_per_batch`` admission cap.
-
-        Returns ``None`` when unset or non-numeric (uncapped).
-        """
-        raw = table_options.get("max_records_per_batch")
-        if raw is None:
-            return None
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
-
-
     def parse_int_option(table_options: dict[str, str], key: str, default: int) -> int:
-        """Parse an integer table option, falling back to ``default``."""
+        """Parse a positive whole-number table option, or ``default`` when absent.
+
+        A value that is present but not a positive whole number (for
+        example ``50k`` or ``0``) raises ``ValueError`` naming the option,
+        rather than being replaced by the default.
+        """
         raw = table_options.get(key)
-        if raw is None:
+        if raw is None or str(raw).strip() == "":
             return default
         try:
-            return int(raw)
-        except (TypeError, ValueError):
-            return default
+            value = int(str(raw).strip())
+        except ValueError:
+            value = 0
+        if value < 1:
+            raise ValueError(f"Table option '{key}' must be a positive whole number, got {raw!r}")
+        return value
+
+
+    def parse_max_records(table_options: dict[str, str]) -> int | None:
+        """Parse the optional ``max_records_per_batch`` cap (``None`` when absent).
+
+        Callers apply their own default; a bad value raises ``ValueError``.
+        """
+        if table_options.get("max_records_per_batch") in (None, ""):
+            return None
+        return parse_int_option(table_options, "max_records_per_batch", 0)
 
 
     def parse_networks(default_network: str) -> list[str]:
@@ -1482,18 +1496,47 @@ def register_lakeflow_source(spark):
 
 
     def _interval(table_options: dict[str, str]) -> str:
-        return table_options.get("interval", _DEFAULT_INTERVAL)
+        """The historical ``interval`` option (``5m`` / ``1h`` / ``1d``, default ``1d``)."""
+        interval = table_options.get("interval") or _DEFAULT_INTERVAL
+        if interval not in _HISTORICAL_INTERVAL_DAYS:
+            raise ValueError(
+                f"Table option 'interval' must be one of {sorted(_HISTORICAL_INTERVAL_DAYS)}, "
+                f"got {interval!r}"
+            )
+        return interval
+
+
+    def _with_market_data(table_options: dict[str, str]) -> bool:
+        """The ``with_market_data`` option (``true`` / ``false``, default false)."""
+        raw = (table_options.get("with_market_data") or "false").strip().lower()
+        if raw not in ("true", "false"):
+            raise ValueError(f"Table option 'with_market_data' must be true or false, got {raw!r}")
+        return raw == "true"
 
 
     def _interval_window_days(table_options: dict[str, str]) -> int:
         """Maximum days Alchemy serves in one historical request for the interval."""
-        return _HISTORICAL_INTERVAL_DAYS.get(_interval(table_options), _HISTORICAL_INTERVAL_DAYS["1d"])
+        return _HISTORICAL_INTERVAL_DAYS[_interval(table_options)]
 
 
     def _historical_partition_days(table_options: dict[str, str]) -> int:
-        """Window size in days: ``partition_days``, capped at the interval maximum."""
+        """Window size in days: ``partition_days``, capped at the interval maximum.
+
+        Alchemy serves at most the interval's maximum window per request, so
+        a larger value is reduced to it, with a warning.
+        """
         max_days = _interval_window_days(table_options)
-        return max(1, min(parse_int_option(table_options, "partition_days", max_days), max_days))
+        days = parse_int_option(table_options, "partition_days", max_days)
+        if days > max_days:
+            _LOG.warning(
+                "partition_days=%d is more than the %d-day maximum for interval %r; using %d",
+                days,
+                max_days,
+                _interval(table_options),
+                max_days,
+            )
+            return max_days
+        return days
 
 
     def _historical_max_records(table_options: dict[str, str]) -> int:
@@ -1503,7 +1546,7 @@ def register_lakeflow_source(spark):
 
     def _historical_windows_per_batch(table_options: dict[str, str], days_per_window: int) -> int:
         """Whole windows that fit in one micro-batch under the record cap."""
-        points_per_day = _HISTORICAL_POINTS_PER_DAY.get(_interval(table_options), 1)
+        points_per_day = _HISTORICAL_POINTS_PER_DAY[_interval(table_options)]
         points_per_window = max(1, days_per_window * points_per_day)
         return max(1, _historical_max_records(table_options) // points_per_window)
 
@@ -2082,7 +2125,7 @@ def register_lakeflow_source(spark):
                 "startTime": start_time,
                 "endTime": end_time,
                 "interval": _interval(table_options),
-                "withMarketData": (table_options.get("with_market_data", "false").lower() == "true"),
+                "withMarketData": _with_market_data(table_options),
             }
             symbol = table_options.get("symbol")
             address = table_options.get("contract_address")
@@ -2128,8 +2171,16 @@ def register_lakeflow_source(spark):
         # ================================================================== #
 
         def _nft_v3_url(self, table_name: str, network: str) -> str:
-            path = NFT_V3_PATHS[table_name].format(api_key=self._api_key)
-            return f"{_nft_v3_base_url(network)}{path}"
+            """NFT v3 URL; the key goes in the header (``_nft_headers``), not the path."""
+            return f"{_nft_v3_base_url(network)}{NFT_V3_PATHS[table_name]}"
+
+        def _nft_headers(self) -> dict[str, str]:
+            """Per-request auth for NFT v3, which accepts the key as a Bearer token.
+
+            Sent only on NFT v3 calls (the ``<network>.g.alchemy.com`` hosts),
+            not set on the shared session.
+            """
+            return {"Authorization": f"Bearer {self._api_key}"}
 
         def _resolve_nft_network(self, table_name: str) -> str:
             # ``network`` is a connection-level parameter — Databricks strips
@@ -2168,7 +2219,14 @@ def register_lakeflow_source(spark):
                 }
                 if page_key:
                     params["pageKey"] = page_key
-                body = api_call(self._session, "GET", url, "nfts_by_wallet", params=params)
+                body = api_call(
+                    self._session,
+                    "GET",
+                    url,
+                    "nfts_by_wallet",
+                    params=params,
+                    headers=self._nft_headers(),
+                )
                 for nft in body.get("ownedNfts", []) or []:
                     rec = normalise_nft_record(dict(nft))
                     rec["owner"] = wallet
@@ -2192,7 +2250,9 @@ def register_lakeflow_source(spark):
             if token_type:
                 params["tokenType"] = token_type
 
-            body = api_call(self._session, "GET", url, "nft_metadata", params=params)
+            body = api_call(
+                self._session, "GET", url, "nft_metadata", params=params, headers=self._nft_headers()
+            )
             rec = normalise_nft_record(dict(body))
             rec["network"] = network
             # Ensure ``contract`` shape is consistent (sometimes empty
@@ -2217,6 +2277,7 @@ def register_lakeflow_source(spark):
                 url,
                 "nft_contract_metadata",
                 params={"contractAddress": contract},
+                headers=self._nft_headers(),
             )
             normalised = normalise_contract(dict(body)) or {}
             rec = {
@@ -2244,7 +2305,14 @@ def register_lakeflow_source(spark):
             if slug:
                 params["collectionSlug"] = slug
 
-            body = api_call(self._session, "GET", url, "nft_floor_prices", params=params)
+            body = api_call(
+                self._session,
+                "GET",
+                url,
+                "nft_floor_prices",
+                params=params,
+                headers=self._nft_headers(),
+            )
             # Response is a dynamic object keyed by marketplace name.
             records: list[dict] = []
             for marketplace, payload in (body or {}).items():

@@ -45,7 +45,9 @@ AUTH_ERROR_STATUS_CODES: frozenset[int] = frozenset({401, 403})
 # the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
 # ``/nft/v3/{key}/``).  Anything that might reach logs or exception
 # messages is scrubbed with this pattern first.
-_KEY_SEGMENT = re.compile(r"(/v\d+/)([^/?#]+)")
+# The Prices and Portfolio APIs take the key as the path segment after
+# ``/v1/``; NFT v3 sends it in a header, so its paths are left alone.
+_KEY_SEGMENT = re.compile(r"(/(?:prices|data)/v\d+/)([^/?#]+)")
 _REDACTED = "<redacted>"
 
 
@@ -85,6 +87,7 @@ def request_with_retry(
     label: str = "request",
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> requests.Response:
     """Issue a request, retrying retriable statuses and connection errors.
 
@@ -101,9 +104,11 @@ def request_with_retry(
         resp: requests.Response | None = None
         try:
             if method == "GET":
-                resp = session.get(url, params=params, timeout=_TIMEOUT)
+                resp = session.get(url, params=params, headers=headers, timeout=_TIMEOUT)
             else:
-                resp = session.post(url, params=params, json=json_body, timeout=_TIMEOUT)
+                resp = session.post(
+                    url, params=params, json=json_body, headers=headers, timeout=_TIMEOUT
+                )
         except requests.RequestException as exc:
             failure = type(exc).__name__
         else:
@@ -141,13 +146,16 @@ def api_call(
     *,
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Issue a request and return the decoded JSON body.
 
     Raises ``RuntimeError`` on any non-2xx status with the response
     body included for debugging, after removing the API key from it.
     """
-    resp = request_with_retry(session, method, url, label=label, params=params, json_body=json_body)
+    resp = request_with_retry(
+        session, method, url, label=label, params=params, json_body=json_body, headers=headers
+    )
     if resp.status_code in AUTH_ERROR_STATUS_CODES:
         body = _scrub(resp.text[:500], url)
         raise RuntimeError(
@@ -170,30 +178,33 @@ def api_call(
 # --------------------------------------------------------------------------- #
 
 
-def parse_max_records(table_options: dict[str, str]) -> int | None:
-    """Parse the optional ``max_records_per_batch`` admission cap.
-
-    Returns ``None`` when unset or non-numeric (uncapped).
-    """
-    raw = table_options.get("max_records_per_batch")
-    if raw is None:
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
-
-
 def parse_int_option(table_options: dict[str, str], key: str, default: int) -> int:
-    """Parse an integer table option, falling back to ``default``."""
+    """Parse a positive whole-number table option, or ``default`` when absent.
+
+    A value that is present but not a positive whole number (for
+    example ``50k`` or ``0``) raises ``ValueError`` naming the option,
+    rather than being replaced by the default.
+    """
     raw = table_options.get(key)
-    if raw is None:
+    if raw is None or str(raw).strip() == "":
         return default
     try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
+        value = int(str(raw).strip())
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError(f"Table option '{key}' must be a positive whole number, got {raw!r}")
+    return value
+
+
+def parse_max_records(table_options: dict[str, str]) -> int | None:
+    """Parse the optional ``max_records_per_batch`` cap (``None`` when absent).
+
+    Callers apply their own default; a bad value raises ``ValueError``.
+    """
+    if table_options.get("max_records_per_batch") in (None, ""):
+        return None
+    return parse_int_option(table_options, "max_records_per_batch", 0)
 
 
 def parse_networks(default_network: str) -> list[str]:

@@ -477,7 +477,10 @@ def test_nfts_by_wallet_yields_each_page_before_fetching_the_next(monkeypatch):
         "p2": {"ownedNfts": [{"tokenId": "2", "contract": {"address": "0xa"}}], "pageKey": None},
     }
 
-    def fake_api_call(_session, _method, _url, _label, *, params=None, json_body=None):
+    def fake_api_call(
+        _session, _method, _url, _label, *, params=None, json_body=None, headers=None
+    ):
+        del headers
         del json_body
         calls.append(params.get("pageKey"))
         return pages[params.get("pageKey")]

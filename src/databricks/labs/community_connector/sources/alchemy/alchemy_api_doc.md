@@ -31,19 +31,19 @@ The Alchemy product surface is large (JSON-RPC node APIs, Webhook APIs, Account 
 
 ## Authorization
 
-**Method:** API key embedded in the URL path (no `Authorization` header required).
-
-All Alchemy API families embed the API key directly in the URL path, not in a header or query parameter. There is no OAuth flow.
+**Method:** API key. The Portfolio and Prices APIs take it in the URL path (the only form their docs show). NFT API v3 also accepts it as an `Authorization: Bearer <key>` header ([Alchemy: API keys in HTTP headers](https://www.alchemy.com/docs/how-to-use-api-keys-in-http-headers)), which the connector uses so NFT URLs carry no key. There is no OAuth flow.
 
 **Portfolio API and Prices API:**
 ```
 https://api.g.alchemy.com/{product}/v1/{apiKey}/...
 ```
 
-**NFT API v3:**
+**NFT API v3** (key in the header, as the connector sends it):
 ```
-https://{network}.g.alchemy.com/nft/v3/{apiKey}/...
+https://{network}.g.alchemy.com/nft/v3/...
+Authorization: Bearer {apiKey}
 ```
+The key-in-path form `https://{network}.g.alchemy.com/nft/v3/{apiKey}/...` also works.
 
 **Configuration required:**
 - `api_key` (string) — Alchemy API key, obtained from the Alchemy Dashboard (https://dashboard.alchemy.com).
@@ -1167,7 +1167,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 ## Known Quirks and Caveats
 
-1. **API key in URL path**: The API key is in the URL, not an `Authorization` header. This is unusual and means the key is visible in logs and proxies. Use Alchemy's Dashboard allow-list feature to restrict key usage by IP or referrer when possible.
+1. **API key in URL path (Portfolio and Prices)**: for these two APIs the key is in the URL, not an `Authorization` header, so it is visible in logs and proxies. NFT v3 calls send it in the header instead. Use Alchemy's Dashboard allow-list feature to restrict key usage by IP or referrer when possible.
 
 2. **Two URL shapes**: Portfolio and Prices APIs use `api.g.alchemy.com` with network in the request body. NFT v3 API uses `{network}.g.alchemy.com` with network in the subdomain. The connector must handle both shapes.
 

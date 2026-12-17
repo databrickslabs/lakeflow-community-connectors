@@ -38,8 +38,17 @@ class RecordingApi:
         self._bodies = list(bodies)
         self.calls: list[dict] = []
 
-    def __call__(self, _session, method, _url, label, *, params=None, json_body=None):
-        self.calls.append({"method": method, "label": label, "params": params, "body": json_body})
+    def __call__(self, _session, method, url, label, *, params=None, json_body=None, headers=None):
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "label": label,
+                "params": params,
+                "body": json_body,
+                "headers": headers,
+            }
+        )
         return self._bodies.pop(0) if len(self._bodies) > 1 else self._bodies[0]
 
 
@@ -293,6 +302,59 @@ def test_nft_metadata_without_contract_block_keeps_contract_address(monkeypatch)
 
 
 # --------------------------------------------------------------------------- #
+# Credentials: NFT v3 in a header, Prices / Portfolio in the documented path
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("table", "options"),
+    [
+        ("nfts_by_wallet", {"wallet_address": WALLET}),
+        ("nft_metadata", {"contract_address": "0xC", "token_id": "1"}),
+        ("nft_contract_metadata", {"contract_address": "0xC"}),
+        ("nft_floor_prices", {"contract_address": "0xC"}),
+    ],
+)
+def test_nft_v3_calls_send_the_key_in_a_header_not_the_url(monkeypatch, table, options):
+    # Arrange
+    fake = RecordingApi([{"ownedNfts": [], "pageKey": None, "contract": {"address": "0xC"}}])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    list(_make_connector().read_table(table, {}, options)[0])
+
+    # Assert
+    call = fake.calls[0]
+    assert API_KEY not in call["url"]
+    assert call["url"].startswith("https://eth-mainnet.g.alchemy.com/nft/v3/")
+    assert call["headers"] == {"Authorization": f"Bearer {API_KEY}"}
+
+
+def test_prices_calls_keep_the_documented_key_in_path_and_no_auth_header(monkeypatch):
+    # Arrange
+    fake = RecordingApi([{"data": []}])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    _make_connector().read_table("token_prices_by_symbol", {}, {"symbols": "ETH"})
+
+    # Assert
+    call = fake.calls[0]
+    assert f"/prices/v1/{API_KEY}/" in call["url"]
+    assert not call["headers"]
+
+
+def test_redaction_hides_the_path_key_but_keeps_nft_method_names():
+    # Act
+    prices = alchemy_utils.redact_url(URL)
+    nft = alchemy_utils.redact_url("https://eth-mainnet.g.alchemy.com/nft/v3/getNFTMetadata")
+
+    # Assert
+    assert API_KEY not in prices and "<redacted>" in prices
+    assert nft.endswith("/nft/v3/getNFTMetadata")
+
+
+# --------------------------------------------------------------------------- #
 # HTTP errors
 # --------------------------------------------------------------------------- #
 
@@ -324,3 +386,74 @@ def test_auth_error_names_the_api_key_option(monkeypatch, status):
     with pytest.raises(RuntimeError, match="api_key") as excinfo:
         alchemy_utils.api_call(requests.Session(), "GET", URL, "token_prices_by_symbol")
     assert API_KEY not in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# Option validation
+# --------------------------------------------------------------------------- #
+
+
+def _read_historical(connector, options):
+    """Single-driver historical read (uses interval and max_records_per_batch)."""
+    return connector.read_table(TABLE, {}, options)
+
+
+def _stream_historical(connector, options):
+    """Streaming path (uses partition_days and max_records_per_batch)."""
+    end = connector.latest_offset(TABLE, options, {})
+    return connector.get_partitions(TABLE, options, {}, end)
+
+
+def _fetch_historical(connector, options):
+    """One request (uses with_market_data)."""
+    return connector._fetch_token_prices_historical(  # pylint: disable=protected-access
+        options, start_time="2026-05-01T00:00:00+00:00", end_time="2026-05-02T00:00:00+00:00"
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "entry"),
+    [
+        ("max_records_per_batch", "50k", _read_historical),
+        ("max_records_per_batch", "0", _stream_historical),
+        ("partition_days", "7d", _stream_historical),
+        ("partition_days", "-1", _stream_historical),
+        ("interval", "15m", _read_historical),
+        ("with_market_data", "yes", _fetch_historical),
+    ],
+)
+def test_bad_historical_option_raises_naming_it(monkeypatch, key, value, entry):
+    # Arrange
+    if entry is not _fetch_historical:
+        _patch_inclusive_fetch(monkeypatch)
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([{"data": []}]))
+    options = {"symbol": "ETH", "start_time": "2026-05-01T00:00:00+00:00", key: value}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match=key):
+        entry(_make_connector(), options)
+
+
+@pytest.mark.parametrize("value", ["abc", "0"])
+def test_bad_page_size_raises_naming_it(monkeypatch, value):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi([]))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="page_size"):
+        _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET, "page_size": value}
+        )
+
+
+def test_partition_days_above_the_interval_maximum_is_reduced_with_a_warning(caplog):
+    # Arrange: 1h interval allows at most 30 days per request.
+    options = {"symbol": "ETH", "interval": "1h", "partition_days": "90"}
+
+    # Act
+    with caplog.at_level("WARNING", logger=alchemy_module.__name__):
+        days = alchemy_module._historical_partition_days(options)  # pylint: disable=protected-access
+
+    # Assert
+    assert days == 30
+    assert "partition_days=90" in caplog.text
