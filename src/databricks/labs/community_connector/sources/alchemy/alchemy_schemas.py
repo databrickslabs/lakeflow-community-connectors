@@ -9,15 +9,18 @@ Design rules followed by every schema below:
   numbers, balances expressed as strings, log indices).
 - ``StructType`` for shape-stable nested objects (token metadata,
   contract metadata, image, etc.) rather than ``MapType``.
-- ``raw_metadata`` on NFT records is the one genuinely open shape:
+- ``raw.metadata`` on NFT records is the one genuinely open shape:
   it's modelled as ``MapType(StringType, StringType)`` because each
   contract's metadata layout differs and forcing a struct would drop
   fields silently.  Callers wanting structured access can re-parse
   the map values themselves.
-- All numeric balance / price / value fields are kept as ``StringType``
-  to preserve precision (Alchemy returns these as decimal strings).
-- ``network`` and ``wallet`` columns are added so the same row can be
-  identified end-to-end without round-tripping through table_options.
+- Balances and prices that Alchemy returns as decimal strings stay
+  ``StringType`` to preserve precision.  Values it returns as JSON
+  numbers (``fungible.value`` on ``wallet_transfers``, ``floorPrice``) are
+  ``DoubleType``.
+- ``network`` plus the queried ``address`` (or ``owner`` for
+  ``nfts_by_wallet``) are added so the same row can be identified
+  end-to-end without round-tripping through table_options.
 """
 
 from pyspark.sql.types import (
@@ -396,37 +399,6 @@ TABLE_METADATA: dict[str, dict] = {
 
 SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 
-
-# =============================================================================
-# Endpoint classification
-# =============================================================================
-#
-# Internal — used by alchemy.py to route requests to the correct host
-# and assemble per-endpoint payloads.
-
-PORTFOLIO_TABLES = frozenset(
-    {
-        "tokens_by_wallet",
-        "token_balances_by_wallet",
-        "nft_collections_by_wallet",
-        "wallet_transfers",
-    }
-)
-PRICES_TABLES = frozenset(
-    {
-        "token_prices_by_symbol",
-        "token_prices_by_address",
-        "token_prices_historical",
-    }
-)
-NFT_V3_TABLES = frozenset(
-    {
-        "nfts_by_wallet",
-        "nft_metadata",
-        "nft_contract_metadata",
-        "nft_floor_prices",
-    }
-)
 
 # Tables whose Alchemy endpoint accepts only Ethereum mainnet.
 ETH_MAINNET_ONLY_TABLES = frozenset({"nft_floor_prices"})

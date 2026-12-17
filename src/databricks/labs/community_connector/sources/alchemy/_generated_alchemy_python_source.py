@@ -1033,37 +1033,6 @@ def register_lakeflow_source(spark):
     SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 
 
-    # =============================================================================
-    # Endpoint classification
-    # =============================================================================
-    #
-    # Internal — used by alchemy.py to route requests to the correct host
-    # and assemble per-endpoint payloads.
-
-    PORTFOLIO_TABLES = frozenset(
-        {
-            "tokens_by_wallet",
-            "token_balances_by_wallet",
-            "nft_collections_by_wallet",
-            "wallet_transfers",
-        }
-    )
-    PRICES_TABLES = frozenset(
-        {
-            "token_prices_by_symbol",
-            "token_prices_by_address",
-            "token_prices_historical",
-        }
-    )
-    NFT_V3_TABLES = frozenset(
-        {
-            "nfts_by_wallet",
-            "nft_metadata",
-            "nft_contract_metadata",
-            "nft_floor_prices",
-        }
-    )
-
     # Tables whose Alchemy endpoint accepts only Ethereum mainnet.
     ETH_MAINNET_ONLY_TABLES = frozenset({"nft_floor_prices"})
 
@@ -1185,12 +1154,11 @@ def register_lakeflow_source(spark):
     AUTH_ERROR_STATUS_CODES: frozenset[int] = frozenset({401, 403})
 
 
-    # Alchemy puts the API key in the URL path, always as the segment after
-    # the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
-    # ``/nft/v3/{key}/``).  Anything that might reach logs or exception
-    # messages is scrubbed with this pattern first.
-    # The Prices and Portfolio APIs take the key as the path segment after
-    # ``/v1/``; NFT v3 sends it in a header, so its paths are left alone.
+    # The Portfolio and Prices APIs take the API key in the URL path, as the
+    # segment after the version (``/data/v1/{key}/``, ``/prices/v1/{key}/``).
+    # NFT v3 sends it in a header, so its paths are left alone.  Anything
+    # that might reach logs or exception messages is scrubbed with this
+    # pattern first.
     _KEY_SEGMENT = re.compile(r"(/(?:prices|data)/v\d+/)([^/?#]+)")
     _REDACTED = "<redacted>"
 
@@ -1592,9 +1560,19 @@ def register_lakeflow_source(spark):
                                 every category the network serves).
             direction         — for wallet_transfers (both / from / to).
             page_size         — page size for nfts_by_wallet and wallet_transfers.
+            partition_days    — for token_prices_historical: window size in
+                                days (default and maximum: the interval's
+                                maximum window).
+            token_type        — for nft_metadata (e.g. ERC721, ERC1155).
+            collection_slug   — for nft_floor_prices, instead of
+                                contract_address.
             max_records_per_batch
                                — admission control, honoured per microbatch
-                                 (wallet_transfers defaults to 10,000).
+                                 (wallet_transfers and token_prices_historical
+                                 default to 10,000).
+
+        Keep this list in sync with ``external_options_allowlist`` in
+        ``connector_spec.yaml``.
         """
 
         def __init__(self, options: dict[str, str]) -> None:
@@ -1616,7 +1594,7 @@ def register_lakeflow_source(spark):
 
             # Init-time cap.  Append tables clamp their returned cursor to
             # this value so Trigger.AvailableNow converges even when the
-            # source has continuously-arriving new data (transactions /
+            # source has continuously-arriving new data (transfers /
             # historical prices).  A subsequent trigger creates a fresh
             # instance with a newer ``_init_ts`` and picks up the gap.
             self._init_ts = datetime.now(timezone.utc).isoformat()
@@ -1720,8 +1698,13 @@ def register_lakeflow_source(spark):
                 return {"cursor": self._init_ts}
 
             end = _earliest(self._resolve_end_time(table_options), self._init_ts)
-            start = (start_offset or {}).get("cursor") or self._resolve_start_time(table_options)
+            cursor = (start_offset or {}).get("cursor")
+            start = cursor or self._resolve_start_time(table_options)
             _require_time_range(start, end)
+            if _parse_iso(start) >= _parse_iso(end):
+                # Nothing to read.  Never move the offset backward (an
+                # ``end_time`` earlier than the cursor would re-read points).
+                return start_offset if cursor else {"cursor": start}
             days = _historical_partition_days(table_options)
             windows = _split_time_range_into_partitions(start, end, days, include_start=True)
             max_windows = _historical_windows_per_batch(table_options, days)
@@ -1907,7 +1890,16 @@ def register_lakeflow_source(spark):
             init_dt = _parse_iso(self._init_ts)
             cursor_dt = _parse_iso(cursor)
             rows: list[dict] = []
+            skipped = 0
             page_key: str | None = None
+
+            def finish() -> list[dict]:
+                if skipped:
+                    _LOG.warning(
+                        "Skipped %d wallet_transfers rows without blockTimestamp/uniqueId", skipped
+                    )
+                return rows
+
             while True:
                 # Ask only for the rows still allowed, so a capped batch does
                 # not fetch a full page and then re-fetch its tail next time.
@@ -1920,9 +1912,7 @@ def register_lakeflow_source(spark):
                     row = _transfer_row(transfer, wallet, body["networks"][0])
                     stamp = _parse_iso(row.get("blockTimestamp"))
                     if stamp is None or not row.get("uniqueId"):
-                        _LOG.warning(
-                            "Skipping transfer without blockTimestamp/uniqueId: %s", row.get("hash")
-                        )
+                        skipped += 1
                         continue
                     if rows and stamp < _parse_iso(rows[-1]["blockTimestamp"]):
                         # The offset relies on ascending order; fail loudly
@@ -1934,10 +1924,10 @@ def register_lakeflow_source(spark):
                         continue
                     rows.append(row)
                     if len(rows) >= max_records:
-                        return rows
+                        return finish()
                 page_key = page.get("pageKey")
                 if not transfers or not page_key:
-                    return rows
+                    return finish()
 
         def _transfers_page(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
             """One ``transfers/by-address`` call, retrying partial network failures.
@@ -2031,58 +2021,24 @@ def register_lakeflow_source(spark):
         def _read_token_prices_historical(
             self, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
-            """Append-only historical-prices read (non-partitioned path).
+            """Single-driver historical-prices read: one streaming micro-batch.
 
-            Used as the ``read_table`` fallback when the framework opts
-            out of the partitioned path.  Walks the time range in chunks
-            equal to the maximum window for the interval.  When
-            ``max_records_per_batch`` stops the walk, the offset is the end
-            of the last window read, so the next call reads the rest; it
-            reaches ``_init_ts`` only once every window has been read.
+            Built from ``latest_offset``, ``get_partitions`` and
+            ``read_partition``, so the window, cap and cursor rules live in
+            one place and both paths always agree.
             """
-            init_dt = _parse_iso(self._init_ts)
-            existing_cursor = start_offset.get("cursor")
-            existing_dt = _parse_iso(existing_cursor)
-            if existing_dt is not None and existing_dt >= init_dt:
+            table = "token_prices_historical"
+            end_offset = self.latest_offset(table, table_options, start_offset)
+            if end_offset == (start_offset or {}) or end_offset.get("cursor") == (
+                start_offset or {}
+            ).get("cursor"):
                 return iter([]), start_offset
-
-            start_time = existing_cursor or self._resolve_start_time(table_options)
-            end_time = _earliest(self._resolve_end_time(table_options), self._init_ts)
-            _require_time_range(start_time, end_time)
-            # The walk ends at ``end_time`` (clamped to ``_init_ts``), so the
-            # cursor does too: after a backfill with ``end_time``, a later run
-            # without it continues from there instead of skipping to now.
-            terminal = {"cursor": end_time}
-            if _parse_iso(start_time) >= _parse_iso(end_time):
-                return iter([]), start_offset if start_offset == terminal else terminal
-
-            max_records = _historical_max_records(table_options)
-            records: list[dict] = []
-            last_window_end = start_time
-            cap_hit = False
-            for win in _split_time_range_into_partitions(
-                start_time,
-                end_time,
-                _interval_window_days(table_options),
-                include_start=existing_cursor is None,
-            ):
-                records.extend(
-                    self._historical_rows(
-                        table_options,
-                        start_time=win["start"],
-                        end_time=win["end"],
-                        start_inclusive=win["start_inclusive"],
-                    )
-                )
-                last_window_end = win["end"]
-                if len(records) >= max_records:
-                    cap_hit = True
-                    break
-
-            end_offset = {"cursor": last_window_end} if cap_hit else terminal
-            if start_offset == end_offset:
-                return iter([]), start_offset
-            return iter(records), end_offset
+            rows = [
+                row
+                for part in self.get_partitions(table, table_options, start_offset or {}, end_offset)
+                for row in self.read_partition(table, part, table_options)
+            ]
+            return iter(rows), end_offset
 
         def _historical_rows(
             self,
@@ -2379,6 +2335,10 @@ def register_lakeflow_source(spark):
         def _resolve_end_time(self, table_options: dict[str, str]) -> str:
             explicit = table_options.get("end_time")
             if explicit:
+                # ``_earliest`` falls back to the other side when one does not
+                # parse, which would hide a bad ``end_time``; check it here.
+                if _parse_iso(explicit) is None:
+                    raise ValueError(f"token_prices_historical: unparseable end_time {explicit!r}")
                 return explicit
             return self._init_ts
 
@@ -2478,9 +2438,8 @@ def register_lakeflow_source(spark):
         Each window has ``start`` and ``end`` ISO 8601 strings and a
         ``start_inclusive`` flag.  Windows share boundaries, so only the
         first window can include its start, and only when ``include_start``
-        is set.  Returns an empty list if the inputs cannot be parsed (the
-        caller will fall back to a single-partition read at the framework
-        level).
+        is set.  An empty list means there is nothing to read (``start`` is
+        not before ``end``); callers check that both bounds parse first.
         """
         start_dt = _parse_iso(start)
         end_dt = _parse_iso(end)

@@ -41,12 +41,11 @@ _TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
 AUTH_ERROR_STATUS_CODES: frozenset[int] = frozenset({401, 403})
 
 
-# Alchemy puts the API key in the URL path, always as the segment after
-# the API version (``/data/v1/{key}/``, ``/prices/v1/{key}/``,
-# ``/nft/v3/{key}/``).  Anything that might reach logs or exception
-# messages is scrubbed with this pattern first.
-# The Prices and Portfolio APIs take the key as the path segment after
-# ``/v1/``; NFT v3 sends it in a header, so its paths are left alone.
+# The Portfolio and Prices APIs take the API key in the URL path, as the
+# segment after the version (``/data/v1/{key}/``, ``/prices/v1/{key}/``).
+# NFT v3 sends it in a header, so its paths are left alone.  Anything
+# that might reach logs or exception messages is scrubbed with this
+# pattern first.
 _KEY_SEGMENT = re.compile(r"(/(?:prices|data)/v\d+/)([^/?#]+)")
 _REDACTED = "<redacted>"
 

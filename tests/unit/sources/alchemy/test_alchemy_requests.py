@@ -457,3 +457,118 @@ def test_partition_days_above_the_interval_maximum_is_reduced_with_a_warning(cap
     # Assert
     assert days == 30
     assert "partition_days=90" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Round 4: offsets never move backward, end_time, NATIVE, redaction, guards
+# --------------------------------------------------------------------------- #
+
+
+def test_historical_offset_never_moves_backward_on_an_earlier_end_time(monkeypatch):
+    # Arrange: a stored cursor after the new end_time.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {"symbol": "ETH", "end_time": "2026-05-01T00:00:00+00:00"}
+    start = {"cursor": "2026-05-10T00:00:00+00:00"}
+    connector = _make_connector()
+
+    # Act
+    stream_end = connector.latest_offset(TABLE, options, start)
+    rows, batch_end = connector.read_table(TABLE, start, options)
+
+    # Assert: both paths keep the stored offset and read nothing.
+    assert stream_end == start
+    assert batch_end == start
+    assert not list(rows)
+
+
+def test_historical_streaming_backfill_with_end_time_then_continues(monkeypatch):
+    # Arrange
+    _patch_inclusive_fetch(monkeypatch)
+    backfill = {
+        "symbol": "ETH",
+        "start_time": "2026-05-01T00:00:00+00:00",
+        "end_time": "2026-05-10T00:00:00+00:00",
+    }
+
+    # Act: a streaming backfill, then streaming without end_time.
+    first_rows, first_offsets = _stream(_make_connector(), backfill)
+    later_options = {k: v for k, v in backfill.items() if k != "end_time"}
+    connector = _make_connector()
+    start = first_offsets[-1]
+    end = connector.latest_offset(TABLE, later_options, start)
+    later_rows = [
+        r
+        for p in connector.get_partitions(TABLE, later_options, start, end)
+        for r in connector.read_partition(TABLE, p, later_options)
+    ]
+
+    # Assert
+    assert first_offsets[-1] == {"cursor": "2026-05-10T00:00:00+00:00"}
+    stamps = [r["timestamp"] for r in first_rows + later_rows]
+    assert len(stamps) == len(set(stamps)) == 20
+
+
+@pytest.mark.parametrize("bad", ["2025/06/30", "soon"])
+def test_unparseable_end_time_raises(bad):
+    # Arrange
+    options = {"symbol": "ETH", "start_time": "2026-05-01T00:00:00+00:00", "end_time": bad}
+
+    # Act / Assert: on both paths, before the cursor can move to now.
+    with pytest.raises(ValueError, match="end_time"):
+        _make_connector().latest_offset(TABLE, options, {})
+    with pytest.raises(ValueError, match="end_time"):
+        _make_connector().read_table(TABLE, {}, options)
+
+
+@pytest.mark.parametrize("table", ["tokens_by_wallet", "token_balances_by_wallet"])
+@pytest.mark.parametrize("native", [None, ""])
+def test_native_token_address_becomes_the_sentinel(monkeypatch, table, native):
+    # Arrange
+    page = {"data": {"tokens": [{"tokenAddress": native, "network": "eth-mainnet"}]}}
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([page]))
+
+    # Act
+    (row,) = list(_make_connector().read_table(table, {}, {"wallet_address": WALLET})[0])
+
+    # Assert: tokenAddress is part of the primary key, so never null.
+    assert row["tokenAddress"] == alchemy_utils.NATIVE_TOKEN_SENTINEL
+
+
+def test_nft_floor_prices_rejects_a_network_other_than_eth_mainnet(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([{}]))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="eth-mainnet"):
+        _make_connector(network="polygon-mainnet").read_table(
+            "nft_floor_prices", {}, {"contract_address": "0xC"}
+        )
+
+
+def test_every_key_in_path_url_is_redacted():
+    # Arrange
+    paths = {**alchemy_module.PORTFOLIO_PATHS, **alchemy_module.PRICES_PATHS}
+
+    # Act / Assert
+    for table, path in paths.items():
+        url = f"https://api.g.alchemy.com{path.format(api_key=API_KEY)}"
+        redacted = alchemy_utils.redact_url(url)
+        assert API_KEY not in redacted, table
+        assert "<redacted>" in redacted, table
+
+
+def test_skipped_transfers_are_counted_in_one_warning(monkeypatch, caplog):
+    # Arrange: two transfers without a uniqueId, one good one.
+    bad = [{**_transfer(s), "uniqueId": None} for s in (1, 2)]
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi(bad + [_transfer(3)]))
+
+    # Act
+    with caplog.at_level("WARNING", logger=alchemy_module.__name__):
+        records, _ = _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET}
+        )
+
+    # Assert
+    assert len(list(records)) == 1
+    skipped = [r for r in caplog.records if "Skipped" in r.getMessage()]
+    assert len(skipped) == 1 and "Skipped 2" in skipped[0].getMessage()

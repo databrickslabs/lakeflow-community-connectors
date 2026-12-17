@@ -282,6 +282,7 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 ## Limitations
 
+- **No margin for late data** — `wallet_transfers` and `token_prices_historical` read up to the moment the sync starts and continue from there next time. A transfer that Alchemy indexes late at an earlier timestamp, or a price bucket it publishes after a sync has passed its time, is not re-read by later incremental runs; run a full refresh of the table to pick such rows up.
 - **Invalid options fail fast** — a non-integer or non-positive `max_records_per_batch`, `page_size` or `partition_days`, an `interval` other than `5m` / `1h` / `1d`, or a `with_market_data` other than `true` / `false` raises an error naming the option instead of falling back to a default.
 
 - **`wallet_transfers` is Beta.** Alchemy describes Transfers By Wallet as production-ready, but breaking changes are possible while it is in beta. It replaces the older Transaction History endpoint (`transactions/history/by-address`, ETH + Base only), whose documentation page now points to Transfers By Wallet; rows are transfers, not full transaction records (no gas, logs, or internal-call traces).
@@ -290,7 +291,7 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 - **No true CDC.** None of Alchemy's data-plane endpoints expose a change feed. Snapshot tables fully re-fetch on every run; append tables (`wallet_transfers`, `token_prices_historical`) walk forward by cursor but cannot detect deletes / reorgs after the fact.
 - **Portfolio API address limits.** `tokens_by_wallet` accepts max 2 wallet addresses per request; `token_balances_by_wallet` max 3; `nft_collections_by_wallet` max 2; `wallet_transfers` takes a single address. The connector issues one wallet per call — ingest multiple wallets by configuring separate `table` entries (one per wallet) in the pipeline spec.
 - **Only `token_prices_historical` supports partitioned reads.** All other tables use the single-driver path. Wallet-scoped tables don't benefit from partitioning (no range filter), and `wallet_transfers` pages with an opaque `pageKey` that resists parallel reads.
-- **API key is URL-path-bound.** No `Authorization` header support. Mitigate via secrets + Dashboard allowlists.
+- **API key is URL-path-bound for the Portfolio and Prices APIs.** Alchemy documents no `Authorization` header for them (NFT v3 calls do use one). Mitigate via secrets + Dashboard allowlists.
 - **No write-back.** Connector is read-only.
 
 ## References
