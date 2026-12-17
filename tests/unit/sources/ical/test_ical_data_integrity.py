@@ -978,3 +978,67 @@ def test_clean_read_logs_its_size_and_digest(mock_http, caplog):
     caplog.set_level(logging.INFO, logger=ical_module.__name__)
     _rows("events", now=UTC_MAR_1)
     assert any("table events: 1 VEVENT(s), 1 row(s)" in r.getMessage() for r in caplog.records)
+
+
+OVERFLOWING_KEY_LINES = [
+    "EXDATE;VALUE=DATE:99991231",
+    "EXDATE:99991231T200000",
+    "RDATE;VALUE=DATE:99991231",
+]
+
+
+@pytest.mark.parametrize("table", ["events", "occurrences"])
+@pytest.mark.parametrize("bad_line", OVERFLOWING_KEY_LINES)
+def test_value_that_overflows_when_keyed_rejects_only_its_event(mock_http, table, bad_line):
+    # Keys are built against the series' zone after the build step, so this overflow must
+    # be caught there too; otherwise one value fails the read for the whole feed.
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("bad@t", "DTSTART;TZID=America/Los_Angeles:20240101T200000",
+                 "DTEND;TZID=America/Los_Angeles:20240101T210000",
+                 "RRULE:FREQ=DAILY;COUNT=2", bad_line),
+        *_vevent("good@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    with pytest.raises(ValueError, match="could not be read"):
+        _rows(table, now=UTC_MAR_1)
+    rows = _rows(table, now=UTC_MAR_1, allow_partial_calendar="true")
+    uids = {row["uid"] for row in rows}
+    assert "bad@t" not in uids
+    if table == "events":
+        assert uids == {"good@t"}
+
+
+def test_malformed_lines_outside_identity_properties_keep_the_event(mock_http):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:a@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+        "DESCRIPTION:Agenda", "Bring laptops",
+        "END:VEVENT",
+        *_vevent("b@t", "DTSTART:20260303T090000Z", "DTEND:20260303T100000Z",
+                 'ATTENDEE;CN="Smith, John:mailto:john@example.com'),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    rows = _rows("events", now=UTC_MAR_1)
+    assert sorted(row["uid"] for row in rows) == ["a@t", "b@t"]
+
+
+def test_read_table_refuses_duplicate_primary_keys_from_the_expander(mock_http, monkeypatch):
+    body = _ics(
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        *_vevent("dupe@t", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z",
+                 "RRULE:FREQ=DAILY;COUNT=2"),
+        "END:VCALENDAR",
+    )
+    mock_http.add(responses.GET, CAL_URL, body=body)
+    expand = ical_module.occurrence_rows
+
+    def expand_with_a_repeated_row(*args, **kwargs):
+        rows = expand(*args, **kwargs)
+        return rows + rows[:1]
+
+    monkeypatch.setattr(ical_module, "occurrence_rows", expand_with_a_repeated_row)
+    with pytest.raises(ValueError, match="primary key"):
+        _rows("occurrences", now=UTC_MAR_1)

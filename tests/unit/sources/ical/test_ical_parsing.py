@@ -281,3 +281,9 @@ def test_long_ago_series_without_count_is_expanded_quickly_into_the_window():
     gen = iter_starts(parse_rrule("FREQ=DAILY"), dtstart, False, not_before=not_before)
     first_in_window = next(d for d in gen if d >= not_before)
     assert first_in_window.date() == not_before.date()
+
+
+def test_unfold_drops_one_leading_space_and_keeps_trailing_spaces():
+    from databricks.labs.community_connector.sources.ical._parser import unfold
+
+    assert unfold("A:x\r\n  y \r\n") == ["A:x y "]
