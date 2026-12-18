@@ -4,8 +4,13 @@
     "createdAt": "2024-01-01T00:00:00Z",
     "updatedAt": "2024-02-01T00:00:00Z",
     "archived": false,
-    "properties": {"name": "Sample"},
-    "companies": []
+    "properties": {
+      "name": "Sample"
+    },
+    "companies": [],
+    "lfcc_asset": [
+      "5001"
+    ]
   },
   {
     "id": "1001",
@@ -13,7 +18,8 @@
     "updatedAt": "2024-02-02T00:00:00Z",
     "archived": false,
     "properties": null,
-    "companies": []
+    "companies": [],
+    "lfcc_asset": []
   },
   {
     "id": "1002",
@@ -21,7 +27,8 @@
     "updatedAt": "2024-02-03T00:00:00Z",
     "archived": false,
     "properties": null,
-    "companies": []
+    "companies": [],
+    "lfcc_asset": []
   },
   {
     "id": "1003",
@@ -29,6 +36,7 @@
     "updatedAt": "2024-02-04T00:00:00Z",
     "archived": false,
     "properties": null,
-    "companies": []
+    "companies": [],
+    "lfcc_asset": []
   }
 ]
