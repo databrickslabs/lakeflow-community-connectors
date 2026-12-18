@@ -2,6 +2,37 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_purview/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 1.1.0 — 2026-12-17 - MINOR
+
+### Changes
+- Three opt-in data quality tables, enabled with the connection option `include_data_quality`: `dq_assets`, `dq_rules` and `dq_rule_results` (latest run per asset, with its `jobId`). `dq_rules` keeps each rule's `typeProperties`, `filters` and `threshold` as JSON, and the whole rule in `rule_json`; a JSON column is null only when the field is absent or `null`. `dq_assets` keeps a data product's asset that the catalog no longer has, with a null `fqn`. They read the Purview Data Quality API (`2026-01-12-preview`) per business domain and its subdomains, through the data products (where portal-made rules are stored) and the domain's assets outside any data product.
+- New table option `root_domain_ids` on the `dq_*` tables: one domain ID or a comma-separated list, so one read can cover every domain the principal has Data Quality roles on. Each root is read with its subdomains, in the order given, and each domain once. An unknown root fails the read. `domain_id` on a `dq_*` table fails before any request, with an error naming `root_domain_ids`. `root_domain_ids` is in `external_options_allowlist`.
+- The `dq_*` tables read a snapshots or catalog data asset 404 as "not found" only when its body has an `error.code` ending in `NotFoundError`, as the live API sends for an asset with no run yet or a deleted catalog asset. Any other 404, such as a wrong route's empty body, fails the read instead of emptying the snapshot. A rules 404 always fails the read, because live, an asset with no rules answers `200 []`.
+- Each `dq_*` read logs one INFO line, after its last row, with the `root_domain_ids` it used and its counts of domains, data products, assets, 404s and rows.
+- `business_domains`, `data_products` and `terms` now follow a `nextLink` after an empty page instead of stopping there, fail on a `nextLink` they already followed, and fail on a page without a records list instead of reading it as empty.
+- `data_products` and `terms` fail when the server returns the same page again, as a server that ignores `skip` would, instead of ending the read early with no error.
+- Every API error names the URL that failed, without its query string. A 401 or 403 also says that the token may have expired or may lack the needed role. On the data quality calls of the `dq_*` tables, it names a Data Quality role on the governance domain.
+- A 200 whose JSON body is `null` fails the read with an error naming the call and the URL without its query string, so it can't read as "not found" and empty a `dq_*` snapshot or clear an `fqn`.
+- The docs now record that Purview's `orderBy` can't sort `data_products` or `terms` by `lastModifiedAt` (live on 2026-12-17), and which values `order_by` accepts.
+
+### Compatibility
+- Existing tables keep their schemas and ingestion types. Without `include_data_quality`, `list_tables()` returns the same three tables as 1.0.2. A read that got an empty page with a `nextLink` now continues to the next page.
+- `business_domains`, `data_products` and `terms` now fail on a page without a records list, where 1.0.2 read it as empty, and on a `nextLink` they already followed, where 1.0.2 could follow it again.
+- `data_products` and `terms`: a read that got the same page twice used to stop quietly with the records read so far, and now fails. The live API pages by `skip`, so a correct read is not affected.
+- `data_products` and `terms` now reject a comma in `domain_id`, because the API's `domainId` filter takes one value. Before, such a value went to the API, and Purview answered 400 (`The value '...' is not valid.`, checked live on 2026-12-17). The connector now raises before the request, with an error naming the option and pointing to `root_domain_ids` on the `dq_*` tables. A single ID is sent as before.
+- The `dq_*` tables need a data quality role on each governance domain they read. The read-only roles Microsoft documents are Data Quality Metadata Reader and Data Quality Reader, each with Governance Domain Reader and Global or Local Catalog Reader. Live, a user with only Data Catalog Reader got `DataQualityEntityAccessForbidden` on domains without a data quality role, and read everything with Data Quality Steward and Data Product Owner on the domain. The reader roles were not tried live.
+- Validated live on 2026-12-11 against a test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types, all on the data product path. The domain asset list answered in its `{continuationToken, response}` shape, with no assets outside a data product; on 2026-12-17 it answered `{"continuationToken": null, "response": []}`. Paging by token, and the domain-path rules and snapshots, are tested in the simulator only. A second check on 2026-12-17 read the 404 bodies for a snapshot with no run, an unknown data asset and a wrong route, and `200 []` for the rules of an asset with no rules. `dq_rule_results` was not validated live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
+- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0` (adds the upper cap).
+
+### Upgrade instructions
+- No action required. Set `include_data_quality` to `true` on the connection to use the new tables.
+
+### Rollback
+- Safe: downgrading to 1.0.2 removes the three tables, restores the old paging, and brings back the quiet stop on a repeated page.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/362
+
 ## 1.0.2 — 2026-12-16 - PATCH
 
 ### Changes
