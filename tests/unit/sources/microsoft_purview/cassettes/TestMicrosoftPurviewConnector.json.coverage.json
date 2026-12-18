@@ -25,7 +25,7 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000006",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000005",
       "count": 4,
       "param_shapes": [
         [
@@ -50,8 +50,8 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000007/relationships",
-      "count": 12,
+      "url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000006/relationships",
+      "count": 9,
       "param_shapes": [
         [
           "api-version",
@@ -85,8 +85,8 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/assets",
-      "count": 12,
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/assets",
+      "count": 9,
       "param_shapes": [
         [
           "api-version",
@@ -96,7 +96,17 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000007/data-assets/00000000-0000-0000-0000-000000000006/rules",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000006/data-assets/00000000-0000-0000-0000-000000000005/rules",
+      "count": 1,
+      "param_shapes": [
+        [
+          "api-version"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000006/data-assets/00000000-0000-0000-0000-000000000005/snapshots",
       "count": 4,
       "param_shapes": [
         [
@@ -106,7 +116,7 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000007/data-assets/00000000-0000-0000-0000-000000000006/snapshots",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/rules",
       "count": 4,
       "param_shapes": [
         [
@@ -116,17 +126,7 @@
     },
     {
       "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/rules",
-      "count": 4,
-      "param_shapes": [
-        [
-          "api-version"
-        ]
-      ]
-    },
-    {
-      "method": "GET",
-      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000005/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/snapshots",
+      "url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/snapshots",
       "count": 4,
       "param_shapes": [
         [
