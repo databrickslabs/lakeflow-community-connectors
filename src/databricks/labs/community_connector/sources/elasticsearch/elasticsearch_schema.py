@@ -121,7 +121,9 @@ def _is_array_field(field: dict, path: str, arrays: frozenset) -> bool:
     return path in arrays and field.get("type") not in _ARRAY_NATIVE_TYPES
 
 
-_INT_TYPES = frozenset({"long", "integer", "short", "byte", "token_count", "unsigned_long"})
+# token_count is not here: its _source value is the analyzed text, and only the
+# index holds the token count, so the column is a string.
+_INT_TYPES = frozenset({"long", "integer", "short", "byte", "unsigned_long"})
 _FLOAT_TYPES = frozenset({"double", "float", "half_float", "scaled_float", "rank_feature"})
 
 
@@ -179,18 +181,20 @@ def properties_to_struct(
     )
 
 
-def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
-    """Mappings along a dotted field path, from the top-level field to the leaf.
+def resolve_path(
+    properties: dict, path: str, multi_fields: bool = True
+) -> list[tuple[str, dict]] | None:
+    """``(property name, mapping)`` pairs along a dotted field path, top-level first.
 
     At each level the longest literal name wins, so names kept whole by
     ``subobjects: false`` (``metrics.cpu``) resolve as well as object paths
     (``host.name``). With ``multi_fields``, also follows multi-fields
     (``title.raw``), which are indexed but never part of ``_source``.
     """
-    return _field_chain({"properties": properties}, path.split(".") if path else [], multi_fields)
+    return _resolve({"properties": properties}, path.split(".") if path else [], multi_fields)
 
 
-def _field_chain(current: dict, parts: list[str], multi_fields: bool) -> list[dict] | None:
+def _resolve(current: dict, parts: list[str], multi_fields: bool) -> list | None:
     if not parts:
         return []
     props = current.get("properties") or {}
@@ -200,10 +204,16 @@ def _field_chain(current: dict, parts: list[str], multi_fields: bool) -> list[di
         child = props.get(name, sub.get(name))
         if not isinstance(child, dict):
             continue
-        rest = _field_chain(child, parts[end:], multi_fields)
+        rest = _resolve(child, parts[end:], multi_fields)
         if rest is not None:
-            return [child, *rest]
+            return [(name, child), *rest]
     return None
+
+
+def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
+    """Mappings along a dotted field path (see :func:`resolve_path`)."""
+    resolved = resolve_path(properties, path, multi_fields)
+    return None if resolved is None else [field for _, field in resolved]
 
 
 def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
@@ -212,8 +222,54 @@ def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict |
     return chain[-1] if chain else None
 
 
+# Field types that widen to one type when backing indices disagree, e.g. after
+# a data stream rollover. The widened type is the last member of the first
+# family both types belong to.
+_INTEGER_FAMILY = ("byte", "short", "integer", "long")
+_WIDENING_FAMILIES = (
+    _INTEGER_FAMILY,
+    _INTEGER_FAMILY + ("half_float", "float", "scaled_float", "double"),
+    ("date", "date_nanos"),
+)
+
+
+def _widened_type(ltype: str, rtype: str) -> str | None:
+    if ltype == rtype:
+        return ltype
+    for family in _WIDENING_FAMILIES:
+        if ltype in family and rtype in family:
+            return family[-1]
+    return None
+
+
+def _merge_field(lfield: dict, rfield: dict, full: str) -> dict:
+    ltype = lfield.get("type", "object")
+    rtype = rfield.get("type", "object")
+    widened = _widened_type(ltype, rtype)
+    if widened is None:
+        raise ValueError(
+            f"Field '{full}' is mapped as '{ltype}' and '{rtype}' in different "
+            "backing indices; target a single index or align the mappings."
+        )
+    if widened == ltype == rtype:
+        merged = dict(lfield)
+    else:
+        merged = {k: v for k, v in lfield.items() if k != "scaling_factor"}
+        merged["type"] = widened
+    if widened in DATE_TYPES:
+        # values from either index must parse: try both indices' formats
+        formats = list(dict.fromkeys(date_formats(lfield) + date_formats(rfield)))
+        merged["format"] = "||".join(formats)
+    return merged
+
+
 def merge_properties(left: dict, right: dict, path: str = "") -> dict:
-    """Union of two mappings; raises when the same field has different types."""
+    """Union of two mappings.
+
+    Numeric and date types widen (``integer`` + ``long`` to ``long``, integer
+    + float types to ``double``, ``date`` + ``date_nanos`` to ``date_nanos``);
+    other type differences raise.
+    """
     merged = dict(left)
     for name, rfield in right.items():
         lfield = merged.get(name)
@@ -221,13 +277,7 @@ def merge_properties(left: dict, right: dict, path: str = "") -> dict:
         if lfield is None:
             merged[name] = rfield
             continue
-        ltype = lfield.get("type", "object")
-        rtype = rfield.get("type", "object")
-        if ltype != rtype:
-            raise ValueError(
-                f"Field '{full}' is mapped as '{ltype}' and '{rtype}' in different "
-                "backing indices; target a single index or align the mappings."
-            )
+        merged[name] = lfield = _merge_field(lfield, rfield, full)
         if "properties" in lfield or "properties" in rfield:
             merged[name] = {
                 **lfield,
@@ -322,10 +372,15 @@ def _iso_to_canonical(text: str) -> str | None:
     parts = [int(match.group(g) or default) for g, default in
              (("mo", 1), ("d", 1), ("h", 0), ("m", 0), ("s", 0))]
     month, day, hour, minute, second = parts
-    return (
+    out = (
         f"{match.group('y')}-{month:02d}-{day:02d}"
         f"T{hour:02d}:{minute:02d}:{second:02d}.{frac}{tz}"
     )
+    try:
+        datetime.fromisoformat(out)
+    except ValueError:
+        return None  # out of range, e.g. 2024-13-45 kept by ignore_malformed
+    return out
 
 
 def normalize_date(value: Any, field: dict) -> Any:

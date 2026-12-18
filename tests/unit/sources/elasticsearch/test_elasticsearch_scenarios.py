@@ -13,10 +13,14 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import pytest
+import requests
+from urllib3 import HTTPResponse
 from pyspark.sql.types import (
     ArrayType,
     BinaryType,
@@ -35,8 +39,13 @@ from databricks.labs.community_connector.sources.elasticsearch.elasticsearch imp
     ElasticsearchLakeflowConnect,
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_client import (
+    MAX_RETRY_AFTER_SECONDS,
     auth_hint,
     build_auth,
+)
+from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+    TABLE_NAME,
+    LakeflowStreamReader,
 )
 from databricks.labs.community_connector.sources.elasticsearch.elasticsearch_schema import (
     field_to_spark_type,
@@ -192,7 +201,7 @@ def test_cdc_lookback_rereads_window_once_per_run(connector):
         mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
     ):
         next_run = ElasticsearchLakeflowConnect(_CONFIG)
-        stored = {"cursor": final_offset["cursor"], "run": 1}
+        stored = {"cursor": final_offset["cursor"]}
         records, offset = next_run.read_table("lcc_orders", stored, {})
         reread = list(records)
         assert reread and all(r["updated_at"] == last["updated_at"] for r in reread)
@@ -203,11 +212,17 @@ def test_cdc_lookback_rereads_window_once_per_run(connector):
         records, offset = next_run.read_table("lcc_orders", stored, {"lookback_seconds": "0"})
         assert list(records) == [] and offset == stored
 
+        # The update after that: the cursor didn't move, so the window isn't re-read
+        # (an unchanged offset can't carry records).
+        after = ElasticsearchLakeflowConnect(_CONFIG)
+        records, same = after.read_table("lcc_orders", again, {})
+        assert list(records) == [] and same == again
+
 
 def test_lookback_window_is_paged_and_terminates_with_fresh_instances(connector):
     _, final_offset = connector.read_table("lcc_orders", {}, {"max_records_per_batch": "1000"})
     options = {"lookback_seconds": "180", "max_records_per_batch": "7"}
-    offset = {"cursor": final_offset["cursor"], "run": 1}
+    offset = {"cursor": final_offset["cursor"]}
     batches = []
     for _ in range(20):
         # worst case: a new connector instance for every call
@@ -245,10 +260,12 @@ def test_array_field_cannot_be_cursor(connector):
         connector.get_table_schema("lcc_orders", {"array_fields": "no_such_field"})
 
 
-def test_offset_past_init_time_returns_same_offset(connector):
+def test_offset_past_init_time_returns_same_offset(connector, caplog):
     future = {"cursor": connector._init_time_ms + 1}  # pylint: disable=protected-access
-    records, offset = connector.read_table("lcc_orders", future, {})
+    with caplog.at_level(logging.INFO):
+        records, offset = connector.read_table("lcc_orders", future, {})
     assert list(records) == [] and offset == future
+    assert "No new documents in 'lcc_orders'" in caplog.text
 
 
 def test_snapshot_via_alias_returns_all_documents_and_parses(connector):
@@ -301,6 +318,15 @@ def test_retries_apply_to_every_scheme():
     client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
     adapters = client.session.adapters.values()
     assert all(a.max_retries.total == 3 for a in adapters)
+    long_wait = HTTPResponse(status=429, headers={"Retry-After": "3600"})
+    short_wait = HTTPResponse(status=429, headers={"Retry-After": "2"})
+    for retry in (a.max_retries for a in adapters):
+        assert "POST" in retry.allowed_methods  # searches are POSTs
+        assert {429, 503} <= set(retry.status_forcelist)
+        assert retry.get_retry_after(long_wait) == MAX_RETRY_AFTER_SECONDS
+        assert retry.get_retry_after(short_wait) == 2
+        # the cap survives urllib3 copying the Retry object between attempts
+        assert retry.increment("POST", "/x").get_retry_after(long_wait) == MAX_RETRY_AFTER_SECONDS
 
 
 # --------------------------------------------------------------------------- #
@@ -322,15 +348,27 @@ def test_retries_apply_to_every_scheme():
         ({"type": "object", "enabled": False}, StringType()),
         ({"type": "dense_vector", "dims": 3}, ArrayType(DoubleType(), True)),
         ({"type": "something_new"}, StringType()),
+        ({"type": "token_count", "analyzer": "standard"}, StringType()),  # _source is the text
     ],
 )
 def test_field_to_spark_type(field, expected):
     assert field_to_spark_type(field) == expected
 
 
-def test_custom_cursor_on_object_path(connector):
-    metadata = connector.read_table_metadata("lcc_orders", {"cursor_field": "customer.name"})
-    assert metadata["cursor_field"] == "customer.name"
+def test_object_path_cursor_is_copied_to_a_top_level_column(connector):
+    options = {"cursor_field": "customer.name", "max_records_per_batch": "10"}
+    metadata = connector.read_table_metadata("lcc_orders", options)
+    assert metadata["cursor_field"] == "_cursor"
+    schema = connector.get_table_schema("lcc_orders", options)
+    assert schema.fieldNames()[-3:] == ["_cursor", "_index", "_id"]
+    assert schema["_cursor"].dataType == StringType()
+    assert "_cursor" not in connector.get_table_schema("lcc_orders", {}).fieldNames()
+    records, offset = connector.read_table("lcc_orders", {}, options)
+    records = list(records)
+    assert records and all(r["_cursor"] == r["customer"]["name"] for r in records)
+    assert offset["cursor_field"] == "customer.name"  # the offset keeps the source field
+    for record in records:
+        parse_value(record, schema)
 
 
 def test_object_and_nested_become_struct_and_array_of_struct():
@@ -477,6 +515,43 @@ def test_alias_mappings_are_merged_and_conflicts_raise():
         merge_properties({"x": {"type": "long"}}, {"x": {"type": "keyword"}})
 
 
+@pytest.mark.parametrize(
+    "left, right, widened",
+    [
+        ("integer", "long", "long"),
+        ("byte", "short", "long"),
+        ("long", "float", "double"),
+        ("scaled_float", "half_float", "double"),
+        ("date", "date_nanos", "date_nanos"),
+    ],
+)
+def test_backing_index_types_widen_within_a_family(left, right, widened):
+    merged = merge_properties({"x": {"type": left}}, {"x": {"type": right}})
+    assert merged["x"]["type"] == widened
+    assert merge_properties({"x": {"type": right}}, {"x": {"type": left}})["x"]["type"] == widened
+
+
+@pytest.mark.parametrize(
+    "left, right", [("long", "unsigned_long"), ("keyword", "text"), ("date", "long")]
+)
+def test_backing_index_types_outside_a_family_raise(left, right):
+    with pytest.raises(ValueError, match="mapped as"):
+        merge_properties({"x": {"type": left}}, {"x": {"type": right}})
+
+
+def test_widened_date_keeps_the_formats_of_both_indices():
+    merged = merge_properties(
+        {"t": {"type": "date", "format": "epoch_millis"}},
+        {"t": {"type": "date_nanos", "format": "strict_date_optional_time_nanos"}},
+    )
+    assert merged["t"] == {
+        "type": "date_nanos",
+        "format": "epoch_millis||strict_date_optional_time_nanos",
+    }
+    assert normalize_date(1700000000000, merged["t"]) == "2023-11-14T22:13:20+00:00"
+    assert normalize_date("2023-11-14T22:13:20Z", merged["t"]) == "2023-11-14T22:13:20.000000+00:00"
+
+
 # --------------------------------------------------------------------------- #
 # Review follow-ups
 # --------------------------------------------------------------------------- #
@@ -564,35 +639,48 @@ def test_missing_default_cursor_message_names_the_reason(connector):
         )
 
 
-@pytest.mark.parametrize("ingestion_type", ["cdc", "snapshot"])
-def test_partial_shard_results_fail_the_read(ingestion_type):
+@pytest.mark.parametrize(
+    "table, options",
+    [
+        ("lcc_orders", {"ingestion_type": "cdc"}),  # PIT search
+        ("lcc_orders", {"ingestion_type": "snapshot"}),  # PIT search, lazy
+        ("lcc_metrics", {"cursor_field": "seq"}),  # read-limit search for a numeric cursor
+    ],
+)
+def test_partial_shard_results_fail_the_read(table, options):
     sim = Simulator(
         mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
     )
     with sim:
         cluster = copy.deepcopy(sim.corpus.get("_cluster"))
-        entry = next(e for e in cluster["indices"] if e["name"] == "lcc_orders")
+        entry = next(e for e in cluster["indices"] if e["name"] == table)
         entry["sim_shard_failures"] = [
-            {"shard": 1, "index": "lcc_orders", "reason": {"type": "node_left", "reason": "node left"}}
+            {"shard": 1, "index": table, "reason": {"type": "node_left", "reason": "node left"}}
         ]
         sim.corpus.tables["_cluster"] = cluster
 
         connector = ElasticsearchLakeflowConnect(_CONFIG)
-        searches = []
-        post = connector._client.post
-
-        def spy(path, body=None, params=None):
-            if path.endswith("_search") and body and "pit" in body:
-                searches.append(params or {})
-            return post(path, body=body, params=params)
-
-        connector._client.post = spy
+        searches = _spy_searches(connector)
         with pytest.raises(RuntimeError, match="failed on 1 of 2 shards: node left"):
-            records, _ = connector.read_table("lcc_orders", {}, {"ingestion_type": ingestion_type})
+            records, _ = connector.read_table(table, {}, options)
             list(records)  # snapshots read lazily
         assert searches and all(
-            p.get("allow_partial_search_results") == "false" for p in searches
+            params.get("allow_partial_search_results") == "false" for _, params, _ in searches
         )
+
+
+def _spy_searches(connector) -> list[tuple[str, dict, dict]]:
+    """Record ``(path, params, body)`` of every search the connector sends."""
+    searches: list[tuple[str, dict, dict]] = []
+    post = connector._client.post  # pylint: disable=protected-access
+
+    def spy(path, body=None, params=None):
+        if path.endswith("_search"):
+            searches.append((path, params or {}, body or {}))
+        return post(path, body=body, params=params)
+
+    connector._client.post = spy  # pylint: disable=protected-access
+    return searches
 
 
 def test_auth_errors_name_the_credential_options():
@@ -653,7 +741,9 @@ def test_literal_dotted_names_as_cursor_and_array_fields(connector):
         "items": {"type": "nested", "properties": {"a.b": {"type": "long"}}},
     }
     metadata = connector.read_table_metadata("lcc_metrics", {"cursor_field": "metrics.cpu"})
-    assert metadata["cursor_field"] == "metrics.cpu"
+    assert metadata["cursor_field"] == "_cursor"  # col("metrics.cpu") would be a struct path
+    schema = connector.get_table_schema("lcc_metrics", {"cursor_field": "metrics.cpu"})
+    assert schema["_cursor"].dataType == DoubleType()
     schema = connector.get_table_schema("lcc_metrics", {"array_fields": "tags.list"})
     assert schema["tags.list"].dataType == ArrayType(StringType(), True)
     with pytest.raises(ValueError, match="inside a nested field"):
@@ -671,3 +761,183 @@ def test_literal_dotted_names_as_cursor_and_array_fields(connector):
 def test_unusable_cursor_field_messages_name_the_cause(connector, options, message):
     with pytest.raises(ValueError, match=message):
         connector.read_table_metadata("lcc_orders", options)
+
+
+# --------------------------------------------------------------------------- #
+# Replay, lookback, cursor sorts and option checks
+# --------------------------------------------------------------------------- #
+
+
+def _read_batches(connector, table: str, options: dict, count: int) -> tuple[list, list]:
+    """``count`` micro-batches from the start: their ``_id`` lists and the offsets between them."""
+    offsets, batches = [{}], []
+    for _ in range(count):
+        records, end = connector.read_table(table, offsets[-1], options)
+        batches.append([r["_id"] for r in records])
+        offsets.append(end)
+    return batches, offsets
+
+
+def _stream_reader(table: str, options: dict) -> LakeflowStreamReader:
+    fresh = ElasticsearchLakeflowConnect(_CONFIG)
+    return LakeflowStreamReader(
+        {TABLE_NAME: table, **options}, fresh.get_table_schema(table, options), fresh
+    )
+
+
+@pytest.mark.parametrize(
+    "table, options",
+    [
+        ("lcc-events", {"ingestion_type": "append", "max_records_per_batch": "2"}),
+        ("lcc_metrics", {"cursor_field": "seq", "max_records_per_batch": "6"}),
+        ("lcc_orders", {"max_records_per_batch": "10", "lookback_seconds": "0"}),
+    ],
+)
+def test_replayed_batch_with_a_new_instance_lands_on_the_logged_end(connector, table, options):
+    batches, offsets = _read_batches(connector, table, options, 3)
+    start, end = offsets[1], offsets[2]
+    assert batches[1] and "run" not in end
+    records, replay_end = ElasticsearchLakeflowConnect(_CONFIG).read_table(table, start, options)
+    assert [r["_id"] for r in records] == batches[1] and replay_end == end
+    # the framework's replay chains reads until one returns `end`: no extra rows
+    rows = list(_stream_reader(table, options).readBetweenOffsets(start, end))
+    assert [row["_id"] for row in rows] == batches[1]
+
+
+def test_replayed_cdc_batch_with_lookback_still_covers_the_logged_batch(connector):
+    # A new instance re-reads its lookback window on the first read, so the replay
+    # can't land on the logged end; it may read past it (upserts, no duplicates)
+    # but must not leave a gap.
+    options = {"max_records_per_batch": "10"}
+    batches, offsets = _read_batches(connector, "lcc_orders", options, 2)
+    rows = list(_stream_reader("lcc_orders", options).readBetweenOffsets(offsets[1], offsets[2]))
+    assert set(batches[1]) <= {row["_id"] for row in rows}
+
+
+def _epoch_nanos(text: str) -> int:
+    whole, _, frac = text.rstrip("Z").partition(".")
+    seconds = int(datetime.fromisoformat(whole).replace(tzinfo=timezone.utc).timestamp())
+    return seconds * 10**9 + int(frac.ljust(9, "0"))
+
+
+def test_cdc_lookback_on_a_date_nanos_cursor(connector):
+    options = {"ingestion_type": "cdc", "max_records_per_batch": "1000"}
+    _, final = connector.read_table("lcc-events", {}, options)
+    window = 2 * 10**9  # lookback_seconds=2 in date_nanos sort units
+    records, offset = ElasticsearchLakeflowConnect(_CONFIG).read_table(
+        "lcc-events", final, {**options, "lookback_seconds": "2"}
+    )
+    docs = _corpus(_backing_index("lcc-events"))
+    expected = {
+        d["_id"] for d in docs if _epoch_nanos(d["_source"]["@timestamp"]) > final["cursor"] - window
+    }
+    assert 1 < len(expected) < len(docs)
+    assert {r["_id"] for r in records} == expected
+    assert offset["lookback_for"] == final["cursor"] == offset["cursor"]
+
+
+def test_documents_without_the_cursor_field_are_skipped_by_incremental_reads():
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        docs = list(sim.corpus.get("lcc_orders")) + [
+            {"_id": "no-cursor", "_source": {"status": "open"}}
+        ]
+        sim.corpus.tables["lcc_orders"] = docs
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        batches = _walk(connector, "lcc_orders", {"max_records_per_batch": "50"})
+        ids = {r["_id"] for b in batches for r in b}
+        assert "no-cursor" not in ids and len(ids) == len(docs) - 1
+        records, _ = connector.read_table("lcc_orders", {}, {"ingestion_type": "snapshot"})
+        assert "no-cursor" in {r["_id"] for r in records}
+
+
+@pytest.mark.parametrize(
+    "table, options, field, numeric_type",
+    [
+        ("lcc_orders", {}, "updated_at", "date"),
+        ("lcc-events", {"ingestion_type": "append"}, "@timestamp", "date_nanos"),
+        ("lcc_metrics", {"cursor_field": "seq"}, "seq", "long"),
+        ("lcc_orders", {"cursor_field": "status"}, "status", None),
+    ],
+)
+def test_cursor_sorts_tolerate_indices_that_map_the_field_differently(
+    connector, table, options, field, numeric_type
+):
+    searches = _spy_searches(connector)
+    records, _ = connector.read_table(table, {}, options)
+    list(records)
+    clauses = [body["sort"][0][field] for _, _, body in searches if "sort" in body]
+    mapped_type = connector._field_type(table, field)  # pylint: disable=protected-access
+    assert clauses and all(c["unmapped_type"] == mapped_type for c in clauses)
+    assert all(c.get("numeric_type") == numeric_type for c in clauses)
+
+
+@pytest.mark.parametrize("value", ["2024-13-45", "2024-02-30T10:00:00Z", "2024-01-01T25:00:00Z"])
+def test_out_of_range_iso_dates_become_null(value):
+    assert normalize_date(value, {"type": "date"}) is None
+    assert normalize_document({"t": value}, {"t": {"type": "date"}}) == {"t": None}
+
+
+def test_token_count_keeps_the_source_text():
+    properties = {"words": {"type": "token_count", "analyzer": "standard"}}
+    assert normalize_document({"words": "three short words"}, properties) == {
+        "words": "three short words"
+    }
+
+
+def test_cursor_inside_an_array_field_is_rejected(connector):
+    with pytest.raises(ValueError, match="array_fields"):
+        connector.read_table_metadata(
+            "lcc_orders", {"cursor_field": "customer.name", "array_fields": "customer"}
+        )
+
+
+@pytest.mark.parametrize("table", ["lcc_catalog", "lcc_orders"])
+def test_page_size_above_the_search_window_is_rejected(connector, table):
+    with pytest.raises(ValueError, match="'page_size' must be at most 10000"):
+        connector.read_table(table, {}, {"page_size": "20000"})
+
+
+@pytest.mark.parametrize(
+    "status, error, reason, hint",
+    [
+        (401, "security_exception", "unable to authenticate", "check 'api_key'"),
+        (404, "index_not_found_exception", "no such index [x]", None),
+    ],
+)
+def test_http_errors_from_request_name_the_cause(monkeypatch, status, error, reason, hint):
+    client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append(kwargs)
+        resp = requests.Response()
+        resp.status_code = status
+        resp.url = url
+        resp._content = json.dumps(  # pylint: disable=protected-access
+            {"error": {"type": error, "reason": reason}, "status": status}
+        ).encode()
+        return resp
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    with pytest.raises(requests.HTTPError) as err:
+        client.get("/x/_mapping")
+    message = str(err.value)
+    assert f"HTTP {status}: {error}: {reason}" in message
+    if hint:
+        assert hint in message
+    else:
+        assert "credentials" not in message
+    assert calls[0]["verify"] is True
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, True), ("true", True), ("false", False), (" FALSE ", False), ("0", True), ("no", True)],
+)
+def test_verify_ssl_is_on_unless_set_to_false(value, expected):
+    options = dict(_CONFIG) if value is None else {**_CONFIG, "verify_ssl": value}
+    client = ElasticsearchLakeflowConnect(options)._client  # pylint: disable=protected-access
+    assert client._verify_ssl is expected  # pylint: disable=protected-access

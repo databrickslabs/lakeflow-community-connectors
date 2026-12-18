@@ -72,9 +72,9 @@ Tables are discovered at run time: every **open index, alias and data stream** v
 |---|---|
 | Primary key | `_id` (document id). The connector adds `_id` and `_index` (the backing index of each document) as non-null string columns. `_id` is unique within one index only; see the next row for aliases. |
 | Default ingestion type | `cdc` when the mapping has a `date` / `date_nanos` field named `@timestamp`, `timestamp` or `updated_at` (first match wins); `snapshot` otherwise. |
-| Cursor | The detected field, or `cursor_field` from the table options. Must be a `date`, `date_nanos`, numeric or `keyword` field outside a `nested` field; multi-fields (`title.keyword`) and metadata fields (`_seq_no`, `_version`, ...) are not allowed. Documents without a value in the cursor field are not ingested by incremental tables. |
+| Cursor | The detected field, or `cursor_field` from the table options. Must be a `date`, `date_nanos`, numeric or `keyword` field outside a `nested` field and outside `array_fields`; multi-fields (`title.keyword`) and metadata fields (`_seq_no`, `_version`, ...) are not allowed. A cursor inside an object (`event.ingested`) or with a dotted name (`metrics.cpu` under `subobjects: false`) is copied to a top-level `_cursor` column, which the pipeline then sequences by, because the pipeline accepts only top-level columns; the original field is ingested unchanged. Documents without a value in the cursor field are not ingested by incremental tables. |
 | Deletes | Not synchronized: Elasticsearch has no change feed for deleted documents. Run a full refresh, or use `ingestion_type=snapshot`, to remove deleted documents. |
-| Aliases and data streams | Read across all backing indices. Their mappings are merged; a field mapped with different types in two backing indices is an error. If two backing indices can hold different documents with the same `_id` (for example yearly indices that each number their documents from 1), set `primary_keys` to `["_index", "_id"]` in the table configuration; otherwise such documents overwrite each other in `cdc` tables. Keep the default `_id` key when an alias is moved to a reindexed copy of the same data, because `["_index", "_id"]` would add every document again under the new index name. Data streams generate unique ids, so the default key fits them. |
+| Aliases and data streams | Read across all backing indices. Their mappings are merged. A field mapped with different types in two backing indices (for example after a data stream rollover) is widened when the types belong to one family: integer types to `long`, integer and floating-point types to `double`, `date` and `date_nanos` to `date_nanos`. Other differences, such as `keyword` and `long`, are an error. Indices that don't map the cursor field at all are fine; their documents are skipped like any document without a cursor value. If two backing indices can hold different documents with the same `_id` (for example yearly indices that each number their documents from 1), set `primary_keys` to `["_index", "_id"]` in the table configuration; otherwise such documents overwrite each other in `cdc` tables. Keep the default `_id` key when an alias is moved to a reindexed copy of the same data, because `["_index", "_id"]` would add every document again under the new index name. Data streams generate unique ids, so the default key fits them. |
 
 ### How incremental reads work
 
@@ -82,7 +82,7 @@ Each micro-batch opens a point in time (PIT), pages with `search_after` sorted b
 
 Searches run with `allow_partial_search_results=false`: if a shard fails, the read fails instead of moving the cursor past the documents on that shard.
 
-For `cdc` tables with a `date` / `date_nanos` cursor, every pipeline update first re-reads the `lookback_seconds` (default 60) before the stored cursor, in batches of `max_records_per_batch`. This picks up documents that were written with an older cursor value or became searchable late (Elasticsearch makes new documents searchable after its refresh interval, 1 second by default). Re-read documents are upserted by `_id`, so this adds no duplicates. `append` tables have no lookback, because re-read documents would be inserted twice.
+For `cdc` tables with a `date` / `date_nanos` cursor, a pipeline update first re-reads the `lookback_seconds` (default 60) before the stored cursor, in batches of `max_records_per_batch`. The window isn't re-read when the cursor hasn't moved since the last re-read: the offset would stay the same, and an offset that doesn't change can't carry records. This picks up documents that were written with an older cursor value or became searchable late (Elasticsearch makes new documents searchable after its refresh interval, 1 second by default). Re-read documents are upserted by `_id`, so this adds no duplicates. `append` tables have no lookback, because re-read documents would be inserted twice.
 
 A pipeline update reads documents up to the moment it started: `date` / `date_nanos` cursors stop at the start time, numeric and `keyword` cursors at the largest value present when the table is first read. Later documents are picked up by the next update.
 
@@ -120,10 +120,10 @@ All are optional and apply to any table:
 
 | Option | Default | Description |
 |---|---|---|
-| `cursor_field` | auto-detected | Field used as incremental cursor, for example `event.ingested` or `seq`. Dotted paths address object fields; names kept whole by `subobjects: false` (`metrics.cpu`) work too. |
+| `cursor_field` | auto-detected | Field used as incremental cursor, for example `seq` or `event.ingested`. Dotted paths address object fields; names kept whole by `subobjects: false` (`metrics.cpu`) work too. Both are copied to a top-level `_cursor` column, which becomes the table's cursor column (see Cursor under [Supported Objects](#supported-objects)). |
 | `ingestion_type` | `cdc` with a cursor, else `snapshot` | `cdc` (upsert by `_id`), `append` (insert only, for immutable documents such as logs) or `snapshot` (full reload every run). `cdc` and `append` need a cursor field. |
 | `max_records_per_batch` | `10000` | Documents per micro-batch for incremental tables. |
-| `page_size` | `1000` | Documents per search request (maximum `10000`). |
+| `page_size` | `1000` | Documents per search request, at most `10000` (larger values are rejected). |
 | `lookback_seconds` | `60` for `cdc` with a date cursor | Seconds before the stored cursor that the first batch of each update re-reads (see [How incremental reads work](#how-incremental-reads-work)). `0` disables it. Only for `cdc` tables with a `date` / `date_nanos` cursor; setting it for `append`, `snapshot` or a numeric or `keyword` cursor is an error. |
 | `array_fields` | none | Comma-separated field paths (for example `tags,comments,items.codes`) that hold several values per document. Each becomes an `ARRAY` of its type, so no value is lost. The mapping doesn't say which fields are multi-valued, so list them here. For a repeating object, list the object itself (`comments`); listing only `comments.author` makes `author` an array inside one `comments` object. |
 | `pit_keep_alive` | `1m` | How long Elasticsearch keeps the point in time open between two page requests, as an Elasticsearch time value (`30s`, `5m`). Raise it if pages time out with `search_context_missing_exception`. |
@@ -136,8 +136,8 @@ Values are converted to the column type the way Elasticsearch coerces them (for 
 
 | Elasticsearch type | Databricks type | Notes |
 |---|---|---|
-| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, `search_as_you_type`, `completion` | `STRING` | A field holding several values is stored as a JSON array string, for example `["a","b"]`. |
-| `long`, `integer`, `short`, `byte`, `token_count` | `BIGINT` | First value if the field holds several (see `array_fields`). |
+| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, `search_as_you_type`, `completion`, `token_count` | `STRING` | A field holding several values is stored as a JSON array string, for example `["a","b"]`. |
+| `long`, `integer`, `short`, `byte` | `BIGINT` | First value if the field holds several (see `array_fields`). |
 | `unsigned_long` | `DECIMAL(20,0)` | Values up to 2^64 - 1. |
 | `double`, `float`, `half_float`, `scaled_float`, `rank_feature` | `DOUBLE` | First value if the field holds several (see `array_fields`). |
 | `boolean` | `BOOLEAN` | |
@@ -229,7 +229,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **`HTTP 401` / `HTTP 403`**: the credentials are invalid or lack `read` / `view_index_metadata` on the index (for a data stream, also on its `.ds-` backing indices).
 - **`Unsupported table '<name>'`**: the name is not an open index, alias or data stream visible to the credentials, or it contains a wildcard or comma.
 - **`cursor_field ... has type 'text'`** or **`... is not a mapped field`**: the cursor must be a `date`, `date_nanos`, numeric or `keyword` field that is part of `_source`. Multi-fields such as `title.keyword` are indexed but not in `_source`, so they can't be used.
-- **`Field '<x>' is mapped as 'long' and 'keyword' in different backing indices`**: an alias or data stream spans indices with conflicting mappings. Read a single index, or reindex so the field types match.
+- **`Field '<x>' is mapped as 'long' and 'keyword' in different backing indices`**: an alias or data stream spans indices with mappings that can't be widened to one type. Read a single index, or reindex so the field types match.
 - **`search_context_missing_exception`**: the point in time expired between two pages; raise `pit_keep_alive`.
 - **`endpoint must be an https:// URL`**: enable TLS on the HTTP layer of the cluster (`xpack.security.http.ssl`); Elastic Cloud endpoints are always HTTPS.
 - **A numeric or object column has only one value per row**: the field holds several values in `_source`; add it to `array_fields`.

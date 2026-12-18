@@ -9,6 +9,16 @@ from requests.adapters import HTTPAdapter, Retry
 # (connect, read) timeouts in seconds for every request.
 DEFAULT_TIMEOUT = (10.0, 60.0)
 RETRIABLE_STATUS_CODES = (429, 500, 502, 503, 504)
+# Longest wait honoured from a Retry-After header before retrying.
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+class _CappedRetry(Retry):
+    """``Retry`` that waits at most ``MAX_RETRY_AFTER_SECONDS`` for a ``Retry-After``."""
+
+    def get_retry_after(self, response: Any) -> float | None:
+        seconds = super().get_retry_after(response)
+        return None if seconds is None else min(seconds, MAX_RETRY_AFTER_SECONDS)
 
 
 class ElasticsearchAuth:
@@ -113,7 +123,7 @@ class ElasticsearchClient:
     def session(self) -> requests.Session:
         # Created lazily so the connector instance stays picklable until first use.
         if self._session is None:
-            retry = Retry(
+            retry = _CappedRetry(
                 total=self._max_retries,
                 connect=self._max_retries,
                 read=self._max_retries,

@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generated_at": "2026-12-11T07:48:34.244501Z",
+  "generated_at": "2026-12-18T08:40:13.199317Z",
   "endpoints": [
     {
       "method": "DELETE",
       "spec_path": "/_pit",
       "sample_url": "https://127.0.0.1:9200/_pit",
       "status": "validated",
-      "calls": 59,
-      "matched": 59,
+      "calls": 61,
+      "matched": 61,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -29,8 +29,8 @@
       "spec_path": "/_search",
       "sample_url": "https://127.0.0.1:9200/_search?allow_partial_search_results=false",
       "status": "validated",
-      "calls": 160,
-      "matched": 160,
+      "calls": 170,
+      "matched": 170,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -51,8 +51,8 @@
       "spec_path": "/{target}/_pit",
       "sample_url": "https://127.0.0.1:9200/lcc-events/_pit?keep_alive=1m",
       "status": "validated",
-      "calls": 59,
-      "matched": 59,
+      "calls": 61,
+      "matched": 61,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
