@@ -6,7 +6,7 @@ Scope: any git repository reachable over `https`, `http`, `ssh` or `git`. A `fil
 
 Git has no API key scheme. The connector supports three modes:
 
-- **None.** Public repositories over `https://` or `git://`. A `file://` repository or loopback host is refused (see the README, Local repositories).
+- **None.** Public repositories over `https://`. A `file://` repository, or a loopback, link-local or metadata address, is refused (see the README, Local repositories).
 - **HTTP Basic with a token.** The token is sent as an `Authorization: Basic base64(username:token)` header. The connector sets `http.<origin>/.extraHeader` through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and `GIT_CONFIG_VALUE_0`, so the header is scoped to the repository's origin. Redirects are refused (`http.followRedirects=false`) because git does not re-check that scope when it follows a redirect, so the header could reach another host. The token never appears in argv or in the URL. Default username `x-access-token`; hosts that need a named account set `username`. Plain `http://` is refused.
 - **SSH key.** The private key is written to a 0600 file in a process-private directory. `GIT_SSH_COMMAND` runs `ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<file>`. Host checking is on by default and needs the host's known_hosts line.
 

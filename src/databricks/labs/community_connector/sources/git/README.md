@@ -1,6 +1,6 @@
 # Lakeflow Git Community Connector
 
-This documentation provides setup instructions and reference information for the Git source connector. The connector reads any git repository that is reachable over the git protocol (`https://`, `http://`, `ssh://`, `git://`, or scp-style `user@host:path`). It reads the repository itself, so it works with GitHub, GitLab, Bitbucket, Azure DevOps, self-hosted servers and local bare repositories alike. It does not call a hosting API.
+This documentation provides setup instructions and reference information for the Git source connector. The connector reads any git repository that is reachable over `https://`, `http://`, `ssh://`, or scp-style `user@host:path`. It reads the repository itself, so it works with GitHub, GitLab, Bitbucket, Azure DevOps and self-hosted servers alike. It does not call a hosting API.
 
 ## Prerequisites
 
@@ -21,8 +21,7 @@ Set `auth_type` to choose how the connector authenticates. It defaults to `none`
 | `username` | string | No | Used with `https_token`. Defaults to `x-access-token`. Set it when the host requires a specific account name. |
 | `token` | string (secret) | Yes for `https_token` | Access token sent as the HTTP Basic password. |
 | `ssh_private_key` | string (secret) | Yes for `ssh_key` | OpenSSH private key that can read the repository. |
-| `ssh_known_hosts` | string | Yes for `ssh_key` unless host checking is off | The `known_hosts` line for the repository host, for example the output of `ssh-keyscan -t ed25519 <host>`. |
-| `ssh_strict_host_key_checking` | string | No | `true` (default) verifies the host key against `ssh_known_hosts`. `false` accepts any host key, which exposes the connection to man-in-the-middle attacks. |
+| `ssh_known_hosts` | string | Yes for `ssh_key` | The `known_hosts` line for the repository host, for example the output of `ssh-keyscan -t ed25519 <host>`. The host key is always checked against it; there is no switch to turn the check off, because a table option could set such a switch whenever the connection leaves it unset. |
 
 The repository URL is a table option, not a connection parameter. With `auth_type = none` one connection can read any repositories. When `auth_type` is set, the credentials go only to `base_url`, so every table's `repo_url` must name `base_url`'s host (and port). A table on another host fails with an error that names both hosts. To read repositories on several hosts with credentials, create one connection per host.
 
@@ -38,21 +37,33 @@ repo_url,branches,include_tags,since,max_records_per_batch,ref,include_content,m
 
 ### Getting the required parameters
 
-- **Public repository.** Use `auth_type = none`. The `https://` and `git://` forms need no credentials. A `file://` repository is refused (see [Local repositories](#local-repositories)).
+- **Public repository.** Use `auth_type = none`. The `https://` form needs no credentials. A `file://` repository is refused (see [Local repositories](#local-repositories)).
 - **Token over https.** Create a personal access token on your host with read access to the repository (for GitHub, a fine-grained token with *Contents: read*). Set `auth_type = https_token`, `token` to the token, and `base_url` to the host's origin, for example `https://github.com`. Use an `https://` URL on that host: the connector refuses to send a token over plain `http://`.
 - **SSH deploy key.** Create an SSH key pair, add the public key to the repository as a read-only deploy key, and paste the private key into `ssh_private_key`. Run `ssh-keyscan -t ed25519 <host>` and paste the output into `ssh_known_hosts`. Set `base_url` to `ssh://<host>` (or `git@<host>`). Use an `ssh://` or `user@host:path` URL on that host.
 
 ### Local repositories
 
-A `file://` URL, or a host that is loopback (`localhost`, `127.0.0.1`, `::1`, and the rest of `127.0.0.0/8`), names a repository on the machine that runs the pipeline. The connector always refuses those. A table option is written by whoever can edit a pipeline spec, so if the connector read local paths, that person could read any git repository on the compute's disk. No connection or table option allows them. Bare filesystem paths (`/abs/path`, `./path`) were never accepted and are still refused.
+A `file://` URL, or a host on the machine that runs the pipeline or on its link, is always refused. That covers loopback (`localhost`, `127.0.0.0/8`, `::1`), `0.0.0.0`, link-local addresses (`169.254.0.0/16` and `fe80::/10`, where cloud metadata services live), the other cloud metadata and host-agent addresses (`fd00:ec2::254`, `100.100.100.200`, `168.63.129.16`), multicast and reserved ranges, and IPv4 addresses written in other forms (`127.1`, `2130706433`, `0x7f000001`). The compute's own interface addresses and its default gateway are refused as well, because a service bound to `0.0.0.0` answers on those too. A host name is resolved before every `ls-remote` and fetch, and the name is refused if any of its addresses is one of those, so a name such as `localtest.me` that points at `127.0.0.1` is refused too. For `http` and `https`, git is then pinned to the addresses that were checked, so a DNS answer that changes after the check is not used. Private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are allowed, because self-hosted git servers live on them. A table option is written by whoever can edit a pipeline spec, so if the connector read local paths, that person could read any git repository on the compute's disk. No connection or table option allows them. Bare filesystem paths (`/abs/path`, `./path`) were never accepted and are still refused.
 
 The connector's own test suite reads local fixture repositories. It does so only when the process environment sets `LAKEFLOW_GIT_ALLOW_LOCAL_REPOS` to `1`. That switch is for tests. A pipeline cannot set process environment variables, so it cannot turn this on.
 
 When credentials are set, the origin check for `base_url` runs first, so a local URL on another host fails that check. A local URL on `base_url`'s host is refused as well.
 
-Credentials are sent only to `base_url`. The token is scoped to that origin for every request, and redirects are refused while `https_token` is set (git would otherwise send the header to whichever host a redirect names). A repository that has moved must be configured at its new URL. With `auth_type = none` no credentials exist, so redirects are followed as git does by default.
+Credentials are sent only to `base_url`. The token is scoped to that origin for every request. HTTP redirects are always refused: a redirect would take git to a host that the address check never saw, and git would send the token header along with it. A repository that has moved must be configured at its new URL.
 
 Credentials are never placed in the repository URL. A URL with `user:password@` is rejected, and so is any `user@` on an `http` or `https` URL: put the account name in `username` and the token in `token`. An option-like value such as one starting with `-` is also rejected.
+
+### Security model
+
+The connector treats the repository's server as untrusted, and a table option as less trusted than the connection.
+
+- **No shell, no option injection.** Every git command is an argument list, never a shell string. `repo_url` and `ref` may not start with `-`, revisions are passed after `--end-of-options` or on standard input, and every object name that comes from the server or from a stored offset must be a 40 or 64 character hex sha before it reaches git.
+- **Nothing from the repository runs.** Mirrors are bare and never checked out, so hooks, submodules, `.gitattributes` filters and checkout-time features do not apply. Diffs run with `--no-ext-diff` and `--no-textconv`. System and global git config are ignored (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`, a private `HOME`), and git's environment starts empty, so no `GIT_*` variable, credential helper or proxy from the host applies.
+- **Transports.** Only `https`, `http` and `ssh` are allowed (`GIT_ALLOW_PROTOCOL`), so `ext::`, `fd::` and `file` transports cannot be reached, not even through something the server sends. `git://` is not offered: it has no authentication and no encryption. ssh runs with `-F /dev/null` (no system ssh config, so no `ProxyCommand` from the host), `BatchMode=yes`, `IdentitiesOnly=yes`, no agent and no global known_hosts, and always checks the host key against `ssh_known_hosts`. ssh finds `~` from the account's passwd entry rather than `HOME`, so these settings are what keep the compute account's own keys and known_hosts out. An ssh `repo_url` needs `auth_type = ssh_key`.
+- **Credentials.** They are passed in the environment, never in the URL or the argument list. The token header is scoped to `base_url`'s origin, a key file is written with mode `0600` in a private `0700` directory, mirrors are keyed by a fingerprint of the credentials so two connections never share one, and secrets are redacted from every error. Error text that the server sent is stripped of control characters (so it cannot carry terminal escapes), and at most five `remote:` lines of 200 characters each are kept, so an error does not reflect much of whatever a server answered.
+- **Set `base_url` on the connection.** A table option can supply any key that the connection does not set. If a connection with credentials had no `base_url`, a table could name its own host as `base_url` and receive the credentials. The connector refuses credentials without `base_url`, and the platform refuses a table option that overrides one set on the connection, so a connection with both is safe.
+- **Private networks.** Private ranges are reachable on purpose, for self-hosted git servers. With `auth_type = none`, anyone who can use the connection can make git send requests to hosts on the compute's network (always ending in `/info/refs?service=git-upload-pack`, with no redirects). If that matters on your network, restrict the compute's network access, or give pipeline authors a connection with credentials, whose `base_url` limits them to one host. For ssh, the host is checked before ssh connects but ssh then resolves it again; the host-key check stops a connection to any other machine.
+- **Resource use.** A hostile server can still make a read slow or large (many refs, huge history). Each git read is killed after 15 minutes without progress, file contents are read only up to `max_file_bytes`, and the work stays on the pipeline that chose to read that repository.
 
 ### Create a Unity Catalog Connection
 
@@ -122,7 +133,7 @@ Set these inside `table_configuration`, next to the common options.
 
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
-| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, `git://`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). `file:///abs/path` and loopback hosts are always refused (see [Local repositories](#local-repositories)). Whitespace, control characters, `?` and `#` are rejected. |
+| `repo_url` | All | Yes | None | Repository URL. Accepted forms: `https://`, `http://`, `ssh://`, and scp-style `user@host:path` (the path may not contain `@` or `:`; use `ssh://` for those). `git://` is not accepted. `file:///abs/path`, loopback, link-local and metadata addresses are always refused (see [Local repositories](#local-repositories)). Whitespace, control characters, `?` and `#` are rejected. |
 | `branches` | `commits`, `file_changes` | No | All branches | Comma-separated branch names or glob patterns, for example `main,release/*`. Matched against the short branch name. Tags are not filtered by this option: they still count unless `include_tags` is `false`. |
 | `include_tags` | `commits`, `file_changes` | No | `true` | `true` includes history reachable only from tags. `false` walks only the selected branches. Must be `true` or `false`. |
 | `since` | `commits`, `file_changes` | No | Full history | ISO 8601 lower bound on the committer date, for example `2024-01-01` or `2024-01-01T00:00:00+02:00`. A value without a time zone is read as UTC. Must parse, or the read fails and names the option. Dates before 1970-01-01 are refused. A commit dated before `since` is skipped, but the walk continues past it, so a newer commit behind a skewed date is still read. Changing `since` restarts the walk (see How incremental reads work). |
@@ -242,9 +253,10 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - `needs the 'git' executable on PATH` or `needs git 2.44 or newer`: install or upgrade git on the pipeline's environment.
 - `repo_url scheme ... is not allowed` or `must not embed credentials`: use one of the accepted URL forms and move credentials to the `auth_type` parameters.
 - `git ls-remote failed` or `git fetch failed` with an authentication or permission message from the host: check the token's scope, or that the deploy key is registered on the repository. Error text never includes the token or key.
-- `table option 'repo_url' names a repository on this machine`: the URL is `file://` or a loopback host. Local repositories are never read, so point the table at the repository's remote URL.
+- `table option 'repo_url' names a repository on this machine`: the URL is `file://`, or its host is, or resolves to, a loopback, link-local or metadata address. Point the table at the repository's remote URL.
+- `could not resolve`: the host name has no DNS answer from the pipeline's compute. Check the name and the compute's network access.
 - `table option 'repo_url' must match base_url`: a table is on a different host from the connection's `base_url`. Move the table to that host, or create a connection for the other host.
-- `returned error: 301` (or 302, 307, 308) with `auth_type = https_token`: the repository was moved, and redirects are refused so the token stays on `base_url`. Set `repo_url` to the new address.
+- `returned error: 301` (or 302, 307, 308): the repository was moved, and redirects are refused. Set `repo_url` to the new address.
 - `Host key verification failed`: add the host's current `known_hosts` line to `ssh_known_hosts`.
 - `does not resolve to a commit`: the `ref` option names something that is not a commit in the repository.
 - A `fetch`, `ls-remote` or history walk that runs longer than 15 minutes is stopped and raises a timeout error. A fetch pulls every branch and tag of its mirror, so `branches` does not shorten it. A slow history walk can be narrowed with `branches` or split across tables. A streamed `files` listing is stopped only when one read from git waits longer than 15 minutes, so the listing as a whole has no limit.

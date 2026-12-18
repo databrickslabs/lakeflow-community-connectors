@@ -8,7 +8,8 @@ connection:
     - name: none
       description: >
         No credentials. Use for public repositories that anyone can clone over
-        https or git://. Local file:// repositories are not read.
+        https. Local file:// repositories and loopback, link-local or
+        metadata addresses are not read.
       parameters:
         - name: base_url
           type: string
@@ -64,18 +65,10 @@ connection:
             OpenSSH private key (PEM or OpenSSH format) that can read the repository.
         - name: ssh_known_hosts
           type: string
-          required: false
+          required: true
           description: >
             known_hosts line for the repository host, for example the output of
-            ssh-keyscan -t ed25519 host. Required unless ssh_strict_host_key_checking
-            is false.
-        - name: ssh_strict_host_key_checking
-          type: string
-          required: false
-          description: >
-            "true" (default) verifies the server against ssh_known_hosts. "false"
-            accepts any host key and exposes the connection to man-in-the-middle
-            attacks; use it only for hosts you cannot key-scan.
+            ssh-keyscan -t ed25519 host. The host key is always checked against it.
 
   parameters:
     - name: auth_type

@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -31,7 +32,11 @@ from databricks.labs.community_connector.sources.git._parsing import (
     parse_ref_records,
 )
 
-ALLOWED_SCHEMES = ("https", "http", "ssh", "git", "file")
+# git:// is not offered: it is unauthenticated and unencrypted, and its connection cannot be
+# pinned to the checked address the way http and https are (see GitRepo._network_env).
+ALLOWED_SCHEMES = ("https", "http", "ssh", "file")
+_NETWORK_SCHEMES = ("https", "http", "ssh")
+_DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22}
 AUTH_TYPES = ("none", "https_token", "ssh_key")
 GIT_TIMEOUT_SECONDS = 900
 # 2.31 added ``--diff-merges`` and ``GIT_CONFIG_COUNT``; 2.44 added ``GIT_NO_LAZY_FETCH``,
@@ -47,6 +52,19 @@ _SCP_LIKE_URL = re.compile(
 )
 _SCP_HOST_ONLY = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PLAIN_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+# A sha1 or sha256 object name. Shas from the remote or an offset reach git's argv and stdin.
+_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+# Error text from git includes lines the remote server sent, so it is cleaned before it is raised.
+_MAX_ERROR_CHARS = 4000
+# Cloud metadata and host-agent services that are not on a link-local address.
+_METADATA_ADDRESSES = frozenset(
+    ipaddress.ip_address(a) for a in ("fd00:ec2::254", "100.100.100.200", "168.63.129.16")
+)
+# A server can send any text as "remote:" lines, and git puts a text/plain error body there,
+# so only a few short ones are kept.
+_REMOTE_LINE_PREFIX = "remote:"
+_MAX_REMOTE_LINES = 5
+_MAX_REMOTE_LINE_CHARS = 200
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -144,7 +162,7 @@ def validate_repo_url(repo_url: str) -> str:
         if _SCP_LIKE_URL.match(repo_url):
             return repo_url
         raise ValueError(
-            "repo_url must be an https://, http://, ssh://, git:// or file:// URL, "
+            "repo_url must be an https://, http:// or ssh:// URL, "
             "or an ssh form such as git@host:org/repo.git (the path after the colon may not "
             "contain '@' or ':'; use an ssh:// URL for those)"
         )
@@ -203,23 +221,164 @@ def local_repos_allowed() -> bool:
     return os.environ.get(LOCAL_REPOS_TEST_ENV) == "1"
 
 
-def is_local_repo(repo_url: str) -> bool:
-    """True when git reads the repository from this machine.
+def is_forbidden_address(address) -> bool:
+    """True for an address on this machine or its link: loopback, unspecified (0.0.0.0 reaches
+    this machine), link-local (cloud metadata), multicast, reserved, or a cloud metadata service.
 
-    That is a file:// URL, or a loopback host: an ssh or git daemon on this machine reads the
-    local disk for the caller, and a server on it can expose the same disk.
+    Private ranges are allowed, because self-hosted git servers live on them.
+    """
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = address.ipv4_mapped or address.sixtofour
+        if embedded is not None and is_forbidden_address(embedded):
+            return True
+    return (
+        address.is_loopback
+        or address.is_unspecified
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address in _METADATA_ADDRESSES
+    )
+
+
+def _proc_lines(path: str) -> list:
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            return handle.read().splitlines()
+    except OSError:
+        return []
+
+
+def local_addresses() -> set:
+    """Addresses of this machine's interfaces and of its default gateways (Linux), best effort.
+
+    A service bound to 0.0.0.0 answers on every interface address, not only on loopback, and
+    the gateway of a container is the host that runs it.
+    """
+    found = set()
+    trie = _proc_lines("/proc/net/fib_trie")
+    for index, line in enumerate(trie[1:], start=1):
+        if line.strip().endswith("host LOCAL"):
+            found.add(trie[index - 1].strip().lstrip("|-+ ").strip())
+    for line in _proc_lines("/proc/net/if_inet6"):
+        fields = line.split()
+        if fields and len(fields[0]) == 32:
+            found.add(":".join(fields[0][i : i + 4] for i in range(0, 32, 4)))
+    for line in _proc_lines("/proc/net/route")[1:]:
+        fields = line.split()
+        if len(fields) > 2 and fields[2] != "00000000":
+            try:
+                found.add(str(ipaddress.IPv4Address(bytes.fromhex(fields[2])[::-1])))
+            except ValueError:
+                pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            found.add(info[4][0].split("%")[0])
+    except OSError:
+        pass
+    addresses = set()
+    for text in found:
+        try:
+            addresses.add(ipaddress.ip_address(text))
+        except ValueError:
+            pass
+    return addresses
+
+
+def _literal_address(host: str):
+    """The address a host names without DNS, in any form the resolver accepts, or None.
+
+    ``inet_aton`` reads the legacy IPv4 forms (``127.1``, ``2130706433``, ``0x7f000001``)
+    that curl and ssh also accept.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
+
+
+def is_local_repo(repo_url: str) -> bool:
+    """True when the URL names this machine without a DNS lookup.
+
+    That is a file:// URL, a localhost name, or a literal forbidden address (see
+    :func:`is_forbidden_address`). Names that resolve to one are refused by
+    :func:`resolve_endpoint`, before git connects.
     """
     scheme, host, _ = endpoint_of(repo_url)
     if scheme == "file":
         return True
     if not host:
         return False
+    host = host.rstrip(".").lower()
     if host == "localhost" or host.endswith(".localhost"):
         return True
+    address = _literal_address(host)
+    return address is not None and is_forbidden_address(address)
+
+
+def resolve_endpoint(repo_url: str) -> tuple:
+    """``(scheme, host, port, addresses)`` of a network URL, refusing forbidden addresses.
+
+    Every address the name resolves to is checked, so a name with one public and one local
+    address is refused.
+    """
+    scheme, host, port = endpoint_of(repo_url)
+    if scheme not in _NETWORK_SCHEMES or not host:
+        raise ValueError(
+            f"repo_url is not a network URL: {describe_endpoint((scheme, host, port))}"
+        )
+    port = port or _DEFAULT_PORTS[scheme]
     try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as error:
+        raise ValueError(
+            f"could not resolve {describe_endpoint((scheme, host, port))}: {error}"
+        ) from None
+    addresses = sorted({ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos}, key=str)
+    own = local_addresses()
+    if not addresses or any(is_forbidden_address(a) or a in own for a in addresses):
+        raise ValueError(
+            "table option 'repo_url' names a repository on this machine or a link-local "
+            f"address ({describe_endpoint((scheme, host, port))} resolves to one), which is "
+            "refused. Local repositories are not read in production."
+        )
+    return scheme, host, port, addresses
+
+
+def require_sha(value: str) -> str:
+    if not isinstance(value, str) or not _SHA_RE.match(value):
+        raise ValueError(f"expected a git object name, got {value!r}")
+    return value
+
+
+def clean_error_text(text: str) -> str:
+    """Error text with control characters replaced and its length capped.
+
+    It holds lines the remote server sent, which could carry terminal escapes or flood a log.
+    """
+    cleaned = "".join(
+        "?" if (ord(ch) < 0x20 and ch not in "\n\t") or 0x7F <= ord(ch) <= 0x9F else ch
+        for ch in text
+    )
+    lines, remote_lines = [], 0
+    for line in cleaned.split("\n"):
+        if line.startswith(_REMOTE_LINE_PREFIX):
+            remote_lines += 1
+            if remote_lines > _MAX_REMOTE_LINES:
+                continue
+            if len(line) > _MAX_REMOTE_LINE_CHARS:
+                line = line[:_MAX_REMOTE_LINE_CHARS] + " ..."
+        lines.append(line)
+    if remote_lines > _MAX_REMOTE_LINES:
+        lines.append(f"({remote_lines - _MAX_REMOTE_LINES} more lines from the server not shown)")
+    cleaned = "\n".join(lines)
+    if len(cleaned) > _MAX_ERROR_CHARS:
+        cleaned = cleaned[:_MAX_ERROR_CHARS] + " ... (truncated)"
+    return cleaned
 
 
 def base_endpoint_of(base_url: str, auth_type: str) -> tuple:
@@ -284,7 +443,6 @@ class GitAuth:
     token: str = field(default="", repr=False)
     ssh_private_key: str = field(default="", repr=False)
     ssh_known_hosts: str = ""
-    ssh_strict_host_key_checking: bool = True
 
     @classmethod
     def from_options(cls, options: dict) -> "GitAuth":
@@ -306,21 +464,15 @@ class GitAuth:
                 raise ValueError(
                     "auth_type 'ssh_key' requires the 'ssh_private_key' connection parameter"
                 )
-            strict = parse_bool_option(
-                options.get("ssh_strict_host_key_checking"), "ssh_strict_host_key_checking", True
-            )
+            # Host keys are always checked. A switch to turn that off could be set by any
+            # table option when the connection leaves it unset.
             known_hosts = options.get("ssh_known_hosts") or ""
-            if strict and not known_hosts.strip():
+            if not known_hosts.strip():
                 raise ValueError(
-                    "ssh_known_hosts is required while ssh_strict_host_key_checking is true; "
-                    "paste the host's known_hosts line or set ssh_strict_host_key_checking to false"
+                    "auth_type 'ssh_key' requires the 'ssh_known_hosts' connection parameter "
+                    "(ssh_known_hosts is required): paste the output of ssh-keyscan for the host"
                 )
-            return cls(
-                "ssh_key",
-                ssh_private_key=key + "\n",
-                ssh_known_hosts=known_hosts,
-                ssh_strict_host_key_checking=strict,
-            )
+            return cls("ssh_key", ssh_private_key=key + "\n", ssh_known_hosts=known_hosts)
         return cls()
 
     def fingerprint(self) -> str:
@@ -331,7 +483,6 @@ class GitAuth:
                 self.token,
                 self.ssh_private_key,
                 self.ssh_known_hosts,
-                str(self.ssh_strict_host_key_checking),
             ]
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -394,6 +545,10 @@ def parse_ls_remote(text: str) -> tuple:
                 head_target = target
             continue
         sha, _, name = line.partition("\t")
+        if not _SHA_RE.match(sha):
+            raise ValueError(
+                "git ls-remote returned a line that does not start with an object name"
+            )
         if name == "HEAD":
             head_sha = sha
         elif name.endswith("^{}"):
@@ -417,6 +572,20 @@ def parse_ls_remote(text: str) -> tuple:
             }
         )
     return refs, head_target, head_sha
+
+
+def _with_config(env: dict, pairs: list) -> dict:
+    """``env`` with git config ``pairs`` set through GIT_CONFIG_COUNT, replacing any set before."""
+    out = {
+        k: v
+        for k, v in env.items()
+        if not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) and k != "GIT_CONFIG_COUNT"
+    }
+    out["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for index, (key, value) in enumerate(pairs):
+        out[f"GIT_CONFIG_KEY_{index}"] = key
+        out[f"GIT_CONFIG_VALUE_{index}"] = value
+    return out
 
 
 class _GitWatchdog:
@@ -484,10 +653,15 @@ class GitRepo:
 
         if auth.auth_type == "https_token" and urlsplit(self.url).scheme != "https":
             raise ValueError("auth_type 'https_token' requires an https:// repo_url")
+        if auth.auth_type != "ssh_key" and endpoint_of(self.url)[0] == "ssh":
+            # Without a key there is nothing for ssh to offer, and ssh would otherwise reach
+            # for the compute account's own keys.
+            raise ValueError("an ssh repo_url requires auth_type 'ssh_key'")
 
         root = _process_root()
         key = hashlib.sha256(f"{self.url}\0{auth.fingerprint()}\0{kind}".encode("utf-8"))
         self._mirror = root / f"{kind}-{key.hexdigest()[:24]}"
+        self._config_pairs: list = []
         self._env = self._build_env(root)
         self._env_lazy = {k: v for k, v in self._env.items() if k != _LAZY_FETCH_VAR}
         # object_digest of the refs the mirror was last fetched to.
@@ -502,58 +676,91 @@ class GitRepo:
     def _build_env(self, root: Path) -> dict:
         # Start from an empty environment so that no caller GIT_* variable (GIT_DIR,
         # GIT_TRACE, a credential helper) changes what this connector does.
+        protocols = ALLOWED_SCHEMES if local_repos_allowed() else _NETWORK_SCHEMES
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": str(root),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ALLOW_PROTOCOL": ":".join(ALLOWED_SCHEMES),
+            # file is allowed only under the test switch, so nothing a remote sends can make
+            # git read this machine's disk.
+            "GIT_ALLOW_PROTOCOL": ":".join(protocols),
             # A partial clone would otherwise fetch each missing object on its own, one
             # process per object. Reads fail at once instead. Fetches are not affected.
             _LAZY_FETCH_VAR: "1",
         }
+        # A redirect would send git to a host that was never checked (see _network_env), and
+        # git does not re-check the auth header's scope when it follows one. A moved
+        # repository has to be configured at its new URL.
+        config = [("http.followRedirects", "false")]
+        # -F skips the system ssh config, so no ProxyCommand or other setting from the host
+        # applies. BatchMode stops ssh from prompting.
+        # ssh reads ~ from the account's passwd entry, not HOME, so the account's own keys,
+        # agent and known_hosts are switched off explicitly.
+        ssh = [
+            "ssh",
+            "-F",
+            os.devnull,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "IdentityAgent=none",
+            "-o",
+            f"GlobalKnownHostsFile={os.devnull}",
+        ]
         auth = self._auth
         if auth.auth_type == "https_token":
             parts = urlsplit(self.url)
             username = auth.username or "x-access-token"
             basic = base64.b64encode(f"{username}:{auth.token}".encode("utf-8")).decode("ascii")
             self._secrets.extend([auth.token, basic])
-            # Scoping the header to the repo's origin keeps it off other hosts. git does not
-            # re-check that scope when a redirect moves the request, so redirects are refused
-            # and a moved repository has to be configured at its new URL.
-            env.update(
-                GIT_CONFIG_COUNT="2",
-                GIT_CONFIG_KEY_0=f"http.{parts.scheme}://{parts.netloc}/.extraHeader",
-                GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
-                GIT_CONFIG_KEY_1="http.followRedirects",
-                GIT_CONFIG_VALUE_1="false",
-            )
+            # Scoping the header to the repo's origin keeps it off other hosts.
+            header_key = f"http.{parts.scheme}://{parts.netloc}/.extraHeader"
+            config.append((header_key, f"Authorization: Basic {basic}"))
         elif auth.auth_type == "ssh_key":
             key_path = self._write_private_file(root, "key-", auth.ssh_private_key)
-            if auth.ssh_strict_host_key_checking:
-                known_hosts = self._write_private_file(root, "known-hosts-", auth.ssh_known_hosts)
-                host_check = "yes"
-            else:
-                known_hosts = os.devnull
-                host_check = "no"
+            known_hosts = self._write_private_file(root, "known-hosts-", auth.ssh_known_hosts)
             self._secrets.append(auth.ssh_private_key.strip())
-            env["GIT_SSH_COMMAND"] = " ".join(
-                [
-                    "ssh",
-                    "-i",
-                    shlex.quote(key_path),
-                    "-o",
-                    "IdentitiesOnly=yes",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    f"StrictHostKeyChecking={host_check}",
-                    "-o",
-                    f"UserKnownHostsFile={shlex.quote(known_hosts)}",
-                ]
-            )
-        return env
+            ssh += [
+                "-i",
+                shlex.quote(key_path),
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                f"UserKnownHostsFile={shlex.quote(known_hosts)}",
+            ]
+        else:
+            ssh += [
+                "-o",
+                "IdentityFile=none",
+                "-o",
+                "PubkeyAuthentication=no",
+                "-o",
+                f"UserKnownHostsFile={os.devnull}",
+            ]
+        env["GIT_SSH_COMMAND"] = " ".join(ssh)
+        self._config_pairs = config
+        return _with_config(env, config)
+
+    def _network_env(self, env: dict) -> dict:
+        """``env`` for a command that connects to the remote, after the address check.
+
+        The host is resolved now and every address checked. For http and https, curl is then
+        pinned to those addresses, so a DNS answer that changes between this check and the
+        connection cannot reach this machine. ssh checks the host key, and the credentials
+        are offered only to the connection's base_url host.
+        """
+        if local_repos_allowed():
+            return env
+        scheme, host, port, addresses = resolve_endpoint(self.url)
+        if scheme not in ("http", "https"):
+            return env
+        pinned = ",".join(f"[{a}]" if a.version == 6 else str(a) for a in addresses)
+        pin = ("http.curloptResolve", f"{host}:{port}:{pinned}")
+        return _with_config(env, [*self._config_pairs, pin])
 
     @staticmethod
     def _write_private_file(root: Path, prefix: str, content: str) -> str:
@@ -608,10 +815,12 @@ class GitRepo:
             # ls-remote reads the remote alone, so it must not create a mirror.
             self._ensure_mirror()
         env = self._env_lazy if lazy else self._env
+        if args[0] in ("ls-remote", "fetch"):
+            env = self._network_env(env)
         return self._exec(self._argv(args), args, stdin=stdin, env=env)
 
     def _failure(self, args: list[str], returncode: int, stderr: bytes) -> GitCommandError:
-        text = self.redact(stderr.decode("utf-8", "replace")).strip()
+        text = clean_error_text(self.redact(stderr.decode("utf-8", "replace")).strip())
         return GitCommandError(
             f"git {args[0]} failed (exit {returncode}) for {self.url}: {text}", returncode
         )
@@ -896,6 +1105,7 @@ class GitRepo:
         return out.decode("ascii").strip()
 
     def has_commit(self, sha: str) -> bool:
+        require_sha(sha)
         try:
             return self._run(["cat-file", "-t", sha]).decode("ascii").strip() == "commit"
         except GitCommandError:
@@ -922,6 +1132,8 @@ class GitRepo:
         Revisions go through ``--stdin`` so that a large branch or tag list cannot
         exceed the argv limit.
         """
+        for sha in [*tips, *excludes]:
+            require_sha(sha)
         revs = "".join(f"{sha}\n" for sha in tips) + "".join(f"^{sha}\n" for sha in excludes)
         args = ["log", "-z", f"--skip={skip}", f"--max-count={count}", *extra_args, "--stdin"]
         return self._run(args, stdin=revs.encode("ascii"))

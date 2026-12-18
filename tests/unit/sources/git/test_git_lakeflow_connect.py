@@ -13,6 +13,7 @@ import json
 import os
 import pickle
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,8 +35,11 @@ from databricks.labs.community_connector.sources.git._git_cli import (
     GitRepo,
     LOCAL_REPOS_TEST_ENV,
     base_endpoint_of,
+    clean_error_text,
     endpoint_of,
     is_local_repo,
+    parse_ls_remote,
+    resolve_endpoint,
     local_repos_allowed,
     same_endpoint,
     validate_repo_url,
@@ -522,7 +526,6 @@ def test_rejects_unsafe_repo_urls(repo_url):
         "https://github.com/databrickslabs/example.git",
         "http://example.com/repo.git",
         "ssh://git@github.com/org/repo.git",
-        "git://example.com/repo.git",
         "git@github.com:org/repo.git",
         "file:///tmp/some/repo",
     ],
@@ -997,28 +1000,24 @@ def test_ssh_key_endpoint_is_host_and_port(repo_url, base_url, expected):
     assert same_endpoint(repo_url, base, "ssh_key") is expected
 
 
-def test_https_token_refuses_git_redirects_and_other_auth_follows_git_default():
-    token_repo = GitRepo(
-        "https://example.com/org/repo.git", GitAuth(auth_type="https_token", token="tok")
-    )
+@pytest.mark.parametrize(
+    "repo_url, auth",
+    [
+        ("https://example.com/org/repo.git", GitAuth(auth_type="https_token", token="tok")),
+        ("https://example.com/org/repo.git", GitAuth()),
+    ],
+)
+def test_redirects_are_refused_for_every_auth_type(repo_url, auth):
+    # A redirect would take git to a host the address check never saw.
+    repo = GitRepo(repo_url, auth)
     value = subprocess.run(
         ["git", "config", "--get", "http.followRedirects"],
-        env=token_repo._env,  # pylint: disable=protected-access
+        env=repo._env,  # pylint: disable=protected-access
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
     assert value == "false"
-
-    public_repo = GitRepo("https://example.com/org/repo.git", GitAuth())
-    unset = subprocess.run(
-        ["git", "config", "--get", "http.followRedirects"],
-        env=public_repo._env,  # pylint: disable=protected-access
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert unset.returncode != 0
 
 
 def test_merged_single_file_source_pickles_after_a_read(tmp_path):
@@ -1966,9 +1965,23 @@ def test_default_connector_is_refused_after_a_local_connector_read_the_same_repo
         "ssh://git@localhost/org/repo.git",
         "git@localhost:org/repo.git",
         "https://localhost:8443/org/repo.git",
-        "git://127.0.0.1/repo.git",
+        "https://127.0.0.1/repo.git",
         "http://127.0.0.2/repo.git",
         "ssh://git@app.localhost/repo.git",
+        # Forms the resolver reads as loopback or this machine without DNS.
+        "https://0.0.0.0/repo.git",
+        "https://2130706433/repo.git",
+        "https://127.1/repo.git",
+        "https://0x7f000001/repo.git",
+        "http://127.0.0.1./repo.git",
+        "https://localhost./repo.git",
+        "https://LOCALHOST/repo.git",
+        "git@127.1:org/repo.git",
+        # Link-local and cloud metadata addresses.
+        "http://169.254.169.254/latest",
+        "https://[fe80::1]/repo.git",
+        "http://[fd00:ec2::254]/latest",
+        "http://100.100.100.200/latest",
     ],
 )
 def test_local_urls_are_recognised(repo_url):
@@ -1981,7 +1994,7 @@ def test_local_urls_are_recognised(repo_url):
         "https://github.com/org/repo.git",
         "git@github.com:org/repo.git",
         "ssh://git@10.0.0.5/repo.git",
-        "git://example.com/repo.git",
+        "https://192.168.1.20/repo.git",
     ],
 )
 def test_remote_urls_are_not_local(repo_url):
@@ -2061,3 +2074,227 @@ def test_empty_tags_and_empty_tree_are_empty_results_not_errors(tmp_path):
 
     assert list(tags) == []
     assert list(files) == []
+
+
+# ----------------------------------------------------------------------
+# address checks, pinning and hostile-server input
+# ----------------------------------------------------------------------
+
+
+def _fake_resolver(monkeypatch, answers):
+    """Make DNS answer from ``answers`` (host -> addresses), so no test needs the network."""
+
+    def getaddrinfo(host, port, *args, **kwargs):  # pylint: disable=unused-argument
+        if host not in answers:
+            raise socket.gaierror(-2, "Name or service not known")
+        return [
+            (socket.AF_INET6 if ":" in address else socket.AF_INET, 1, 6, "", (address, port))
+            for address in answers[host]
+        ]
+
+    monkeypatch.setattr(_git_cli.socket, "getaddrinfo", getaddrinfo)
+
+
+def test_git_scheme_is_refused():
+    with pytest.raises(ValueError, match="scheme 'git' is not allowed"):
+        validate_repo_url("git://example.com/repo.git")
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        ["127.0.0.1"],
+        ["::1"],
+        ["0.0.0.0"],
+        ["169.254.169.254"],
+        ["::ffff:127.0.0.1"],
+        # One local answer among public ones is enough to refuse the name.
+        ["93.184.216.34", "127.0.0.1"],
+    ],
+)
+def test_name_resolving_to_a_forbidden_address_is_refused(monkeypatch, answers):
+    _fake_resolver(monkeypatch, {"rebind.example.com": answers})
+    with pytest.raises(ValueError, match="names a repository on this machine or a link-local"):
+        resolve_endpoint("https://rebind.example.com/repo.git")
+
+
+def test_unresolvable_name_is_a_clear_error(monkeypatch):
+    _fake_resolver(monkeypatch, {})
+    with pytest.raises(ValueError, match="could not resolve https://nowhere.example.com"):
+        resolve_endpoint("https://nowhere.example.com/repo.git")
+
+
+def test_private_addresses_are_allowed(monkeypatch):
+    # Self-hosted git servers live on private ranges.
+    _fake_resolver(monkeypatch, {"git.corp.example": ["10.1.2.3"]})
+    assert resolve_endpoint("ssh://git@git.corp.example/r.git")[3] == [
+        _git_cli.ipaddress.ip_address("10.1.2.3")
+    ]
+
+
+def test_network_commands_check_the_address_before_git_runs(monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
+    _fake_resolver(monkeypatch, {"rebind.example.com": ["127.0.0.1"]})
+    repo = GitRepo("https://rebind.example.com/repo.git", GitAuth())
+    calls = []
+    real_run = _git_cli.subprocess.run
+
+    def recording_run(argv, *args, **kwargs):
+        calls.append(argv)
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(_git_cli.subprocess, "run", recording_run)
+
+    with pytest.raises(ValueError, match="names a repository on this machine"):
+        repo.remote_refs()
+    with pytest.raises(ValueError, match="names a repository on this machine"):
+        repo.ensure_fetched(remote=([], None, None), force=True)
+    assert not [argv for argv in calls if "ls-remote" in argv or "fetch" in argv]
+
+
+def test_http_connections_are_pinned_to_the_checked_addresses(monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
+    _fake_resolver(monkeypatch, {"example.com": ["93.184.216.34", "2606:2800:220:1::1"]})
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth(auth_type="https_token", token="t"))
+    env = repo._network_env(repo._env)  # pylint: disable=protected-access
+
+    def config(key):
+        return subprocess.run(
+            ["git", "config", "--get-all", key], env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    assert config("http.curloptResolve") == "example.com:443:[2606:2800:220:1::1],93.184.216.34"
+    # The pin is added to the auth settings, not in place of them.
+    assert config("http.followRedirects") == "false"
+    assert config("http.https://example.com/.extraHeader").startswith("Authorization: Basic ")
+
+
+def test_file_protocol_is_off_outside_the_test_switch(monkeypatch):
+    monkeypatch.delenv(LOCAL_REPOS_TEST_ENV)
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    protocols = repo._env["GIT_ALLOW_PROTOCOL"]  # pylint: disable=protected-access
+    assert protocols.split(":") == ["https", "http", "ssh"]
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        GitAuth(),
+        GitAuth(auth_type="ssh_key", ssh_private_key="k\n", ssh_known_hosts="h ssh-ed25519 A"),
+    ],
+)
+def test_ssh_ignores_the_host_ssh_config_and_the_account_keys(auth):
+    # The system ssh_config could set a ProxyCommand, and ssh finds the account's keys and
+    # known_hosts through passwd, not HOME.
+    url = "git@example.com:org/repo.git" if auth.auth_type == "ssh_key" else "https://e.com/r"
+    ssh = GitRepo(url, auth)._env["GIT_SSH_COMMAND"]  # pylint: disable=protected-access
+    assert ssh.startswith(
+        f"ssh -F {os.devnull} -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none "
+        f"-o GlobalKnownHostsFile={os.devnull}"
+    )
+    if auth.auth_type == "ssh_key":
+        assert "StrictHostKeyChecking=yes" in ssh
+    else:
+        assert "IdentityFile=none" in ssh and "PubkeyAuthentication=no" in ssh
+
+
+@pytest.mark.parametrize(
+    "repo_url", ["git@github.com:org/repo.git", "ssh://git@github.com/org/repo.git"]
+)
+def test_ssh_url_without_an_ssh_key_is_refused(repo_url):
+    with pytest.raises(ValueError, match="an ssh repo_url requires auth_type 'ssh_key'"):
+        GitRepo(repo_url, GitAuth())
+
+
+@pytest.mark.parametrize("value", ["false", "true", "no"])
+def test_host_key_checking_cannot_be_turned_off(value):
+    # A table option can supply any key the connection leaves unset, so no switch exists.
+    with pytest.raises(ValueError, match="ssh_known_hosts is required"):
+        GitAuth.from_options(
+            {"auth_type": "ssh_key", "ssh_private_key": "K", "ssh_strict_host_key_checking": value}
+        )
+    auth = GitAuth.from_options(
+        {
+            "auth_type": "ssh_key",
+            "ssh_private_key": "K",
+            "ssh_known_hosts": "h ssh-ed25519 A",
+            "ssh_strict_host_key_checking": value,
+        }
+    )
+    ssh = GitRepo("git@h:o/r.git", auth)._env["GIT_SSH_COMMAND"]  # pylint: disable=protected-access
+    assert "StrictHostKeyChecking=yes" in ssh and "StrictHostKeyChecking=no" not in ssh
+
+
+def test_this_machines_own_addresses_are_refused(monkeypatch):
+    # A service bound to 0.0.0.0 answers on the interface address and through the gateway.
+    _fake_resolver(monkeypatch, {"node.example": ["10.0.0.5"], "gw.example": ["172.17.0.1"]})
+    own = {_git_cli.ipaddress.ip_address(a) for a in ("10.0.0.5", "172.17.0.1")}
+    monkeypatch.setattr(_git_cli, "local_addresses", lambda: own)
+    for host in ("node.example", "gw.example"):
+        with pytest.raises(ValueError, match="names a repository on this machine"):
+            resolve_endpoint(f"http://{host}:18556/r")
+
+
+def test_local_addresses_reads_interfaces_and_gateways(monkeypatch):
+    files = {
+        "/proc/net/fib_trie": [
+            "Main:",
+            "  +-- 0.0.0.0/0 3 0 5",
+            "     |-- 10.0.0.5",
+            "        /32 host LOCAL",
+            "     |-- 10.0.0.255",
+            "        /32 link BROADCAST",
+        ],
+        "/proc/net/if_inet6": ["fe800000000000000000000000000001 02 40 20 80  eth0"],
+        "/proc/net/route": [
+            "Iface\tDestination\tGateway",
+            "eth0\t00000000\t0100000A\t0003",
+            "eth0\t0000000A\t00000000\t0001",
+        ],
+    }
+    monkeypatch.setattr(_git_cli, "_proc_lines", lambda path: files.get(path, []))
+    monkeypatch.setattr(_git_cli.socket, "gethostname", lambda: "no-such-host.invalid")
+    _fake_resolver(monkeypatch, {})
+    found = {str(a) for a in _git_cli.local_addresses()}
+    assert found == {"10.0.0.5", "fe80::1", "10.0.0.1"}
+
+
+def test_server_text_in_errors_is_limited():
+    text = clean_error_text("\n".join(["remote: " + "B" * 500] * 9 + ["fatal: not found"]))
+    remote = [line for line in text.split("\n") if line.startswith("remote:")]
+    assert len(remote) == 5 and all(len(line) <= 205 for line in remote)
+    assert "4 more lines from the server not shown" in text and "fatal: not found" in text
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "--output=/tmp/x\trefs/heads/main",
+        "-p\tHEAD",
+        "not-a-sha\trefs/tags/v1",
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF01\trefs/heads/main",
+    ],
+)
+def test_ls_remote_line_without_an_object_name_is_refused(line):
+    # The remote writes these lines, and the shas reach git's argv.
+    with pytest.raises(ValueError, match="does not start with an object name"):
+        parse_ls_remote(line + "\n")
+
+
+@pytest.mark.parametrize("bad", ["--all", "-p", "HEAD", "a" * 39, ""])
+def test_object_names_are_checked_before_they_reach_git(bad):
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    with pytest.raises(ValueError, match="expected a git object name"):
+        repo.has_commit(bad)
+    with pytest.raises(ValueError, match="expected a git object name"):
+        repo.log([], ["a" * 40], [bad], 0, 10)
+    with pytest.raises(ValueError, match="expected a git object name"):
+        repo.log([], [bad], [], 0, 10)
+
+
+def test_error_text_from_the_remote_is_cleaned():
+    raw = "remote: \x1b[2J\x1b]0;pwned\x07fake\r\nline two\tok\x9b" + "x" * 5000
+    text = clean_error_text(raw)
+    assert "\x1b" not in text and "\x07" not in text and "\r" not in text and "\x9b" not in text
+    assert "\nline two\tok" in text
+    assert text.endswith(" ... (truncated)") and len(text) < 4100
