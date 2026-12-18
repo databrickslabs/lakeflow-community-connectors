@@ -616,6 +616,12 @@ def register_lakeflow_source(spark):
     _QUERY_SECONDS = 1800   # no new group is planned after this long in one query
     _GROUP_SECONDS = 1800   # each group's own export budget, from get_partitions
     _KEYS = ("profile_id", "delivery_country", "advertiser_id", "campaign_id")
+    # Per campaign the manifest keeps its key, its period bounds and status, and the four
+    # fields a row without a reach report still outputs. Values shared by every row
+    # (account, metadata file time, cutoff) are stored once in the manifest.
+    _MANIFEST_FIELDS = (*_KEYS, "period_start", "period_end", "coverage_status",
+                        "advertiser_name", "campaign_name", "campaign_start_date", "campaign_end_date")
+    _OFFSET_VERSION = 2
     logger = logging.getLogger(__name__)
 
 
@@ -662,6 +668,10 @@ def register_lakeflow_source(spark):
             """Export native reach for one frozen group; return one row per campaign."""
             raise NotImplementedError
 
+        def _sweep_stale_reports(self, telemetry=None):
+            """Best effort: delete this connector's temporary reports older than a day."""
+            raise NotImplementedError
+
         def is_partitioned(self, table_name):
             return table_name == PERIOD_STREAM_TABLE
 
@@ -694,7 +704,7 @@ def register_lakeflow_source(spark):
             text = _json(manifest)
             if len(text.encode()) > _MAX_MANIFEST_BYTES:
                 raise ValueError("CM360 period checkpoint manifest exceeds 1MiB")
-            return {"version": 1, "manifest": text, "position": position,
+            return {"version": _OFFSET_VERSION, "manifest": text, "position": position,
                     "manifest_sha256": hashlib.sha256(text.encode()).hexdigest()}
 
         def _identity_changes(self, manifest, options):
@@ -709,7 +719,8 @@ def register_lakeflow_source(spark):
             return ValueError(
                 f"CM360 period options changed before cutoff {cutoff} finished: "
                 f"{', '.join(changes)}. Restore the earlier values until the cutoff finishes; "
-                "change them afterwards together with a later sync_end_date"
+                "change them afterwards together with a later sync_end_date, or set "
+                "abandon_unfinished_cutoff=true with a later sync_end_date to drop the cutoff"
             )
 
         def _period_state(self, offset, options, *, check_identity=True):
@@ -719,7 +730,7 @@ def register_lakeflow_source(spark):
                 raise ValueError("CM360 period checkpoint shape is invalid")
             text = offset["manifest"]
             if (not isinstance(offset["version"], int) or isinstance(offset["version"], bool)
-                    or offset["version"] != 1
+                    or offset["version"] != _OFFSET_VERSION
                     or not isinstance(text, str)):
                 raise ValueError("CM360 period checkpoint manifest is corrupt or unsupported")
             if (len(text.encode()) > _MAX_MANIFEST_BYTES
@@ -767,27 +778,34 @@ def register_lakeflow_source(spark):
             options = self._period_stream_options(table_options)
             if start_offset is not None and not isinstance(start_offset, dict):
                 raise ValueError("CM360 period checkpoint must be a dictionary")
+            # Driver side, once per reader: clear reports a killed task left behind.
+            self._sweep_stale_reports()
             start = start_offset if start_offset is not None else {}
             cutoff = options.sync_end_date.isoformat()
             identity = _json({**self._period_identity(options), "cutoff": cutoff})
             if getattr(self, "_period_query_identity", identity) != identity:
                 raise ValueError("CM360 period configuration changed within a query")
             self._period_query_identity = identity
-            previous = None
+            previous = abandoned = None
             if start:
                 manifest, groups = self._period_state(start, options, check_identity=False)
                 changes = self._identity_changes(manifest, options)
                 if start["position"] < len(groups):
-                    if changes:
-                        raise self._scope_changed_error(manifest["cutoff"], changes)
-                    if manifest["cutoff"] != cutoff:
-                        raise ValueError(
-                            f"CM360 period cutoff {manifest['cutoff']} is unfinished "
-                            f"({start['position']} of {len(groups)} groups); keep "
-                            f"sync_end_date={manifest['cutoff']} until it finishes"
-                        )
-                    return self._plan_next_group(start, len(groups))
-                if manifest["cutoff"] == cutoff:
+                    if not (options.abandon_unfinished_cutoff and manifest["cutoff"] < cutoff):
+                        if changes:
+                            raise self._scope_changed_error(manifest["cutoff"], changes)
+                        if manifest["cutoff"] != cutoff:
+                            raise ValueError(
+                                f"CM360 period cutoff {manifest['cutoff']} is unfinished "
+                                f"({start['position']} of {len(groups)} groups); keep "
+                                f"sync_end_date={manifest['cutoff']} until it finishes, or set "
+                                "abandon_unfinished_cutoff=true to drop it"
+                            )
+                        return self._plan_next_group(start, len(groups))
+                    # Opt-in: drop the unfinished cutoff and start the later one. `previous`
+                    # stays None, so no NOT_REFRESHED row can point at the partial cutoff.
+                    abandoned = (manifest["cutoff"], start["position"], len(groups))
+                elif manifest["cutoff"] == cutoff:
                     if changes:
                         raise ValueError(
                             f"CM360 period cutoff {cutoff} already finished with different "
@@ -795,14 +813,21 @@ def register_lakeflow_source(spark):
                             "the new values"
                         )
                     return start
-                if manifest["cutoff"] > cutoff:
+                elif manifest["cutoff"] > cutoff:
                     raise ValueError(
                         f"CM360 period sync_end_date={cutoff} is earlier than the finished "
                         f"cutoff {manifest['cutoff']}"
                     )
-                # A changed scope must not reuse the old cohort's refresh decisions.
-                previous = None if changes else manifest
+                else:
+                    # A changed scope must not reuse the old cohort's refresh decisions.
+                    previous = None if changes else manifest
             if not hasattr(self, "_period_discovery"):
+                if abandoned is not None:
+                    logger.warning(
+                        "CM360 period abandoned unfinished cutoff %s after %d of %d groups; "
+                        "starting cutoff %s. Rows already loaded for the abandoned cutoff stay "
+                        "in the table", *abandoned, cutoff,
+                    )
                 with self._period_bounded(self._period_budget()):
                     rows, profile, country_id = self._period_stream_discover(options, previous)
                 if not rows:
@@ -812,7 +837,10 @@ def register_lakeflow_source(spark):
                     raise ValueError("CM360 period metadata returned duplicate campaigns")
                 self._period_discovery = self._period_offset({
                     "identity": self._period_identity(options), "cutoff": cutoff,
-                    "rows": rows, "profile": profile, "country_id": country_id,
+                    "rows": [{name: row[name] for name in _MANIFEST_FIELDS} for row in rows],
+                    # One metadata export: every row carries the same file time.
+                    "file_last_modified_at": rows[0]["report_file_last_modified_at"],
+                    "profile": profile, "country_id": country_id,
                 }, 0)
             return dict(self._period_discovery)
 
@@ -832,8 +860,9 @@ def register_lakeflow_source(spark):
                     start_offset, options, check_identity=same_cohort)
                 if same_cohort:
                     first = start_offset["position"]
-                elif (start_offset["position"] != len(groups)
-                      or previous["cutoff"] >= manifest["cutoff"]):
+                elif (previous["cutoff"] >= manifest["cutoff"]
+                      or (start_offset["position"] != len(groups)
+                          and not options.abandon_unfinished_cutoff)):
                     raise ValueError("CM360 period interval changed unfinished campaign membership")
             elif start_offset not in (None, {}):
                 raise ValueError("CM360 period interval start is invalid")
@@ -862,6 +891,7 @@ def register_lakeflow_source(spark):
                     or not math.isfinite(partition["deadline_epoch"])):
                 raise ValueError("CM360 period partition boundaries or deadline are invalid")
             rows = []
+            self._period_checked_shapes = set()  # compatible-fields checks done in this read
             with self._period_bounded(partition["deadline_epoch"]):
                 for position in range(first, last):
                     frozen = [manifest["rows"][index] for index in groups[position]]
@@ -1211,9 +1241,10 @@ def register_lakeflow_source(spark):
         "reporting_timezone",
         "advertiser_ids",
         "delivery_country_codes",
-        "max_records_per_batch",
+        "daily_row_warning_threshold",
         "emit_request_telemetry",
         "refresh_ended_within_days",
+        "abandon_unfinished_cutoff",
     }
 
     _RESPONSE_STATUS_KEYS = (
@@ -1267,9 +1298,10 @@ def register_lakeflow_source(spark):
         reporting_timezone: ZoneInfo
         advertiser_ids: tuple[str, ...]
         delivery_country_codes: tuple[str, ...]
-        max_records_per_batch: int
+        daily_row_warning_threshold: int
         emit_request_telemetry: bool
         refresh_ended_within_days: int | None = None
+        abandon_unfinished_cutoff: bool = False
 
     @dataclass(frozen=True)
     class ReadState:
@@ -1726,6 +1758,28 @@ def register_lakeflow_source(spark):
             )
             return response.content.decode("utf-8-sig")
 
+        def list_reports(self, *, telemetry: RequestTelemetry | None = None) -> list[dict]:
+            """Return every report this profile owns, following all pages."""
+            reports = []
+            page_token = None
+            seen_page_tokens = set()
+            while True:
+                params = {"scope": "MINE", "maxResults": 10}
+                if page_token is not None:
+                    params["pageToken"] = page_token
+                response = self._request(
+                    "GET", f"/userprofiles/{self._profile_id}/reports", params=params,
+                    telemetry=telemetry,
+                )
+                page = self._json_object(response, "report list")
+                reports.extend(item for item in page.get("items") or [] if isinstance(item, dict))
+                page_token = page.get("nextPageToken")
+                if page_token in (None, ""):
+                    return reports
+                if not isinstance(page_token, str) or page_token in seen_page_tokens:
+                    raise Cm360ApiError("CM360 report list returned invalid pagination")
+                seen_page_tokens.add(page_token)
+
         def delete_report(self, report_id: str, *, telemetry: RequestTelemetry | None = None) -> None:
             self._request(
                 "DELETE",
@@ -2024,9 +2078,13 @@ def register_lakeflow_source(spark):
             delivery_country_codes=_parse_delivery_country_codes(
                 table_options.get("delivery_country_codes")
             ),
-            max_records_per_batch=_parse_positive_int(table_options, "max_records_per_batch", 100_000),
+            daily_row_warning_threshold=_parse_positive_int(
+                table_options, "daily_row_warning_threshold", 100_000
+            ),
             emit_request_telemetry=_parse_strict_bool(table_options, "emit_request_telemetry", False),
             refresh_ended_within_days=_parse_optional_days(table_options, "refresh_ended_within_days"),
+            abandon_unfinished_cutoff=_parse_strict_bool(
+                table_options, "abandon_unfinished_cutoff", False),
         )
 
 
@@ -2049,6 +2107,18 @@ def register_lakeflow_source(spark):
             return None, None, "START_AFTER_CUTOFF"
         upper = min(scheduled_end, cutoff) if scheduled_end is not None else cutoff
         return lower, upper, "WINDOW_LIMIT" if (upper - lower).days + 1 > 92 else "COMPLETE"
+
+
+    def _report_shape(report: dict) -> tuple:
+        """What the compatible-fields check depends on: field names, not dates or filter IDs."""
+        criteria = report.get("reachCriteria") or report.get("criteria") or {}
+        return (
+            report.get("type"),
+            tuple(d["name"] for d in criteria.get("dimensions", [])),
+            tuple(criteria.get("metricNames", [])),
+            tuple(sorted({f["dimensionName"] for f in criteria.get("dimensionFilters", [])})),
+        )
+
 
     def _build_period_reach_report(start: date, end: date, campaign_id: str, country_id: str) -> dict:
         return {
@@ -2074,8 +2144,12 @@ def register_lakeflow_source(spark):
         _snapshot_deadline and _created_at."""
 
         def _period_export(self, report: dict, options: ReadOptions, fields: tuple) -> list[dict]:
-            logger.info("CM360 period report step=validate")
-            self._client.query_compatible_fields(report)
+            # One check per report shape and read covers every reach group of that shape.
+            checked = self.__dict__.setdefault("_period_checked_shapes", set())
+            if _report_shape(report) not in checked:
+                logger.info("CM360 period report step=validate")
+                self._client.query_compatible_fields(report)
+                checked.add(_report_shape(report))
             logger.info("CM360 period report step=create")
             report_id = self._client.insert_report(report)
             try:
@@ -2303,7 +2377,9 @@ def register_lakeflow_source(spark):
             self._period_profile_metadata = ProfileMetadata(**manifest["profile"])
             self._period_country_id = manifest["country_id"]
             self._period_groups_completed = 0
-            return self._period_campaign_rows(campaigns, options)
+            shared = {**manifest["profile"],
+                      "report_file_last_modified_at": manifest["file_last_modified_at"]}
+            return self._period_campaign_rows([{**shared, **row} for row in campaigns], options)
 
         def _read_period_snapshot(self, table_options):
             """Read reach_report_period whole: no partial snapshot is ever returned."""
@@ -2315,11 +2391,13 @@ def register_lakeflow_source(spark):
                     f"{PERIOD_STREAM_TABLE}"
                 )
             options = self._period_options(table_options, PERIOD_REACH_TABLE_NAME)
+            self._sweep_stale_reports()
             # The framework reads once and discards offsets. Materialize the whole
             # snapshot before returning; a late failure cannot publish a prefix.
             started = time.monotonic()
             phase = "metadata"
             self._period_groups_completed = 0
+            self._period_checked_shapes = set()
             with self._client.deadline(_SNAPSHOT_TIMEOUT_SECONDS):
                 try:
                     logger.info("CM360 snapshot started phase=metadata")
@@ -2373,6 +2451,13 @@ def register_lakeflow_source(spark):
     ]
 
     logger = logging.getLogger(__name__)
+
+    # Every temporary report this connector creates is named with this prefix.
+    _TEMPORARY_REPORT_PREFIX = "lakeflow-google-cm360-"
+
+    # A report is at most 45 minutes old while a read uses it, so one older than a
+    # day was left behind by a task that was killed before its cleanup ran.
+    _STALE_REPORT_AGE_SECONDS = 24 * 60 * 60
 
 
     @dataclass(frozen=True)
@@ -2499,7 +2584,7 @@ def register_lakeflow_source(spark):
             return ReadState(None, initial_start, effective_upper_bound, initial_start)
 
         keys = set(start_offset)
-        if keys == {"high_watermark"}:
+        if keys in ({"high_watermark"}, {"high_watermark", "upper_bound"}):
             high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
             replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
             return ReadState(
@@ -2553,20 +2638,40 @@ def register_lakeflow_source(spark):
         state: ReadState, telemetry: RequestTelemetry | None = None
     ) -> dict[str, object]:
         high_watermark = max(state.high_watermark or state.upper_bound, state.upper_bound)
-        offset = {"high_watermark": high_watermark.isoformat()}
+        offset = {
+            "high_watermark": high_watermark.isoformat(),
+            "upper_bound": state.upper_bound.isoformat(),
+        }
         if telemetry is not None:
             offset["request_telemetry"] = telemetry.as_dict()
         return offset
+
+    def _completed_at(state_offset: dict | None, upper_bound: date) -> bool:
+        """Whether a completed offset already replayed the lookback window up to upper_bound."""
+        if not state_offset or "next_date" in state_offset or "upper_bound" not in state_offset:
+            return False
+        return _parse_iso_date(state_offset["upper_bound"], "offset upper_bound") == upper_bound
+
+    def _is_old_temporary_report(report: dict, cutoff_ms: float) -> bool:
+        """Whether a listed report is this connector's and was last modified before cutoff_ms."""
+        name = report.get("name")
+        modified = report.get("lastModifiedTime")
+        if not isinstance(name, str) or not name.startswith(_TEMPORARY_REPORT_PREFIX):
+            return False
+        if not isinstance(modified, str) or not modified.isdigit():
+            return False
+        return int(modified) <= cutoff_ms and report.get("id") not in (None, "")
 
     def _read_telemetry(
         start_offset: dict | None, enabled: bool
     ) -> tuple[dict | None, RequestTelemetry | None]:
         if not start_offset or "request_telemetry" not in start_offset:
             return start_offset, RequestTelemetry() if enabled else None
-        telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
         state_offset = {key: value for key, value in start_offset.items() if key != "request_telemetry"}
         if not enabled:
-            raise ValueError("emit_request_telemetry cannot be disabled for an instrumented offset")
+            # Drop the counters and keep the read position, so the option can be turned off.
+            return state_offset, None
+        telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
         if "next_date" not in state_offset:
             telemetry = RequestTelemetry()
         return state_offset, telemetry
@@ -2592,6 +2697,7 @@ def register_lakeflow_source(spark):
             self._delivery_country_codes: dict[str, str | None] = {}
             self._delivery_country_ids: dict[str, str | None] = {}
             self._client_instance: Cm360Client | None = None
+            self._stale_reports_swept = False
 
         @property
         def _client(self) -> Cm360Client:
@@ -2702,6 +2808,41 @@ def register_lakeflow_source(spark):
             self._preflight_complete_tables.add(table_name)
             return report
 
+        def _sweep_stale_reports(self, telemetry: RequestTelemetry | None = None) -> None:
+            """Delete this connector's temporary reports older than a day, once per instance.
+
+            Best effort: a failed list or delete logs a warning and never fails the read.
+            Deletes run one at a time, because Google advises against concurrent writes.
+            """
+            if self._stale_reports_swept:
+                return
+            self._stale_reports_swept = True
+            cutoff_ms = (time.time() - _STALE_REPORT_AGE_SECONDS) * 1000
+            try:
+                reports = self._client.list_reports(**_telemetry_kwargs(telemetry))
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "CM360 old temporary report cleanup skipped profile_id=%s error=%s",
+                    self._profile_id, type(error).__name__,
+                )
+                return
+            for report in reports:
+                if not _is_old_temporary_report(report, cutoff_ms):
+                    continue
+                report_id = report["id"]
+                try:
+                    self._client.delete_report(str(report_id), **_telemetry_kwargs(telemetry))
+                    logger.info(
+                        "CM360 deleted old temporary report report_id=%s profile_id=%s",
+                        report_id, self._profile_id,
+                    )
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    logger.warning(
+                        "CM360 old temporary report cleanup failed report_id=%s profile_id=%s "
+                        "error=%s; delete the report in CM360 if it remains",
+                        report_id, self._profile_id, type(error).__name__,
+                    )
+
         def _execute_daily_report(
             self,
             table_name: str,
@@ -2710,6 +2851,7 @@ def register_lakeflow_source(spark):
             telemetry: RequestTelemetry | None,
             upper_bound: date,
         ) -> list[dict]:
+            self._sweep_stale_reports(telemetry)
             report = self._prepare_report(
                 table_name,
                 report_date,
@@ -2819,6 +2961,11 @@ def register_lakeflow_source(spark):
             )
 
             state = _resolve_read_state(state_offset, options, upper_bound)
+            if _completed_at(state_offset, state.upper_bound):
+                # No new day has completed since the last replay; rerunning the same
+                # lookback reports would only cost API calls.
+                self._terminal_offsets[table_name] = start_offset
+                return iter([]), start_offset
             if state.next_date > state.upper_bound:
                 completed_offset = _completed_offset(state, telemetry)
                 self._terminal_offsets[table_name] = completed_offset
@@ -2827,22 +2974,20 @@ def register_lakeflow_source(spark):
             rows = self._execute_daily_report(
                 table_name, state.next_date, options, telemetry, state.upper_bound
             )
-            if len(rows) > options.max_records_per_batch:
+            if len(rows) > options.daily_row_warning_threshold:
                 logger.warning(
-                    "CM360 daily report exceeds max_records_per_batch profile_id=%s "
-                    "report_date=%s count=%s target=%s",
+                    "CM360 daily report exceeds daily_row_warning_threshold profile_id=%s "
+                    "report_date=%s count=%s threshold=%s",
                     self._profile_id,
                     state.next_date,
                     len(rows),
-                    options.max_records_per_batch,
+                    options.daily_row_warning_threshold,
                 )
 
             if state.next_date == state.upper_bound:
                 completed_offset = _completed_offset(state, telemetry)
-                # A nonempty replay must advance even when its watermark is unchanged.
-                if completed_offset != start_offset or not rows:
-                    self._terminal_offsets[table_name] = completed_offset
-                    return iter(rows), completed_offset
+                self._terminal_offsets[table_name] = completed_offset
+                return iter(rows), completed_offset
 
             next_state = ReadState(
                 high_watermark=state.high_watermark,
