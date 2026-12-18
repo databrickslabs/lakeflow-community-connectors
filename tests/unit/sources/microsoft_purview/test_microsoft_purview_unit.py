@@ -1412,6 +1412,13 @@ class TestDataQualityTables:
         with pytest.raises(RuntimeError, match=rf"null body for {label} from https://\S+\.$"):
             _read(_dq(_routes(**{route: _null_200})), table)
 
+    @pytest.mark.parametrize("body", [{}, {"rules": {}}])
+    def test_a_snapshot_without_a_rules_list_raises(self, body):
+        # Read as empty, such a body would clear the asset's dq_rule_results rows.
+        snaps = {"data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(body)}
+        with pytest.raises(RuntimeError, match="unrecognized dq_snapshots response"):
+            _read(_dq(_routes(**snaps)), "dq_rule_results")
+
     def test_a_null_body_error_names_the_url_without_its_query(self):
         session = _Session([_NullResp()])
         with pytest.raises(RuntimeError) as err:
@@ -1511,13 +1518,16 @@ class TestDataQualityTables:
                 ),
             }
         )
-        keys = {(r["dataProductId"], r["assetId"], r.get("id")) for r in _read(_dq(routes), table)}
+        rows = _read(_dq(routes), table)
+        keys = sorted((r["dataProductId"], r["assetId"], r.get("id")) for r in rows)
         rule_id = None if table == "dq_assets" else "rule-1"
-        assert keys == {
+        # A list, not a set: the duplicate rule in each response must be dropped.
+        assert len(rows) == 3
+        assert keys == [
             ("prod-1", "cat-1", rule_id),
             ("prod-1", "cat-2", rule_id),
             ("prod-2", "cat-1", rule_id),
-        }
+        ]
 
     def test_root_domain_ids_reaches_a_grandchild_domain(self):
         domains = [
