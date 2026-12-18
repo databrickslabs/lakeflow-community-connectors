@@ -20,6 +20,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/337
 - Issue: https://github.com/databrickslabs/lakeflow-community-connectors/issues/336
+
 ## 0.2.0 — 2026-12-16 - MINOR
 
 ### Changes
