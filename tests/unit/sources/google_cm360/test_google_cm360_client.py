@@ -90,10 +90,8 @@ def test_download_decodes_utf8_and_strips_bom_without_charset(monkeypatch):
     assert client.download_file("1", "2") == "Report Name,Café\n"
 
 
-def test_retry_status_keys_follow_the_retriable_set():
-    assert set(module._RETRY_STATUS_KEYS) == {
-        str(code) for code in module._RETRIABLE_STATUS_CODES | {403}
-    }
+def test_retry_status_keys_are_the_retried_status_codes():
+    assert module._RETRY_STATUS_KEYS == ("403", "429", "500", "502", "503", "504")
 
 
 def test_client_deadline_restores_the_previous_bound(monkeypatch):
