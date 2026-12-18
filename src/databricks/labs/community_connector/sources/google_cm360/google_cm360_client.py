@@ -76,6 +76,7 @@ _TABLE_OPTION_NAMES = {
     "max_records_per_batch",
     "emit_request_telemetry",
     "refresh_ended_within_days",
+    "abandon_unfinished_cutoff",
 }
 
 _RESPONSE_STATUS_KEYS = (
@@ -132,6 +133,7 @@ class ReadOptions:
     max_records_per_batch: int
     emit_request_telemetry: bool
     refresh_ended_within_days: int | None = None
+    abandon_unfinished_cutoff: bool = False
 
 @dataclass(frozen=True)
 class ReadState:
@@ -889,4 +891,6 @@ def _parse_read_options(table_options: dict[str, str]) -> ReadOptions:
         max_records_per_batch=_parse_positive_int(table_options, "max_records_per_batch", 100_000),
         emit_request_telemetry=_parse_strict_bool(table_options, "emit_request_telemetry", False),
         refresh_ended_within_days=_parse_optional_days(table_options, "refresh_ended_within_days"),
+        abandon_unfinished_cutoff=_parse_strict_bool(
+            table_options, "abandon_unfinished_cutoff", False),
     )

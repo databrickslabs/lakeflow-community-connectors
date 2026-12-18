@@ -115,7 +115,8 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         return ValueError(
             f"CM360 period options changed before cutoff {cutoff} finished: "
             f"{', '.join(changes)}. Restore the earlier values until the cutoff finishes; "
-            "change them afterwards together with a later sync_end_date"
+            "change them afterwards together with a later sync_end_date, or set "
+            "abandon_unfinished_cutoff=true with a later sync_end_date to drop the cutoff"
         )
 
     def _period_state(self, offset, options, *, check_identity=True):
@@ -179,21 +180,26 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         if getattr(self, "_period_query_identity", identity) != identity:
             raise ValueError("CM360 period configuration changed within a query")
         self._period_query_identity = identity
-        previous = None
+        previous = abandoned = None
         if start:
             manifest, groups = self._period_state(start, options, check_identity=False)
             changes = self._identity_changes(manifest, options)
             if start["position"] < len(groups):
-                if changes:
-                    raise self._scope_changed_error(manifest["cutoff"], changes)
-                if manifest["cutoff"] != cutoff:
-                    raise ValueError(
-                        f"CM360 period cutoff {manifest['cutoff']} is unfinished "
-                        f"({start['position']} of {len(groups)} groups); keep "
-                        f"sync_end_date={manifest['cutoff']} until it finishes"
-                    )
-                return self._plan_next_group(start, len(groups))
-            if manifest["cutoff"] == cutoff:
+                if not (options.abandon_unfinished_cutoff and manifest["cutoff"] < cutoff):
+                    if changes:
+                        raise self._scope_changed_error(manifest["cutoff"], changes)
+                    if manifest["cutoff"] != cutoff:
+                        raise ValueError(
+                            f"CM360 period cutoff {manifest['cutoff']} is unfinished "
+                            f"({start['position']} of {len(groups)} groups); keep "
+                            f"sync_end_date={manifest['cutoff']} until it finishes, or set "
+                            "abandon_unfinished_cutoff=true to drop it"
+                        )
+                    return self._plan_next_group(start, len(groups))
+                # Opt-in: drop the unfinished cutoff and start the later one. `previous`
+                # stays None, so no NOT_REFRESHED row can point at the partial cutoff.
+                abandoned = (manifest["cutoff"], start["position"], len(groups))
+            elif manifest["cutoff"] == cutoff:
                 if changes:
                     raise ValueError(
                         f"CM360 period cutoff {cutoff} already finished with different "
@@ -201,14 +207,21 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                         "the new values"
                     )
                 return start
-            if manifest["cutoff"] > cutoff:
+            elif manifest["cutoff"] > cutoff:
                 raise ValueError(
                     f"CM360 period sync_end_date={cutoff} is earlier than the finished "
                     f"cutoff {manifest['cutoff']}"
                 )
-            # A changed scope must not reuse the old cohort's refresh decisions.
-            previous = None if changes else manifest
+            else:
+                # A changed scope must not reuse the old cohort's refresh decisions.
+                previous = None if changes else manifest
         if not hasattr(self, "_period_discovery"):
+            if abandoned is not None:
+                logger.warning(
+                    "CM360 period abandoned unfinished cutoff %s after %d of %d groups; "
+                    "starting cutoff %s. Rows already loaded for the abandoned cutoff stay "
+                    "in the table", *abandoned, cutoff,
+                )
             with self._period_bounded(self._period_budget()):
                 rows, profile, country_id = self._period_stream_discover(options, previous)
             if not rows:
@@ -241,8 +254,9 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                 start_offset, options, check_identity=same_cohort)
             if same_cohort:
                 first = start_offset["position"]
-            elif (start_offset["position"] != len(groups)
-                  or previous["cutoff"] >= manifest["cutoff"]):
+            elif (previous["cutoff"] >= manifest["cutoff"]
+                  or (start_offset["position"] != len(groups)
+                      and not options.abandon_unfinished_cutoff)):
                 raise ValueError("CM360 period interval changed unfinished campaign membership")
         elif start_offset not in (None, {}):
             raise ValueError("CM360 period interval start is invalid")

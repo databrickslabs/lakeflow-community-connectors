@@ -855,3 +855,83 @@ def test_offset_written_before_the_slim_manifest_is_rejected():
     state = source_with(campaigns(1)).latest_offset(TABLE, OPTIONS, {})
     with pytest.raises(ValueError, match="corrupt or unsupported"):
         source_with(campaigns(1)).latest_offset(TABLE, OPTIONS, {**state, "version": 1})
+
+
+ABANDON = {"abandon_unfinished_cutoff": "true"}
+
+
+def unfinished_cutoff(rows, options=OPTIONS, previous=None):
+    """A checkpoint of cutoff 2026-10-13 with its first group committed and more to go."""
+    setup = source_with(rows).latest_offset(TABLE, options, previous or {})
+    return {**setup, "position": 1}
+
+
+@pytest.mark.parametrize("change", [{}, {"advertiser_ids": '["8"]'}])
+def test_opt_in_abandons_an_unfinished_cutoff_for_a_later_one(change, caplog):
+    unfinished = unfinished_cutoff(campaigns(3))
+    later = {**OPTIONS, **ABANDON, **change, "sync_end_date": "2026-10-14"}
+    source = source_with(campaigns(2))
+    source._period_stream_discover = Mock(wraps=source._period_stream_discover)
+    with caplog.at_level(logging.WARNING):
+        new_cohort = source.latest_offset(TABLE, later, unfinished)
+    assert new_cohort["position"] == 0
+    assert json.loads(new_cohort["manifest"])["cutoff"] == "2026-10-14"
+    # The abandoned cutoff is never the previous cohort, even with an unchanged scope.
+    assert source._period_stream_discover.call_args.args[1] is None
+    assert ("abandoned unfinished cutoff 2026-10-13 after 1 of 3 groups; "
+            "starting cutoff 2026-10-14") in caplog.text
+    # The batch that switches cohorts reads nothing, and the new cutoff then loads.
+    assert source.get_partitions(TABLE, later, unfinished, new_cohort) == []
+    state, rows = drain(source_with([]), later, new_cohort)
+    assert state["position"] == 2
+    assert {str(row["source_cutoff_date"]) for row in rows} == {"2026-10-14"}
+
+
+@pytest.mark.parametrize("change,message", [
+    ({}, "cutoff 2026-10-13 is unfinished"),
+    ({"abandon_unfinished_cutoff": "false"}, "cutoff 2026-10-13 is unfinished"),
+    ({**ABANDON, "sync_end_date": "2026-10-12"}, "cutoff 2026-10-13 is unfinished"),
+    ({**ABANDON, "sync_end_date": "2026-10-13", "advertiser_ids": '["8"]'},
+     "changed before cutoff 2026-10-13 finished: advertiser_ids"),
+])
+def test_unfinished_cutoff_is_kept_unless_opted_in_with_a_later_cutoff(change, message):
+    unfinished = unfinished_cutoff(campaigns(3))
+    options = {**OPTIONS, "sync_end_date": "2026-10-14", **change}
+    with pytest.raises(ValueError, match=message):
+        source_with(campaigns(2)).latest_offset(TABLE, options, unfinished)
+
+
+def test_opt_in_with_the_same_cutoff_and_scope_resumes_the_unfinished_cutoff():
+    unfinished = unfinished_cutoff(campaigns(3))
+    source = source_with([])
+    assert source.latest_offset(TABLE, {**OPTIONS, **ABANDON}, unfinished)["position"] == 2
+    source._period_campaigns.assert_not_called()
+
+
+def test_new_cutoff_after_an_abandoned_one_refreshes_every_complete_campaign():
+    # The abandoned cutoff froze campaign 1 as NOT_REFRESHED; the next one must not.
+    refresh = dict(OPTIONS, refresh_ended_within_days="14")
+    unfinished = unfinished_cutoff(ended_mix(), refresh, completed_previous_cutoff(ended_mix()))
+    assert "NOT_REFRESHED" in unfinished["manifest"]
+    later = {**refresh, **ABANDON, "sync_end_date": "2026-10-14"}
+    source = source_with(ended_mix())
+    _, rows = drain(source, later, unfinished)
+    assert {r["campaign_id"]: r["coverage_status"] for r in rows} == {
+        "1": "COMPLETE", "2": "COMPLETE", "3": "COMPLETE", "4": "WINDOW_LIMIT"}
+
+
+def test_partitions_accept_the_switch_from_an_abandoned_cutoff_only_when_opted_in():
+    unfinished = unfinished_cutoff(campaigns(3))
+    later = {**OPTIONS, **ABANDON, "sync_end_date": "2026-10-14"}
+    new_cohort = source_with(campaigns(2)).latest_offset(TABLE, later, unfinished)
+    assert source_with([]).get_partitions(TABLE, later, unfinished, new_cohort) == []
+    without = {**later, "abandon_unfinished_cutoff": "false"}
+    with pytest.raises(ValueError, match="unfinished campaign membership"):
+        source_with([]).get_partitions(TABLE, without, unfinished, new_cohort)
+
+
+@pytest.mark.parametrize("value", ["yes", "True", "1", ""])
+def test_invalid_abandon_option_is_rejected(value):
+    with pytest.raises(ValueError, match="abandon_unfinished_cutoff must be a strict boolean"):
+        source_with(campaigns(1)).latest_offset(
+            TABLE, dict(OPTIONS, abandon_unfinished_cutoff=value), {})

@@ -2291,7 +2291,7 @@ def test_connector_spec_matches_oauth_and_option_contract():
     assert spec["external_options_allowlist"] == (
         "sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,"
         "reporting_timezone,advertiser_ids,delivery_country_codes,max_records_per_batch,"
-        "refresh_ended_within_days,emit_request_telemetry"
+        "refresh_ended_within_days,abandon_unfinished_cutoff,emit_request_telemetry"
     )
 
 
