@@ -7,7 +7,7 @@ import time
 from unittest.mock import Mock
 
 import pytest
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pyspark.sql.datasource_internal import _SimpleStreamReaderWrapper
 from pyspark.sql.streaming.datasource import ReadAllAvailable
@@ -479,6 +479,32 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         inserts = [entry for entry in state["request_log"] if entry["operation"] == "insert"]
         assert len(inserts) == len(replayed_days)
         assert offset == {"high_watermark": "2026-08-21", "upper_bound": "2026-08-21"}
+
+    @pytest.mark.parametrize(
+        ("reporting_timezone", "yesterday"),
+        # At 03:00 UTC on 24 Aug it is still 23 Aug, 20:00 in Los Angeles.
+        [("UTC", "2026-08-23"), ("America/Los_Angeles", "2026-08-22")],
+    )
+    def test_default_daily_upper_bound_is_yesterday_in_reporting_timezone(
+        self, monkeypatch, reporting_timezone, yesterday
+    ):
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 8, 24, 3, tzinfo=timezone.utc).astimezone(tz)
+
+        monkeypatch.setattr(google_cm360_module, "datetime", FrozenDatetime)
+        state = self._simulator_state()
+        state.clear()
+        state["report_time_zone"] = reporting_timezone
+        connector = self.connector_class(self.config)
+        assert not connector._upper_bounds
+        options = {"sync_start_date": yesterday, "reporting_timezone": reporting_timezone}
+
+        _, offset = connector.read_table("ad_report_daily", None, options)
+
+        assert offset == {"high_watermark": yesterday, "upper_bound": yesterday}
+        assert state["report_dates"] == [yesterday]
 
     @staticmethod
     def _report(name, age_hours):
