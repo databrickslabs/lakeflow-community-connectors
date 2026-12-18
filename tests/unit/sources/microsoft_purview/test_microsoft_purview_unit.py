@@ -213,6 +213,15 @@ class TestNextLinkPaginate:
         with pytest.raises(RuntimeError, match="unrecognized t response"):
             list(next_link_paginate(session, "https://x/p1", {}, "t"))
 
+    def test_a_list_body_where_a_records_key_is_expected_raises(self):
+        # Not AttributeError from body.get: the intended shape error.
+        expected = r"unrecognized t response: expected a list under 'value', got list"
+        with pytest.raises(RuntimeError, match=expected):
+            mp_utils.page_records([{"id": "1"}], "value", "t")
+        session = _Session([_Resp(json_body=[{"id": "1"}])])
+        with pytest.raises(RuntimeError, match=expected):
+            list(next_link_paginate(session, "https://x/p1", {}, "t"))
+
 
 class TestReaderReadsAllPages:
     """Reader-level regression for the truncation bug: read_table must return

@@ -140,7 +140,10 @@ def page_records(body: Any, records_key: str | None, label: str) -> list:
     """The records of a page: ``body[records_key]``, or ``body`` itself when
     ``records_key`` is None. Raises unless that is a list, so a response shape
     the connector doesn't know fails the read instead of reading as empty."""
-    records = body.get(records_key) if records_key and isinstance(body, dict) else body
+    if records_key is None:
+        records = body
+    else:
+        records = body.get(records_key) if isinstance(body, dict) else None
     if not isinstance(records, list):
         found = sorted(body) if isinstance(body, dict) else type(body).__name__
         raise RuntimeError(
