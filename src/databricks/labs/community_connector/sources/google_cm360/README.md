@@ -30,7 +30,7 @@ The connector creates and deletes temporary reporting definitions. It does not c
 The complete source-specific value for `externalOptionsAllowList` is:
 
 ```text
-sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,reporting_timezone,advertiser_ids,delivery_country_codes,max_records_per_batch,refresh_ended_within_days,abandon_unfinished_cutoff,emit_request_telemetry
+sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,reporting_timezone,advertiser_ids,delivery_country_codes,daily_row_warning_threshold,refresh_ended_within_days,abandon_unfinished_cutoff,emit_request_telemetry
 ```
 
 Creating the connection opens a browser for Google sign-in and consent. Databricks stores and refreshes the credentials. Users supply the OAuth application identity and profile ID; they do not paste access or refresh tokens.
@@ -137,7 +137,7 @@ With the same or an earlier `sync_end_date` the option changes nothing: the unfi
 
 ### Incremental Reads and Deletes
 
-Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days on later runs to capture reporting revisions. Each batch reads one day, including days with no rows. `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
+Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days to capture reporting revisions. The replay runs only when a new day has completed since the last finished read; until then an update reads nothing for that table. Each batch reads one day, including days with no rows. `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
 
 Daily tables do not emit delete records. If a previously reported aggregate row disappears from CM360, an upsert replay does not remove the old destination row. `reach_report_period` uses snapshot ingestion, which lets the framework reconcile rows absent from a subsequent complete snapshot. `reach_report_period_incremental` does not emit deletes.
 
@@ -170,11 +170,11 @@ Values passed to the connector are strings. JSON lists are encoded as strings.
 | `sync_start_date` | 12 calendar months before the upper bound | Inclusive first date, `YYYY-MM-DD`. Required metadata discovery anchor for period reach. |
 | `sync_end_date` | Yesterday for daily tables | Inclusive last date, `YYYY-MM-DD`. Required cutoff for period reach. Current and future reporting days are rejected. |
 | `initial_lookback_months` | `12` | Initial history when no explicit start date is supplied; positive integer. |
-| `lookback_window_days` | `30` | Inclusive revision window replayed by daily tables; positive integer. Each daily table runs one CM360 report per day, so a caught-up table replays this many reports on every update (30 per table by default). |
+| `lookback_window_days` | `30` | Inclusive revision window replayed by daily tables; positive integer. Each daily table runs one CM360 report per day, so a caught-up table replays this many reports (30 per table by default) once per newly completed day. The checkpoint stores the last day it read up to (`upper_bound`); an update that starts while yesterday is still that day runs no reports, so an hourly schedule costs the same as a daily one. A changed `lookback_window_days` takes effect at the next new day. |
 | `reporting_timezone` | `UTC` | IANA timezone used to determine complete days. Set the source account's actual timezone: every export's `Report Time Zone` row must match it. A mismatch fails the read for all tables; a missing row fails period exports and is logged as a warning for daily exports. |
 | `advertiser_ids` | `[]` | JSON list of advertiser ID strings. An empty list reads all advertisers accessible through the profile. |
 | `delivery_country_codes` | Unfiltered for daily tables | Optional single-item JSON list containing `US`, `DE` or `CH`. Required for period reach. Other filters are currently rejected. Placement validates the option but does not apply it. |
-| `max_records_per_batch` | `100000` | Best-effort daily row target. A CM360 report covers one whole day and cannot be paged, so a day above the target is returned whole and logged as a warning. One day's CSV text and parsed rows are in memory at once: about 2 KB per row at peak while parsing (measured: 100,000 placement rows peaked at 211 MB), so 200,000 rows need about 420 MB. Period snapshots also return all rows together. |
+| `daily_row_warning_threshold` | `100000` | Row count above which a daily table logs a warning for that day. It does not limit or split anything: a CM360 report covers one whole day and has no paging, so the connector always reads, parses and holds the whole day in driver memory before returning it as one batch. Plan about 2 KB of memory per row (measured: 100,000 placement rows peaked at 211 MB, so 200,000 rows need about 420 MB). Period snapshots also return all rows together. |
 | `emit_request_telemetry` | `false` | Set the string `true` to include sanitized request counters in daily-table checkpoints. Only lowercase strings `true` and `false` are accepted. Period tables do not emit these counters. |
 | `refresh_ended_within_days` | Unset | `reach_report_period_incremental` only. Whole days `0`–`3650`; see [Resumable Period Reach](#resumable-period-reach). Rejected by `reach_report_period`. |
 | `abandon_unfinished_cutoff` | `false` | `reach_report_period_incremental` only. `true` lets a later `sync_end_date` drop an unfinished cutoff and start the new one; see [Resumable Period Reach](#resumable-period-reach). Only lowercase `true` and `false` are accepted. Other tables ignore it. |
@@ -185,7 +185,7 @@ Omitting `delivery_country_codes` allows the daily campaign tables to return oth
 
 With `emit_request_telemetry` set to `true`, daily offsets include a `request_telemetry` object containing HTTP attempt/retry counts, response/retry counts by status, file-poll calls, transport errors, and daily reports completed with successful cleanup. These are counters only, not report rows, identifiers, credentials or response bodies. The connector does not send them to a separate telemetry service or add columns to destination tables.
 
-Counters accumulate while resuming an in-progress checkpoint and reset when a new read starts from a completed checkpoint. Once a daily checkpoint contains `request_telemetry`, keep the option enabled when resuming it; changing it to `false` raises an error. Enabling the option on a checkpoint that has no counters is supported. Both period tables ignore this option and return no telemetry.
+Counters accumulate while resuming an in-progress checkpoint and reset when a new read starts from a completed checkpoint. The option can be turned on or off at any time: turning it off drops the counters from the next checkpoint and keeps the read position, and turning it on starts counting from zero. Both period tables ignore this option and return no telemetry.
 
 ## Data Type Mapping
 
@@ -225,7 +225,7 @@ Start with one daily source table, one advertiser and a short completed date ran
           "sync_end_date": "2026-07-07",
           "reporting_timezone": "UTC",
           "advertiser_ids": "[\"123456\"]",
-          "max_records_per_batch": "100000"
+          "daily_row_warning_threshold": "100000"
         }
       }
     }
@@ -245,6 +245,7 @@ Run the bounded sample and compare its rows and totals with a report from the sa
 
 - **OAuth redirect error:** Register the exact callback URI sent to Google for the selected setup path.
 - **Expired or revoked authorization:** Reauthorize the connection. Check the OAuth application's publishing status and the authorizing user's continued profile access.
+- **HTTP 401 late in a long update:** Unity Catalog hands the connector one access token when the pipeline update starts, and the connector cannot refresh it. Google access tokens usually last about an hour, so a long first load can fail with `Cm360AuthenticationError` after that. Every finished day or group is already committed, so the next update gets a new token and continues from there. To avoid the failure, load a long history in several updates with a short `sync_end_date` range each.
 - **403 or rejected fields:** The error names CM360's reason. Rate-limit reasons are retried automatically; other 403s usually mean the authorizing user lost access to `profile_id`. Confirm reporting permissions and access to the profile, then verify that CM360 supports the report's fixed field combination. Metrics are not substituted automatically.
 - **CSV locale:** All tables expect English headers. Daily reach currently requires an ISO `Date`; period reach requires English metadata labels and `DD/MM/YYYY - DD/MM/YYYY` range text, with ISO campaign dates. Other export formats fail. Validate the actual profile export before enabling reach tables.
 - **Country filter:** Only single `US`, `DE` or `CH` filters are implemented. An accepted country option does not constrain placement rows.
@@ -252,8 +253,8 @@ Run the bounded sample and compare its rows and totals with a report from the sa
 - **Retries and quotas:** HTTP 429, selected 5xx responses and 403 rate-limit reasons (`rateLimitExceeded`, `userRateLimitExceeded`, `quotaExceeded`) use up to five attempts with capped delays. Connection errors and timeouts are retried the same way for GET and DELETE; a POST is not retried after a connection error, because CM360 may already have created the report. File polling is bounded to 60 calls. Other errors fail the current read; a later run retries from the last committed checkpoint.
 - **Period timeouts:** For `reach_report_period`, `Cm360SnapshotTimeout` means the snapshot used its 45-minute budget; narrow the advertiser scope or use `reach_report_period_incremental`. For `reach_report_period_incremental`, `Cm360SnapshotTimeout` or `TimeoutError` means one group exceeded its own 30-minute budget; the next update retries that group only. Temporary reports are still deleted after a timeout.
 - **Time zone mismatch:** `CM360 report time zone is X but reporting_timezone is Y` means the account reports in X. Set `reporting_timezone` to X; with a zone behind UTC left at the default, the last day would otherwise be read while CM360 is still filling it.
-- **Leftover temporary reports:** The connector deletes each temporary report after use. If a delete fails, the warning names the `report_id`. A POST that CM360 completed but answered with a 5xx can also leave a report the connector never saw. All temporary reports are named `lakeflow-google-cm360-…`; delete leftovers in CM360.
-- **Large exports:** CSV responses and parsed rows are held in memory. The batch target does not split a large day or a period snapshot into smaller allocations.
+- **Leftover temporary reports:** The connector deletes each temporary report after use. A report can still be left behind when a delete fails (the warning names the `report_id`), when a task is killed before its cleanup runs, or when CM360 created the report but answered with a 5xx. All temporary reports are named `lakeflow-google-cm360-…`. Before the first report in an update (daily tables), and before planning or reading a period table, the connector lists the profile's own reports and deletes those whose name starts with `lakeflow-google-cm360-` and that were last modified more than 24 hours ago, one at a time. A temporary report is never in use for more than 45 minutes, so the sweep can't delete a report that another table in the same pipeline is still using. Reports with other names are never touched. The sweep is best effort: if listing or deleting fails, the connector logs a warning and the read continues. The sweep runs at most once per connector instance.
+- **Large exports:** CSV responses and parsed rows are held in driver memory. Nothing splits a large day or a period snapshot into smaller batches; `daily_row_warning_threshold` only logs a warning. If one day needs more memory than the driver has, narrow `advertiser_ids`.
 
 ## References
 

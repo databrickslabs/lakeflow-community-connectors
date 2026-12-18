@@ -105,6 +105,13 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# Every temporary report this connector creates is named with this prefix.
+_TEMPORARY_REPORT_PREFIX = "lakeflow-google-cm360-"
+
+# A report is at most 45 minutes old while a read uses it, so one older than a
+# day was left behind by a task that was killed before its cleanup ran.
+_STALE_REPORT_AGE_SECONDS = 24 * 60 * 60
+
 
 @dataclass(frozen=True)
 class DailyReportShape:
@@ -230,7 +237,7 @@ def _resolve_read_state(
         return ReadState(None, initial_start, effective_upper_bound, initial_start)
 
     keys = set(start_offset)
-    if keys == {"high_watermark"}:
+    if keys in ({"high_watermark"}, {"high_watermark", "upper_bound"}):
         high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
         replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
         return ReadState(
@@ -284,20 +291,40 @@ def _completed_offset(
     state: ReadState, telemetry: RequestTelemetry | None = None
 ) -> dict[str, object]:
     high_watermark = max(state.high_watermark or state.upper_bound, state.upper_bound)
-    offset = {"high_watermark": high_watermark.isoformat()}
+    offset = {
+        "high_watermark": high_watermark.isoformat(),
+        "upper_bound": state.upper_bound.isoformat(),
+    }
     if telemetry is not None:
         offset["request_telemetry"] = telemetry.as_dict()
     return offset
+
+def _completed_at(state_offset: dict | None, upper_bound: date) -> bool:
+    """Whether a completed offset already replayed the lookback window up to upper_bound."""
+    if not state_offset or "next_date" in state_offset or "upper_bound" not in state_offset:
+        return False
+    return _parse_iso_date(state_offset["upper_bound"], "offset upper_bound") == upper_bound
+
+def _is_old_temporary_report(report: dict, cutoff_ms: float) -> bool:
+    """Whether a listed report is this connector's and was last modified before cutoff_ms."""
+    name = report.get("name")
+    modified = report.get("lastModifiedTime")
+    if not isinstance(name, str) or not name.startswith(_TEMPORARY_REPORT_PREFIX):
+        return False
+    if not isinstance(modified, str) or not modified.isdigit():
+        return False
+    return int(modified) <= cutoff_ms and report.get("id") not in (None, "")
 
 def _read_telemetry(
     start_offset: dict | None, enabled: bool
 ) -> tuple[dict | None, RequestTelemetry | None]:
     if not start_offset or "request_telemetry" not in start_offset:
         return start_offset, RequestTelemetry() if enabled else None
-    telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
     state_offset = {key: value for key, value in start_offset.items() if key != "request_telemetry"}
     if not enabled:
-        raise ValueError("emit_request_telemetry cannot be disabled for an instrumented offset")
+        # Drop the counters and keep the read position, so the option can be turned off.
+        return state_offset, None
+    telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
     if "next_date" not in state_offset:
         telemetry = RequestTelemetry()
     return state_offset, telemetry
@@ -323,6 +350,7 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         self._delivery_country_codes: dict[str, str | None] = {}
         self._delivery_country_ids: dict[str, str | None] = {}
         self._client_instance: Cm360Client | None = None
+        self._stale_reports_swept = False
 
     @property
     def _client(self) -> Cm360Client:
@@ -433,6 +461,41 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         self._preflight_complete_tables.add(table_name)
         return report
 
+    def _sweep_stale_reports(self, telemetry: RequestTelemetry | None = None) -> None:
+        """Delete this connector's temporary reports older than a day, once per instance.
+
+        Best effort: a failed list or delete logs a warning and never fails the read.
+        Deletes run one at a time, because Google advises against concurrent writes.
+        """
+        if self._stale_reports_swept:
+            return
+        self._stale_reports_swept = True
+        cutoff_ms = (time.time() - _STALE_REPORT_AGE_SECONDS) * 1000
+        try:
+            reports = self._client.list_reports(**_telemetry_kwargs(telemetry))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "CM360 old temporary report cleanup skipped profile_id=%s error=%s",
+                self._profile_id, type(error).__name__,
+            )
+            return
+        for report in reports:
+            if not _is_old_temporary_report(report, cutoff_ms):
+                continue
+            report_id = report["id"]
+            try:
+                self._client.delete_report(str(report_id), **_telemetry_kwargs(telemetry))
+                logger.info(
+                    "CM360 deleted old temporary report report_id=%s profile_id=%s",
+                    report_id, self._profile_id,
+                )
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "CM360 old temporary report cleanup failed report_id=%s profile_id=%s "
+                    "error=%s; delete the report in CM360 if it remains",
+                    report_id, self._profile_id, type(error).__name__,
+                )
+
     def _execute_daily_report(
         self,
         table_name: str,
@@ -441,6 +504,7 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         telemetry: RequestTelemetry | None,
         upper_bound: date,
     ) -> list[dict]:
+        self._sweep_stale_reports(telemetry)
         report = self._prepare_report(
             table_name,
             report_date,
@@ -550,6 +614,11 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         )
 
         state = _resolve_read_state(state_offset, options, upper_bound)
+        if _completed_at(state_offset, state.upper_bound):
+            # No new day has completed since the last replay; rerunning the same
+            # lookback reports would only cost API calls.
+            self._terminal_offsets[table_name] = start_offset
+            return iter([]), start_offset
         if state.next_date > state.upper_bound:
             completed_offset = _completed_offset(state, telemetry)
             self._terminal_offsets[table_name] = completed_offset
@@ -558,22 +627,20 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         rows = self._execute_daily_report(
             table_name, state.next_date, options, telemetry, state.upper_bound
         )
-        if len(rows) > options.max_records_per_batch:
+        if len(rows) > options.daily_row_warning_threshold:
             logger.warning(
-                "CM360 daily report exceeds max_records_per_batch profile_id=%s "
-                "report_date=%s count=%s target=%s",
+                "CM360 daily report exceeds daily_row_warning_threshold profile_id=%s "
+                "report_date=%s count=%s threshold=%s",
                 self._profile_id,
                 state.next_date,
                 len(rows),
-                options.max_records_per_batch,
+                options.daily_row_warning_threshold,
             )
 
         if state.next_date == state.upper_bound:
             completed_offset = _completed_offset(state, telemetry)
-            # A nonempty replay must advance even when its watermark is unchanged.
-            if completed_offset != start_offset or not rows:
-                self._terminal_offsets[table_name] = completed_offset
-                return iter(rows), completed_offset
+            self._terminal_offsets[table_name] = completed_offset
+            return iter(rows), completed_offset
 
         next_state = ReadState(
             high_watermark=state.high_watermark,

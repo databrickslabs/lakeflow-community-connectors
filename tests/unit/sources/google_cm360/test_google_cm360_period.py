@@ -68,7 +68,7 @@ def test_snapshot_drains_all_campaigns_even_above_batch_cap():
             "sync_start_date": "2025-01-01",
             "sync_end_date": "2026-10-13",
             "delivery_country_codes": '["CH"]',
-            "max_records_per_batch": "1",
+            "daily_row_warning_threshold": "1",
         },
     )
     assert list(rows) == [
@@ -300,6 +300,7 @@ def _source_with_reach_client(monkeypatch, campaigns):
     client = source._client_instance = Mock(_snapshot_deadline=None)
     client.deadline.return_value.__enter__ = Mock(return_value=float("inf"))
     client.deadline.return_value.__exit__ = Mock(return_value=False)
+    client.list_reports.return_value = []
     reports = {}
 
     def discover(_options):

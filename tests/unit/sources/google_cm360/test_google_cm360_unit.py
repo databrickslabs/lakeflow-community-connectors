@@ -337,7 +337,7 @@ def test_generated_connector_accepts_and_lists_ad_report_daily():
 
     assert results[0] == results[1]
     assert set(results[0][0][0]) == {name for name, _, _ in EXPECTED_SCHEMA}
-    assert results[0][1] == {"high_watermark": "2026-08-22"}
+    assert results[0][1] == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 def test_schema_uses_explicit_wide_types():
@@ -480,13 +480,13 @@ def test_string_options_validate_timezone_and_json_advertiser_ids():
         {
             "reporting_timezone": "Europe/Zurich",
             "advertiser_ids": '["123", "456"]',
-            "max_records_per_batch": "25",
+            "daily_row_warning_threshold": "25",
         }
     )
 
     assert opts.reporting_timezone.key == "Europe/Zurich"
     assert opts.advertiser_ids == ("123", "456")
-    assert opts.max_records_per_batch == 25
+    assert opts.daily_row_warning_threshold == 25
 
 
 def test_read_options_ignore_databricks_injected_options_without_mutating_them():
@@ -496,7 +496,7 @@ def test_read_options_ignore_databricks_injected_options_without_mutating_them()
         "lookback_window_days": "14",
         "reporting_timezone": "Europe/Zurich",
         "advertiser_ids": '["123", "456"]',
-        "max_records_per_batch": "25",
+        "daily_row_warning_threshold": "25",
         "access_token": "test-token",
         "refresh_token": "test-refresh-token",
         "profile_id": "123",
@@ -514,7 +514,7 @@ def test_read_options_ignore_databricks_injected_options_without_mutating_them()
     assert opts.lookback_window_days == 14
     assert opts.reporting_timezone.key == "Europe/Zurich"
     assert opts.advertiser_ids == ("123", "456")
-    assert opts.max_records_per_batch == 25
+    assert opts.daily_row_warning_threshold == 25
     assert complete_options == original_options
     assert connector._access_token == "test-token"
     assert connector._profile_id == "123"
@@ -530,7 +530,7 @@ def test_default_options_are_public_contract_values():
     assert opts.advertiser_ids == ()
     assert opts.delivery_country_codes == ()
     assert opts.sync_end_date is None
-    assert opts.max_records_per_batch == 100_000
+    assert opts.daily_row_warning_threshold == 100_000
 
 
 @pytest.mark.parametrize("code", ["US", "DE", "CH"])
@@ -584,9 +584,9 @@ def test_invalid_sync_start_date_is_rejected(value):
         ("initial_lookback_months", "-1"),
         ("lookback_window_days", "0"),
         ("lookback_window_days", "-30"),
-        ("max_records_per_batch", "0"),
-        ("max_records_per_batch", "-100"),
-        ("max_records_per_batch", "many"),
+        ("daily_row_warning_threshold", "0"),
+        ("daily_row_warning_threshold", "-100"),
+        ("daily_row_warning_threshold", "many"),
     ],
 )
 def test_non_positive_or_non_integer_options_are_rejected(name, value):
@@ -1583,6 +1583,10 @@ class _FakeCm360Client:
         self.calls.append("profile")
         return PROFILE
 
+    def list_reports(self):
+        self.calls.append("list")
+        return []
+
     def query_dimension_values(self, dimension_name, exact_value, start_date, end_date):
         self.calls.append("dimension-values")
         self.dimension_queries.append((dimension_name, exact_value, start_date, end_date))
@@ -1635,7 +1639,7 @@ def test_truncated_daily_report_does_not_commit_and_can_retry(monkeypatch, rows)
     connector._client_instance = _FakeCm360Client(_report_csv(VALID_CSV_ROW))
     result, offset = connector.read_table("ad_report_daily", prior_offset, options)
     assert [row["report_date"] for row in result] == ["2026-08-22"]
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 @pytest.mark.parametrize("rows", [(), (VALID_CSV_ROW,)])
@@ -1649,7 +1653,7 @@ def test_complete_daily_report_commits_even_when_empty(monkeypatch, rows):
         {"sync_start_date": "2026-08-22", "sync_end_date": "2026-08-22"},
     )
     assert len(list(result)) == len(rows)
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 @pytest.mark.parametrize("native_date", ["8/22/26", "22/08/2026", "2026-08-21"])
@@ -1690,6 +1694,7 @@ def test_two_daily_reports_reuse_preflight_metadata(monkeypatch):
     )
 
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
@@ -1733,6 +1738,7 @@ def test_filtered_reports_resolve_country_once_and_reuse_it(monkeypatch):
         ("country", "United States", date(2026, 8, 22), date(2026, 8, 23))
     ]
     assert fake_client.calls == [
+        "list",
         "profile",
         "dimension-values",
         "compatible",
@@ -1932,6 +1938,7 @@ def test_daily_lifecycle_runs_in_order_and_always_deletes(monkeypatch):
 
     assert rows[0]["delivery_country"] == "United States"
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
@@ -2048,7 +2055,7 @@ def test_read_table_advances_one_atomic_day_and_then_terminates(monkeypatch):
         "initial_start": "2026-08-22",
     }
     assert list(rows_2) == [{"report_date": "2026-08-23"}]
-    assert offset_2 == {"high_watermark": "2026-08-23"}
+    assert offset_2 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert list(rows_3) == []
     assert offset_3 == offset_2
     assert extracted_dates == [date(2026, 8, 22), date(2026, 8, 23)]
@@ -2080,8 +2087,8 @@ def test_tables_keep_independent_offsets_and_upper_bounds(monkeypatch):
     )
 
     assert list(rows) == []
-    assert repeated_ad_offset == ad_offset == {"high_watermark": "2026-08-22"}
-    assert reach_offset_2 == {"high_watermark": "2026-08-23"}
+    assert repeated_ad_offset == ad_offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
+    assert reach_offset_2 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert calls == [
         ("ad_report_daily", date(2026, 8, 22)),
         ("reach_report_daily", date(2026, 8, 22)),
@@ -2109,7 +2116,7 @@ def test_request_telemetry_is_strict_and_only_emitted_when_enabled(monkeypatch):
         {"sync_start_date": "2026-08-22", "emit_request_telemetry": "true"},
     )
 
-    assert plain_offset == {"high_watermark": "2026-08-22"}
+    assert plain_offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
     assert instrumented_offset["high_watermark"] == "2026-08-22"
     assert instrumented_offset["request_telemetry"]["daily_reports_completed"] == 1
     assert set(instrumented_offset["request_telemetry"]) == {
@@ -2128,6 +2135,62 @@ def test_request_telemetry_is_strict_and_only_emitted_when_enabled(monkeypatch):
                 None,
                 {"sync_start_date": "2026-08-22", "emit_request_telemetry": invalid},
             )
+
+
+def test_daily_row_warning_threshold_warns_and_returns_the_whole_day(monkeypatch, caplog):
+    connector = _connector()
+    connector._upper_bounds = {"ad_report_daily": date(2026, 8, 22)}
+    day_rows = [{"report_date": "2026-08-22", "campaign_id": str(i)} for i in range(3)]
+    monkeypatch.setattr(connector, "_execute_daily_report", lambda *_args: day_rows)
+    options = {"sync_start_date": "2026-08-22"}
+
+    with caplog.at_level("WARNING"):
+        rows, _ = connector.read_table(
+            "ad_report_daily", None, {**options, "daily_row_warning_threshold": "2"}
+        )
+    assert list(rows) == day_rows
+    assert "exceeds daily_row_warning_threshold" in caplog.text
+    assert "count=3 threshold=2" in caplog.text
+
+    caplog.clear()
+    connector._terminal_offsets.clear()
+    with caplog.at_level("WARNING"):
+        rows, _ = connector.read_table(
+            "ad_report_daily", None, {**options, "daily_row_warning_threshold": "3"}
+        )
+    assert list(rows) == day_rows
+    assert "daily_row_warning_threshold" not in caplog.text
+
+
+def test_request_telemetry_can_be_turned_off_after_it_was_on(monkeypatch):
+    connector = _connector()
+    connector._upper_bounds = {"reach_report_daily": date(2026, 8, 22)}
+    calls = []
+
+    def execute(_table, day, _options, telemetry, _upper_bound):
+        calls.append((day, telemetry is not None))
+        return [{"report_date": day.isoformat()}]
+
+    monkeypatch.setattr(connector, "_execute_daily_report", execute)
+    on = {"sync_start_date": "2026-08-21", "emit_request_telemetry": "true"}
+    off = {"sync_start_date": "2026-08-21", "emit_request_telemetry": "false"}
+
+    _, instrumented = connector.read_table("reach_report_daily", None, on)
+    rows, plain = connector.read_table("reach_report_daily", instrumented, off)
+
+    assert "request_telemetry" in instrumented
+    assert instrumented["next_date"] == "2026-08-22"
+    assert [row["report_date"] for row in rows] == ["2026-08-22"]
+    assert plain["high_watermark"] == "2026-08-22"
+    assert "request_telemetry" not in plain
+    assert calls == [(date(2026, 8, 21), True), (date(2026, 8, 22), False)]
+
+    # A completed offset that still carries counters is also read without them.
+    completed_on = {**plain, "request_telemetry": instrumented["request_telemetry"]}
+    connector._upper_bounds["reach_report_daily"] = date(2026, 8, 23)
+    _, offset = connector.read_table("reach_report_daily", completed_on, off)
+    assert "request_telemetry" not in offset
+    assert calls[-1] == (date(2026, 8, 21), False)
 
 
 def test_instrumented_offset_rejects_missing_unknown_or_negative_counters():
@@ -2233,7 +2296,7 @@ def test_empty_daily_report_advances_normally(monkeypatch):
     rows, offset = connector.read_table("ad_report_daily", None, {"sync_start_date": "2026-08-23"})
 
     assert list(rows) == []
-    assert offset == {"high_watermark": "2026-08-23"}
+    assert offset == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
 
 
 def test_future_start_converges_without_http_calls():
@@ -2248,7 +2311,7 @@ def test_future_start_converges_without_http_calls():
     )
 
     assert list(rows_1) == []
-    assert offset_1 == {"high_watermark": "2026-08-23"}
+    assert offset_1 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert list(rows_2) == []
     assert offset_2 == offset_1
     assert connector._client_instance is None
@@ -2265,7 +2328,7 @@ def test_completed_checkpoint_never_moves_back_when_upper_bound_is_earlier():
     )
 
     assert list(rows) == []
-    assert offset == {"high_watermark": "2026-08-24"}
+    assert offset == {"high_watermark": "2026-08-24", "upper_bound": "2026-08-23"}
     assert connector._client_instance is None
 
 
@@ -2290,7 +2353,7 @@ def test_connector_spec_matches_oauth_and_option_contract():
     }
     assert spec["external_options_allowlist"] == (
         "sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,"
-        "reporting_timezone,advertiser_ids,delivery_country_codes,max_records_per_batch,"
+        "reporting_timezone,advertiser_ids,delivery_country_codes,daily_row_warning_threshold,"
         "refresh_ended_within_days,abandon_unfinished_cutoff,emit_request_telemetry"
     )
 
@@ -2320,9 +2383,8 @@ def test_source_package_dependencies_are_runtime_safe():
         project = tomllib.load(handle)
 
     dependencies = project["project"]["dependencies"]
-    assert "pydantic>=2.0.0,<3.0" in dependencies
-    assert "requests>=2.28.0,<3.0" in dependencies
-    assert "lakeflow-community-connectors>=0.1.0,<1.0" in dependencies
+    assert dependencies == ["requests>=2.28.0,<3.0", "lakeflow-community-connectors>=0.1.0,<1.0"]
+    assert "pyspark>=4.2.0.dev0,<5.0" in project["project"]["optional-dependencies"]["dev"]
     assert not any(dependency.lower().startswith("pyspark") for dependency in dependencies)
     assert not any(
         dependency.lower().startswith("google-api-python-client") for dependency in dependencies
@@ -2558,7 +2620,7 @@ def test_placement_ignores_the_pipeline_delivery_country_filter(monkeypatch):
     )
 
     assert [row["placement_id"] for row in rows] == ["500001", "500002"]
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
     assert "dimension-values" not in fake_client.calls
     assert len(inserted_reports) == 1
     assert "country" not in json.dumps(inserted_reports[0])
@@ -2583,6 +2645,7 @@ def test_placement_daily_lifecycle_has_no_country_lookup(monkeypatch):
     assert [row["placement_id"] for row in rows] == ["500001", "500002"]
     assert all("delivery_country" not in row for row in rows)
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
