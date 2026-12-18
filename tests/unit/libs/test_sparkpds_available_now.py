@@ -10,6 +10,7 @@ from databricks.labs.community_connector.interface.lakeflow_connect import Lakef
 from databricks.labs.community_connector.sources.dicomweb import _generated_dicomweb_python_source
 from databricks.labs.community_connector.sources.example import _generated_example_python_source
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+    LakeflowBatchReader,
     LakeflowPartitionedStreamReader,
     LakeflowStreamReader,
 )
@@ -29,7 +30,7 @@ class _DefaultConnector(LakeflowConnect):
         return {}
 
     def read_table(self, table_name, start_offset, table_options):
-        first = start_offset.get("seq", 0) + 1
+        first = (start_offset or {}).get("seq", 0) + 1
         return iter([{"seq": first}, {"seq": first + 1}]), {"seq": first + 1}
 
     def latest_offset(self, table_name, table_options, start_offset):
@@ -50,7 +51,10 @@ class _AvailableNowConnector(_DefaultConnector):
         return {"seq": 1}
 
     def get_partitions(self, table_name, table_options, start_offset, end_offset):
-        return []
+        return [{"seq": seq} for seq in range(start_offset["seq"] + 1, end_offset["seq"] + 1)]
+
+    def read_partition(self, table_name, partition, table_options):
+        yield {"seq": partition["seq"]}
 
     def read_table(self, table_name, start_offset, table_options):
         self.read_calls += 1
@@ -115,6 +119,24 @@ def test_other_table_on_same_connector_can_stream_without_callback():
     assert end == {"seq": 2}
     partitioned = LakeflowPartitionedStreamReader(options, _SCHEMA, connector)
     assert partitioned.latestOffset({}, ReadAllAvailable()) == {"seq": 1}
+
+
+def test_batch_read_of_opt_in_table_returns_rows_without_trigger_callback():
+    connector = _AvailableNowConnector()
+    reader = LakeflowBatchReader({"tableName": "events"}, _SCHEMA, connector)
+
+    (partition,) = reader.partitions()
+    assert [row.seq for row in reader.read(partition)] == [1, 2]
+    assert connector.read_calls == 1
+
+
+def test_fresh_partitioned_reader_reads_planned_range_without_trigger_callback():
+    connector = _AvailableNowConnector()
+    worker = LakeflowPartitionedStreamReader({"tableName": "events"}, _SCHEMA, connector)
+
+    partitions = worker.partitions({"seq": 5}, {"seq": 7})
+    assert [row.seq for part in partitions for row in worker.read(part)] == [6, 7]
+    assert connector.offset_calls == 0
 
 
 def test_fresh_simple_reader_replays_planned_rows_without_trigger_callback():

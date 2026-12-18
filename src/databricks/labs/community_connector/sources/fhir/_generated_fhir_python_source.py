@@ -2811,7 +2811,8 @@ def _build_lakeflow_source():
         if not prepared and connector.requires_trigger_available_now(table_name):
             raise ValueError(
                 f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
-                "Use .trigger(availableNow=True) or run the Lakeflow pipeline in triggered mode."
+                "The reader did not receive prepareForTriggerAvailableNow() before planning. "
+                "For Spark Structured Streaming, use .trigger(availableNow=True)."
             )
 
 

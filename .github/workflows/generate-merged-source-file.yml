@@ -2,12 +2,11 @@ name: Generate Merged Source File
 # This is needed because SDP does not support module imports for Python Data Source implementations.
 
 on:
-  pull_request_target:
-    branches: [master]
-    types: [opened, synchronize, reopened, labeled]
-    # Keep PR checks visible even when there are no sources to regenerate.
+  # Required check on every PR, even when no sources need regeneration.
+  pull_request:
   push:
     branches: [master]
+    # Keep shared paths in sync with shared_dirs in the selection step.
     paths:
       - 'tools/scripts/**'
       - 'src/databricks/labs/community_connector/interface/**'
@@ -24,39 +23,11 @@ jobs:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest
     steps:
-      # Keep the fork policy aligned with tests.yml, pylint.yml and verify-locks.yml.
-      # Only the safe-to-test event authorizes its own head SHA. Label removal on
-      # synchronize is asynchronous, so an existing label can belong to a prior SHA.
-      - name: Authorize
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO: ${{ github.repository }}
-          ACTION: ${{ github.event.action }}
-          LABEL_NAME: ${{ github.event.label.name }}
-        run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            echo "OK: push to master."
-            exit 0
-          fi
-          if [ "$HEAD_REPO" = "$BASE_REPO" ]; then
-            echo "OK: same-repo PR ($HEAD_REPO)."
-            exit 0
-          fi
-          if [ "$ACTION" = "labeled" ] && [ "$LABEL_NAME" = "safe-to-test" ]; then
-            echo "OK: fork PR was just labeled 'safe-to-test'."
-            exit 0
-          fi
-          echo "::error title=Fork PR not authorized::Apply (or re-apply) the 'safe-to-test' label to authorize CI on this commit. See CONTRIBUTING.md."
-          exit 1
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # Need full history so the diff between base and head SHAs is
-          # reachable (the default shallow clone does not include the base).
+          # On PRs the default checkout tests the merge result against its base.
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          allow-unsafe-pr-checkout: true
           persist-credentials: false
 
       # setup-uv instead of actions/setup-python: on runners with no cached Python,
@@ -77,7 +48,7 @@ jobs:
         id: sources
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           python -I - <<'PYTHON'
           import os
@@ -86,6 +57,7 @@ jobs:
 
           root = Path("src/databricks/labs/community_connector")
           sources = root / "sources"
+          # Keep these directories in sync with the push paths above.
           shared_dirs = (
               root / "interface", root / "libs", root / "sparkpds", Path("tools/scripts")
           )
