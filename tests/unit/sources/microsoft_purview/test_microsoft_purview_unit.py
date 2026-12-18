@@ -725,9 +725,10 @@ class TestTableOptionsToQueryParams:
     @pytest.mark.parametrize("table", ["data_products", "terms"])
     @pytest.mark.parametrize("value", ["dom-1,dom-2", "dom-1,", " , "])
     def test_a_comma_in_domain_id_raises_on_catalog_tables(self, monkeypatch, table, value):
-        # The API's domainId filter takes one value; only the dq_* tables take a list.
+        # The API's domainId filter takes one value; the dq_* tables take a list in
+        # root_domain_ids.
         calls = self._capture(monkeypatch)
-        with pytest.raises(ValueError, match=r"domain_id.*only the dq_\* tables"):
+        with pytest.raises(ValueError, match=r"domain_id takes one domain ID.*root_domain_ids on the dq_\* tables"):
             _drain(_connector().read_table(table, {}, {"domain_id": value}))
         assert calls == []
 
@@ -751,7 +752,13 @@ class TestConnectorSpec:
         spec = yaml.safe_load((Path(mp.__file__).parent / "connector_spec.yaml").read_text())
         allowlist = spec["external_options_allowlist"].split(",")
         assert allowlist == [
-            "domain_id", "parent_id", "keyword", "order_by", "write_only", "page_size"
+            "domain_id",
+            "parent_id",
+            "keyword",
+            "order_by",
+            "write_only",
+            "page_size",
+            "root_domain_ids",
         ]
 
 
@@ -1243,18 +1250,18 @@ class TestDataQualityTables:
         assert [r["assetId"] for r in rest] == ["cat-2"]
         lines = [r.getMessage() for r in caplog.records if "Microsoft Purview dq_" in r.getMessage()]
         assert lines == [
-            "Microsoft Purview dq_rules: domain_id=all domains=2 "
+            "Microsoft Purview dq_rules: root_domain_ids=all domains=2 "
             "data_products=1 assets=2 not_found=0 rows=2"
         ]
 
     def test_each_read_logs_its_counts(self, caplog):
         routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/snapshots$": _missing})
-        assert self._dq_log(caplog, _dq(routes), "dq_rule_results", domain_id=_DOM) == [
-            f"Microsoft Purview dq_rule_results: domain_id={_DOM} domains=2 "
+        assert self._dq_log(caplog, _dq(routes), "dq_rule_results", root_domain_ids=_DOM) == [
+            f"Microsoft Purview dq_rule_results: root_domain_ids={_DOM} domains=2 "
             "data_products=1 assets=1 not_found=1 rows=0"
         ]
 
-    def test_the_log_counts_catalog_404s_and_says_all_without_domain_id(self, caplog):
+    def test_the_log_counts_catalog_404s_and_says_all_without_root_domain_ids(self, caplog):
         def data_asset(url, params):
             if url.endswith("/cat-gone"):
                 return _not_found("DataCatalogNotFoundError")
@@ -1263,7 +1270,7 @@ class TestDataQualityTables:
         relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-gone"}]}
         conn = _dq(_routes(**{"relationships$": _ok(relationships), "dataAssets/": data_asset}))
         assert self._dq_log(caplog, conn, "dq_assets") == [
-            "Microsoft Purview dq_assets: domain_id=all domains=2 "
+            "Microsoft Purview dq_assets: root_domain_ids=all domains=2 "
             "data_products=1 assets=2 not_found=1 rows=2"
         ]
 
@@ -1302,7 +1309,7 @@ class TestDataQualityTables:
                 }
             )
         )
-        ids = {r["assetId"] for r in _read(conn, "dq_assets", domain_id=_SUB)}
+        ids = {r["assetId"] for r in _read(conn, "dq_assets", root_domain_ids=_SUB)}
         assert ids == {_CAT, "a1", "a2"}
         calls = list(conn._session.to("/assets$"))
         assert all(
@@ -1329,11 +1336,11 @@ class TestDataQualityTables:
         with pytest.raises(RuntimeError, match="unrecognized dq_rules response"):
             _read(conn, "dq_rules")
 
-    def test_domain_id_reads_its_subdomains(self):
+    def test_root_domain_ids_reads_its_subdomains(self):
         # Live: the dataProducts domainId filter is exact, and products made in a
         # subdomain are listed only under it.
         conn = _dq()
-        rows = _read(conn, "dq_rules", domain_id=_DOM)
+        rows = _read(conn, "dq_rules", root_domain_ids=_DOM)
         assert [r["businessDomainId"] for r in rows] == [_SUB]
         assert [p["domainId"] for _, p in conn._session.to("dataProducts$")] == [_DOM, _SUB]
 
@@ -1360,7 +1367,7 @@ class TestDataQualityTables:
     def test_an_asset_with_no_rules_answers_an_empty_list(self, caplog):
         routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([])})
         assert self._dq_log(caplog, _dq(routes), "dq_rules") == [
-            "Microsoft Purview dq_rules: domain_id=all domains=2 "
+            "Microsoft Purview dq_rules: root_domain_ids=all domains=2 "
             "data_products=1 assets=1 not_found=0 rows=0"
         ]
 
@@ -1512,7 +1519,7 @@ class TestDataQualityTables:
             ("prod-2", "cat-1", rule_id),
         }
 
-    def test_domain_id_reaches_a_grandchild_domain(self):
+    def test_root_domain_ids_reaches_a_grandchild_domain(self):
         domains = [
             {"id": _DOM},
             {"id": _SUB, "parentId": _DOM},
@@ -1528,7 +1535,7 @@ class TestDataQualityTables:
         conn = _dq(
             _routes(**{"businessdomains": _ok({"value": domains}), "dataProducts$": products})
         )
-        rows = _read(conn, "dq_rules", domain_id=_DOM)
+        rows = _read(conn, "dq_rules", root_domain_ids=_DOM)
         assert {(r["businessDomainId"], r["dataProductId"]) for r in rows} == {
             ("grand-1", "prod-g")
         }
@@ -1553,7 +1560,7 @@ class TestDataQualityTables:
             {"id": "other-sub", "parentId": "other-1"},
         ]
         conn = _dq(_routes(**{"businessdomains": _ok({"value": domains})}))
-        _read(conn, "dq_rules", domain_id=value)
+        _read(conn, "dq_rules", root_domain_ids=value)
         products = [p["domainId"] for _, p in conn._session.to("dataProducts$")]
         asset_lists = [
             u.split("/business-domains/")[1].split("/")[0] for u, _ in conn._session.to("/assets$")
@@ -1564,18 +1571,29 @@ class TestDataQualityTables:
     @pytest.mark.parametrize("value", ["no-such-domain", f"{_DOM},no-such-domain"])
     def test_an_unknown_root_raises(self, value):
         conn = _dq()
-        with pytest.raises(ValueError, match="domain_id.*'no-such-domain'"):
-            _read(conn, "dq_rules", domain_id=value)
+        with pytest.raises(ValueError, match="root_domain_ids.*'no-such-domain'"):
+            _read(conn, "dq_rules", root_domain_ids=value)
         assert conn._session.to("dataProducts$") == []
 
     @pytest.mark.parametrize("value", [",", " , "])
-    def test_a_domain_id_without_ids_raises(self, value):
-        with pytest.raises(ValueError, match="domain_id"):
-            _read(_dq(), "dq_rules", domain_id=value)
+    def test_root_domain_ids_without_ids_raises_before_any_request(self, value):
+        conn = _dq()
+        with pytest.raises(ValueError, match="root_domain_ids has no domain ID"):
+            conn.read_table("dq_rules", {}, {"root_domain_ids": value})
+        assert conn._session.calls == []
+
+    @pytest.mark.parametrize("table", _DQ_TABLES)
+    @pytest.mark.parametrize("value", [_DOM, f"{_DOM},{_SUB}", ""])
+    def test_domain_id_on_a_dq_table_fails_before_any_request(self, table, value):
+        conn = _dq()
+        with pytest.raises(ValueError, match="root_domain_ids") as err:
+            conn.read_table(table, {}, {"domain_id": value})
+        assert str(err.value).startswith(f"domain_id is not an option of {table}")
+        assert conn._session.calls == []
 
     def test_the_log_line_shows_the_roots(self, caplog):
-        (line,) = self._dq_log(caplog, _dq(), "dq_rules", domain_id=f" {_SUB} , {_DOM} ")
-        assert line.startswith(f"Microsoft Purview dq_rules: domain_id={_SUB},{_DOM} domains=2 ")
+        (line,) = self._dq_log(caplog, _dq(), "dq_rules", root_domain_ids=f" {_SUB} , {_DOM} ")
+        assert line.startswith(f"Microsoft Purview dq_rules: root_domain_ids={_SUB},{_DOM} domains=2 ")
 
     def test_empty_relationship_page_with_next_link_is_followed(self):
         link = "https://x/datagovernance/catalog/dataProducts/prod-1/relationships?page=2"
@@ -1675,26 +1693,26 @@ class TestDataQualityThroughSimulator:
     def test_complete_primary_keys(self, table):
         expected = _sim_ids()[table]
         assert self._read_all(table) == expected
-        assert self._read_all(table, domain_id=_ROOT1) == self._in({_ROOT1, _ROOT1_SUB}, table)
-        assert self._read_all(table, domain_id=_ROOT1_SUB) == self._in({_ROOT1_SUB}, table)
-        assert self._read_all(table, domain_id=_ROOT2) == self._in({_ROOT2}, table)
+        assert self._read_all(table, root_domain_ids=_ROOT1) == self._in({_ROOT1, _ROOT1_SUB}, table)
+        assert self._read_all(table, root_domain_ids=_ROOT1_SUB) == self._in({_ROOT1_SUB}, table)
+        assert self._read_all(table, root_domain_ids=_ROOT2) == self._in({_ROOT2}, table)
 
     @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
     def test_two_roots_read_both_domains(self, table):
-        rows = self._read_rows(table, domain_id=f"{_ROOT1},{_ROOT2}")
+        rows = self._read_rows(table, root_domain_ids=f"{_ROOT1},{_ROOT2}")
         assert set(rows) == self._in({_ROOT1, _ROOT1_SUB, _ROOT2}, table)
         assert {k[0] for k in rows} == {_ROOT1, _ROOT1_SUB, _ROOT2}
 
     @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
     @pytest.mark.parametrize("value", [f"{_ROOT1},{_ROOT1_SUB}", f"{_ROOT1_SUB},{_ROOT1}"])
     def test_overlapping_roots_read_each_domain_once(self, table, value):
-        rows = self._read_rows(table, domain_id=value)
+        rows = self._read_rows(table, root_domain_ids=value)
         assert len(rows) == len(set(rows))
         assert set(rows) == self._in({_ROOT1, _ROOT1_SUB}, table)
 
     @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
     def test_whitespace_and_empty_items_are_skipped(self, table):
-        rows = self._read_rows(table, domain_id=f" {_ROOT1} , ,{_ROOT2}, ")
+        rows = self._read_rows(table, root_domain_ids=f" {_ROOT1} , ,{_ROOT2}, ")
         assert set(rows) == self._in({_ROOT1, _ROOT1_SUB, _ROOT2}, table)
 
 

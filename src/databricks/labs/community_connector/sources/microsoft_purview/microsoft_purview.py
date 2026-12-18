@@ -48,9 +48,11 @@ Incremental model:
 Data quality tables (opt-in, ``include_data_quality``; Purview Data Quality
 API ``2026-01-12-preview``):
     ``dq_assets``, ``dq_rules`` and ``dq_rule_results`` are snapshots read per
-    business domain, its subdomains included. ``domain_id`` on these tables
-    takes one or more comma-separated root domains; on ``data_products`` and
-    ``terms`` it is the API's single ``domainId`` filter. Two paths per domain:
+    business domain, its subdomains included. The table option
+    ``root_domain_ids`` takes one or more comma-separated root domains, each
+    read with its subdomains. ``domain_id`` is the API's single ``domainId``
+    filter on ``data_products`` and ``terms``, and fails on the ``dq_*``
+    tables. Two paths per domain:
 
     * Data products: each product of the domain, its data assets (catalog
       relationships), then ``.../data-products/{p}/data-assets/{a}/rules`` and
@@ -118,6 +120,7 @@ _CATALOG_BASE = "/datagovernance/catalog"
 _DQ_BASE = "/datagovernance/quality/business-domains"
 _DQ_OPTION = "include_data_quality"
 _DOMAIN_OPTION = "domain_id"
+_ROOTS_OPTION = "root_domain_ids"
 _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
 _RULE_FIELDS = ("id", "name", "description", "type", "status")
 _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
@@ -128,13 +131,13 @@ def _enabled(value: Any) -> bool:
 
 
 def _domain_roots(value: Any) -> list[str]:
-    """``domain_id`` of a ``dq_*`` table: one or more comma-separated domain IDs,
-    trimmed, empty items skipped, each once. None and "" mean every domain."""
+    """``root_domain_ids`` of a ``dq_*`` table: one or more comma-separated domain
+    IDs, trimmed, empty items skipped, each once. None and "" mean every domain."""
     if value is None or str(value) == "":
         return []
     roots = list(dict.fromkeys(p.strip() for p in str(value).split(",") if p.strip()))
     if not roots:
-        raise ValueError(f"{_DOMAIN_OPTION} has no domain ID: {value!r}")
+        raise ValueError(f"{_ROOTS_OPTION} has no domain ID: {value!r}")
     return roots
 
 
@@ -144,7 +147,8 @@ def _single_domain(value: str) -> str:
     if "," in value:
         raise ValueError(
             f"{_DOMAIN_OPTION} takes one domain ID on data_products and terms, got "
-            f"{value!r}; only the dq_* tables accept a comma-separated list"
+            f"{value!r}; to read several domains with their subdomains, use "
+            f"{_ROOTS_OPTION} on the dq_* tables"
         )
     return value
 
@@ -346,7 +350,14 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
     ) -> tuple[Iterator[dict], dict]:
         """Read a DQ table as a snapshot. The options are checked here, before any
         request; the rows are read as the iterator is consumed."""
-        roots = _domain_roots(table_options.get(_DOMAIN_OPTION))
+        if _DOMAIN_OPTION in table_options:
+            # domain_id is one exact ID on data_products and terms; the dq_* tables
+            # read whole subtrees, so they take their own option.
+            raise ValueError(
+                f"{_DOMAIN_OPTION} is not an option of {table_name}; use {_ROOTS_OPTION}, "
+                "one or more comma-separated domain IDs, each read with its subdomains"
+            )
+        roots = _domain_roots(table_options.get(_ROOTS_OPTION))
         return self._dq_records(table_name, roots), {}
 
     def _dq_records(self, table_name: str, roots: list[str]) -> Iterator[dict[str, Any]]:
@@ -369,7 +380,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     row_keys.add(row_key)
                     yield rec
         _LOG.info(
-            "Microsoft Purview %s: domain_id=%s domains=%d data_products=%d assets=%d "
+            "Microsoft Purview %s: root_domain_ids=%s domains=%d data_products=%d assets=%d "
             "not_found=%d rows=%d",
             table_name,
             ",".join(roots) or "all",
@@ -498,7 +509,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         unknown = [r for r in roots if r not in {d.get("id") for d in domains}]
         if unknown:
             raise ValueError(
-                f"{_DOMAIN_OPTION}: unknown business domain "
+                f"{_ROOTS_OPTION}: unknown business domain "
                 f"{', '.join(repr(r) for r in unknown)}"
             )
         ordered: list[str] = []
