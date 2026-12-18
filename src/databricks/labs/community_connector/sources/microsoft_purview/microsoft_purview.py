@@ -347,32 +347,41 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
     def _read_dq(
         self, table_name: str, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Read a DQ table as a snapshot, one row per primary key; each scope once."""
+        """Read a DQ table as a snapshot. The options are checked here, before any
+        request; the rows are read as the iterator is consumed."""
+        roots = _domain_roots(table_options.get(_DQ_OPTION_DOMAIN))
+        return self._dq_records(table_name, roots), {}
+
+    def _dq_records(self, table_name: str, roots: list[str]) -> Iterator[dict[str, Any]]:
+        """Yield each row as it is read, one per primary key; each scope once. Only
+        the primary keys are kept, and the summary is logged at the end."""
         keys = TABLE_METADATA[table_name]["primary_keys"]
-        rows: dict[tuple, dict[str, Any]] = {}
+        row_keys: set[tuple] = set()
         seen: set[tuple] = set()
         fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
         counts: Counter = Counter()
-        for scope in self._dq_scopes(table_options, counts):
+        for scope in self._dq_scopes(roots, counts):
             scope_key = tuple(scope[k] for k in _DQ_SCOPE)
             if scope_key in seen:
                 continue
             seen.add(scope_key)
             counts["assets"] += 1
             for rec in self._dq_rows(table_name, scope, fqns, counts):
-                rows.setdefault(tuple(rec[k] for k in keys), rec)
+                row_key = tuple(rec[k] for k in keys)
+                if row_key not in row_keys:
+                    row_keys.add(row_key)
+                    yield rec
         _LOG.info(
             "Microsoft Purview %s: domain_id=%s domains=%d data_products=%d assets=%d "
             "not_found=%d rows=%d",
             table_name,
-            ",".join(_domain_roots(table_options.get(_DQ_OPTION_DOMAIN))) or "all",
+            ",".join(roots) or "all",
             counts["domains"],
             counts["products"],
             counts["assets"],
             counts["not_found"],
-            len(rows),
+            len(row_keys),
         )
-        return iter(list(rows.values())), {}
 
     def _dq_rows(
         self,
@@ -427,14 +436,12 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 "purview_tenant_id": self.tenant_id,
             }
 
-    def _dq_scopes(
-        self, table_options: dict[str, str], counts: Counter
-    ) -> Iterator[dict[str, Any]]:
+    def _dq_scopes(self, roots: list[str], counts: Counter) -> Iterator[dict[str, Any]]:
         """Yield one scope per data asset: each domain's data products first, then
         the domain's assets outside any data product. Counts domains and products."""
         seen_products: set[str] = set()
         dq_params = {"api-version": DQ_API_VERSION}
-        domains = self._dq_domains(table_options)
+        domains = self._dq_domains(roots)
         counts["domains"] = len(domains)
         for domain in domains:
             params = {"api-version": API_VERSION, "top": str(self._page_size), "domainId": domain}
@@ -476,11 +483,10 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                         f"/data-assets/{quote(raw['assetId'], safe='')}",
                     }
 
-    def _dq_domains(self, table_options: dict[str, str]) -> list[str]:
-        """Every business domain, or each ``domain_id`` root and the subdomains
-        below it, in the order given and each domain once (data products made in
-        a subdomain are listed only under it). An unknown root raises."""
-        roots = _domain_roots(table_options.get(_DQ_OPTION_DOMAIN))
+    def _dq_domains(self, roots: list[str]) -> list[str]:
+        """Every business domain, or each root and the subdomains below it, in
+        the order given and each domain once (data products made in a subdomain
+        are listed only under it). An unknown root raises."""
         url = f"{self.endpoint}{_CATALOG_BASE}/businessdomains"
         domains = list(
             next_link_paginate(self._session, url, {"api-version": API_VERSION}, "business_domains")

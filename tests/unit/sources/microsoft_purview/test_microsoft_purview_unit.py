@@ -1177,6 +1177,29 @@ class TestDataQualityTables:
             _read(conn, table, **table_options)
         return [r.getMessage() for r in caplog.records if "Microsoft Purview dq_" in r.getMessage()]
 
+    def test_rows_are_yielded_as_read_and_logged_at_the_end(self, caplog):
+        # The first row arrives before the last scope is requested, and the
+        # summary line is logged only when the iterator is exhausted.
+        relationships = {"value": [{"entityId": _CAT}, {"entityId": "cat-2"}]}
+        conn = _dq(_routes(**{"relationships$": _ok(relationships)}))
+        with caplog.at_level("INFO", logger=mp.__name__):
+            records, offset = conn.read_table("dq_rules", {}, {})
+            first = next(records)
+            assert (first["assetId"], first["id"]) == (_CAT, "rule-1")
+            assert [u for u, _ in conn._session.to("/rules$")] == [
+                f"{DEFAULT_ENDPOINT}/datagovernance/quality/business-domains/{_SUB}"
+                f"/data-products/{_PROD}/data-assets/{_CAT}/rules"
+            ]
+            assert not [r for r in caplog.records if "Microsoft Purview dq_" in r.getMessage()]
+            rest = list(records)
+        assert offset == {}
+        assert [r["assetId"] for r in rest] == ["cat-2"]
+        lines = [r.getMessage() for r in caplog.records if "Microsoft Purview dq_" in r.getMessage()]
+        assert lines == [
+            "Microsoft Purview dq_rules: domain_id=all domains=2 "
+            "data_products=1 assets=2 not_found=0 rows=2"
+        ]
+
     def test_each_read_logs_its_counts(self, caplog):
         routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/snapshots$": _missing})
         assert self._dq_log(caplog, _dq(routes), "dq_rule_results", domain_id=_DOM) == [
