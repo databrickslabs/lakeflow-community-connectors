@@ -425,11 +425,13 @@ class TestRetryAndErrors:
         assert message.endswith('{"error": "Forbidden"}')
         assert "?" not in message and "skipToken" not in message and "api-version" not in message
 
-    def test_other_errors_keep_the_status_and_text_only(self):
+    def test_other_errors_name_the_url_without_its_query(self):
         session = _Session([_Resp(status=400, text="bad request")])
         with pytest.raises(RuntimeError) as err:
             api_get(session, "https://x/terms?skip=0", None, "terms")
-        assert str(err.value) == "Microsoft Purview API error for terms: 400 bad request"
+        assert str(err.value) == (
+            "Microsoft Purview API error for terms: 400 from https://x/terms. bad request"
+        )
 
 
 # --------------------------------------------------------------------------- #

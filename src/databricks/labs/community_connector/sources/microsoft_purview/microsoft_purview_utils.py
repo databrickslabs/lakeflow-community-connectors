@@ -89,8 +89,8 @@ def api_get(
     ``DataCatalogNotFoundError`` for a deleted data asset. Any other 404 (live,
     a wrong route answers with an empty body) raises, because reading it as
     empty would delete a snapshot's rows. A 200 whose JSON body is ``null``
-    raises too, so ``None`` always means a recognized "not found". A 401, a 403
-    and those errors name the URL, without its query string. A 401 or 403 says
+    raises too, so ``None`` always means a recognized "not found". Every error
+    names the URL, without its query string. A 401 or 403 says
     the token may lack ``auth_hint``; the ``dq_*`` calls pass ``DQ_AUTH_HINT``.
     """
     response = request_with_retry(session, url, params, timeout=timeout)
@@ -110,8 +110,8 @@ def api_get(
         )
     if response.status_code != 200:
         raise RuntimeError(
-            f"Microsoft Purview API error for {label}: "
-            f"{response.status_code} {response.text}"
+            f"Microsoft Purview API error for {label}: {response.status_code} from "
+            f"{_without_query(url)}. {response.text}"
         )
     body = response.json()
     if body is None:
