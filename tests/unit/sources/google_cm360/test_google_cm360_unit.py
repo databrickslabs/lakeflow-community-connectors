@@ -2383,9 +2383,8 @@ def test_source_package_dependencies_are_runtime_safe():
         project = tomllib.load(handle)
 
     dependencies = project["project"]["dependencies"]
-    assert "pydantic>=2.0.0,<3.0" in dependencies
-    assert "requests>=2.28.0,<3.0" in dependencies
-    assert "lakeflow-community-connectors>=0.1.0,<1.0" in dependencies
+    assert dependencies == ["requests>=2.28.0,<3.0", "lakeflow-community-connectors>=0.1.0,<1.0"]
+    assert "pyspark>=4.2.0.dev0,<5.0" in project["project"]["optional-dependencies"]["dev"]
     assert not any(dependency.lower().startswith("pyspark") for dependency in dependencies)
     assert not any(
         dependency.lower().startswith("google-api-python-client") for dependency in dependencies
