@@ -794,3 +794,28 @@ def test_scope_change_before_the_cutoff_finished_names_the_option():
     changed = {**OPTIONS, "advertiser_ids": '["8"]'}
     with pytest.raises(ValueError, match="changed before cutoff 2026-10-13 finished: advertiser_ids"):
         source_with(campaigns(3)).latest_offset(TABLE, changed, discovered)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"sync_end_date": "2026-10-12"}, "partition cutoff differs from configured cutoff"),
+    ({"advertiser_ids": '["8"]'}, "changed before cutoff 2026-10-13 finished: advertiser_ids"),
+])
+def test_options_changed_between_planning_and_replay_are_rejected(change, message):
+    source = source_with(campaigns(2))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    planned = source.latest_offset(TABLE, OPTIONS, discovered)
+    replay = source_with(campaigns(2))
+    with pytest.raises(ValueError, match=message):
+        replay.get_partitions(TABLE, {**OPTIONS, **change}, discovered, planned)
+    replay._period_export.assert_not_called()
+
+
+def test_cutoff_changed_after_partitions_were_created_is_rejected_by_the_read():
+    source = source_with(campaigns(2))
+    discovered = source.latest_offset(TABLE, OPTIONS, {})
+    (part,) = source.get_partitions(
+        TABLE, OPTIONS, discovered, source.latest_offset(TABLE, OPTIONS, discovered))
+    executor = source_with([])
+    with pytest.raises(ValueError, match="boundaries or deadline are invalid"):
+        executor.read_partition(TABLE, part, {**OPTIONS, "sync_end_date": "2026-10-12"})
+    executor._period_export.assert_not_called()
