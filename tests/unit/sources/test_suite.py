@@ -76,6 +76,12 @@ class _DrainError(Exception):
 # the value is the violation message, or None when every batch advanced.
 _OFFSET_ADVANCE_FROM_TERMINATION: Dict[tuple, Optional[str]] = {}
 
+def _did_not_advance(records, start_json: str, end_json: str) -> bool:
+    """The offset-advance rule shared by the termination and offset checks: a
+    call that returned records must not return its start offset."""
+    return bool(records) and end_json == start_json
+
+
 # Returned by a check's per-table validator when the read produced no records,
 # so there was nothing to check (neither a pass nor a failure).
 _NOTHING_CHECKED = "<no records to check>"
@@ -807,7 +813,7 @@ class LakeflowConnectTests:
                 # Record the offset-advance result from these same calls so
                 # test_read_offset_advances_with_records can reuse it.
                 any_records = any_records or bool(records)
-                if advance_err is None and records and end_json == start_json:
+                if advance_err is None and _did_not_advance(records, start_json, end_json):
                     advance_err = self._offset_not_advanced(table, "read_table", i, end_json)
         except _DrainError as e:
             return str(e)
@@ -991,7 +997,7 @@ class LakeflowConnectTests:
         any_records = False
         for i, start_json, records, _offset, end_json in self._drain_read_offsets(table, read_fn):
             any_records = any_records or bool(records)
-            if records and end_json == start_json:
+            if _did_not_advance(records, start_json, end_json):
                 return self._offset_not_advanced(table, read_fn.__name__, i, end_json)
         return None if any_records else _NOTHING_CHECKED
 
@@ -1030,8 +1036,10 @@ class LakeflowConnectTests:
         fields that aren't in the raw corpus (so keys can't be compared) does
         it fall back to comparing distinct counts.
 
-        Snapshot tables are read once from a ``None`` offset, as production
-        reads them; incremental tables are drained from ``{}``.
+        Snapshot tables are read as production reads them: once from a ``None``
+        offset, or across pages with ``read_whole_table`` when
+        ``batch_read_follows_offsets`` is true. Incremental tables are drained
+        from ``{}``.
 
         Simulate mode only, and only for tables whose corpus file is named
         after the table. An empty drain isn't checked (the default read

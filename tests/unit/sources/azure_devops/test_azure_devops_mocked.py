@@ -402,6 +402,15 @@ def test_workitems_fraction_padding_matters(conn):
     assert offset["watermarks"]["proj1"] == "2024-01-03T10:00:00.5Z"
 
 
+def test_workitems_ids_key_is_stable_for_equal_numbers(conn):
+    """"1" and "01" sort as equal numbers; the text breaks the tie, so the saved
+    ids key is the same whatever order the option lists them in."""
+    conn._session.get.return_value = _response(json_body=_items((1, "2024-01-01T10:00:00Z")))
+    _, a = conn._read_workitems({}, {"project": "proj1", "ids": "1,01"})
+    _, b = conn._read_workitems({}, {"project": "proj1", "ids": "01,1"})
+    assert a["ids"] == b["ids"] == "01,1"
+
+
 @pytest.mark.parametrize("ids", [",", " , ,"])
 def test_workitems_ids_with_no_ids_raises_instead_of_reading_everything(conn, ids):
     with pytest.raises(ValueError, match="lists no work item IDs"):

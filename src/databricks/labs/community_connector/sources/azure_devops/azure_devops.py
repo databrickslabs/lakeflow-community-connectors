@@ -57,9 +57,9 @@ def _changed_date_key(value: str | None) -> tuple[datetime, int] | None:
     return parsed.astimezone(timezone.utc), int((fraction or "").ljust(9, "0")[:9])
 
 
-def _id_sort_key(value: str) -> tuple[int, str]:
+def _id_sort_key(value: str) -> tuple[int, int, str]:
     """Sort numeric work item ids numerically, anything else after them."""
-    return (0, f"{int(value):020d}") if value.isdecimal() else (1, value)
+    return (0, int(value), "") if value.isdecimal() else (1, 0, value)
 
 
 class AzureDevopsLakeflowConnect(LakeflowConnect):
@@ -900,7 +900,12 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         """
         explicit_ids = table_options.get("ids")
         id_list = (
-            sorted({i.strip() for i in explicit_ids.split(",") if i.strip()}, key=_id_sort_key)
+            # The text breaks ties ("1" vs "01") so the order, and the saved
+            # ``ids`` key, are the same on every run.
+            sorted(
+                {i.strip() for i in explicit_ids.split(",") if i.strip()},
+                key=lambda v: (_id_sort_key(v), v),
+            )
             if explicit_ids
             else None
         )
@@ -915,7 +920,7 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
         # Filter on System.TeamProject only when every project is read (by
         # name). With ``project`` set it may be an ID, which can't be compared
         # with the item's project name, so an ID from another project is kept
-        # under the configured project, as on master (name resolution: #360).
+        # under the configured project (name resolution: #360).
         match_project = not self._resolve_project(table_options)
 
         start_offset = start_offset or {}
@@ -1136,7 +1141,9 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
                     f"workitem_revisions: the reporting API returned "
                     f"{len(data['values'])} revision(s) for project {project!r} with no "
                     "continuationToken, top-level or in nextLink, so no resume point or "
-                    "watermark can be saved. Please report this response shape."
+                    "watermark can be saved. Please report this response shape. To keep "
+                    "reading the other projects meanwhile, set the table's `project` option "
+                    "to each of them in turn."
                 )
             if not is_last_batch and next_token:
                 # Mid-pagination — resume this project on the next call.
