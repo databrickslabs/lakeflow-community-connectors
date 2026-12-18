@@ -112,5 +112,9 @@
       "provisioningState": "Succeeded"
     },
     "isMigrated": false
+  },
+  {
+    "id": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a99",
+    "deleted": true
   }
 ]

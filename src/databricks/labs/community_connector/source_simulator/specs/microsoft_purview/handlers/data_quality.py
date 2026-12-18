@@ -12,8 +12,11 @@ Pages hold ``PAGE_SIZE`` records.
 * ``GET /datagovernance/catalog/dataProducts/{p}/relationships`` ->
   ``{"value": [...], "nextLink"?}``: the ``data_product_relationships`` rows
   of product ``p``, paged by an absolute ``nextLink``, with the total ``count``.
-* ``GET /datagovernance/catalog/dataAssets/{a}`` -> the ``data_assets`` record,
-  or a 404 with the live ``DataCatalogNotFoundError`` body.
+* ``GET /datagovernance/catalog/dataAssets/{a}`` -> the ``data_assets`` record;
+  a 404 with the live ``DataCatalogNotFoundError`` body for a record marked
+  ``"deleted": true``; for any other ID, a record with every live top-level
+  key, generic values and the requested ID, because the live validator sends
+  live asset IDs that the corpus doesn't hold.
 * ``GET .../business-domains/{d}/assets`` -> ``{"continuationToken": ...,
   "response": [...]}``, the live shape (Microsoft documents ``{value,
   nextLink}``): the ``dq_assets`` rows of domain ``d`` and ``dataProductId``.
@@ -107,14 +110,41 @@ def serve_relationships(prep: PreparedRequest, spec, corpus) -> Response:  # noq
     return _respond(prep, body)
 
 
+def _data_asset_template(asset: str) -> dict[str, Any]:
+    """A catalog data asset with the live top-level keys and generic values."""
+    stamp = "2026-01-01T00:00:00Z"
+    return {
+        "id": asset,
+        "name": "data_asset",
+        "type": "General",
+        "source": {
+            "type": "DataMap",
+            "assetId": ZERO,
+            "assetType": "databricks_table",
+            "fqn": f"databricks://{ZERO}/catalogs/catalog/schemas/schema/tables/table",
+        },
+        "systemData": {
+            "createdAt": stamp,
+            "createdBy": ZERO,
+            "lastModifiedAt": stamp,
+            "lastModifiedBy": ZERO,
+            "provisioningState": "Succeeded",
+        },
+        "isMigrated": False,
+    }
+
+
 def serve_data_asset(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001
     asset = _segment(prep, "dataAssets")
     for row in corpus.get("data_assets") or []:
-        if row["id"] == asset:
-            return _respond(prep, row)
-    return _not_found(
-        prep, "DataCatalogNotFoundError", f"DataAsset with id {asset} does not exist."
-    )
+        if row["id"] != asset:
+            continue
+        if row.get("deleted"):
+            return _not_found(
+                prep, "DataCatalogNotFoundError", f"DataAsset with id {asset} does not exist."
+            )
+        return _respond(prep, row)
+    return _respond(prep, _data_asset_template(asset))
 
 
 def serve_assets(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: ARG001

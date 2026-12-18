@@ -1458,6 +1458,10 @@ def _cat(n):
     return f"7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a{n:02d}"
 
 
+# The corpus marks this catalog data asset as deleted.
+_DELETED_CAT = "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a99"
+
+
 def _dq_asset(n):
     return f"5e2b9c40-1111-4a2b-8c3d-0000000000{n:02d}"
 
@@ -1738,6 +1742,39 @@ class TestSimulatorMatchesLiveShapes:
         assert all(isinstance(d["isStagingDomain"], bool) for d in domains)
         assert set(asset) >= {"id", "isMigrated", "name", "source", "systemData"}
 
+    def test_a_data_asset_in_the_corpus_returns_its_record(self):
+        import requests
+
+        corpus = json.loads((_CORPUS / "data_assets.json").read_text())
+        (record,) = [r for r in corpus if r["id"] == _cat(1)]
+        with self._simulator():
+            resp = requests.get(f"{self._BASE}/dataAssets/{_cat(1)}", timeout=5)
+        assert resp.status_code == 200
+        assert resp.json() == record
+
+    def test_a_data_asset_marked_deleted_returns_the_live_404(self):
+        import requests
+
+        with self._simulator():
+            resp = requests.get(f"{self._BASE}/dataAssets/{_DELETED_CAT}", timeout=5)
+        assert resp.status_code == 404
+        error = resp.json()["error"]
+        assert error["code"] == "DataCatalogNotFoundError"
+        assert error["message"] == f"DataAsset with id {_DELETED_CAT} does not exist."
+
+    def test_any_other_data_asset_returns_a_record_with_the_live_keys(self):
+        # The live validator sends live asset IDs, which the corpus doesn't hold.
+        import requests
+
+        asset = "00000000-0000-0000-0000-0000000000a1"
+        with self._simulator():
+            resp = requests.get(f"{self._BASE}/dataAssets/{asset}", timeout=5)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body) == {"id", "isMigrated", "name", "source", "systemData", "type"}
+        assert body["id"] == asset
+        assert isinstance(body["source"]["fqn"], str)
+
     def test_not_found_bodies_carry_the_live_error_keys(self):
         import requests
 
@@ -1748,7 +1785,7 @@ class TestSimulatorMatchesLiveShapes:
         )
         with self._simulator():
             responses = [
-                requests.get(f"{self._BASE}/dataAssets/no-such-asset", timeout=5),
+                requests.get(f"{self._BASE}/dataAssets/{_DELETED_CAT}", timeout=5),
                 requests.get(snapshots, timeout=5),
             ]
         for resp in responses:
