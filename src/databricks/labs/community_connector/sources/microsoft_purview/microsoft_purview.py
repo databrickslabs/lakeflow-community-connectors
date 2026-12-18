@@ -45,6 +45,8 @@ Incremental model:
     governance taxonomy).
 """
 
+import hashlib
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -78,7 +80,6 @@ _LOG = logging.getLogger(__name__)
 # unit test enforces that. Answers "which version is my pipeline running?"
 CONNECTOR_VERSION = "1.0.3"
 
-DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 
 # ISO-8601 date-time split into (up-to-seconds, fraction, zone). Purview emits
 # 100-ns precision (7 fractional digits) with a trailing 'Z'.
@@ -89,10 +90,17 @@ _ISO_TS = re.compile(
 # Catalog path prefixes (relative to the data-plane endpoint).
 _CATALOG_BASE = "/datagovernance/catalog"
 
-# Optional offset key: ids of records already emitted without a parseable
-# systemData.lastModifiedAt, so they land once and aren't re-emitted. Absent
-# from offsets that never needed it, including every offset saved by 1.0.2.
-_UNCURSORED_IDS = "uncursored_ids"
+# Optional offset key: {id: fingerprint} of records emitted without a
+# parseable systemData.lastModifiedAt, so each lands once and again only when
+# its content changes. Absent from offsets that never needed it, including
+# every offset saved by 1.0.2.
+_UNCURSORED_ROWS = "uncursored_rows"
+
+
+def _fingerprint(raw: dict) -> str:
+    """Short, stable hash of a raw record's content, to notice an edit to a
+    record that has no usable cursor."""
+    return hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -311,35 +319,42 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         switch to a soft, tie-group-aware count cap like Collibra's sorted
         path.)
 
+        Records without a parseable ``lastModifiedAt`` pass both filters and
+        can't move the watermark. If no record in the read has one (a Purview
+        format change), the read raises ``RuntimeError``. Otherwise each such
+        record is emitted, with a warning, and tracked under the optional
+        ``uncursored_rows`` offset key as ``{id: content fingerprint}``: later
+        reads skip it while its content is unchanged and emit it again when it
+        changes. Only records still cursor-less in the current read are kept.
+
         Returns ``(records, end_offset)``. When nothing new is emitted, the
         offset is returned unchanged so ``end_offset == start_offset`` and the
         trigger converges.
         """
         start_offset = start_offset or {}
         since = start_offset.get("cursor")
-        already_emitted = set(start_offset.get(_UNCURSORED_IDS) or [])
-        # Compare as parsed datetimes, not strings: Purview emits a trailing 'Z'
+        # id -> fingerprint of cursor-less rows emitted earlier (see the docstring).
+        known: dict[str, str] = dict(start_offset.get(_UNCURSORED_ROWS) or {})
+        # Compare as parsed keys, not strings: Purview emits a trailing 'Z'
         # with 7 fractional digits while _init_ts (datetime.isoformat()) uses
         # '+00:00' with 6, and a string compare of mixed spellings is wrong at
         # the boundary.
-        since_dt = self._parse_ts(since)
-        init_dt = self._parse_ts(self._init_ts)
+        since_key = self._parse_ts(since)
+        init_key = self._parse_ts(self._init_ts)
 
         # Already caught up to init time — nothing new can be emitted.
-        if since_dt is not None and since_dt >= init_dt:
+        if since_key is not None and since_key >= init_key:
             return iter([]), start_offset
 
         records: list[dict[str, Any]] = []
-        max_seen = since
-        max_seen_dt = since_dt
-        # Records without a parseable cursor pass both filters, so they're
-        # emitted once and their ids recorded in the offset.
-        uncursored: dict[str, Any] = {}  # id -> raw cursor, for this batch
+        max_seen, max_seen_key = since, since_key
+        seen_now: dict[str, str] = {}  # cursor-less rows in this read
+        new_cursorless: list[Any] = []  # raw cursors of cursor-less rows emitted now
         any_parsed = False  # did any record, emitted or skipped, have a cursor?
         for raw in record_iter:
             cursor = self._record_cursor(raw)
-            cursor_dt = self._parse_ts(cursor)
-            any_parsed = any_parsed or cursor_dt is not None
+            cursor_key = self._parse_ts(cursor)
+            any_parsed = any_parsed or cursor_key is not None
             # Strict `>` boundary: skip records at or below the watermark so a
             # resumed run never re-emits the boundary record. This is required by
             # the SimpleDataSourceStreamReader contract — a non-empty batch MUST
@@ -350,50 +365,52 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             # systemData.lastModifiedAt carries sub-second (100-ns) precision (e.g.
             # 2026-09-22T20:32:33.4438881Z), so distinct records effectively never
             # share an exact cursor value.
-            if since_dt is not None and cursor_dt is not None and cursor_dt <= since_dt:
+            if since_key is not None and cursor_key is not None and cursor_key <= since_key:
                 continue
             # Init-time cap: skip records modified after the connector started.
-            if cursor_dt is not None and cursor_dt > init_dt:
+            if cursor_key is not None and cursor_key > init_key:
                 continue
 
-            if cursor_dt is None:
+            if cursor_key is None:
                 record_id = str(raw.get("id"))
-                if record_id in already_emitted:
-                    continue  # landed in an earlier batch
-                uncursored[record_id] = cursor
+                seen_now[record_id] = _fingerprint(raw)
+                if known.get(record_id) == seen_now[record_id]:
+                    continue  # landed earlier and unchanged since
+                new_cursorless.append(cursor)
             records.append(transform(raw))
-            if cursor_dt is not None and (max_seen_dt is None or cursor_dt > max_seen_dt):
-                max_seen, max_seen_dt = cursor, cursor_dt
+            if cursor_key is not None and (max_seen_key is None or cursor_key > max_seen_key):
+                max_seen, max_seen_key = cursor, cursor_key
 
-        if uncursored and not any_parsed:
+        example = "missing" if not new_cursorless or new_cursorless[0] is None else repr(
+            new_cursorless[0]
+        )
+        if new_cursorless and not any_parsed:
             # No record in the whole read had a parseable cursor: Purview
             # changed its timestamp format. Fail rather than guess.
             raise RuntimeError(
                 f"Microsoft Purview {label}: {len(records)} record(s) have no "
-                f"parseable systemData.lastModifiedAt (e.g. {next(iter(uncursored.values()))!r}), "
-                "so the offset can't advance. Purview may have changed its timestamp "
-                "format; please report this on the lakeflow-community-connectors repo."
+                f"parseable systemData.lastModifiedAt (e.g. {example}), so the offset "
+                "can't advance. Purview may have changed its timestamp format; please "
+                "report this on the lakeflow-community-connectors repo."
             )
-        progressed = max_seen_dt is not None and max_seen != since
-        if not progressed and not uncursored:
+        progressed = max_seen_key is not None and max_seen != since
+        if not progressed and not new_cursorless and seen_now == known:
             # Nothing new: return the offset unchanged so the framework sees
             # end_offset == start_offset and the trigger converges.
             return iter([]), start_offset
 
-        # A few odd rows beside normal ones are emitted now, even on a quiet
-        # table, and their ids saved, so the offset changes (a non-empty batch
-        # must advance it) and later reads skip them instead of re-emitting.
-        if uncursored:
+        if new_cursorless:
             _LOG.warning(
                 "Microsoft Purview %s: emitting %d record(s) with no parseable "
-                "systemData.lastModifiedAt (e.g. %r) once; their ids are kept in the "
-                "offset so they aren't re-emitted",
-                label, len(uncursored), next(iter(uncursored.values())),
+                "systemData.lastModifiedAt (e.g. %s); they're tracked in the offset and "
+                "emitted again only if they change",
+                label, len(new_cursorless), example,
             )
         end_offset: dict[str, Any] = {"cursor": max_seen}
-        emitted = sorted(already_emitted | set(uncursored))
-        if emitted:
-            end_offset[_UNCURSORED_IDS] = emitted
+        if seen_now:
+            # Only rows still cursor-less in this (full) read are kept, so the map
+            # can't grow past the rows that currently lack a cursor.
+            end_offset[_UNCURSORED_ROWS] = dict(sorted(seen_now.items()))
         return iter(records), end_offset
 
     @staticmethod

@@ -453,7 +453,8 @@ class TestIncrementalEngine:
         )
         assert {r["id"] for r in records} == {"a", "nocursor"}
         assert end_offset == {
-            "cursor": "2026-02-01T00:00:00+00:00", "uncursored_ids": ["nocursor"],
+            "cursor": "2026-02-01T00:00:00+00:00",
+            "uncursored_rows": {"nocursor": mp._fingerprint(_rec("nocursor", None))},
         }
 
     def test_purview_7_digit_timestamps_advance_the_offset(self):
@@ -532,7 +533,7 @@ class TestIncrementalEngine:
         start = {"cursor": "2026-05-01T00:00:00Z"}
         arrival = [_rec("nocursor", None), _rec("garbage", "not-a-timestamp")]
         with pytest.raises(RuntimeError, match=r"Microsoft Purview terms: 2 record\(s\) have no "
-                                               r"parseable systemData.lastModifiedAt \(e.g. None\)"):
+                                               r"parseable systemData.lastModifiedAt \(e.g. missing\)"):
             conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
                                         label="terms")
 
@@ -553,8 +554,10 @@ class TestIncrementalEngine:
                                             label="terms")
             )
         assert [r["id"] for r in records] == ["nocursor"]
-        assert off1 == {"cursor": "2026-05-01T00:00:00Z", "uncursored_ids": ["nocursor"]}
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z",
+                        "uncursored_rows": {"nocursor": mp._fingerprint(_rec("nocursor", None))}}
         assert "terms: emitting 1 record(s) with no parseable" in caplog.text
+        assert "(e.g. missing)" in caplog.text
 
         again, off2 = _drain(
             conn._incremental_from_iter(arrival(), off1, transform=lambda r: r, label="terms")
@@ -570,7 +573,8 @@ class TestIncrementalEngine:
             conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
         )
         assert sorted(r["id"] for r in records) == ["new", "nocursor"]
-        assert off1 == {"cursor": "2026-05-02T00:00:00Z", "uncursored_ids": ["nocursor"]}
+        fp = mp._fingerprint(_rec("nocursor", None))
+        assert off1 == {"cursor": "2026-05-02T00:00:00Z", "uncursored_rows": {"nocursor": fp}}
 
         # A later advancing batch keeps the recorded ids and doesn't re-emit them.
         later = [_rec("nocursor", None), _rec("newer", "2026-05-03T00:00:00Z")]
@@ -578,7 +582,48 @@ class TestIncrementalEngine:
             conn._incremental_from_iter(iter(later), off1, transform=lambda r: r)
         )
         assert [r["id"] for r in records2] == ["newer"]
-        assert off2 == {"cursor": "2026-05-03T00:00:00Z", "uncursored_ids": ["nocursor"]}
+        assert off2 == {"cursor": "2026-05-03T00:00:00Z", "uncursored_rows": {"nocursor": fp}}
+
+    def test_edited_cursorless_row_is_emitted_again(self):
+        """A tracked row whose content changes, with its cursor still unusable,
+        is emitted again so the edit reaches the table."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        before = {"id": "odd", "name": "v1", "systemData": {"lastModifiedAt": "not-a-date"}}
+        after = {"id": "odd", "name": "v2", "systemData": {"lastModifiedAt": "not-a-date"}}
+        _, off1 = _drain(conn._incremental_from_iter(iter([old, before]), start,
+                                                     transform=lambda r: r))
+        records, off2 = _drain(conn._incremental_from_iter(iter([old, after]), off1,
+                                                           transform=lambda r: r))
+        assert [r["name"] for r in records] == ["v2"]
+        assert off2["uncursored_rows"] == {"odd": mp._fingerprint(after)}
+
+    def test_tracked_rows_are_pruned_to_this_read(self):
+        """A row that's gone, or now has a parseable cursor, drops out of the
+        offset, so the map never outgrows the rows that currently lack one."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z",
+                 "uncursored_rows": {"gone": "x", "fixed": "y"}}
+        arrival = [_rec("fixed", "2026-04-01T00:00:00Z")]  # now has an old cursor
+        records, off1 = _drain(conn._incremental_from_iter(iter(arrival), start,
+                                                           transform=lambda r: r))
+        assert records == []
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z"}  # pruned, so it changed
+        again, off2 = _drain(conn._incremental_from_iter(iter(arrival), off1,
+                                                         transform=lambda r: r))
+        assert again == [] and off2 == off1  # then converges
+
+    def test_pruning_keeps_rows_still_cursorless(self):
+        conn = _connector()
+        odd = _rec("odd", None)
+        start = {"cursor": "2026-05-01T00:00:00Z",
+                 "uncursored_rows": {"gone": "x", "odd": mp._fingerprint(odd)}}
+        records, end_offset = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), odd]), start, transform=lambda r: r))
+        assert records == []  # "odd" is unchanged, so it isn't re-emitted
+        assert end_offset == {"cursor": "2026-05-01T00:00:00Z",
+                              "uncursored_rows": {"odd": mp._fingerprint(odd)}}
 
     def test_offset_saved_by_1_0_2_resumes_unchanged(self):
         """Offsets saved before this change have only ``cursor``."""
