@@ -294,10 +294,11 @@ def _read_telemetry(
 ) -> tuple[dict | None, RequestTelemetry | None]:
     if not start_offset or "request_telemetry" not in start_offset:
         return start_offset, RequestTelemetry() if enabled else None
-    telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
     state_offset = {key: value for key, value in start_offset.items() if key != "request_telemetry"}
     if not enabled:
-        raise ValueError("emit_request_telemetry cannot be disabled for an instrumented offset")
+        # Drop the counters and keep the read position, so the option can be turned off.
+        return state_offset, None
+    telemetry = RequestTelemetry.from_dict(start_offset["request_telemetry"])
     if "next_date" not in state_offset:
         telemetry = RequestTelemetry()
     return state_offset, telemetry

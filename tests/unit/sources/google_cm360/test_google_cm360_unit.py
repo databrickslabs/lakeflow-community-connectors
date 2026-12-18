@@ -2130,6 +2130,37 @@ def test_request_telemetry_is_strict_and_only_emitted_when_enabled(monkeypatch):
             )
 
 
+def test_request_telemetry_can_be_turned_off_after_it_was_on(monkeypatch):
+    connector = _connector()
+    connector._upper_bounds = {"reach_report_daily": date(2026, 8, 22)}
+    calls = []
+
+    def execute(_table, day, _options, telemetry, _upper_bound):
+        calls.append((day, telemetry is not None))
+        return [{"report_date": day.isoformat()}]
+
+    monkeypatch.setattr(connector, "_execute_daily_report", execute)
+    on = {"sync_start_date": "2026-08-21", "emit_request_telemetry": "true"}
+    off = {"sync_start_date": "2026-08-21", "emit_request_telemetry": "false"}
+
+    _, instrumented = connector.read_table("reach_report_daily", None, on)
+    rows, plain = connector.read_table("reach_report_daily", instrumented, off)
+
+    assert "request_telemetry" in instrumented
+    assert instrumented["next_date"] == "2026-08-22"
+    assert [row["report_date"] for row in rows] == ["2026-08-22"]
+    assert plain["high_watermark"] == "2026-08-22"
+    assert "request_telemetry" not in plain
+    assert calls == [(date(2026, 8, 21), True), (date(2026, 8, 22), False)]
+
+    # A completed offset that still carries counters is also read without them.
+    completed_on = {**plain, "request_telemetry": instrumented["request_telemetry"]}
+    connector._upper_bounds["reach_report_daily"] = date(2026, 8, 23)
+    _, offset = connector.read_table("reach_report_daily", completed_on, off)
+    assert "request_telemetry" not in offset
+    assert calls[-1] == (date(2026, 8, 21), False)
+
+
 def test_instrumented_offset_rejects_missing_unknown_or_negative_counters():
     telemetry = RequestTelemetry().as_dict()
     invalid_values = [

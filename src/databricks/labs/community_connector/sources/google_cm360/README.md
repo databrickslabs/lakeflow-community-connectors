@@ -177,7 +177,7 @@ Omitting `delivery_country_codes` allows the daily campaign tables to return oth
 
 With `emit_request_telemetry` set to `true`, daily offsets include a `request_telemetry` object containing HTTP attempt/retry counts, response/retry counts by status, file-poll calls, transport errors, and daily reports completed with successful cleanup. These are counters only, not report rows, identifiers, credentials or response bodies. The connector does not send them to a separate telemetry service or add columns to destination tables.
 
-Counters accumulate while resuming an in-progress checkpoint and reset when a new read starts from a completed checkpoint. Once a daily checkpoint contains `request_telemetry`, keep the option enabled when resuming it; changing it to `false` raises an error. Enabling the option on a checkpoint that has no counters is supported. Both period tables ignore this option and return no telemetry.
+Counters accumulate while resuming an in-progress checkpoint and reset when a new read starts from a completed checkpoint. The option can be turned on or off at any time: turning it off drops the counters from the next checkpoint and keeps the read position, and turning it on starts counting from zero. Both period tables ignore this option and return no telemetry.
 
 ## Data Type Mapping
 
