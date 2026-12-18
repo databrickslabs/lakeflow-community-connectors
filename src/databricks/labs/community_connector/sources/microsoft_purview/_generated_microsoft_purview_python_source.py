@@ -994,6 +994,8 @@ def register_lakeflow_source(spark):
     ########################################################
 
     DEFAULT_TIMEOUT = 30  # seconds
+    AUTH_HINT = "the needed role"
+    DQ_AUTH_HINT = "a Data Quality role on the governance domain"
 
 
     def request_with_retry(
@@ -1033,6 +1035,7 @@ def register_lakeflow_source(spark):
         label: str,
         timeout: int = DEFAULT_TIMEOUT,
         missing_ok: bool = False,
+        auth_hint: str = AUTH_HINT,
     ) -> Any:
         """GET and return parsed JSON, raising RuntimeError on non-200 responses.
 
@@ -1042,8 +1045,9 @@ def register_lakeflow_source(spark):
         ``DataCatalogNotFoundError`` for a deleted data asset. Any other 404 (live,
         a wrong route answers with an empty body) raises, because reading it as
         empty would delete a snapshot's rows. A 200 whose JSON body is ``null``
-        raises too, so ``None`` always means a recognized "not found". A 401, a 403
-        and those errors name the URL, without its query string.
+        raises too, so ``None`` always means a recognized "not found". Every error
+        names the URL, without its query string. A 401 or 403 says
+        the token may lack ``auth_hint``; the ``dq_*`` calls pass ``DQ_AUTH_HINT``.
         """
         response = request_with_retry(session, url, params, timeout=timeout)
         if missing_ok and response.status_code == 404:
@@ -1058,12 +1062,12 @@ def register_lakeflow_source(spark):
             raise RuntimeError(
                 f"Microsoft Purview API error for {label}: {response.status_code} from "
                 f"{_without_query(url)}. The token may have expired or "
-                f"may lack a Data Quality role on the governance domain. {response.text}"
+                f"may lack {auth_hint}. {response.text}"
             )
         if response.status_code != 200:
             raise RuntimeError(
-                f"Microsoft Purview API error for {label}: "
-                f"{response.status_code} {response.text}"
+                f"Microsoft Purview API error for {label}: {response.status_code} from "
+                f"{_without_query(url)}. {response.text}"
             )
         body = response.json()
         if body is None:
@@ -1096,7 +1100,10 @@ def register_lakeflow_source(spark):
         """The records of a page: ``body[records_key]``, or ``body`` itself when
         ``records_key`` is None. Raises unless that is a list, so a response shape
         the connector doesn't know fails the read instead of reading as empty."""
-        records = body.get(records_key) if records_key and isinstance(body, dict) else body
+        if records_key is None:
+            records = body
+        else:
+            records = body.get(records_key) if isinstance(body, dict) else None
         if not isinstance(records, list):
             found = sorted(body) if isinstance(body, dict) else type(body).__name__
             raise RuntimeError(
@@ -1220,6 +1227,7 @@ def register_lakeflow_source(spark):
         token_key: str = "continuationToken",
         *,
         timeout: int = DEFAULT_TIMEOUT,
+        auth_hint: str = AUTH_HINT,
     ) -> Iterator[dict[str, Any]]:
         """Yield records from an endpoint paged by a continuation token.
 
@@ -1231,7 +1239,7 @@ def register_lakeflow_source(spark):
         page_params = dict(params)
         seen: set[str] = set()
         while True:
-            body = api_get(session, url, page_params, label, timeout=timeout)
+            body = api_get(session, url, page_params, label, timeout=timeout, auth_hint=auth_hint)
             yield from page_records(body, records_key, label)
             token = body.get(token_key)
             if not token:
@@ -1242,16 +1250,22 @@ def register_lakeflow_source(spark):
             page_params = dict(params, **{token_key: token})
 
 
-    def type_properties_columns(props: Any) -> dict[str, Any]:
+    def json_text(value: Any) -> str | None:
+        """A JSON column's value: None (SQL null) for an absent or None value, and
+        the JSON text of any other value, ``{}`` included."""
+        return None if value is None else json.dumps(value, sort_keys=True)
+
+
+    def type_properties_columns(value: Any) -> dict[str, Any]:
         """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
 
         ``column``/``columns`` are ``{type, value}`` objects, kept as names.
         """
-        props = props if isinstance(props, dict) else {}
+        props = value if isinstance(value, dict) else {}
         column = props.get("column")
         columns = props.get("columns")
         return {
-            "typeProperties": json.dumps(props, sort_keys=True) if props else None,
+            "typeProperties": json_text(value),
             "column": column.get("value") if isinstance(column, dict) else None,
             "columns": (
                 [c.get("value") for c in columns if isinstance(c, dict)]
@@ -1336,7 +1350,8 @@ def register_lakeflow_source(spark):
     _CATALOG_BASE = "/datagovernance/catalog"
     _DQ_BASE = "/datagovernance/quality/business-domains"
     _DQ_OPTION = "include_data_quality"
-    _DQ_OPTION_DOMAIN = "domain_id"
+    _DOMAIN_OPTION = "domain_id"
+    _ROOTS_OPTION = "root_domain_ids"
     _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
     _RULE_FIELDS = ("id", "name", "description", "type", "status")
     _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
@@ -1347,13 +1362,13 @@ def register_lakeflow_source(spark):
 
 
     def _domain_roots(value: Any) -> list[str]:
-        """``domain_id`` of a ``dq_*`` table: one or more comma-separated domain IDs,
-        trimmed, empty items skipped, each once. None and "" mean every domain."""
+        """``root_domain_ids`` of a ``dq_*`` table: one or more comma-separated domain
+        IDs, trimmed, empty items skipped, each once. None and "" mean every domain."""
         if value is None or str(value) == "":
             return []
         roots = list(dict.fromkeys(p.strip() for p in str(value).split(",") if p.strip()))
         if not roots:
-            raise ValueError(f"{_DQ_OPTION_DOMAIN} has no domain ID: {value!r}")
+            raise ValueError(f"{_ROOTS_OPTION} has no domain ID: {value!r}")
         return roots
 
 
@@ -1362,14 +1377,11 @@ def register_lakeflow_source(spark):
         ``domainId`` filter takes one value, so a comma raises."""
         if "," in value:
             raise ValueError(
-                f"{_DQ_OPTION_DOMAIN} takes one domain ID on data_products and terms, got "
-                f"{value!r}; only the dq_* tables accept a comma-separated list"
+                f"{_DOMAIN_OPTION} takes one domain ID on data_products and terms, got "
+                f"{value!r}; to read several domains with their subdomains, use "
+                f"{_ROOTS_OPTION} on the dq_* tables"
             )
         return value
-
-
-    def _json(value: Any) -> str | None:
-        return None if value is None else json.dumps(value, sort_keys=True)
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1567,32 +1579,48 @@ def register_lakeflow_source(spark):
         def _read_dq(
             self, table_name: str, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
-            """Read a DQ table as a snapshot, one row per primary key; each scope once."""
+            """Read a DQ table as a snapshot. The options are checked here, before any
+            request; the rows are read as the iterator is consumed."""
+            if _DOMAIN_OPTION in table_options:
+                # domain_id is one exact ID on data_products and terms; the dq_* tables
+                # read whole subtrees, so they take their own option.
+                raise ValueError(
+                    f"{_DOMAIN_OPTION} is not an option of {table_name}; use {_ROOTS_OPTION}, "
+                    "one or more comma-separated domain IDs, each read with its subdomains"
+                )
+            roots = _domain_roots(table_options.get(_ROOTS_OPTION))
+            return self._dq_records(table_name, roots), {}
+
+        def _dq_records(self, table_name: str, roots: list[str]) -> Iterator[dict[str, Any]]:
+            """Yield each row as it is read, one per primary key; each scope once. Only
+            the primary keys are kept, and the summary is logged at the end."""
             keys = TABLE_METADATA[table_name]["primary_keys"]
-            rows: dict[tuple, dict[str, Any]] = {}
+            row_keys: set[tuple] = set()
             seen: set[tuple] = set()
             fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
             counts: Counter = Counter()
-            for scope in self._dq_scopes(table_options, counts):
+            for scope in self._dq_scopes(roots, counts):
                 scope_key = tuple(scope[k] for k in _DQ_SCOPE)
                 if scope_key in seen:
                     continue
                 seen.add(scope_key)
                 counts["assets"] += 1
                 for rec in self._dq_rows(table_name, scope, fqns, counts):
-                    rows.setdefault(tuple(rec[k] for k in keys), rec)
+                    row_key = tuple(rec[k] for k in keys)
+                    if row_key not in row_keys:
+                        row_keys.add(row_key)
+                        yield rec
             _LOG.info(
-                "Microsoft Purview %s: domain_id=%s domains=%d data_products=%d assets=%d "
+                "Microsoft Purview %s: root_domain_ids=%s domains=%d data_products=%d assets=%d "
                 "not_found=%d rows=%d",
                 table_name,
-                ",".join(_domain_roots(table_options.get(_DQ_OPTION_DOMAIN))) or "all",
+                ",".join(roots) or "all",
                 counts["domains"],
                 counts["products"],
                 counts["assets"],
                 counts["not_found"],
-                len(rows),
+                len(row_keys),
             )
-            return iter(list(rows.values())), {}
 
         def _dq_rows(
             self,
@@ -1603,21 +1631,27 @@ def register_lakeflow_source(spark):
         ) -> Iterator[dict[str, Any]]:
             ids = {k: scope[k] for k in _DQ_SCOPE}
             if table_name == "dq_assets":
-                # Only a product scope's assetId is a catalog asset ID. Several data
-                # products can link the same asset, so each is looked up once.
-                if "fqn" not in scope and scope["assetId"] not in fqns:
-                    fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"], counts)
-                yield {
-                    **ids,
-                    "fqn": scope["fqn"] if "fqn" in scope else fqns[scope["assetId"]],
-                    "purview_tenant_id": self.tenant_id,
-                }
+                # Only a product scope's assetId is a catalog asset ID; a standalone
+                # scope carries the fqn from the DQ asset list. Several data products
+                # can link the same asset, so each is looked up once.
+                if scope["kind"] == "product":
+                    if scope["assetId"] not in fqns:
+                        fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"], counts)
+                    fqn = fqns[scope["assetId"]]
+                else:
+                    fqn = scope["fqn"]
+                yield {**ids, "fqn": fqn, "purview_tenant_id": self.tenant_id}
                 return
             leaf = "rules" if table_name == "dq_rules" else "snapshots"
             body = api_get(
-                self._session, f"{scope['url']}/{leaf}", scope["params"], f"dq_{leaf}", missing_ok=True
+                self._session,
+                f"{scope['url']}/{leaf}",
+                scope["params"],
+                f"dq_{leaf}",
+                missing_ok=(leaf == "snapshots"),
+                auth_hint=DQ_AUTH_HINT,
             )
-            if body is None:  # 404: no rules, or no run yet
+            if body is None:  # snapshots 404: no run yet
                 counts["not_found"] += 1
                 return
             if table_name == "dq_rules":
@@ -1626,9 +1660,9 @@ def register_lakeflow_source(spark):
                         **ids,
                         **{k: raw.get(k) for k in _RULE_FIELDS},
                         **type_properties_columns(raw.get("typeProperties")),
-                        "filters": _json(raw.get("filters")),
-                        "threshold": _json(raw.get("threshold")),
-                        "rule_json": _json(raw),
+                        "filters": json_text(raw.get("filters")),
+                        "threshold": json_text(raw.get("threshold")),
+                        "rule_json": json_text(raw),
                         "purview_tenant_id": self.tenant_id,
                     }
                 return
@@ -1642,14 +1676,14 @@ def register_lakeflow_source(spark):
                     "purview_tenant_id": self.tenant_id,
                 }
 
-        def _dq_scopes(
-            self, table_options: dict[str, str], counts: Counter
-        ) -> Iterator[dict[str, Any]]:
+        def _dq_scopes(self, roots: list[str], counts: Counter) -> Iterator[dict[str, Any]]:
             """Yield one scope per data asset: each domain's data products first, then
-            the domain's assets outside any data product. Counts domains and products."""
+            the domain's assets outside any data product. ``kind`` is ``"product"`` or
+            ``"standalone"``; only a standalone scope has ``fqn``. Counts domains and
+            products."""
             seen_products: set[str] = set()
             dq_params = {"api-version": DQ_API_VERSION}
-            domains = self._dq_domains(table_options)
+            domains = self._dq_domains(roots)
             counts["domains"] = len(domains)
             for domain in domains:
                 params = {"api-version": API_VERSION, "top": str(self._page_size), "domainId": domain}
@@ -1667,6 +1701,7 @@ def register_lakeflow_source(spark):
                     ):
                         if rel.get("entityId"):
                             yield {
+                                "kind": "product",
                                 "businessDomainId": pdomain,
                                 "dataProductId": pid,
                                 "assetId": rel["entityId"],
@@ -1677,9 +1712,12 @@ def register_lakeflow_source(spark):
                             }
                 standalone = dict(dq_params, dataProductId=STANDALONE_DATA_PRODUCT_ID)
                 assets_url = f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}/assets"
-                for raw in token_paginate(self._session, assets_url, standalone, "dq_assets"):
+                for raw in token_paginate(
+                    self._session, assets_url, standalone, "dq_assets", auth_hint=DQ_AUTH_HINT
+                ):
                     if raw.get("assetId"):
                         yield {
+                            "kind": "standalone",
                             "businessDomainId": domain,
                             "dataProductId": STANDALONE_DATA_PRODUCT_ID,
                             "assetId": raw["assetId"],
@@ -1689,11 +1727,10 @@ def register_lakeflow_source(spark):
                             f"/data-assets/{quote(raw['assetId'], safe='')}",
                         }
 
-        def _dq_domains(self, table_options: dict[str, str]) -> list[str]:
-            """Every business domain, or each ``domain_id`` root and the subdomains
-            below it, in the order given and each domain once (data products made in
-            a subdomain are listed only under it). An unknown root raises."""
-            roots = _domain_roots(table_options.get(_DQ_OPTION_DOMAIN))
+        def _dq_domains(self, roots: list[str]) -> list[str]:
+            """Every business domain, or each root and the subdomains below it, in
+            the order given and each domain once (data products made in a subdomain
+            are listed only under it). An unknown root raises."""
             url = f"{self.endpoint}{_CATALOG_BASE}/businessdomains"
             domains = list(
                 next_link_paginate(self._session, url, {"api-version": API_VERSION}, "business_domains")
@@ -1703,7 +1740,7 @@ def register_lakeflow_source(spark):
             unknown = [r for r in roots if r not in {d.get("id") for d in domains}]
             if unknown:
                 raise ValueError(
-                    f"{_DQ_OPTION_DOMAIN}: unknown business domain "
+                    f"{_ROOTS_OPTION}: unknown business domain "
                     f"{', '.join(repr(r) for r in unknown)}"
                 )
             ordered: list[str] = []
