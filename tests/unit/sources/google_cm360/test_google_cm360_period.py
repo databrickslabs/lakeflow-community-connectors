@@ -340,7 +340,8 @@ _SHAPE_OPTIONS = {
 # Three campaigns with three distinct periods: three reach groups of one report shape.
 _SHAPE_CAMPAIGNS = [
     {"profile_id": "123456", "delivery_country": "Switzerland", "advertiser_id": "1",
-     "campaign_id": str(i), "campaign_start_date": "2026-07-01",
+     "advertiser_name": "Example", "campaign_id": str(i), "campaign_name": "Campaign",
+     "report_file_last_modified_at": "1792006000000", "campaign_start_date": "2026-07-01",
      "campaign_end_date": f"2026-07-{20 + i}"}
     for i in range(3)
 ]

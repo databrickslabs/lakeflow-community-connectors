@@ -16,6 +16,12 @@ _QUERY_GROUPS = 10      # groups one query (pipeline update) may plan
 _QUERY_SECONDS = 1800   # no new group is planned after this long in one query
 _GROUP_SECONDS = 1800   # each group's own export budget, from get_partitions
 _KEYS = ("profile_id", "delivery_country", "advertiser_id", "campaign_id")
+# Per campaign the manifest keeps its key, its period bounds and status, and the four
+# fields a row without a reach report still outputs. Values shared by every row
+# (account, metadata file time, cutoff) are stored once in the manifest.
+_MANIFEST_FIELDS = (*_KEYS, "period_start", "period_end", "coverage_status",
+                    "advertiser_name", "campaign_name", "campaign_start_date", "campaign_end_date")
+_OFFSET_VERSION = 2
 logger = logging.getLogger(__name__)
 
 
@@ -94,7 +100,7 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         text = _json(manifest)
         if len(text.encode()) > _MAX_MANIFEST_BYTES:
             raise ValueError("CM360 period checkpoint manifest exceeds 1MiB")
-        return {"version": 1, "manifest": text, "position": position,
+        return {"version": _OFFSET_VERSION, "manifest": text, "position": position,
                 "manifest_sha256": hashlib.sha256(text.encode()).hexdigest()}
 
     def _identity_changes(self, manifest, options):
@@ -119,7 +125,7 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
             raise ValueError("CM360 period checkpoint shape is invalid")
         text = offset["manifest"]
         if (not isinstance(offset["version"], int) or isinstance(offset["version"], bool)
-                or offset["version"] != 1
+                or offset["version"] != _OFFSET_VERSION
                 or not isinstance(text, str)):
             raise ValueError("CM360 period checkpoint manifest is corrupt or unsupported")
         if (len(text.encode()) > _MAX_MANIFEST_BYTES
@@ -212,7 +218,10 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                 raise ValueError("CM360 period metadata returned duplicate campaigns")
             self._period_discovery = self._period_offset({
                 "identity": self._period_identity(options), "cutoff": cutoff,
-                "rows": rows, "profile": profile, "country_id": country_id,
+                "rows": [{name: row[name] for name in _MANIFEST_FIELDS} for row in rows],
+                # One metadata export: every row carries the same file time.
+                "file_last_modified_at": rows[0]["report_file_last_modified_at"],
+                "profile": profile, "country_id": country_id,
             }, 0)
         return dict(self._period_discovery)
 

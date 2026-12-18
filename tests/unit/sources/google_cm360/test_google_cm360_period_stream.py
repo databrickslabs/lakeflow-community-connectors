@@ -819,3 +819,39 @@ def test_cutoff_changed_after_partitions_were_created_is_rejected_by_the_read():
     with pytest.raises(ValueError, match="boundaries or deadline are invalid"):
         executor.read_partition(TABLE, part, {**OPTIONS, "sync_end_date": "2026-10-12"})
     executor._period_export.assert_not_called()
+
+
+def test_manifest_keeps_only_per_campaign_fields_and_rows_are_rebuilt_in_full():
+    options = dict(OPTIONS, refresh_ended_within_days="14")
+    rows = ended_mix() + campaigns(5)[4:]
+    rows[4].update(campaign_start_date="2026-11-01", campaign_end_date="2026-11-30")
+    previous = completed_previous_cutoff(rows)
+    source = source_with(rows)
+    setup = source.latest_offset(TABLE, options, previous)
+    manifest = json.loads(setup["manifest"])
+    assert all(set(row) == set(stream_module._MANIFEST_FIELDS) for row in manifest["rows"])
+    assert manifest["file_last_modified_at"] == "2026-10-13T00:00:00+00:00"
+    # About half of the 583 bytes a full discovery row took before.
+    assert all(len(stream_module._json(row)) < 320 for row in manifest["rows"])
+    _, result = drain(source_with([]), options, setup)
+    by_id = {row["campaign_id"]: row for row in result}
+    assert {row["coverage_status"] for row in result} == {
+        "NOT_REFRESHED", "COMPLETE", "WINDOW_LIMIT", "START_AFTER_CUTOFF"}
+    for campaign in rows:
+        row = by_id[campaign["campaign_id"]]
+        assert (row["account_id"], row["account_name"]) == ("24", "Example")
+        assert (row["subaccount_id"], row["subaccount_name"]) == (None, None)
+        assert (row["advertiser_name"], row["campaign_name"]) == ("Example", "Campaign")
+        assert str(row["campaign_start_date"]) == campaign["campaign_start_date"]
+        assert str(row["campaign_end_date"]) == campaign["campaign_end_date"]
+        assert str(row["source_cutoff_date"]) == "2026-10-13"
+        assert row["metadata_anchor"] is not None and row["reporting_timezone"] == "Europe/Paris"
+        exported = row["coverage_status"] == "COMPLETE"
+        assert row["report_file_last_modified_at"].isoformat() == (
+            "2026-10-14T00:00:00+00:00" if exported else "2026-10-13T00:00:00+00:00")
+
+
+def test_offset_written_before_the_slim_manifest_is_rejected():
+    state = source_with(campaigns(1)).latest_offset(TABLE, OPTIONS, {})
+    with pytest.raises(ValueError, match="corrupt or unsupported"):
+        source_with(campaigns(1)).latest_offset(TABLE, OPTIONS, {**state, "version": 1})

@@ -324,7 +324,9 @@ class PeriodReportMixin:
         self._period_profile_metadata = ProfileMetadata(**manifest["profile"])
         self._period_country_id = manifest["country_id"]
         self._period_groups_completed = 0
-        return self._period_campaign_rows(campaigns, options)
+        shared = {**manifest["profile"],
+                  "report_file_last_modified_at": manifest["file_last_modified_at"]}
+        return self._period_campaign_rows([{**shared, **row} for row in campaigns], options)
 
     def _read_period_snapshot(self, table_options):
         """Read reach_report_period whole: no partial snapshot is ever returned."""
