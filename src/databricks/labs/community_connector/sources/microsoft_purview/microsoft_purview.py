@@ -68,7 +68,6 @@ API ``2026-01-12-preview``):
     empty body, fails the read.
 """
 
-import json
 import logging
 from collections import Counter
 from datetime import datetime, timezone
@@ -95,6 +94,7 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     DQ_AUTH_HINT,
     api_get,
     empty_structs_to_none,
+    json_text,
     next_link_paginate,
     normalize_contacts,
     page_records,
@@ -147,10 +147,6 @@ def _single_domain(value: str) -> str:
             f"{value!r}; only the dq_* tables accept a comma-separated list"
         )
     return value
-
-
-def _json(value: Any) -> str | None:
-    return None if value is None else json.dumps(value, sort_keys=True)
 
 
 class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -422,9 +418,9 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     **ids,
                     **{k: raw.get(k) for k in _RULE_FIELDS},
                     **type_properties_columns(raw.get("typeProperties")),
-                    "filters": _json(raw.get("filters")),
-                    "threshold": _json(raw.get("threshold")),
-                    "rule_json": _json(raw),
+                    "filters": json_text(raw.get("filters")),
+                    "threshold": json_text(raw.get("threshold")),
+                    "rule_json": json_text(raw),
                     "purview_tenant_id": self.tenant_id,
                 }
             return

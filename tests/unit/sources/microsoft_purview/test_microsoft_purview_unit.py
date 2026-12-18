@@ -1086,6 +1086,24 @@ class TestDataQualityTables:
         assert json.loads(rec["threshold"]) == _RULE["threshold"]
         assert json.loads(rec["rule_json"]) == _RULE
 
+    @pytest.mark.parametrize(
+        "value,expected",
+        [(None, None), ({}, "{}"), ([], "[]"), ({"b": 1, "a": 2}, '{"a": 2, "b": 1}'), ("x", '"x"')],
+    )
+    def test_json_text_is_null_only_for_none(self, value, expected):
+        assert mp_utils.json_text(value) == expected
+
+    @pytest.mark.parametrize("key", ["typeProperties", "filters", "threshold"])
+    @pytest.mark.parametrize("value,expected", [("absent", None), (None, None), ({}, "{}")])
+    def test_json_columns_share_one_rule(self, key, value, expected):
+        # Absent or None gives null; any other value, {} included, its JSON text.
+        rule = {k: v for k, v in _RULE.items() if k != key}
+        if value != "absent":
+            rule[key] = value
+        rules = {"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([rule])}
+        (rec,) = _read(_dq(_routes(**rules)), "dq_rules")
+        assert rec[key] == expected
+
     def test_rule_without_settings_has_null_settings(self):
         rule = {k: v for k, v in _RULE.items() if k not in ("filters", "threshold")}
         rules = {"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([rule])}

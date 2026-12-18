@@ -294,16 +294,22 @@ def token_paginate(
         page_params = dict(params, **{token_key: token})
 
 
-def type_properties_columns(props: Any) -> dict[str, Any]:
+def json_text(value: Any) -> str | None:
+    """A JSON column's value: None (SQL null) for an absent or None value, and
+    the JSON text of any other value, ``{}`` included."""
+    return None if value is None else json.dumps(value, sort_keys=True)
+
+
+def type_properties_columns(value: Any) -> dict[str, Any]:
     """``typeProperties`` of a DQ rule as a JSON string, plus its common keys.
 
     ``column``/``columns`` are ``{type, value}`` objects, kept as names.
     """
-    props = props if isinstance(props, dict) else {}
+    props = value if isinstance(value, dict) else {}
     column = props.get("column")
     columns = props.get("columns")
     return {
-        "typeProperties": json.dumps(props, sort_keys=True) if props else None,
+        "typeProperties": json_text(value),
         "column": column.get("value") if isinstance(column, dict) else None,
         "columns": (
             [c.get("value") for c in columns if isinstance(c, dict)]
