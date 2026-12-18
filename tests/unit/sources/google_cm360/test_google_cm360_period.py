@@ -291,3 +291,77 @@ def test_period_option_errors_name_the_option_and_value(table, change, message):
             source.read_table(table, None, options)
         else:
             source.latest_offset(table, options, None)
+
+
+
+def _source_with_reach_client(monkeypatch, campaigns):
+    """A source whose CM360 client answers every reach report with value 3."""
+    source = GoogleCm360LakeflowConnect({"access_token": "test", "profile_id": "123456"})
+    client = source._client_instance = Mock(_snapshot_deadline=None)
+    client.deadline.return_value.__enter__ = Mock(return_value=float("inf"))
+    client.deadline.return_value.__exit__ = Mock(return_value=False)
+    reports = {}
+
+    def discover(_options):
+        source._period_profile_metadata = module.ProfileMetadata("7001", "Example", None, None)
+        source._period_country_id = "222"
+        return [dict(c) for c in campaigns]
+
+    def insert(report):
+        reports[str(len(reports))] = report
+        return str(len(reports) - 1)
+
+    def download(report_id, _file_id):
+        criteria = reports[report_id]["reachCriteria"]
+        bounds = criteria["dateRange"]
+        ids = [f["id"] for f in criteria["dimensionFilters"] if f["dimensionName"] == "campaign"]
+        period = " - ".join(
+            date.fromisoformat(bounds[k]).strftime("%d/%m/%Y") for k in ("startDate", "endDate"))
+        return (
+            f"Report Time Zone,Europe/Paris\nDate Range,{period}\nReport Fields\n"
+            "Advertiser,Advertiser ID,Campaign,Campaign ID,Country,Unique Reach: Impression Reach\n"
+            + "".join(f"Example,1,Campaign,{i},Switzerland,3\n" for i in ids)
+            + "Grand Total:,---,---,---,---,---\n"
+        )
+
+    source._period_campaigns = Mock(side_effect=discover)
+    client.insert_report.side_effect = insert
+    client.download_file.side_effect = download
+    monkeypatch.setattr(
+        period_module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
+    )
+    return source, client
+
+
+_SHAPE_OPTIONS = {
+    "sync_start_date": "2025-01-01", "sync_end_date": "2026-10-13",
+    "delivery_country_codes": '["CH"]', "reporting_timezone": "Europe/Paris",
+}
+# Three campaigns with three distinct periods: three reach groups of one report shape.
+_SHAPE_CAMPAIGNS = [
+    {"profile_id": "123456", "delivery_country": "Switzerland", "advertiser_id": "1",
+     "campaign_id": str(i), "campaign_start_date": "2026-07-01",
+     "campaign_end_date": f"2026-07-{20 + i}"}
+    for i in range(3)
+]
+
+
+def test_snapshot_checks_compatible_fields_once_per_report_shape_and_read(monkeypatch):
+    source, client = _source_with_reach_client(monkeypatch, _SHAPE_CAMPAIGNS)
+    for read in (1, 2):
+        rows, _ = source.read_table("reach_report_period", None, _SHAPE_OPTIONS)
+        assert [r["unique_reach_impression_reach"] for r in rows] == ["3", "3", "3"]
+        assert client.insert_report.call_count == 3 * read
+        assert client.query_compatible_fields.call_count == read
+
+
+def test_incremental_read_checks_compatible_fields_once_per_report_shape(monkeypatch):
+    source, client = _source_with_reach_client(monkeypatch, _SHAPE_CAMPAIGNS)
+    table = "reach_report_period_incremental"
+    discovered = source.latest_offset(table, _SHAPE_OPTIONS, {})
+    end = {**discovered, "position": 3}  # a replayed range of all three groups
+    for read in (1, 2):
+        (part,) = source.get_partitions(table, _SHAPE_OPTIONS, discovered, end)
+        assert len(list(source.read_partition(table, part, _SHAPE_OPTIONS))) == 3
+        assert client.insert_report.call_count == 3 * read
+        assert client.query_compatible_fields.call_count == read

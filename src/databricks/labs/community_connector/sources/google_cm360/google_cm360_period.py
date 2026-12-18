@@ -55,6 +55,18 @@ def _campaign_period(start: str | None, end: str | None, cutoff: date) -> tuple:
     upper = min(scheduled_end, cutoff) if scheduled_end is not None else cutoff
     return lower, upper, "WINDOW_LIMIT" if (upper - lower).days + 1 > 92 else "COMPLETE"
 
+
+def _report_shape(report: dict) -> tuple:
+    """What the compatible-fields check depends on: field names, not dates or filter IDs."""
+    criteria = report.get("reachCriteria") or report.get("criteria") or {}
+    return (
+        report.get("type"),
+        tuple(d["name"] for d in criteria.get("dimensions", [])),
+        tuple(criteria.get("metricNames", [])),
+        tuple(sorted({f["dimensionName"] for f in criteria.get("dimensionFilters", [])})),
+    )
+
+
 def _build_period_reach_report(start: date, end: date, campaign_id: str, country_id: str) -> dict:
     return {
         "name": f"lakeflow-google-cm360-period-{campaign_id}",
@@ -79,8 +91,12 @@ class PeriodReportMixin:
     _snapshot_deadline and _created_at."""
 
     def _period_export(self, report: dict, options: ReadOptions, fields: tuple) -> list[dict]:
-        logger.info("CM360 period report step=validate")
-        self._client.query_compatible_fields(report)
+        # One check per report shape and read covers every reach group of that shape.
+        checked = self.__dict__.setdefault("_period_checked_shapes", set())
+        if _report_shape(report) not in checked:
+            logger.info("CM360 period report step=validate")
+            self._client.query_compatible_fields(report)
+            checked.add(_report_shape(report))
         logger.info("CM360 period report step=create")
         report_id = self._client.insert_report(report)
         try:
@@ -325,6 +341,7 @@ class PeriodReportMixin:
         started = time.monotonic()
         phase = "metadata"
         self._period_groups_completed = 0
+        self._period_checked_shapes = set()
         with self._client.deadline(_SNAPSHOT_TIMEOUT_SECONDS):
             try:
                 logger.info("CM360 snapshot started phase=metadata")

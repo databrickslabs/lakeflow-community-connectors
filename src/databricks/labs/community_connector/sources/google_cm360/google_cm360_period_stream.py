@@ -262,6 +262,7 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                 or not math.isfinite(partition["deadline_epoch"])):
             raise ValueError("CM360 period partition boundaries or deadline are invalid")
         rows = []
+        self._period_checked_shapes = set()  # compatible-fields checks done in this read
         with self._period_bounded(partition["deadline_epoch"]):
             for position in range(first, last):
                 frozen = [manifest["rows"][index] for index in groups[position]]
