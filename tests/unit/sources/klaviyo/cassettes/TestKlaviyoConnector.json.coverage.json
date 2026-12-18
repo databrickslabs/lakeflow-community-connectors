@@ -4,7 +4,7 @@
     {
       "method": "GET",
       "url": "https://a.klaviyo.com/api/campaigns/",
-      "count": 4,
+      "count": 50,
       "param_shapes": [
         [
           "filter",
