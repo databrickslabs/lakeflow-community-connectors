@@ -67,6 +67,7 @@ to be valid and must not be negative; otherwise the call raises ``ValueError``
 before reading.
 """
 
+import itertools
 import logging
 from typing import Any, Callable, Iterator, NamedTuple, Optional
 
@@ -251,26 +252,25 @@ def _resumable_check_lookback(lookback: Any, snapshot_ts: Any, label: str) -> No
         negative = False
     if negative:
         raise ValueError(f"{label}: lookback must not be negative, got {lookback!r}")
-    try:
-        snapshot_ts - lookback  # pylint: disable=pointless-statement
-    except TypeError as exc:
-        raise ValueError(
-            f"{label}: lookback {lookback!r} can't lower the {type(snapshot_ts).__name__} "
-            f"cursor {snapshot_ts!r}. lookback needs a cursor that supports subtraction "
-            "(e.g. int epoch ms); leave it unset for other cursor types."
-        ) from exc
+    _resumable_lower(snapshot_ts, lookback, label)
 
 
 def _resumable_read_floor(watermark: Any, lookback: Any, label: str) -> Any:
     """The read filter floor: the committed watermark, lowered by ``lookback``."""
     if watermark is None or not lookback:
         return watermark
+    return _resumable_lower(watermark, lookback, label)
+
+
+def _resumable_lower(cursor: Any, lookback: Any, label: str) -> Any:
+    """``cursor - lookback``, or a ``ValueError`` naming both when the cursor
+    type doesn't support subtraction (e.g. an ISO-8601 string)."""
     try:
-        return watermark - lookback
+        return cursor - lookback
     except TypeError as exc:
         raise ValueError(
-            f"{label}: lookback {lookback!r} can't lower the {type(watermark).__name__} "
-            f"watermark {watermark!r}. lookback needs a cursor that supports subtraction "
+            f"{label}: lookback {lookback!r} can't lower the {type(cursor).__name__} "
+            f"cursor {cursor!r}. lookback needs a cursor that supports subtraction "
             "(e.g. int epoch ms); leave it unset for other cursor types."
         ) from exc
 
@@ -293,10 +293,4 @@ def _resumable_open_pages(
                 label, resume_token, state,
             )
         raise
-    return _resumable_chain_first([] if first_page is None else [first_page], page_iter)
-
-
-def _resumable_chain_first(first: list, rest: Iterator) -> Iterator:
-    """Yield the already-fetched first page, then the rest of the iterator."""
-    yield from first
-    yield from rest
+    return itertools.chain([] if first_page is None else [first_page], page_iter)

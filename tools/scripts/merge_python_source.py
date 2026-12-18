@@ -83,11 +83,18 @@ def _shared_lib_imports(files):
     shared lib; ``found`` is None for the supported form, else the offending
     statement."""
     for label, content in _labelled(files):
-        for node in ast.walk(ast.parse(content)):
+        tree = ast.parse(content)
+        top_level = {id(node) for node in tree.body}
+        for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 for lib in OPTIONAL_SHARED_LIBS:
                     if node.module == f"{_LIBS_PACKAGE}.{lib}":
-                        yield lib, label, node.lineno, None
+                        # The merge strips only top-level imports; one inside a
+                        # function or block would stay and fail at runtime.
+                        nested = None if id(node) in top_level else (
+                            f"from {_LIBS_PACKAGE}.{lib} import ... (not at the top level)"
+                        )
+                        yield lib, label, node.lineno, nested
                     elif node.module == _LIBS_PACKAGE and any(
                         alias.name == lib for alias in node.names
                     ):
@@ -121,7 +128,8 @@ def get_referenced_shared_libs(
         if found is not None:
             raise SharedLibImportError(
                 f"{label}:{lineno}: unsupported import of shared lib '{lib}': `{found}`.\n"
-                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` so the merge can "
+                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` at the top level "
+                "of the file so the merge can "
                 "inline it; other forms leave a package import that SDP cannot load."
             )
         referenced.add(lib)

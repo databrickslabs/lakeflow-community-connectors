@@ -34,7 +34,7 @@ def test_collibra_merge_inlines_the_resumable_helper(tmp_path):
 def test_collibra_merged_source_runs_and_registers(tmp_path):
     """Run the merged file's registration, as SDP does, so a name the inlined
     helper needs but the merge left out fails here rather than in a pipeline."""
-    from unittest.mock import MagicMock  # pylint: disable=import-outside-toplevel
+    from unittest.mock import MagicMock, patch  # pylint: disable=import-outside-toplevel
 
     out = tmp_path / "merged.py"
     merge.merge_files("collibra", output_path=out)
@@ -43,6 +43,26 @@ def test_collibra_merged_source_runs_and_registers(tmp_path):
     spark = MagicMock()
     namespace["register_lakeflow_source"](spark)
     spark.dataSource.register.assert_called_once()
+
+    # Names used only inside function bodies (the inlined helper's) resolve
+    # when a table is read, so read `assets` once, capped at one page.
+    source_cls = spark.dataSource.register.call_args.args[0]
+    pages = {"": {"results": [{"id": "a1", "lastModifiedOn": 5}], "nextCursor": "c1"},
+             "c1": {"results": [{"id": "a2", "lastModifiedOn": 6}]}}
+
+    def get(_session, url, params=None, timeout=None):
+        response = MagicMock(status_code=200)
+        response.json.return_value = pages[params.get("cursor", "")]
+        return response
+
+    options = {"org": "example", "access_token": "x", "tableName": "assets",
+               "max_pages_per_batch": "1"}
+    with patch("requests.Session.get", get):
+        source = source_cls(options)
+        reader = source.simpleStreamReader(source.schema())
+        rows, offset = reader.read({})
+        assert [r["id"] for r in rows] == ["a1"]
+    assert offset["page_token"] == "c1"
 
 
 def test_supported_import_form_is_detected():
@@ -95,6 +115,12 @@ def test_source_without_the_helper_does_not_inline_it(tmp_path):
     source = out.read_text()
     compile(source, str(out), "exec")
     assert "def resumable_cdc_read(" not in source
+
+
+def test_import_inside_a_function_stops_the_merge():
+    content = f"def f():\n    from {PKG}.resumable import resumable_cdc_read\n"
+    with pytest.raises(merge.SharedLibImportError, match=r"x\.py:2: .*not at the top level"):
+        merge.get_referenced_shared_libs([("x.py", content)])
 
 
 def test_framework_file_importing_a_shared_lib_stops_the_merge():
