@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF
+  xmlns="http://purl.org/rss/1.0/"
+  xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+  xmlns:dc="http://purl.org/dc/elements/1.1/"
+  xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel rdf:about="https://science.example.org/">
+    <title>Science Notes</title>
+    <link>https://science.example.org/</link>
+    <description>Notes from the lab</description>
+    <dc:language>en</dc:language>
+    <dc:date>2026-12-10T12:00:00+01:00</dc:date>
+    <items>
+      <rdf:Seq>
+        <rdf:li rdf:resource="https://science.example.org/p/1"/>
+      </rdf:Seq>
+    </items>
+  </channel>
+  <image rdf:about="https://science.example.org/logo.png">
+    <url>https://science.example.org/logo.png</url>
+    <title>Science Notes</title>
+    <link>https://science.example.org/</link>
+  </image>
+  <item rdf:about="https://science.example.org/p/1">
+    <title>Gravity waves</title>
+    <link>https://science.example.org/p/1</link>
+    <description>A short note on detection.</description>
+    <dc:creator>A. Researcher</dc:creator>
+    <dc:date>2026-12-09T08:00:00+01:00</dc:date>
+    <dc:subject>physics</dc:subject>
+    <content:encoded><![CDATA[<p>Details.</p>]]></content:encoded>
+  </item>
+</rdf:RDF>
