@@ -953,7 +953,9 @@ def _routes(**overrides):
         "data-products/[^/]+/data-assets/[^/]+/rules$": _ok([_RULE]),
         "data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(_SNAPSHOT),
         "business-domains/[^/]+/assets$": _ok({"continuationToken": None, "response": []}),
-        "business-domains/[^/]+/data-assets/[^/]+/(rules|snapshots)$": _missing,
+        # Live, an asset with no rules answers 200 [], and one with no run a 404.
+        "business-domains/[^/]+/data-assets/[^/]+/rules$": _ok([]),
+        "business-domains/[^/]+/data-assets/[^/]+/snapshots$": _missing,
     }
     # Overrides first: the router takes the first pattern that matches.
     return {**overrides, **{k: v for k, v in routes.items() if k not in overrides}}
@@ -1311,10 +1313,32 @@ class TestDataQualityTables:
         assert [r["businessDomainId"] for r in rows] == [_SUB]
         assert [p["domainId"] for _, p in conn._session.to("dataProducts$")] == [_DOM, _SUB]
 
-    def test_404_means_no_rules_or_no_run(self):
-        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/(rules|snapshots)$": _missing})
-        assert _read(_dq(routes), "dq_rules") == []
+    def test_a_snapshots_404_means_no_run_yet(self):
+        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/snapshots$": _missing})
         assert _read(_dq(routes), "dq_rule_results") == []
+
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "data-products/[^/]+/data-assets/[^/]+/rules$",
+            "business-domains/[^/]+/data-assets/[^/]+/rules$",
+        ],
+    )
+    def test_a_rules_404_raises(self, route):
+        # Live, an asset with no rules answers 200 []; a rules 404 is not "no rules".
+        standalone = {"continuationToken": None, "response": [{"assetId": "dq-9", "fqn": "f"}]}
+        routes = _routes(
+            **{route: _missing, "business-domains/[^/]+/assets$": _ok(standalone)}
+        )
+        with pytest.raises(RuntimeError, match="dq_rules: 404 from https://"):
+            _read(_dq(routes), "dq_rules")
+
+    def test_an_asset_with_no_rules_answers_an_empty_list(self, caplog):
+        routes = _routes(**{"data-products/[^/]+/data-assets/[^/]+/rules$": _ok([])})
+        assert self._dq_log(caplog, _dq(routes), "dq_rules") == [
+            "Microsoft Purview dq_rules: domain_id=all domains=2 "
+            "data_products=1 assets=1 not_found=0 rows=0"
+        ]
 
     def test_a_404_without_a_not_found_code_raises(self):
         # Live, a wrong route answers 404 with an empty body; a snapshot read

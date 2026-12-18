@@ -61,10 +61,11 @@ API ``2026-01-12-preview``):
       then ``.../data-assets/{a}/rules`` and ``/snapshots``.
 
     Rows are deduplicated on the primary key. Live, an asset with no rules
-    answers ``200 []``. A 404 counts as "not found" only with an ``error.code``
-    ending in ``NotFoundError``: no run yet on a snapshots call (no rows), or a
-    deleted data asset on a product asset's catalog lookup (a null ``fqn``).
-    Any other 404, such as a wrong route's empty body, fails the read.
+    answers ``200 []``, so a rules 404 fails the read. A 404 counts as "not
+    found" only with an ``error.code`` ending in ``NotFoundError``: no run yet
+    on a snapshots call (no rows), or a deleted data asset on a product asset's
+    catalog lookup (a null ``fqn``). Any other 404, such as a wrong route's
+    empty body, fails the read.
 """
 
 import json
@@ -409,10 +410,10 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             f"{scope['url']}/{leaf}",
             scope["params"],
             f"dq_{leaf}",
-            missing_ok=True,
+            missing_ok=(leaf == "snapshots"),
             auth_hint=DQ_AUTH_HINT,
         )
-        if body is None:  # 404: no rules, or no run yet
+        if body is None:  # snapshots 404: no run yet
             counts["not_found"] += 1
             return
         if table_name == "dq_rules":
