@@ -75,7 +75,8 @@ connection:
       required: false
       description: >
         Page size (top) for skip/top-paginated endpoints (dataProducts, terms).
-        Valid range: 1-1000. Default: 100.
+        Valid range: 1-1000. Default: 100. A table can also set it as a
+        table option.
 
     - name: include_data_quality
       type: string
@@ -108,5 +109,5 @@ connection:
 # parameter of the UC connection to allow them to be passed through.
 # Use a comma-separated string of option names.
 # ============================================================================
-external_options_allowlist: "domain_id,parent_id,keyword,order_by,write_only"
+external_options_allowlist: "domain_id,parent_id,keyword,order_by,write_only,page_size"
 

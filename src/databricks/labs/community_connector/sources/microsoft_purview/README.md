@@ -27,7 +27,7 @@ Provide the following **connection-level** options when configuring the connecto
 |------|------|----------|-------------|---------|
 | `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. The connector also accepts `account` in place of `tenant_id`. | `72f988bf-...` |
 | `endpoint` | string | no | Unified Catalog data-plane base URL. Defaults to the shared endpoint `https://api.purview-service.microsoft.com`. Override only for sovereign / non-public clouds. | `https://api.purview-service.microsoft.com` |
-| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. Set it on the connection: `connector_spec.yaml` doesn't declare it as a table option. | `100` |
+| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. A table can also set it in its `table_options`, because the pipeline passes a table's options to the connector; `page_size` is in the allowlist in `connector_spec.yaml`. | `100` |
 | `include_data_quality` | string | no | `"true"` (any case) enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Any other value, `1` and `yes` included, leaves them off. Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
 
 Every emitted row carries a non-null `purview_tenant_id` column so tables from multiple Purview tenants can be disambiguated downstream.
@@ -109,7 +109,7 @@ All tables work with no options. Optional table-specific options narrow the extr
 | `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. `domain_id` takes one ID: a comma fails the read. `order_by` accepts only `name`, with `asc` or `desc`; any other value fails the read with Purview's 400. |
 | `dq_assets`, `dq_rules`, `dq_rule_results` | None | `domain_id` | `domain_id` takes one domain ID or several, comma-separated (`<id1>,<id2>`). Each is read with every subdomain below it, in the order given, and each domain once. An unknown ID fails the read. |
 
-To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only`. The allowlist no longer declares `page_size`; the connection option is the documented place for it. A connection whose allowlist still lists it passes a table's `page_size` through, and the connector uses it. (`max_records_per_batch` is intentionally **not** in the allowlist — the cdc tables don't honor it; see the incremental-sync notes below.)
+To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size`. `page_size` is a connection option that a table can also set (see [Required Connection Parameters](#required-connection-parameters)). (`max_records_per_batch` is intentionally **not** in the allowlist — the cdc tables don't honor it; see the incremental-sync notes below.)
 
 ### Schema highlights
 
