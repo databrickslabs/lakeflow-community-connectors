@@ -159,17 +159,43 @@ def _json_encode_columns(row: dict, columns: tuple[str, ...]) -> dict:
     Without this the framework would turn nested values into Python
     ``str()`` text, which is not JSON and cannot be parsed later.
     """
-    for column in columns:
-        value = row.get(column)
-        if value is not None and not isinstance(value, str):
-            row[column] = json.dumps(value)
-    return row
+    encoded = {
+        column: json.dumps(row[column])
+        for column in columns
+        if row.get(column) is not None and not isinstance(row[column], str)
+    }
+    return {**row, **encoded} if encoded else row
 
 
-def _log_skipped(count: int, label: str, field: str) -> None:
-    """One warning for the rows a read skipped because ``field`` did not parse."""
+def _campaign_window_parts(window: dict) -> list[dict]:
+    """The ``campaigns`` partitions for one window: one per channel."""
+    return [
+        {"channel": channel, "since": window["start"], "until": window["end"]}
+        for channel in CAMPAIGN_CHANNELS
+    ]
+
+
+def _log_skipped(count: int, label: str, missing: str) -> None:
+    """One warning for the rows a read skipped (``missing`` names what they lacked)."""
     if count:
-        _LOG.warning("Skipped %d %s records without a parsable %s", count, label, field)
+        _LOG.warning("Skipped %d %s records without %s", count, label, missing)
+
+
+def _read_windows_until_cap(
+    windows: list[dict], read_window: Callable[[dict], Iterator[dict]], max_records: int
+) -> tuple[list[dict], str | None]:
+    """Read ``windows`` in order, stopping after the one that reaches ``max_records``.
+
+    Returns the rows and the end of the last window read, or ``None``
+    when every window was read.  Shared by the ``events`` and
+    ``campaigns`` single-driver reads.
+    """
+    rows: list[dict] = []
+    for index, window in enumerate(windows):
+        rows.extend(read_window(window))
+        if len(rows) >= max_records and index < len(windows) - 1:
+            return rows, window["end"]
+    return rows, None
 
 
 def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str], bool]:
@@ -331,6 +357,8 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``campaigns``: see :meth:`_campaigns_end_offset`.  ``events``:
         see :meth:`_events_end_offset`.
         """
+        if table_name not in PARTITIONED_TABLES:
+            raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
         if table_name == "campaigns":
             return self._campaigns_end_offset(start_offset)
         return self._events_end_offset(table_options or {}, start_offset)
@@ -352,8 +380,11 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
           channel (the API requires a channel filter).
 
         For all other tables, partitioned streaming is opted out via
-        ``is_partitioned``; this method should not be called, but if
-        the framework does invoke it we raise so the bug surfaces.
+        ``is_partitioned``.  A batch read (no offsets) still calls this
+        method, so it returns one ``whole_table`` partition, which
+        ``read_partition`` reads through the framework's
+        ``read_whole_table``.  A streaming call (with offsets) raises,
+        so the bug surfaces.
         """
         if table_name not in PARTITIONED_TABLES:
             if start_offset is None and end_offset is None:
@@ -466,8 +497,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             if len(rows) >= max_records:
                 drained = False
                 break
-        if skipped:
-            _LOG.warning("Skipped %d %s records without %s or id", skipped, label, cursor_field)
+        _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
         return rows, _next_cursor_state(rows, cursor_field, state, drained=drained)
 
     def _cursor_filter(self, table_name: str, lower: str | None) -> list[str]:
@@ -527,13 +557,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     @staticmethod
     def _event_row(raw: dict) -> dict:
-        flat = flatten_record(raw)
-        flat["profile_id"] = relationship_id(raw, "profile")
-        flat["metric_id"] = relationship_id(raw, "metric")
-        props = flat.get("event_properties")
-        if props is not None and not isinstance(props, str):
-            flat["event_properties"] = json.dumps(props)
-        return flat
+        flat = {
+            **flatten_record(raw),
+            "profile_id": relationship_id(raw, "profile"),
+            "metric_id": relationship_id(raw, "metric"),
+        }
+        return _json_encode_columns(flat, ("event_properties",))
 
     def _events_lookback(self, table_options: dict[str, str]) -> int:
         return parse_int_option(
@@ -647,13 +676,13 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         start = self._events_read_start(table_options, start_offset)
         if end_offset == start_offset or start is None:
             return iter([]), start_offset
-        max_records = self._max_records(table_options)
-        windows = self._events_windows(table_options, start, end_offset["cursor"])
-        rows: list[dict] = []
-        for index, window in enumerate(windows):
-            rows.extend(self._read_events_partition(window, table_options))
-            if len(rows) >= max_records and index < len(windows) - 1:
-                return iter(rows), {"cursor": window["end"], "drained": False}
+        rows, stopped_at = _read_windows_until_cap(
+            self._events_windows(table_options, start, end_offset["cursor"]),
+            lambda window: self._read_events_partition(window, table_options),
+            self._max_records(table_options),
+        )
+        if stopped_at is not None:
+            return iter(rows), {"cursor": stopped_at, "drained": False}
         return iter(rows), end_offset
 
     def _events_partitions(
@@ -702,7 +731,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             if stamp >= end_dt:
                 break
             yield row
-        _log_skipped(skipped, "events", "datetime")
+        _log_skipped(skipped, "events", "a parsable datetime")
 
     # ================================================================== #
     # Campaigns — time windows x channels
@@ -742,10 +771,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         The init cap, or the end of ``CAMPAIGNS_MAX_WINDOWS_PER_BATCH``
         windows after the read start, so a long history spans batches.
-        An offset already at the cap is returned unchanged.  An offset
-        from an earlier connector version (``{"channels": …}``) has no
-        ``cap`` and is read again from the oldest campaign (rows merge
-        on ``id``).
+        An offset already at the cap is returned unchanged.
         """
         cap = (start_offset or {}).get("cap")
         if cap and _parse_iso(cap) >= _parse_iso(self._init_ts):
@@ -771,9 +797,9 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             return []
         end = (end_offset or {}).get("cap") or self._init_ts
         return [
-            {"channel": channel, "since": window["start"], "until": window["end"]}
+            part
             for window in _time_windows(start, end, CAMPAIGNS_WINDOW_SECONDS)
-            for channel in CAMPAIGN_CHANNELS
+            for part in _campaign_window_parts(window)
         ]
 
     def _read_campaigns(
@@ -789,31 +815,31 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         end_offset = self._campaigns_end_offset(start_offset)
         if (start_offset or {}).get("cap") == end_offset["cap"]:
             return iter([]), start_offset
-        max_records = self._max_records(table_options)
-        start = start_offset if (start_offset or {}).get("cap") else None
-        parts = self._campaigns_partitions(start, end_offset)
-        rows: list[dict] = []
-        for index, part in enumerate(parts):
-            rows.extend(self._read_campaigns_partition(part, table_options))
-            is_last = index == len(parts) - 1
-            window_done = is_last or parts[index + 1]["until"] != part["until"]
-            if window_done and not is_last and len(rows) >= max_records:
-                return iter(rows), {"cap": part["until"]}
+        start = self._campaigns_read_start(start_offset)
+        if start is None:
+            return iter([]), end_offset
+
+        def read_window(window: dict) -> Iterator[dict]:
+            for part in _campaign_window_parts(window):
+                yield from self._read_campaigns_partition(part, table_options)
+
+        rows, stopped_at = _read_windows_until_cap(
+            _time_windows(start, end_offset["cap"], CAMPAIGNS_WINDOW_SECONDS),
+            read_window,
+            self._max_records(table_options),
+        )
+        if stopped_at is not None:
+            return iter(rows), {"cap": stopped_at}
         return iter(rows), end_offset
 
     def _read_campaigns_partition(
         self, partition: dict, table_options: dict[str, str]
     ) -> Iterator[dict]:
-        """Stream one channel's campaigns with ``updated_at`` in ``[since, until)``.
-
-        A partition from an earlier connector version has no ``until``;
-        the init cap is used.
-        """
+        """Stream one channel's campaigns with ``updated_at`` in ``[since, until)``."""
         channel = partition["channel"]
-        since = partition.get("since") or None
-        until = partition.get("until") or self._init_ts
-        since_dt = _parse_iso(since) if since else None
-        until_dt = _parse_iso(until)
+        since = partition["since"]
+        until = partition["until"]
+        since_dt, until_dt = _parse_iso(since), _parse_iso(until)
         params = self._campaign_params(table_options, channel, since, until)
         skipped = 0
         for raw in paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns"):
@@ -825,10 +851,10 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             if stamp >= until_dt:
                 # Oldest first: every later row is past the window too.
                 break
-            if since_dt is not None and stamp < since_dt:
+            if stamp < since_dt:
                 continue
             yield row
-        _log_skipped(skipped, "campaigns", "updated_at")
+        _log_skipped(skipped, "campaigns", "a parsable updated_at")
 
     # ================================================================== #
     # Helpers

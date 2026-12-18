@@ -407,7 +407,7 @@ def test_campaign_partition_reads_only_since_up_to_the_cap(monkeypatch):
         _record("after", "updated_at", "2026-05-21T00:00:00+00:00"),
     ]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
-    partition = {"channel": "email", "since": "2026-05-05T00:00:00Z"}
+    partition = {"channel": "email", "since": "2026-05-05T00:00:00Z", "until": INIT_TS}
 
     # Act
     rows = list(_connector().read_partition("campaigns", partition, {}))
@@ -610,7 +610,11 @@ def test_campaigns_with_no_rows_go_straight_to_the_cap(monkeypatch):
     ("table", "field", "partition"),
     [
         ("events", "datetime", {"start": "2026-05-01T00:00:00Z", "end": "2026-05-02T00:00:00Z"}),
-        ("campaigns", "updated_at", {"channel": "email", "since": "2026-05-01T00:00:00Z"}),
+        (
+            "campaigns",
+            "updated_at",
+            {"channel": "email", "since": "2026-05-01T00:00:00Z", "until": INIT_TS},
+        ),
     ],
 )
 def test_partition_rows_without_a_timestamp_are_counted_in_one_warning(
@@ -629,6 +633,25 @@ def test_partition_rows_without_a_timestamp_are_counted_in_one_warning(
     assert [r["id"] for r in rows] == ["ok"]
     skipped = [r.getMessage() for r in caplog.records if "Skipped" in r.getMessage()]
     assert skipped == [f"Skipped 2 {table} records without a parsable {field}"]
+
+
+@pytest.mark.parametrize("table", ["profiles", "metrics"])
+def test_latest_offset_rejects_a_table_that_is_not_partitioned(table):
+    # Act / Assert: no events-shaped offset for another table.
+    with pytest.raises(NotImplementedError, match=table):
+        _connector().latest_offset(table, {}, {})
+
+
+def test_json_columns_are_encoded_into_a_new_row():
+    # Arrange
+    row = {"id": "x", "properties": {"a": 1}}
+
+    # Act
+    encoded = kmod._json_encode_columns(row, ("properties",))  # pylint: disable=protected-access
+
+    # Assert: the input row is left as it was.
+    assert encoded == {"id": "x", "properties": '{"a": 1}'}
+    assert row == {"id": "x", "properties": {"a": 1}}
 
 
 def test_whole_table_read_that_never_settles_raises(monkeypatch):
