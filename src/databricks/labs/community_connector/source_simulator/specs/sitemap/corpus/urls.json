@@ -1,0 +1,80 @@
+[
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/pricing",
+    "lastmod": "2026-11-02T09:00:00+00:00",
+    "changefreq": "monthly",
+    "priority": 0.9,
+    "images": [
+      {"loc": "https://www.example.com/img/pricing-chart.png", "caption": "Plan comparison", "title": "Pricing"}
+    ],
+    "alternates": [
+      {"href": "https://www.example.com/de/pricing", "hreflang": "de"}
+    ]
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/faq",
+    "lastmod": "2026-10-14T00:00:00+00:00",
+    "changefreq": "weekly",
+    "priority": 0.6
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/about",
+    "priority": 0.5
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/old-faq",
+    "lastmod": "2024-03-01"
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/guide.pdf",
+    "lastmod": "2026-06-30T12:00:00Z"
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/retired-page",
+    "lastmod": "2025-01-01"
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://www.example.com/admin"
+  },
+  {
+    "sitemap": "/sitemap-pages.xml",
+    "loc": "https://partner.example.net/landing"
+  },
+  {
+    "sitemap": "/sitemap-blog.xml",
+    "loc": "https://www.example.com/launch-notes",
+    "lastmod": "2026-12-01T08:30:00+01:00",
+    "news": {
+      "publication_name": "Example Daily",
+      "publication_language": "en",
+      "title": "Launch notes for the new release",
+      "publication_date": "2026-12-01T07:30:00Z"
+    }
+  },
+  {
+    "sitemap": "/sitemap-blog.xml",
+    "loc": "https://www.example.com/video-tour",
+    "lastmod": "2026-11-20",
+    "images": [
+      {"loc": "https://www.example.com/img/tour-thumb.jpg"}
+    ],
+    "videos": [
+      {
+        "thumbnail_loc": "https://www.example.com/img/tour-thumb.jpg",
+        "title": "Product tour",
+        "description": "A five minute walkthrough of the product",
+        "content_loc": "https://www.example.com/media/tour.mp4",
+        "player_loc": "https://www.example.com/player/tour",
+        "duration": 300,
+        "publication_date": "2026-11-20T10:00:00Z"
+      }
+    ]
+  }
+]

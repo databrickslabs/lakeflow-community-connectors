@@ -1,0 +1,52 @@
+[
+  {
+    "path": "/pricing",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "headers": {
+      "ETag": "\"pricing-v3\"",
+      "Last-Modified": "Mon, 02 Nov 2026 09:00:00 GMT"
+    },
+    "body": "<!doctype html><html lang=\"en\"><head><title>Pricing &amp; plans</title><meta name=\"description\" content=\"Plans for every team size\"><link rel=\"canonical\" href=\"/pricing\"></head><body><h1>Plans</h1><h2>Teams</h2><p>Pick a plan. See the <a href=\"/faq\">FAQ</a> or the <a href=\"https://other.org/terms\">terms</a>.</p><script>var x = 1;</script></body></html>"
+  },
+  {
+    "path": "/faq",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "<!doctype html><html lang=\"en\"><head><title>FAQ</title></head><body><h1>Frequently asked questions</h1><h2>Billing</h2><p>Invoices are monthly. Read the <a href=\"/about\">about page</a>.</p></body></html>"
+  },
+  {
+    "path": "/about",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "<!doctype html><html lang=\"en\"><head><title>About us</title></head><body><h1>About us</h1><p>We build tools for data teams.</p></body></html>"
+  },
+  {
+    "path": "/old-faq",
+    "status": 301,
+    "content_type": "text/html; charset=utf-8",
+    "location": "/faq",
+    "body": ""
+  },
+  {
+    "path": "/guide.pdf",
+    "status": 200,
+    "content_type": "application/pdf",
+    "body": "%PDF-1.4\n% placeholder guide\n"
+  },
+  {
+    "path": "/launch-notes",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "body": "<!doctype html><html lang=\"en\"><head><title>Launch notes</title><meta name=\"description\" content=\"What shipped in the new release\"></head><body><h1>Launch notes</h1><h2>New in this release</h2><p>Faster sync and a <a href=\"/video-tour\">product tour</a>.</p></body></html>"
+  },
+  {
+    "path": "/video-tour",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "headers": {
+      "Last-Modified": "Fri, 20 Nov 2026 10:00:00 GMT"
+    },
+    "body": "<!doctype html><html lang=\"en\"><head><title>Product tour</title></head><body><h1>Product tour</h1><p>Watch the five minute walkthrough.</p></body></html>"
+  }
+]
