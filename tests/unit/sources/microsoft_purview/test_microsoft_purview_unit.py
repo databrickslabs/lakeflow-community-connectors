@@ -858,17 +858,18 @@ _RULE = {
         "alert": {"status": False, "condition": None, "receivers": []},
     },
 }
+# A distinct value per result field, so a swapped or dropped field fails.
 _SNAPSHOT = {
-    "assetScore": 0.95,
+    "assetScore": 0.85,
     "rules": [
         dict(
             _RULE,
-            score=0.95,
+            score=0.9,
             totalRows=200,
-            passedRows=190,
-            failedRows=0,
-            emptyRows=10,
-            miscastRows=0,
+            passedRows=180,
+            failedRows=12,
+            emptyRows=5,
+            miscastRows=3,
         )
     ],
     "job": {"jobId": "job-1"},
@@ -1117,8 +1118,13 @@ class TestDataQualityTables:
         conn = _dq()
         (rec,) = _read(conn, "dq_rule_results")
         assert (rec["assetId"], rec["id"], rec["name"]) == (_CAT, "rule-1", "NotNull_rule_1")
-        assert (rec["totalRows"], rec["passedRows"], rec["emptyRows"]) == (200, 190, 10)
-        assert (rec["score"], rec["assetScore"]) == (0.95, 0.95)
+        assert rec["totalRows"] == 200
+        assert rec["passedRows"] == 180
+        assert rec["failedRows"] == 12
+        assert rec["emptyRows"] == 5
+        assert rec["miscastRows"] == 3
+        assert rec["score"] == 0.9
+        assert rec["assetScore"] == 0.85
         assert rec["jobId"] == "job-1"
         ((url, params),) = conn._session.to("data-products/.*/snapshots$")
         assert url.endswith(
