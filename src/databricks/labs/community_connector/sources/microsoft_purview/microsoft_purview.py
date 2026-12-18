@@ -91,6 +91,7 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     TABLE_SCHEMAS,
 )
 from databricks.labs.community_connector.sources.microsoft_purview.microsoft_purview_utils import (  # pylint: disable=line-too-long
+    DQ_AUTH_HINT,
     api_get,
     empty_structs_to_none,
     next_link_paginate,
@@ -394,7 +395,12 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             return
         leaf = "rules" if table_name == "dq_rules" else "snapshots"
         body = api_get(
-            self._session, f"{scope['url']}/{leaf}", scope["params"], f"dq_{leaf}", missing_ok=True
+            self._session,
+            f"{scope['url']}/{leaf}",
+            scope["params"],
+            f"dq_{leaf}",
+            missing_ok=True,
+            auth_hint=DQ_AUTH_HINT,
         )
         if body is None:  # 404: no rules, or no run yet
             counts["not_found"] += 1
@@ -456,7 +462,9 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                         }
             standalone = dict(dq_params, dataProductId=STANDALONE_DATA_PRODUCT_ID)
             assets_url = f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}/assets"
-            for raw in token_paginate(self._session, assets_url, standalone, "dq_assets"):
+            for raw in token_paginate(
+                self._session, assets_url, standalone, "dq_assets", auth_hint=DQ_AUTH_HINT
+            ):
                 if raw.get("assetId"):
                     yield {
                         "businessDomainId": domain,

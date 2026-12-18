@@ -38,6 +38,8 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
 )
 
 DEFAULT_TIMEOUT = 30  # seconds
+AUTH_HINT = "the needed role"
+DQ_AUTH_HINT = "a Data Quality role on the governance domain"
 
 
 def request_with_retry(
@@ -77,6 +79,7 @@ def api_get(
     label: str,
     timeout: int = DEFAULT_TIMEOUT,
     missing_ok: bool = False,
+    auth_hint: str = AUTH_HINT,
 ) -> Any:
     """GET and return parsed JSON, raising RuntimeError on non-200 responses.
 
@@ -87,7 +90,8 @@ def api_get(
     a wrong route answers with an empty body) raises, because reading it as
     empty would delete a snapshot's rows. A 200 whose JSON body is ``null``
     raises too, so ``None`` always means a recognized "not found". A 401, a 403
-    and those errors name the URL, without its query string.
+    and those errors name the URL, without its query string. A 401 or 403 says
+    the token may lack ``auth_hint``; the ``dq_*`` calls pass ``DQ_AUTH_HINT``.
     """
     response = request_with_retry(session, url, params, timeout=timeout)
     if missing_ok and response.status_code == 404:
@@ -102,7 +106,7 @@ def api_get(
         raise RuntimeError(
             f"Microsoft Purview API error for {label}: {response.status_code} from "
             f"{_without_query(url)}. The token may have expired or "
-            f"may lack a Data Quality role on the governance domain. {response.text}"
+            f"may lack {auth_hint}. {response.text}"
         )
     if response.status_code != 200:
         raise RuntimeError(
@@ -267,6 +271,7 @@ def token_paginate(
     token_key: str = "continuationToken",
     *,
     timeout: int = DEFAULT_TIMEOUT,
+    auth_hint: str = AUTH_HINT,
 ) -> Iterator[dict[str, Any]]:
     """Yield records from an endpoint paged by a continuation token.
 
@@ -278,7 +283,7 @@ def token_paginate(
     page_params = dict(params)
     seen: set[str] = set()
     while True:
-        body = api_get(session, url, page_params, label, timeout=timeout)
+        body = api_get(session, url, page_params, label, timeout=timeout, auth_hint=auth_hint)
         yield from page_records(body, records_key, label)
         token = body.get(token_key)
         if not token:

@@ -420,7 +420,8 @@ class TestRetryAndErrors:
             api_get(session, f"{url}?skipToken=secret-ish", {"api-version": "v"}, "dq_rules")
         message = str(err.value)
         assert message.startswith(f"Microsoft Purview API error for dq_rules: {status} from {url}.")
-        assert "The token may have expired or may lack a Data Quality role" in message
+        assert "The token may have expired or may lack the needed role." in message
+        assert "Data Quality" not in message
         assert message.endswith('{"error": "Forbidden"}')
         assert "?" not in message and "skipToken" not in message and "api-version" not in message
 
@@ -1336,6 +1337,38 @@ class TestDataQualityTables:
     def test_missing_ok_returns_none_for_a_not_found_error(self, code):
         session = _Session([_not_found(code)])
         assert api_get(session, "https://x/a", None, "t", missing_ok=True) is None
+
+    @pytest.mark.parametrize("table", ["business_domains", "data_products", "terms"])
+    def test_a_catalog_403_has_no_data_quality_hint(self, table):
+        conn = _connector()
+        conn._session = _Session([_Resp(status=403, text="denied")])
+        with pytest.raises(RuntimeError) as err:
+            _drain(conn.read_table(table, {}, {}))
+        assert "may lack the needed role" in str(err.value)
+        assert "Data Quality" not in str(err.value)
+
+    def test_a_catalog_403_inside_a_dq_read_has_no_data_quality_hint(self):
+        routes = _routes(**{"dataAssets/": lambda u, p: _Resp(status=403, text="denied")})
+        with pytest.raises(RuntimeError, match="data_asset: 403") as err:
+            _read(_dq(routes), "dq_assets")
+        assert "Data Quality" not in str(err.value)
+
+    @pytest.mark.parametrize(
+        "table,route,label",
+        [
+            ("dq_rules", "data-products/[^/]+/data-assets/[^/]+/rules$", "dq_rules"),
+            ("dq_rule_results", "data-products/[^/]+/data-assets/[^/]+/snapshots$", "dq_snapshots"),
+            ("dq_assets", "business-domains/[^/]+/assets$", "dq_assets"),
+        ],
+    )
+    def test_a_dq_403_names_the_data_quality_role(self, table, route, label):
+        routes = _routes(**{route: lambda u, p: _Resp(status=403, text="denied")})
+        with pytest.raises(RuntimeError, match=f"{label}: 403") as err:
+            _read(_dq(routes), table)
+        assert (
+            "The token may have expired or may lack a Data Quality role on the governance domain."
+            in str(err.value)
+        )
 
     def test_other_errors_raise(self, monkeypatch):
         monkeypatch.setattr(mp_utils.time, "sleep", lambda _s: None)
