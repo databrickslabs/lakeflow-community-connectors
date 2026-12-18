@@ -123,7 +123,7 @@ IANA timezone match. Other locales/formats are unsupported, not guessed.
 
 ## Incremental Reads
 
-Each daily call drains one complete day, even above `max_records_per_batch`.
+Each daily call drains one complete day, even above `daily_row_warning_threshold`.
 The default initial history is 12 calendar months ending yesterday in the
 configured timezone. A later connector instance replays 30 inclusive days once,
 bounded by the original start. Empty complete reports advance the date state;

@@ -30,7 +30,7 @@ The connector creates and deletes temporary reporting definitions. It does not c
 The complete source-specific value for `externalOptionsAllowList` is:
 
 ```text
-sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,reporting_timezone,advertiser_ids,delivery_country_codes,max_records_per_batch,refresh_ended_within_days,emit_request_telemetry
+sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,reporting_timezone,advertiser_ids,delivery_country_codes,daily_row_warning_threshold,refresh_ended_within_days,emit_request_telemetry
 ```
 
 Creating the connection opens a browser for Google sign-in and consent. Databricks stores and refreshes the credentials. Users supply the OAuth application identity and profile ID; they do not paste access or refresh tokens.
@@ -167,7 +167,7 @@ Values passed to the connector are strings. JSON lists are encoded as strings.
 | `reporting_timezone` | `UTC` | IANA timezone used to determine complete days. Set the source account's actual timezone: every export's `Report Time Zone` row must match it. A mismatch fails the read for all tables; a missing row fails period exports and is logged as a warning for daily exports. |
 | `advertiser_ids` | `[]` | JSON list of advertiser ID strings. An empty list reads all advertisers accessible through the profile. |
 | `delivery_country_codes` | Unfiltered for daily tables | Optional single-item JSON list containing `US`, `DE` or `CH`. Required for period reach. Other filters are currently rejected. Placement validates the option but does not apply it. |
-| `max_records_per_batch` | `100000` | Best-effort daily row target. A CM360 report covers one whole day and cannot be paged, so a day above the target is returned whole and logged as a warning. One day's CSV text and parsed rows are in memory at once: about 2 KB per row at peak while parsing (measured: 100,000 placement rows peaked at 211 MB), so 200,000 rows need about 420 MB. Period snapshots also return all rows together. |
+| `daily_row_warning_threshold` | `100000` | Row count above which a daily table logs a warning for that day. It does not limit or split anything: a CM360 report covers one whole day and has no paging, so the connector always reads, parses and holds the whole day in driver memory before returning it as one batch. Plan about 2 KB of memory per row (measured: 100,000 placement rows peaked at 211 MB, so 200,000 rows need about 420 MB). Period snapshots also return all rows together. |
 | `emit_request_telemetry` | `false` | Set the string `true` to include sanitized request counters in daily-table checkpoints. Only lowercase strings `true` and `false` are accepted. Period tables do not emit these counters. |
 | `refresh_ended_within_days` | Unset | `reach_report_period_incremental` only. Whole days `0`–`3650`; see [Resumable Period Reach](#resumable-period-reach). Rejected by `reach_report_period`. |
 
@@ -217,7 +217,7 @@ Start with one daily source table, one advertiser and a short completed date ran
           "sync_end_date": "2026-07-07",
           "reporting_timezone": "UTC",
           "advertiser_ids": "[\"123456\"]",
-          "max_records_per_batch": "100000"
+          "daily_row_warning_threshold": "100000"
         }
       }
     }
@@ -245,7 +245,7 @@ Run the bounded sample and compare its rows and totals with a report from the sa
 - **Period timeouts:** For `reach_report_period`, `Cm360SnapshotTimeout` means the snapshot used its 45-minute budget; narrow the advertiser scope or use `reach_report_period_incremental`. For `reach_report_period_incremental`, `Cm360SnapshotTimeout` or `TimeoutError` means one group exceeded its own 30-minute budget; the next update retries that group only. Temporary reports are still deleted after a timeout.
 - **Time zone mismatch:** `CM360 report time zone is X but reporting_timezone is Y` means the account reports in X. Set `reporting_timezone` to X; with a zone behind UTC left at the default, the last day would otherwise be read while CM360 is still filling it.
 - **Leftover temporary reports:** The connector deletes each temporary report after use. If a delete fails, the warning names the `report_id`. A POST that CM360 completed but answered with a 5xx can also leave a report the connector never saw. All temporary reports are named `lakeflow-google-cm360-…`; delete leftovers in CM360.
-- **Large exports:** CSV responses and parsed rows are held in memory. The batch target does not split a large day or a period snapshot into smaller allocations.
+- **Large exports:** CSV responses and parsed rows are held in driver memory. Nothing splits a large day or a period snapshot into smaller batches; `daily_row_warning_threshold` only logs a warning. If one day needs more memory than the driver has, narrow `advertiser_ids`.
 
 ## References
 

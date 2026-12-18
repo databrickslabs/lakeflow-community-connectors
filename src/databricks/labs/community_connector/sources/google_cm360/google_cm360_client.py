@@ -73,7 +73,7 @@ _TABLE_OPTION_NAMES = {
     "reporting_timezone",
     "advertiser_ids",
     "delivery_country_codes",
-    "max_records_per_batch",
+    "daily_row_warning_threshold",
     "emit_request_telemetry",
     "refresh_ended_within_days",
 }
@@ -129,7 +129,7 @@ class ReadOptions:
     reporting_timezone: ZoneInfo
     advertiser_ids: tuple[str, ...]
     delivery_country_codes: tuple[str, ...]
-    max_records_per_batch: int
+    daily_row_warning_threshold: int
     emit_request_telemetry: bool
     refresh_ended_within_days: int | None = None
 
@@ -886,7 +886,9 @@ def _parse_read_options(table_options: dict[str, str]) -> ReadOptions:
         delivery_country_codes=_parse_delivery_country_codes(
             table_options.get("delivery_country_codes")
         ),
-        max_records_per_batch=_parse_positive_int(table_options, "max_records_per_batch", 100_000),
+        daily_row_warning_threshold=_parse_positive_int(
+            table_options, "daily_row_warning_threshold", 100_000
+        ),
         emit_request_telemetry=_parse_strict_bool(table_options, "emit_request_telemetry", False),
         refresh_ended_within_days=_parse_optional_days(table_options, "refresh_ended_within_days"),
     )

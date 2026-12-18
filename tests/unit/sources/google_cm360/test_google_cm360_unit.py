@@ -480,13 +480,13 @@ def test_string_options_validate_timezone_and_json_advertiser_ids():
         {
             "reporting_timezone": "Europe/Zurich",
             "advertiser_ids": '["123", "456"]',
-            "max_records_per_batch": "25",
+            "daily_row_warning_threshold": "25",
         }
     )
 
     assert opts.reporting_timezone.key == "Europe/Zurich"
     assert opts.advertiser_ids == ("123", "456")
-    assert opts.max_records_per_batch == 25
+    assert opts.daily_row_warning_threshold == 25
 
 
 def test_read_options_ignore_databricks_injected_options_without_mutating_them():
@@ -496,7 +496,7 @@ def test_read_options_ignore_databricks_injected_options_without_mutating_them()
         "lookback_window_days": "14",
         "reporting_timezone": "Europe/Zurich",
         "advertiser_ids": '["123", "456"]',
-        "max_records_per_batch": "25",
+        "daily_row_warning_threshold": "25",
         "access_token": "test-token",
         "refresh_token": "test-refresh-token",
         "profile_id": "123",
@@ -514,7 +514,7 @@ def test_read_options_ignore_databricks_injected_options_without_mutating_them()
     assert opts.lookback_window_days == 14
     assert opts.reporting_timezone.key == "Europe/Zurich"
     assert opts.advertiser_ids == ("123", "456")
-    assert opts.max_records_per_batch == 25
+    assert opts.daily_row_warning_threshold == 25
     assert complete_options == original_options
     assert connector._access_token == "test-token"
     assert connector._profile_id == "123"
@@ -530,7 +530,7 @@ def test_default_options_are_public_contract_values():
     assert opts.advertiser_ids == ()
     assert opts.delivery_country_codes == ()
     assert opts.sync_end_date is None
-    assert opts.max_records_per_batch == 100_000
+    assert opts.daily_row_warning_threshold == 100_000
 
 
 @pytest.mark.parametrize("code", ["US", "DE", "CH"])
@@ -584,9 +584,9 @@ def test_invalid_sync_start_date_is_rejected(value):
         ("initial_lookback_months", "-1"),
         ("lookback_window_days", "0"),
         ("lookback_window_days", "-30"),
-        ("max_records_per_batch", "0"),
-        ("max_records_per_batch", "-100"),
-        ("max_records_per_batch", "many"),
+        ("daily_row_warning_threshold", "0"),
+        ("daily_row_warning_threshold", "-100"),
+        ("daily_row_warning_threshold", "many"),
     ],
 )
 def test_non_positive_or_non_integer_options_are_rejected(name, value):
@@ -2130,6 +2130,31 @@ def test_request_telemetry_is_strict_and_only_emitted_when_enabled(monkeypatch):
             )
 
 
+def test_daily_row_warning_threshold_warns_and_returns_the_whole_day(monkeypatch, caplog):
+    connector = _connector()
+    connector._upper_bounds = {"ad_report_daily": date(2026, 8, 22)}
+    day_rows = [{"report_date": "2026-08-22", "campaign_id": str(i)} for i in range(3)]
+    monkeypatch.setattr(connector, "_execute_daily_report", lambda *_args: day_rows)
+    options = {"sync_start_date": "2026-08-22"}
+
+    with caplog.at_level("WARNING"):
+        rows, _ = connector.read_table(
+            "ad_report_daily", None, {**options, "daily_row_warning_threshold": "2"}
+        )
+    assert list(rows) == day_rows
+    assert "exceeds daily_row_warning_threshold" in caplog.text
+    assert "count=3 threshold=2" in caplog.text
+
+    caplog.clear()
+    connector._terminal_offsets.clear()
+    with caplog.at_level("WARNING"):
+        rows, _ = connector.read_table(
+            "ad_report_daily", None, {**options, "daily_row_warning_threshold": "3"}
+        )
+    assert list(rows) == day_rows
+    assert "daily_row_warning_threshold" not in caplog.text
+
+
 def test_request_telemetry_can_be_turned_off_after_it_was_on(monkeypatch):
     connector = _connector()
     connector._upper_bounds = {"reach_report_daily": date(2026, 8, 22)}
@@ -2321,7 +2346,7 @@ def test_connector_spec_matches_oauth_and_option_contract():
     }
     assert spec["external_options_allowlist"] == (
         "sync_start_date,sync_end_date,initial_lookback_months,lookback_window_days,"
-        "reporting_timezone,advertiser_ids,delivery_country_codes,max_records_per_batch,"
+        "reporting_timezone,advertiser_ids,delivery_country_codes,daily_row_warning_threshold,"
         "refresh_ended_within_days,emit_request_telemetry"
     )
 

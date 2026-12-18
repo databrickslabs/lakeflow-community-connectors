@@ -559,14 +559,14 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         rows = self._execute_daily_report(
             table_name, state.next_date, options, telemetry, state.upper_bound
         )
-        if len(rows) > options.max_records_per_batch:
+        if len(rows) > options.daily_row_warning_threshold:
             logger.warning(
-                "CM360 daily report exceeds max_records_per_batch profile_id=%s "
-                "report_date=%s count=%s target=%s",
+                "CM360 daily report exceeds daily_row_warning_threshold profile_id=%s "
+                "report_date=%s count=%s threshold=%s",
                 self._profile_id,
                 state.next_date,
                 len(rows),
-                options.max_records_per_batch,
+                options.daily_row_warning_threshold,
             )
 
         if state.next_date == state.upper_bound:

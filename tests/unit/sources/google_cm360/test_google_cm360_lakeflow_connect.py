@@ -137,7 +137,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
             "sync_end_date": "2026-08-23",
             "delivery_country_codes": '["US"]',
             "reporting_timezone": "UTC",
-            "max_records_per_batch": "1",
+            "daily_row_warning_threshold": "1",
         }
 
     def test_simulator_materializes_complete_period_snapshot(self):
