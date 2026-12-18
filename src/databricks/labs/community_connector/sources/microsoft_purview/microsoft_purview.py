@@ -117,7 +117,7 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 _CATALOG_BASE = "/datagovernance/catalog"
 _DQ_BASE = "/datagovernance/quality/business-domains"
 _DQ_OPTION = "include_data_quality"
-_DQ_OPTION_DOMAIN = "domain_id"
+_DOMAIN_OPTION = "domain_id"
 _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
 _RULE_FIELDS = ("id", "name", "description", "type", "status")
 _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
@@ -134,7 +134,7 @@ def _domain_roots(value: Any) -> list[str]:
         return []
     roots = list(dict.fromkeys(p.strip() for p in str(value).split(",") if p.strip()))
     if not roots:
-        raise ValueError(f"{_DQ_OPTION_DOMAIN} has no domain ID: {value!r}")
+        raise ValueError(f"{_DOMAIN_OPTION} has no domain ID: {value!r}")
     return roots
 
 
@@ -143,7 +143,7 @@ def _single_domain(value: str) -> str:
     ``domainId`` filter takes one value, so a comma raises."""
     if "," in value:
         raise ValueError(
-            f"{_DQ_OPTION_DOMAIN} takes one domain ID on data_products and terms, got "
+            f"{_DOMAIN_OPTION} takes one domain ID on data_products and terms, got "
             f"{value!r}; only the dq_* tables accept a comma-separated list"
         )
     return value
@@ -346,7 +346,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
     ) -> tuple[Iterator[dict], dict]:
         """Read a DQ table as a snapshot. The options are checked here, before any
         request; the rows are read as the iterator is consumed."""
-        roots = _domain_roots(table_options.get(_DQ_OPTION_DOMAIN))
+        roots = _domain_roots(table_options.get(_DOMAIN_OPTION))
         return self._dq_records(table_name, roots), {}
 
     def _dq_records(self, table_name: str, roots: list[str]) -> Iterator[dict[str, Any]]:
@@ -498,7 +498,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         unknown = [r for r in roots if r not in {d.get("id") for d in domains}]
         if unknown:
             raise ValueError(
-                f"{_DQ_OPTION_DOMAIN}: unknown business domain "
+                f"{_DOMAIN_OPTION}: unknown business domain "
                 f"{', '.join(repr(r) for r in unknown)}"
             )
         ordered: list[str] = []
