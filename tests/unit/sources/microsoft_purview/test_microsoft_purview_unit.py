@@ -16,6 +16,7 @@ this file targets the pieces that harness does not fully drive:
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -1148,6 +1149,26 @@ class TestDataQualityTables:
         assert [u for u, _ in conn._session.to("dataAssets/")] == [
             f"https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/{_CAT}"
         ]
+
+    def test_scopes_carry_their_kind(self):
+        standalone = {"continuationToken": None, "response": [{"assetId": "dq-9", "fqn": "f"}]}
+        conn = _dq(_routes(**{"business-domains/[^/]+/assets$": _ok(standalone)}))
+        kinds = {(s["dataProductId"], s["kind"]) for s in conn._dq_scopes([], Counter())}
+        assert kinds == {(_PROD, "product"), (_ZERO, "standalone")}
+
+    def test_a_product_scope_takes_its_fqn_from_the_catalog_even_with_an_fqn_key(self):
+        # The scope kind, not the presence of an fqn key, picks the lookup.
+        conn = _dq()
+        scope = {
+            "kind": "product",
+            "businessDomainId": _SUB,
+            "dataProductId": _PROD,
+            "assetId": _CAT,
+            "fqn": None,
+        }
+        (rec,) = conn._dq_rows("dq_assets", scope, {}, Counter())
+        assert rec["fqn"] == _FQN
+        assert len(conn._session.to("dataAssets/")) == 1
 
     def test_an_asset_linked_by_two_products_is_looked_up_once(self):
         def products(url, params):

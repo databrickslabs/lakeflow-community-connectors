@@ -392,15 +392,16 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
     ) -> Iterator[dict[str, Any]]:
         ids = {k: scope[k] for k in _DQ_SCOPE}
         if table_name == "dq_assets":
-            # Only a product scope's assetId is a catalog asset ID. Several data
-            # products can link the same asset, so each is looked up once.
-            if "fqn" not in scope and scope["assetId"] not in fqns:
-                fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"], counts)
-            yield {
-                **ids,
-                "fqn": scope["fqn"] if "fqn" in scope else fqns[scope["assetId"]],
-                "purview_tenant_id": self.tenant_id,
-            }
+            # Only a product scope's assetId is a catalog asset ID; a standalone
+            # scope carries the fqn from the DQ asset list. Several data products
+            # can link the same asset, so each is looked up once.
+            if scope["kind"] == "product":
+                if scope["assetId"] not in fqns:
+                    fqns[scope["assetId"]] = self._catalog_fqn(scope["assetId"], counts)
+                fqn = fqns[scope["assetId"]]
+            else:
+                fqn = scope["fqn"]
+            yield {**ids, "fqn": fqn, "purview_tenant_id": self.tenant_id}
             return
         leaf = "rules" if table_name == "dq_rules" else "snapshots"
         body = api_get(
@@ -438,7 +439,9 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
 
     def _dq_scopes(self, roots: list[str], counts: Counter) -> Iterator[dict[str, Any]]:
         """Yield one scope per data asset: each domain's data products first, then
-        the domain's assets outside any data product. Counts domains and products."""
+        the domain's assets outside any data product. ``kind`` is ``"product"`` or
+        ``"standalone"``; only a standalone scope has ``fqn``. Counts domains and
+        products."""
         seen_products: set[str] = set()
         dq_params = {"api-version": DQ_API_VERSION}
         domains = self._dq_domains(roots)
@@ -459,6 +462,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 ):
                     if rel.get("entityId"):
                         yield {
+                            "kind": "product",
                             "businessDomainId": pdomain,
                             "dataProductId": pid,
                             "assetId": rel["entityId"],
@@ -474,6 +478,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             ):
                 if raw.get("assetId"):
                     yield {
+                        "kind": "standalone",
                         "businessDomainId": domain,
                         "dataProductId": STANDALONE_DATA_PRODUCT_ID,
                         "assetId": raw["assetId"],
