@@ -588,6 +588,28 @@ class Cm360Client:
         )
         return response.content.decode("utf-8-sig")
 
+    def list_reports(self, *, telemetry: RequestTelemetry | None = None) -> list[dict]:
+        """Return every report this profile owns, following all pages."""
+        reports = []
+        page_token = None
+        seen_page_tokens = set()
+        while True:
+            params = {"scope": "MINE", "maxResults": 10}
+            if page_token is not None:
+                params["pageToken"] = page_token
+            response = self._request(
+                "GET", f"/userprofiles/{self._profile_id}/reports", params=params,
+                telemetry=telemetry,
+            )
+            page = self._json_object(response, "report list")
+            reports.extend(item for item in page.get("items") or [] if isinstance(item, dict))
+            page_token = page.get("nextPageToken")
+            if page_token in (None, ""):
+                return reports
+            if not isinstance(page_token, str) or page_token in seen_page_tokens:
+                raise Cm360ApiError("CM360 report list returned invalid pagination")
+            seen_page_tokens.add(page_token)
+
     def delete_report(self, report_id: str, *, telemetry: RequestTelemetry | None = None) -> None:
         self._request(
             "DELETE",

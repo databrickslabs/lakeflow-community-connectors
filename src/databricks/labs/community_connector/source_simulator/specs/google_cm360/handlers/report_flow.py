@@ -442,6 +442,8 @@ def _insert_report(prep: PreparedRequest, state: dict) -> Response:
         assert _COUNTRY_DIMENSIONS[delivery_country] == country_id, "country ID/name mismatch"
     state.setdefault("report_dates", []).append(body[criteria_name]["dateRange"]["startDate"])
     state["reports"][report_id] = {
+        "name": body.get("name"),
+        "last_modified_time": str(int(datetime.now(timezone.utc).timestamp() * 1000)),
         "date": body[criteria_name]["dateRange"]["startDate"],
         "end_date": body[criteria_name]["dateRange"]["endDate"],
         "period_kind": _period_kind(body),
@@ -461,6 +463,24 @@ def _insert_report(prep: PreparedRequest, state: dict) -> Response:
         "poll_count": 0,
     }
     return _response(prep, 200, json_body={"id": report_id})
+
+
+def _list_reports(prep: PreparedRequest, state: dict, query: dict) -> Response:
+    """Page through the reports in state; state["list_reports_status"] forces an error."""
+    _log(state, "list", prep)
+    assert query.get("scope") == ["MINE"], "report list must be limited to the profile's reports"
+    if state.get("list_reports_status"):
+        return _response(prep, state["list_reports_status"], json_body={"error": "list failed"})
+    page_size = int(query.get("maxResults", ["10"])[0])
+    start = int(query.get("pageToken", ["0"])[0])
+    items = [
+        {"id": report_id, "name": report["name"], "lastModifiedTime": report["last_modified_time"]}
+        for report_id, report in sorted(state["reports"].items())
+    ]
+    body = {"kind": "dfareporting#reportList", "items": items[start : start + page_size]}
+    if start + page_size < len(items):
+        body["nextPageToken"] = str(start + page_size)
+    return _response(prep, 200, json_body=body)
 
 
 def _file_response(prep: PreparedRequest, corpus, state: dict, path: str, query: dict) -> Response:
@@ -574,6 +594,9 @@ def handle_request(prep: PreparedRequest, spec, corpus) -> Response:  # noqa: AR
 
     if method == "POST" and path.endswith("/reports"):
         return _insert_report(prep, state)
+
+    if method == "GET" and path.endswith("/reports"):
+        return _list_reports(prep, state, query)
 
     if method == "POST" and path.endswith("/run"):
         _log(state, "run", prep)

@@ -105,6 +105,13 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# Every temporary report this connector creates is named with this prefix.
+_TEMPORARY_REPORT_PREFIX = "lakeflow-google-cm360-"
+
+# A report is at most 45 minutes old while a read uses it, so one older than a
+# day was left behind by a task that was killed before its cleanup ran.
+_STALE_REPORT_AGE_SECONDS = 24 * 60 * 60
+
 
 @dataclass(frozen=True)
 class DailyReportShape:
@@ -333,6 +340,7 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         self._delivery_country_codes: dict[str, str | None] = {}
         self._delivery_country_ids: dict[str, str | None] = {}
         self._client_instance: Cm360Client | None = None
+        self._stale_reports_swept = False
 
     @property
     def _client(self) -> Cm360Client:
@@ -443,6 +451,50 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         self._preflight_complete_tables.add(table_name)
         return report
 
+    def _sweep_stale_reports(self, telemetry: RequestTelemetry | None = None) -> None:
+        """Delete this connector's temporary reports older than a day, once per instance.
+
+        Best effort: a failed list or delete logs a warning and never fails the read.
+        Deletes run one at a time, because Google advises against concurrent writes.
+        """
+        if self._stale_reports_swept:
+            return
+        self._stale_reports_swept = True
+        cutoff_ms = (time.time() - _STALE_REPORT_AGE_SECONDS) * 1000
+        try:
+            reports = self._client.list_reports(**_telemetry_kwargs(telemetry))
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "CM360 old temporary report cleanup skipped profile_id=%s error=%s",
+                self._profile_id, type(error).__name__,
+            )
+            return
+        for report in reports:
+            name = report.get("name")
+            modified = report.get("lastModifiedTime")
+            report_id = report.get("id")
+            if (
+                not isinstance(name, str)
+                or not name.startswith(_TEMPORARY_REPORT_PREFIX)
+                or not isinstance(modified, str)
+                or not modified.isdigit()
+                or int(modified) > cutoff_ms
+                or report_id in (None, "")
+            ):
+                continue
+            try:
+                self._client.delete_report(str(report_id), **_telemetry_kwargs(telemetry))
+                logger.info(
+                    "CM360 deleted old temporary report report_id=%s profile_id=%s",
+                    report_id, self._profile_id,
+                )
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "CM360 old temporary report cleanup failed report_id=%s profile_id=%s "
+                    "error=%s; delete the report in CM360 if it remains",
+                    report_id, self._profile_id, type(error).__name__,
+                )
+
     def _execute_daily_report(
         self,
         table_name: str,
@@ -451,6 +503,7 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         telemetry: RequestTelemetry | None,
         upper_bound: date,
     ) -> list[dict]:
+        self._sweep_stale_reports(telemetry)
         report = self._prepare_report(
             table_name,
             report_date,

@@ -124,3 +124,15 @@ def test_missing_report_time_zone_row_can_be_allowed_with_a_warning(caplog):
     assert "Report Time Zone" in caplog.text
     with pytest.raises(module.Cm360ConfigurationError, match="missing"):
         client_module._require_report_time_zone("Report Name,x\n", ZoneInfo("UTC"))
+
+
+def test_list_reports_follows_pages_and_rejects_a_repeated_page_token(monkeypatch):
+    pages = [
+        fake_response(200, {"items": [{"id": "1"}], "nextPageToken": "a"}),
+        fake_response(200, {"items": [{"id": "2"}]}),
+    ]
+    assert [r["id"] for r in fake_client(monkeypatch, pages).list_reports()] == ["1", "2"]
+
+    looping = [fake_response(200, {"items": [], "nextPageToken": "a"}) for _ in range(2)]
+    with pytest.raises(module.Cm360ApiError, match="invalid pagination"):
+        fake_client(monkeypatch, looping).list_reports()

@@ -1583,6 +1583,10 @@ class _FakeCm360Client:
         self.calls.append("profile")
         return PROFILE
 
+    def list_reports(self):
+        self.calls.append("list")
+        return []
+
     def query_dimension_values(self, dimension_name, exact_value, start_date, end_date):
         self.calls.append("dimension-values")
         self.dimension_queries.append((dimension_name, exact_value, start_date, end_date))
@@ -1690,6 +1694,7 @@ def test_two_daily_reports_reuse_preflight_metadata(monkeypatch):
     )
 
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
@@ -1733,6 +1738,7 @@ def test_filtered_reports_resolve_country_once_and_reuse_it(monkeypatch):
         ("country", "United States", date(2026, 8, 22), date(2026, 8, 23))
     ]
     assert fake_client.calls == [
+        "list",
         "profile",
         "dimension-values",
         "compatible",
@@ -1932,6 +1938,7 @@ def test_daily_lifecycle_runs_in_order_and_always_deletes(monkeypatch):
 
     assert rows[0]["delivery_country"] == "United States"
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
@@ -2639,6 +2646,7 @@ def test_placement_daily_lifecycle_has_no_country_lookup(monkeypatch):
     assert [row["placement_id"] for row in rows] == ["500001", "500002"]
     assert all("delivery_country" not in row for row in rows)
     assert fake_client.calls == [
+        "list",
         "profile",
         "compatible",
         "insert",
