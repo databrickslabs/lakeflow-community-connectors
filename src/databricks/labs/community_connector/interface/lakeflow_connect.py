@@ -20,11 +20,14 @@ class LakeflowConnect(ABC):
         """
         self.options = options
 
-    def requires_trigger_available_now(self, table_name: str) -> bool:
+    def requires_trigger_available_now(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
         """Return whether streaming this table requires Spark Trigger.AvailableNow.
 
-        Return True if the table pins a target for the reader's lifetime and
-        would stop advancing after reaching it under a long-running trigger.
+        Return True if the table with these options pins a target for the reader's
+        lifetime and would stop advancing after reaching it under a long-running
+        trigger. A reader that refreshes its target can keep the default.
         With True, planning under another trigger raises ValueError before reading.
         Keep this check cheap and free of I/O. Batch reads do not consult it.
         """

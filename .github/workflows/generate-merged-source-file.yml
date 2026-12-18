@@ -6,13 +6,6 @@ on:
   pull_request:
   push:
     branches: [master]
-    # Keep shared paths in sync with shared_dirs in the selection step.
-    paths:
-      - 'tools/scripts/**'
-      - 'src/databricks/labs/community_connector/interface/**'
-      - 'src/databricks/labs/community_connector/libs/**'
-      - 'src/databricks/labs/community_connector/sparkpds/**'
-      - 'src/databricks/labs/community_connector/sources/**/*.py'
 
 permissions:
   contents: read
@@ -57,13 +50,12 @@ jobs:
 
           root = Path("src/databricks/labs/community_connector")
           sources = root / "sources"
-          # Keep these directories in sync with the push paths above.
           shared_dirs = (
               root / "interface", root / "libs", root / "sparkpds", Path("tools/scripts")
           )
           connectors = {
               d.name for d in sources.iterdir()
-              if d.name != "interface" and (d / f"{d.name}.py").is_file()
+              if (d / f"{d.name}.py").is_file()
           }
           base = os.environ["BASE_SHA"]
           head = os.environ["HEAD_SHA"]

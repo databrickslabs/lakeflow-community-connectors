@@ -38,10 +38,6 @@ For incremental ingestion of tables (`cdc` and `append_only`), the framework cal
 
 **This termination condition is critical for Trigger AvailableNow.** The connector runs under `Trigger.AvailableNow`, which issues microbatches until the source reports "no more data available" — signalled by `read_table` returning `end_offset == start_offset`. If the connector keeps advancing the offset (e.g. by chasing continuously-arriving new data), the trigger never terminates and the pipeline hangs. Every incremental connector must guarantee this condition is reached — see **Guaranteeing Termination** below.
 
-For a new streaming table, ask whether the same reader can pick up later data after reaching its target. If it needs a fresh reader, return `True` from `requires_trigger_available_now(table_name)`. Planning under another trigger will then raise `ValueError` before source I/O. Keep the hook free of I/O.
-
-The Example connector's fixed `_init_ts` is a lifetime target. A new table copying that pattern should opt in. Example itself inherits `False` for backward compatibility, so it leaves trigger selection to the caller. A reader that refreshes its target between micro-batches can keep the default.
-
 ### Admission Control: `max_records_per_batch` 
 
 Every incremental table **must** support a `max_records_per_batch` table option. This caps how many records a single `read_table` call returns to the framework, giving Spark a bounded microbatch to process. Without it, a single call could return millions of rows and overwhelm the Spark driver.
@@ -105,7 +101,9 @@ The returned `end_offset` is the resume point for the next call, so it must poin
 The connector must ensure `read_table` eventually returns `end_offset == start_offset` to signal that all currently available data has been read. This happens in two cases:
 
 1. **End of data:** The API indicates there are no more pages.
-2. **Short-circuit at init time:** If a source system has continuous, high-volume updates and we do not short-circuit, the connector will keep fetching new records indefinitely and the trigger/microbatch will never finish. To prevent the connector from indefinitely chasing data that is actively being written, record `datetime.now(UTC)` in `__init__` (`self._init_ts`). If this target stays fixed for the reader’s lifetime, return `True` from `requires_trigger_available_now(table_name)` for that table so a fresh reader picks up later records. At the top of each incremental read, if `start_offset` already has a cursor >= `_init_ts`, return immediately with `(iter([]), start_offset)`. Do **not** cap the cursor itself to `_init_ts` when yielding records; let the cursor be the last record's actual value so it advances naturally until it hits the short-circuit condition.
+2. **Short-circuit at init time:** If a source system has continuous, high-volume updates and we do not short-circuit, the connector will keep fetching new records indefinitely and the trigger/microbatch will never finish. To prevent the connector from indefinitely chasing data that is actively being written, record `datetime.now(UTC)` in `__init__` (`self._init_ts`). At the top of each incremental read, if `start_offset` already has a cursor >= `_init_ts`, return immediately with `(iter([]), start_offset)`. Do **not** cap the cursor itself to `_init_ts` when yielding records; let the cursor be the last record's actual value so it advances naturally until it hits the short-circuit condition.
+
+If `_init_ts` stays fixed for the reader's lifetime, return `True` for that table as described in the `LakeflowConnect.requires_trigger_available_now` docstring and require `lakeflow-community-connectors>=0.3.0`.
 
 ### Lookback Window
 

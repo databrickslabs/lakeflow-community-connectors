@@ -49,8 +49,6 @@ class MyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
 ### Additional from SupportsPartitionedStream (streaming partitioning)
 
-See the `LakeflowConnect.requires_trigger_available_now(table_name)` docstring in `interface/lakeflow_connect.py` for the opt-in rule. For example, return `True` for a table whose `latest_offset` pins the last partition at startup and needs a fresh reader to discover later partitions.
-
 - **`latest_offset(table_name, table_options, start_offset=None)`** — Return the most recent offset available. Called by Spark every micro-batch. `start_offset` is the current committed offset (`{}` on the first call). Return a dict with primitive values (str, int, bool). Micro-batch sizing (rows per batch, time window, etc.) is the connector's responsibility — use table_options (e.g. `window_days`, `max_records_per_batch`) to control it. The engine always requests "all available" and does not pass an admission-control hint.
 - **`get_partitions(table_name, table_options, start_offset=None, end_offset=None)`** — Overrides the batch version with optional offset params. When `start_offset` and `end_offset` are both `None`, behave as batch (partition the entire table). When offsets are provided, partition only the given range. Return an empty list when `start_offset == end_offset`.
 - **`is_partitioned(table_name)`** *(optional override)* — Return `False` for tables that should fall back to `simpleStreamReader`. Default is `True`.
@@ -74,6 +72,8 @@ The connector runs under `Trigger.AvailableNow`, which issues microbatches until
 This is the partitioned-stream equivalent of the `end_offset == start_offset` rule for the `SimpleDataSourceStreamReader` path, and it is just as critical.
 
 **How to guarantee termination:** Cap the offset at init time. Record `datetime.now(UTC)` in `__init__` (`self._init_time`) and have `latest_offset` return `min(source_high_water_mark, self._init_time)`. Once the stream catches up to `_init_time` — either because there was finite data, or because subsequent microbatches have drained everything up to that cap — `latest_offset` stabilises and the trigger terminates. Data arriving after `_init_time` is picked up by the next trigger, which creates a fresh connector instance with a newer `_init_time`.
+
+If `_init_time` stays fixed for the reader's lifetime, return `True` for that table as described in the `LakeflowConnect.requires_trigger_available_now` docstring and require `lakeflow-community-connectors>=0.3.0`.
 
 ```python
 def __init__(self, options):

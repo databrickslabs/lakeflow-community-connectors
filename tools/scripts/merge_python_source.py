@@ -748,7 +748,6 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
         merged_lines.append("")
         merged_lines.append("")
 
-    # Build the serializable source class without closing over SparkSession.
     merged_lines.append("def register_lakeflow_source(spark):")
     merged_lines.append('    """Register the Lakeflow Python source with Spark."""')
     merged_lines.append("    spark.dataSource.register(_build_lakeflow_source())")

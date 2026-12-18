@@ -309,11 +309,14 @@ def _build_lakeflow_source():
             """
             self.options = options
 
-        def requires_trigger_available_now(self, table_name: str) -> bool:
+        def requires_trigger_available_now(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> bool:
             """Return whether streaming this table requires Spark Trigger.AvailableNow.
 
-            Return True if the table pins a target for the reader's lifetime and
-            would stop advancing after reaching it under a long-running trigger.
+            Return True if the table with these options pins a target for the reader's
+            lifetime and would stop advancing after reaching it under a long-running
+            trigger. A reader that refreshes its target can keep the default.
             With True, planning under another trigger raises ValueError before reading.
             Keep this check cheap and free of I/O. Batch reads do not consult it.
             """
@@ -1554,18 +1557,23 @@ def _build_lakeflow_source():
         return options.get(IS_DELETE_FLOW) == "true"
 
 
-    def _check_stream_trigger(connector: LakeflowConnect, table_name: str, prepared: bool) -> None:
+    def _check_stream_trigger(
+        connector: LakeflowConnect, table_name: str, table_options: dict[str, str], prepared: bool
+    ) -> None:
         """Check only during planning in simple read() or partitioned latestOffset().
 
         Never call this from replay or partitions(). Workers may have fresh readers
         that did not receive the trigger callback.
         """
-        if not prepared and connector.requires_trigger_available_now(table_name):
-            raise ValueError(
+        if not prepared and connector.requires_trigger_available_now(table_name, table_options):
+            message = (
                 f"{type(connector).__name__} table {table_name!r} requires Spark Trigger.AvailableNow. "
                 "The reader did not receive prepareForTriggerAvailableNow() before planning. "
-                "For Spark Structured Streaming, use .trigger(availableNow=True)."
+                "For Spark Structured Streaming, use .trigger(availableNow=True). "
+                "For Lakeflow, run the pipeline in triggered mode (continuous: false)."
             )
+            _LOGGER.error(message)
+            raise ValueError(message)
 
 
     # PySpark's DataSource API requires camelCase method names and inherits
@@ -1588,6 +1596,8 @@ def _build_lakeflow_source():
             self.options = options
             self.lakeflow_connect = lakeflow_connect
             self.schema = schema
+            self.table_name = options[TABLE_NAME]
+            self.table_options = {k: v for k, v in options.items() if k != IS_DELETE_FLOW}
             self._available_now_prepared = False
 
         def initialOffset(self):
@@ -1595,24 +1605,21 @@ def _build_lakeflow_source():
 
         def read(self, start: dict) -> tuple[Iterator[tuple], dict]:
             _check_stream_trigger(
-                self.lakeflow_connect, self.options[TABLE_NAME], self._available_now_prepared
+                self.lakeflow_connect, self.table_name, self.table_options, self._available_now_prepared
             )
             return self._read_from(start)
 
         def _read_from(self, start: dict) -> tuple[Iterator[tuple], dict]:
             is_delete_flow = _is_delete_flow(self.options)
-            # Strip delete flow options before passing to connector
-            table_options = {
-                k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
-            }
+            table_options = self.table_options.copy()
 
             if is_delete_flow:
                 records, offset = self.lakeflow_connect.read_table_deletes(
-                    self.options[TABLE_NAME], start, table_options
+                    self.table_name, start, table_options
                 )
             else:
                 records, offset = self.lakeflow_connect.read_table(
-                    self.options[TABLE_NAME], start, table_options
+                    self.table_name, start, table_options
                 )
             rows = map(lambda x: parse_value(x, self.schema), records)
             return rows, offset
@@ -1696,7 +1703,9 @@ def _build_lakeflow_source():
                     f"got {type(limit).__name__}. Micro-batch sizing must be controlled "
                     f"by the connector implementation (table_options), not the engine."
                 )
-            _check_stream_trigger(self.lakeflow_connect, self.table_name, self._available_now_prepared)
+            _check_stream_trigger(
+                self.lakeflow_connect, self.table_name, self.table_options, self._available_now_prepared
+            )
             return self.lakeflow_connect.latest_offset(
                 self.table_name, self.table_options, start
             )

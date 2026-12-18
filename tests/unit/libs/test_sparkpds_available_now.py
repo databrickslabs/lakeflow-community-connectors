@@ -43,8 +43,8 @@ class _AvailableNowConnector(_DefaultConnector):
         self.offset_calls = 0
         self.read_calls = 0
 
-    def requires_trigger_available_now(self, table_name):
-        return table_name == "events"
+    def requires_trigger_available_now(self, table_name, table_options):
+        return table_name == "events" and table_options.get("target", "fixed") == "fixed"
 
     def latest_offset(self, table_name, table_options, start_offset):
         self.offset_calls += 1
@@ -63,7 +63,7 @@ class _AvailableNowConnector(_DefaultConnector):
 
 def test_default_connectors_keep_existing_stream_behavior():
     connector = _DefaultConnector({})
-    assert connector.requires_trigger_available_now("events") is False
+    assert connector.requires_trigger_available_now("events", {}) is False
 
     reader = LakeflowPartitionedStreamReader({"tableName": "events"}, StructType([]), connector)
     assert reader.latestOffset({}, ReadAllAvailable()) == {"seq": 0}
@@ -108,6 +108,30 @@ def test_opt_in_simple_reader_fails_before_io_until_available_now_callback():
     assert [row.seq for row in rows] == [1, 2]
     assert end == {"seq": 2}
     assert connector.read_calls == 1
+
+
+@pytest.mark.parametrize("reader_class", [LakeflowStreamReader, LakeflowPartitionedStreamReader])
+def test_trigger_requirement_depends_on_table_options(reader_class, caplog):
+    connector = _AvailableNowConnector()
+
+    def plan(target):
+        options = {"tableName": "events", "target": target, "token": "private-value"}
+        reader = reader_class(options, _SCHEMA, connector)
+        if reader_class is LakeflowStreamReader:
+            return reader.read({})[1]
+        return reader.latestOffset({}, ReadAllAvailable())
+
+    with pytest.raises(ValueError, match=_REQUIRES_AVAILABLE_NOW) as exc:
+        plan("fixed")
+    assert connector.read_calls == connector.offset_calls == 0
+    message = str(exc.value)
+    assert ".trigger(availableNow=True)" in message
+    assert "triggered mode" in message
+    assert "private-value" not in message
+    assert caplog.messages == [message]
+
+    assert plan("rolling") == {"seq": 2 if reader_class is LakeflowStreamReader else 1}
+    assert caplog.messages == [message]
 
 
 def test_other_table_on_same_connector_can_stream_without_callback():
@@ -174,7 +198,9 @@ def test_generated_simple_reader_enforces_opt_in_before_source_io(monkeypatch):
     source = source_class({"tableName": "events"})
     connector = source.lakeflow_connect
     monkeypatch.setattr(
-        connector, "requires_trigger_available_now", lambda table_name: table_name == "events"
+        connector,
+        "requires_trigger_available_now",
+        lambda table_name, table_options: table_name == "events",
     )
     read_table = Mock(return_value=(iter(()), {"seq": 1}))
     monkeypatch.setattr(connector, "read_table", read_table)
@@ -197,7 +223,9 @@ def test_generated_partitioned_reader_enforces_opt_in_before_offset_planning(mon
     source = source_class(options)
     connector = source.lakeflow_connect
     monkeypatch.setattr(
-        connector, "requires_trigger_available_now", lambda table_name: table_name == "studies"
+        connector,
+        "requires_trigger_available_now",
+        lambda table_name, table_options: table_name == "studies",
     )
     latest_offset = Mock(return_value={"seq": 1})
     monkeypatch.setattr(connector, "latest_offset", latest_offset)
