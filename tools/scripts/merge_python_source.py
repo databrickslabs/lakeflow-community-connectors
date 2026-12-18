@@ -84,15 +84,25 @@ def _shared_lib_imports(files):
     statement."""
     for label, content in _labelled(files):
         tree = ast.parse(content)
-        top_level = {id(node) for node in tree.body}
+        # The leading import block (after an optional module docstring). The
+        # merge strips imports from there; one after other top-level code, or
+        # inside a function or block, would stay in the merged file and fail.
+        header: set = set()
+        for i, node in enumerate(tree.body):
+            is_docstring = (
+                i == 0 and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            )
+            if not (is_docstring or isinstance(node, (ast.Import, ast.ImportFrom))):
+                break
+            header.add(id(node))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 for lib in OPTIONAL_SHARED_LIBS:
                     if node.module == f"{_LIBS_PACKAGE}.{lib}":
-                        # The merge strips only top-level imports; one inside a
-                        # function or block would stay and fail at runtime.
-                        nested = None if id(node) in top_level else (
-                            f"from {_LIBS_PACKAGE}.{lib} import ... (not at the top level)"
+                        nested = None if id(node) in header else (
+                            f"from {_LIBS_PACKAGE}.{lib} import ... (not in the leading "
+                            "import block at the top of the file)"
                         )
                         yield lib, label, node.lineno, nested
                     elif node.module == _LIBS_PACKAGE and any(
@@ -128,8 +138,8 @@ def get_referenced_shared_libs(
         if found is not None:
             raise SharedLibImportError(
                 f"{label}:{lineno}: unsupported import of shared lib '{lib}': `{found}`.\n"
-                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` at the top level "
-                "of the file so the merge can "
+                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` with the other "
+                "imports at the top of the file, before any code, so the merge can "
                 "inline it; other forms leave a package import that SDP cannot load."
             )
         referenced.add(lib)

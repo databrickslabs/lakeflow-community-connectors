@@ -329,6 +329,9 @@ def register_lakeflow_source(spark):
             snapshot_ts: Upper bound for a *fresh* pass — the connector's init-time
                 timestamp, so a Trigger.AvailableNow microbatch only drains data
                 that existed when the connector started and therefore terminates.
+                It must use the cursor's type **and units** (e.g. epoch ms for
+                epoch-ms cursors): a bound in seconds against ms cursors would
+                filter out every record without an error.
             paginate: ``resume_token -> Iterator[(batch, next_token)]``. Begins
                 paging from ``resume_token`` (``""`` = first page). The token must
                 stay valid across triggers.

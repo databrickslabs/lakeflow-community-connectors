@@ -31,11 +31,27 @@ def test_collibra_merge_inlines_the_resumable_helper(tmp_path):
     assert f"from {PKG}.resumable import" not in source
 
 
-def test_collibra_merged_source_runs_and_registers(tmp_path):
+def _use_real_pyspark(monkeypatch):
+    """tests/unit/pipeline replaces ``pyspark`` modules in ``sys.modules`` with
+    mocks at import time. Drop any stand-ins for this test only, so the merged
+    file imports the real package; monkeypatch puts them back afterwards."""
+    import sys  # pylint: disable=import-outside-toplevel
+    import types  # pylint: disable=import-outside-toplevel
+
+    for name in [n for n in sys.modules if n == "pyspark" or n.startswith("pyspark.")]:
+        if not isinstance(sys.modules[name], types.ModuleType):
+            monkeypatch.delitem(sys.modules, name)
+    # A real parent package may also have been shadowed under a mocked child.
+    if "pyspark.sql" in sys.modules and not hasattr(sys.modules["pyspark.sql"], "__path__"):
+        monkeypatch.delitem(sys.modules, "pyspark.sql")
+
+
+def test_collibra_merged_source_runs_and_registers(tmp_path, monkeypatch):
     """Run the merged file's registration, as SDP does, so a name the inlined
     helper needs but the merge left out fails here rather than in a pipeline."""
     from unittest.mock import MagicMock, patch  # pylint: disable=import-outside-toplevel
 
+    _use_real_pyspark(monkeypatch)
     out = tmp_path / "merged.py"
     merge.merge_files("collibra", output_path=out)
     namespace: dict = {"__name__": "merged_collibra"}
@@ -119,8 +135,19 @@ def test_source_without_the_helper_does_not_inline_it(tmp_path):
 
 def test_import_inside_a_function_stops_the_merge():
     content = f"def f():\n    from {PKG}.resumable import resumable_cdc_read\n"
-    with pytest.raises(merge.SharedLibImportError, match=r"x\.py:2: .*not at the top level"):
+    with pytest.raises(merge.SharedLibImportError, match=r"x\.py:2: .*not in the leading import block"):
         merge.get_referenced_shared_libs([("x.py", content)])
+
+
+def test_import_after_other_top_level_code_stops_the_merge():
+    content = f"import json\nX = 1\nfrom {PKG}.resumable import resumable_cdc_read\n"
+    with pytest.raises(merge.SharedLibImportError, match=r"x\.py:3: .*not in the leading import block"):
+        merge.get_referenced_shared_libs([("x.py", content)])
+
+
+def test_import_after_a_docstring_and_other_imports_is_accepted():
+    content = f'"""doc"""\nimport json\nfrom {PKG}.resumable import resumable_cdc_read\n'
+    assert merge.get_referenced_shared_libs([("x.py", content)]) == ["resumable"]
 
 
 def test_framework_file_importing_a_shared_lib_stops_the_merge():
