@@ -11,6 +11,8 @@ Newest releases first. Versions match `version` in `sources/azure_devops/pyproje
 - `workitems` with `ids` and no `project` emits each listed item once, under its own `System.TeamProject`. The bulk GET ignores the project in its URL, so every item used to come back once per project, with the wrong `project_name` on all but one copy.
 - `workitems` logs a warning when none of a project's items has a parseable `System.ChangedDate`, since that project's watermark can't move.
 - `workitem_revisions` reads the watermark token from `nextLink` when the last batch has no top-level `continuationToken`, as in Microsoft's documented example. Without it no watermark was saved, the next run re-read every revision with an unchanged offset, and the run aborted the same way.
+- `workitems` with an `ids` value that lists no IDs (e.g. `","`) now fails with a clear error instead of reading every work item of the project.
+- `workitem_revisions` fails with a clear error when a batch returns revisions but no `continuationToken`, top-level or in `nextLink`, instead of leaving the offset unchanged (which Spark aborts on).
 
 ### Compatibility
 - Affects `workitems` and `workitem_revisions`. Other tables keep their behavior.

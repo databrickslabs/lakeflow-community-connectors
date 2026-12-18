@@ -391,6 +391,40 @@ def test_workitems_changed_date_compares_as_timestamp(conn):
     assert offset["watermarks"]["proj1"] == "2024-01-03T10:00:00.51Z"
 
 
+def test_workitems_fraction_padding_matters(conn):
+    """Here the unpadded fractions sort the wrong way (49 > 5): without the
+    padding in _changed_date_key, a watermark at .49Z would hide an item at .5Z."""
+    conn._session.get.return_value = _response(json_body=_items((1, "2024-01-03T10:00:00.5Z")))
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00.49Z"}, "ids": "1"}
+
+    records, offset = conn._read_workitems(start, {"project": "proj1", "ids": "1"})
+    assert [r["id"] for r in records] == [1]
+    assert offset["watermarks"]["proj1"] == "2024-01-03T10:00:00.5Z"
+
+
+@pytest.mark.parametrize("ids", [",", " , ,"])
+def test_workitems_ids_with_no_ids_raises_instead_of_reading_everything(conn, ids):
+    with pytest.raises(ValueError, match="lists no work item IDs"):
+        conn._read_workitems({}, {"project": "proj1", "ids": ids})
+    conn._session.post.assert_not_called()  # no WIQL fallback
+
+
+@pytest.mark.parametrize("is_last", [True, False])
+def test_workitem_revisions_records_without_any_token_raise(conn, is_last):
+    conn._session.get.return_value = _response(
+        json_body={"values": [{"id": 1, "rev": 1, "fields": {}}], "isLastBatch": is_last}
+    )
+    with pytest.raises(RuntimeError, match="1 revision\\(s\\) for project 'proj1' with no continuationToken"):
+        conn._read_workitem_revisions({}, {"project": "proj1"})
+
+
+def test_workitem_revisions_empty_last_batch_without_token_is_fine(conn):
+    conn._session.get.return_value = _response(json_body={"values": [], "isLastBatch": True})
+    records, offset = conn._read_workitem_revisions({}, {"project": "proj1"})
+    assert list(records) == []
+    assert offset == {"watermarks": {}}
+
+
 def test_workitems_max_changed_date_uses_timestamp_order(conn):
     conn._session.get.return_value = _response(
         json_body=_items((1, "2024-01-03T10:00:00.51Z"), (2, "2024-01-03T10:00:00.5Z"))

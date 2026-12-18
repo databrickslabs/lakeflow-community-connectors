@@ -1356,7 +1356,7 @@ def register_lakeflow_source(spark):
 
     def _id_sort_key(value: str) -> tuple[int, str]:
         """Sort numeric work item ids numerically, anything else after them."""
-        return (0, f"{int(value):020d}") if value.isdigit() else (1, value)
+        return (0, f"{int(value):020d}") if value.isdecimal() else (1, value)
 
 
     class AzureDevopsLakeflowConnect(LakeflowConnect):
@@ -2201,9 +2201,18 @@ def register_lakeflow_source(spark):
                 if explicit_ids
                 else None
             )
+            if explicit_ids and not id_list:
+                # e.g. "," — don't fall back to reading every work item via WIQL.
+                raise ValueError(
+                    f"workitems: the ids option {explicit_ids!r} lists no work item IDs; "
+                    "give a comma-separated list of IDs, or remove the option to read all items"
+                )
             ids_key = ",".join(id_list) if id_list else None
             projects = self._resolve_projects(table_options)
-            # Only an all-projects read can return an item under the wrong project.
+            # Filter on System.TeamProject only when every project is read (by
+            # name). With ``project`` set it may be an ID, which can't be compared
+            # with the item's project name, so an ID from another project is kept
+            # under the configured project, as on master (name resolution: #360).
             match_project = not self._resolve_project(table_options)
 
             start_offset = start_offset or {}
@@ -2289,6 +2298,7 @@ def register_lakeflow_source(spark):
             """
             records: list[dict[str, Any]] = []
             max_changed: str | None = None
+            max_key: tuple[datetime, int] | None = None
             batch_size = 200  # ADO bulk workitems GET hard limit
 
             for i in range(0, len(ids), batch_size):
@@ -2322,11 +2332,9 @@ def register_lakeflow_source(spark):
                         changed_date = rec["fields"].get("System.ChangedDate")
                         rec["fields"] = json.dumps(rec["fields"])
                     records.append(rec)
-                    if _changed_date_key(changed_date) is not None and (
-                        max_changed is None
-                        or _changed_date_key(changed_date) > _changed_date_key(max_changed)
-                    ):
-                        max_changed = changed_date
+                    changed_key = _changed_date_key(changed_date)
+                    if changed_key is not None and (max_key is None or changed_key > max_key):
+                        max_changed, max_key = changed_date, changed_key
 
             return records, max_changed
 
@@ -2417,6 +2425,16 @@ def register_lakeflow_source(spark):
                 next_token = data.get("continuationToken") or self._token_from_next_link(
                     data.get("nextLink")
                 )
+                if data.get("values") and not next_token:
+                    # Without a token there is nothing to resume from or save as a
+                    # watermark: the next run would re-read these revisions at the
+                    # same offset and Spark would abort the batch.
+                    raise RuntimeError(
+                        f"workitem_revisions: the reporting API returned "
+                        f"{len(data['values'])} revision(s) for project {project!r} with no "
+                        "continuationToken, top-level or in nextLink, so no resume point or "
+                        "watermark can be saved. Please report this response shape."
+                    )
                 if not is_last_batch and next_token:
                     # Mid-pagination — resume this project on the next call.
                     # Watermarks stay untouched until the project fully drains.
@@ -2442,10 +2460,10 @@ def register_lakeflow_source(spark):
         def _token_from_next_link(next_link: str | None) -> str | None:
             """Extract ``continuationToken`` from a reporting ``nextLink`` URL.
 
-            The last batch can carry the watermark only inside ``nextLink``
-            (``...?continuationToken=3;2;1``) with no top-level
-            ``continuationToken`` field, as in Microsoft's documented first-batch
-            example; this reads it from there.
+            A batch can carry the token only inside ``nextLink``
+            (``...?continuationToken=3;2;1``), with no top-level
+            ``continuationToken`` field; this reads it from there. The top-level
+            field wins when both are present.
             """
             if not next_link:
                 return None

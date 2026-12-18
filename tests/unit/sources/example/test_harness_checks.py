@@ -250,6 +250,40 @@ def test_snapshot_is_read_once_from_none(harness):
     _fails(harness(SnapshotFirstPageOnly()).test_read_drains_full_corpus, r"returned 2 of the 3 distinct keys")
 
 
+def test_exempt_table_with_no_records_warns_instead_of_now_passing(harness):
+    # A table with no rows can't show either way, so its entry isn't flagged.
+    h = harness(Empty(), offset_advance_exempt_tables=frozenset({"items"}))
+    with pytest.warns(UserWarning, match="read no records for it, so there was nothing to check"):
+        h.test_read_offset_advances_with_records()
+
+
+def test_exempt_empty_drain_warns_instead_of_now_passing(harness):
+    h = harness(Empty(), completeness_exempt_tables=frozenset({"items"}))
+    with pytest.warns(UserWarning, match="nothing to check"):
+        h.test_read_drains_full_corpus()
+
+
+class PagedSnapshotOptIn(_Fake):
+    """A snapshot that pages across calls and opts in to offset-following, as
+    production reads it with read_whole_table."""
+
+    ingestion_type = "snapshot"
+
+    def batch_read_follows_offsets(self, table, options):
+        return True
+
+    def read_table(self, table, start, options):
+        if start is None:
+            return iter(ROWS[:2]), {"page": 1}
+        if start == {"page": 1}:
+            return iter(ROWS[2:]), {"page": 2}
+        return iter([]), dict(start)
+
+
+def test_opted_in_paged_snapshot_is_drained_like_production(harness):
+    harness(PagedSnapshotOptIn()).test_read_drains_full_corpus()
+
+
 def test_empty_drain_is_not_checked_but_warns(harness):
     with pytest.warns(UserWarning, match="completeness not checked"):
         harness(Empty()).test_read_drains_full_corpus()

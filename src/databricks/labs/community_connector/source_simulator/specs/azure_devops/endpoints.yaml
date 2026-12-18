@@ -136,9 +136,8 @@ endpoints:
         records_key: value
         extras: {count: 0}
 
-  # Custom handler: models the watermark (token returned only inside nextLink,
-  # as in Microsoft's documented last-batch example; passing it back yields
-  # an empty batch). See handlers/workitem_revisions.py.
+  # Custom handler: serves the mid-pagination and last-batch shapes, including
+  # the token returned only inside nextLink. See handlers/workitem_revisions.py.
   - path: /{organization}/{project}/_apis/wit/reporting/workitemrevisions
     method: GET
     handler: databricks.labs.community_connector.source_simulator.specs.azure_devops.handlers.workitem_revisions:serve_workitem_revisions
