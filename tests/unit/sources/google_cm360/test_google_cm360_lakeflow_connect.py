@@ -578,6 +578,29 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         assert "old temporary report cleanup skipped" in caplog.text
         assert set(state["reports"]) == {"old-1"}
 
+    @pytest.mark.parametrize(
+        "table", ["reach_report_period", "reach_report_period_incremental"]
+    )
+    def test_simulator_period_tables_delete_old_temporary_reports_first(self, table):
+        state = self._simulator_state()
+        state.clear()
+        state["reports"] = {
+            "old-period": self._report("lakeflow-google-cm360-period-1001", 25),
+            "fresh-period": self._report("lakeflow-google-cm360-period-1002", 1),
+        }
+        connector = self.connector_class(self.config)
+        options = self._period_options()
+
+        if table == "reach_report_period":
+            rows, _ = connector.read_table(table, None, options)
+            assert list(rows)
+        else:
+            connector.latest_offset(table, options, {})
+        assert "old-period" not in state["reports"]
+        assert "fresh-period" in state["reports"]
+        operations = [entry["operation"] for entry in state["request_log"]]
+        assert operations[:2] == ["list", "delete"]
+
     def test_replay_same_date_keeps_keys_and_advances_file_timestamp(self):
         state = self._simulator_state()
         state.clear()

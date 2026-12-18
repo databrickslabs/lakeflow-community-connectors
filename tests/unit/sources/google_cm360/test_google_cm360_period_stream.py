@@ -122,6 +122,7 @@ def source_with(rows):
     source = module.GoogleCm360LakeflowConnect({
         "access_token": "secret-do-not-persist", "profile_id": "123",
     })
+    source._stale_reports_swept = True  # no HTTP client behind these mocks
     def discover(_options):
         source._period_profile_metadata = module.ProfileMetadata("24", "Example", None, None)
         source._period_country_id = "840"

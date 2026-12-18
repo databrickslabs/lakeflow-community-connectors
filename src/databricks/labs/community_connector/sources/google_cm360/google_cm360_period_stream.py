@@ -68,6 +68,10 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         """Export native reach for one frozen group; return one row per campaign."""
         raise NotImplementedError
 
+    def _sweep_stale_reports(self, telemetry=None):
+        """Best effort: delete this connector's temporary reports older than a day."""
+        raise NotImplementedError
+
     def is_partitioned(self, table_name):
         return table_name == PERIOD_STREAM_TABLE
 
@@ -174,6 +178,8 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
         options = self._period_stream_options(table_options)
         if start_offset is not None and not isinstance(start_offset, dict):
             raise ValueError("CM360 period checkpoint must be a dictionary")
+        # Driver side, once per reader: clear reports a killed task left behind.
+        self._sweep_stale_reports()
         start = start_offset if start_offset is not None else {}
         cutoff = options.sync_end_date.isoformat()
         identity = _json({**self._period_identity(options), "cutoff": cutoff})

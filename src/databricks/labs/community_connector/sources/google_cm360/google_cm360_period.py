@@ -338,6 +338,7 @@ class PeriodReportMixin:
                 f"{PERIOD_STREAM_TABLE}"
             )
         options = self._period_options(table_options, PERIOD_REACH_TABLE_NAME)
+        self._sweep_stale_reports()
         # The framework reads once and discards offsets. Materialize the whole
         # snapshot before returning; a late failure cannot publish a prefix.
         started = time.monotonic()
