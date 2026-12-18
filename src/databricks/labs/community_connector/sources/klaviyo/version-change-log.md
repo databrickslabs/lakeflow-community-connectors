@@ -12,7 +12,7 @@ Newest releases first. Versions match `version` in `sources/klaviyo/pyproject.to
 - **Ingestion types:** `cdc` (7), `snapshot` (1).
 
 ### Compatibility
-- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
+- Requires framework `lakeflow-community-connectors>=0.2.0,<1.0` (uses `batch_read_follows_offsets` and `read_whole_table`, added in 0.2.0).
 
 ### Upgrade instructions
 - None.

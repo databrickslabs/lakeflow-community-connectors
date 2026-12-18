@@ -40,12 +40,13 @@
 # Connector flow:
 #   GET /api/profiles/   (cdc)
 #   GET /api/events/     (cdc; time windows + lookback)
-#   GET /api/lists/      (cdc; greater-than only, lookback applied)
-#   GET /api/campaigns/  (cdc; required messages.channel filter; one
-#                         entry below covers both channels, email and sms)
+#   GET /api/lists/      (cdc; greater-than only, one second below the cursor)
+#   GET /api/campaigns/  (cdc; required messages.channel filter, 30-day
+#                         updated_at windows; one entry below covers both
+#                         channels, email and sms)
 #   GET /api/metrics/    (snapshot; no cursor filter)
 #   GET /api/flows/      (cdc; S-tier 3/s, 60/m — pacing in connector)
-#   GET /api/segments/   (cdc; greater-than only, lookback applied)
+#   GET /api/segments/   (cdc; greater-than only, one second below the cursor)
 #   GET /api/templates/  (cdc)
 
 endpoints:

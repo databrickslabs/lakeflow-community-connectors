@@ -122,6 +122,7 @@ def test_fractional_and_offset_timestamps_compare_as_datetimes(monkeypatch):
     [
         ("profiles", "greater-than(updated,2026-05-01T09:59:59Z)"),
         ("lists", "greater-than(updated,2026-05-01T09:59:59Z)"),
+        ("segments", "greater-than(updated,2026-05-01T09:59:59Z)"),
         ("flows", "greater-or-equal(updated,2026-05-01T10:00:00Z)"),
     ],
 )

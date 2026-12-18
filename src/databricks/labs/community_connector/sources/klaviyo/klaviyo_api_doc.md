@@ -345,9 +345,8 @@ sort=updated
 - **Type:** `cdc` (incremental upsert)
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated` (ascending) ensures pages are in cursor order
-- **Filter:** `filter=greater-than(updated,<last_cursor>)`
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
-- **Lookback:** Add a short lookback (e.g., 1–5 minutes) to catch late-arriving updates
 - **Page size:** 100 (maximum)
 
 #### Rate Limits
@@ -450,9 +449,9 @@ sort=datetime
 - **Type:** `cdc`. Events are immutable, but Klaviyo can record them late with a back-dated `datetime`. After a read reaches the cap, the connector re-reads a lookback window (`lookback_seconds`, default 3600), and re-read events merge on `id` instead of duplicating.
 - **Cursor field:** `datetime`
 - **Sort:** `sort=datetime` (ascending)
-- **Filter:** `filter=greater-or-equal(datetime,<last_cursor>)`
+- **Filter:** `filter=greater-or-equal(datetime,<window start>),less-than(datetime,<window end>)`. The range from the cursor to the connector's start time is split into `window_seconds` windows (default one day), one request walk per window.
 - **Primary key:** `id`
-- **Lookback:** Apply a 1-hour lookback on the cursor to handle late-arriving events (Klaviyo can ingest historical events out of order)
+- **Lookback:** only after a read has caught up to the connector's start time; the next read starts `lookback_seconds` (default 3600) before the cursor. Not applied during a capped backfill.
 - **Page size:** 1000 (maximum) — use this for efficiency
 
 #### Rate Limits
@@ -541,9 +540,9 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-than(updated,<last_cursor>)`
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
-- **Note:** The `filter` operator for `updated` is `greater-than` only (no `greater-or-equal`). Add a 1-second lookback on the cursor to avoid missing records with equal timestamps.
+- **Note:** The `filter` operator for `updated` is `greater-than` only (no `greater-or-equal`, verified live).
 
 #### Rate Limits
 
@@ -691,7 +690,7 @@ sort=updated_at
 - **Type:** `cdc`
 - **Cursor field:** `updated_at`
 - **Sort:** `sort=updated_at`
-- **Filter:** `equals(messages.channel,'email'),greater-or-equal(updated_at,<last_cursor>)` — run once per channel type and union results
+- **Filter:** `equals(messages.channel,'<channel>'),greater-or-equal(updated_at,<window start>),less-than(updated_at,<window end>)`. The range from the saved `cap` (or the oldest campaign) to the connector's start time is split into 30-day windows, at most 12 per microbatch, and each window is read once per channel; results are unioned. A single-driver batch stops after the window that reaches `max_records_per_batch`.
 - **Primary key:** `id`
 - **Quirk:** Must make separate paginated requests per channel — on revision `2024-10-15` the accepted values are `email` and `sms` only. Store channel as an additional column or handle in the connector.
 
@@ -870,7 +869,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-or-equal(updated,<last_cursor>)`
+- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
 - **Primary key:** `id`
 - **Page size:** 50 (maximum) — flows are typically few hundred records; full pagination is fast
 
@@ -984,9 +983,9 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-than(updated,<last_cursor>)`
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
-- **Note:** Segment `definition` is a nested object — serialize as JSON string for storage if the target schema doesn't support nested types
+- **Note:** Segment `definition` is a nested object of arbitrary shape; the connector sends it as a JSON string and stores it as `VARIANT`.
 
 #### Rate Limits
 
@@ -1076,7 +1075,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-or-equal(updated,<last_cursor>)`
+- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
 - **Primary key:** `id`
 
 #### Rate Limits

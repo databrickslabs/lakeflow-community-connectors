@@ -81,24 +81,20 @@ def parse_int_option(
 
 
 class RatePacer:
-    """Thread-safe rate-limit pacer using a fixed-window sliding log.
+    """Thread-safe rate-limit pacer using a sliding log of request times.
 
-    Configured with two rolling budgets (burst-per-second and
-    steady-per-minute) and blocks the caller until the next request
-    would fall within both budgets.  Used for the ``flows`` table which
-    has a strict 3/s, 60/m limit on Klaviyo.
-
-    Implementation note: a deque of request timestamps is a simple
-    sliding-window algorithm.  Klaviyo's documented algorithm is a
-    fixed-window one which is *more* permissive than ours — so a
-    conservative sliding window is fine and keeps us under quota.
+    Configured with two budgets (per second and per minute), it blocks
+    the caller until one more request keeps every 1 s and every 60 s
+    span within its budget.  Used for the ``flows`` table, which Klaviyo
+    limits to 3/s and 60/m.  Counting every rolling span is at least as
+    strict as a limit counted per fixed window, so it stays under quota.
     """
 
     def __init__(self, burst_per_sec: float, steady_per_min: float) -> None:
         self._burst_limit = burst_per_sec
         self._steady_limit = steady_per_min
-        # Timestamps of the last requests.  We keep at most the larger
-        # of the two budgets and prune older entries on each acquire.
+        # Times of the requests in the last 60 s; older entries are
+        # pruned on each acquire.
         self._timestamps: deque[float] = deque()
         self._lock = threading.Lock()
 
@@ -243,8 +239,7 @@ def api_get(
     """GET a Klaviyo endpoint and return ``(json_body, response)``.
 
     Raises ``RuntimeError`` with a descriptive label on non-200 status.
-    The response object is returned alongside the body so callers can
-    extract headers (e.g. rate-limit headers) when useful.
+    The response is returned too, but the connector reads only the body.
     """
     response = request_with_retry(session, url, params=params, pacer=pacer)
     if response.status_code in AUTH_ERROR_STATUS_CODES:

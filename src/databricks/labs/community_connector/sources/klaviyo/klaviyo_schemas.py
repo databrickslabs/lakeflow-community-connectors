@@ -454,6 +454,12 @@ EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 EVENTS_DEFAULT_WINDOW_SECONDS = 86400
 EVENTS_MAX_WINDOWS_PER_BATCH = 500
 
+# ``campaigns`` reads (both paths): ``updated_at`` window size, and the
+# most windows one microbatch covers.  ``read_table`` also stops after
+# the window that reaches ``max_records_per_batch``.
+CAMPAIGNS_WINDOW_SECONDS = 30 * 86400
+CAMPAIGNS_MAX_WINDOWS_PER_BATCH = 12
+
 # Channel values the connector fans-out over for ``campaigns``.  The
 # Klaviyo API requires a ``messages.channel`` filter on every campaigns
 # request, so the connector issues one request per channel and unions
