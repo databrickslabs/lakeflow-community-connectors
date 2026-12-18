@@ -337,7 +337,7 @@ def test_generated_connector_accepts_and_lists_ad_report_daily():
 
     assert results[0] == results[1]
     assert set(results[0][0][0]) == {name for name, _, _ in EXPECTED_SCHEMA}
-    assert results[0][1] == {"high_watermark": "2026-08-22"}
+    assert results[0][1] == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 def test_schema_uses_explicit_wide_types():
@@ -1635,7 +1635,7 @@ def test_truncated_daily_report_does_not_commit_and_can_retry(monkeypatch, rows)
     connector._client_instance = _FakeCm360Client(_report_csv(VALID_CSV_ROW))
     result, offset = connector.read_table("ad_report_daily", prior_offset, options)
     assert [row["report_date"] for row in result] == ["2026-08-22"]
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 @pytest.mark.parametrize("rows", [(), (VALID_CSV_ROW,)])
@@ -1649,7 +1649,7 @@ def test_complete_daily_report_commits_even_when_empty(monkeypatch, rows):
         {"sync_start_date": "2026-08-22", "sync_end_date": "2026-08-22"},
     )
     assert len(list(result)) == len(rows)
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
 
 
 @pytest.mark.parametrize("native_date", ["8/22/26", "22/08/2026", "2026-08-21"])
@@ -2048,7 +2048,7 @@ def test_read_table_advances_one_atomic_day_and_then_terminates(monkeypatch):
         "initial_start": "2026-08-22",
     }
     assert list(rows_2) == [{"report_date": "2026-08-23"}]
-    assert offset_2 == {"high_watermark": "2026-08-23"}
+    assert offset_2 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert list(rows_3) == []
     assert offset_3 == offset_2
     assert extracted_dates == [date(2026, 8, 22), date(2026, 8, 23)]
@@ -2080,8 +2080,8 @@ def test_tables_keep_independent_offsets_and_upper_bounds(monkeypatch):
     )
 
     assert list(rows) == []
-    assert repeated_ad_offset == ad_offset == {"high_watermark": "2026-08-22"}
-    assert reach_offset_2 == {"high_watermark": "2026-08-23"}
+    assert repeated_ad_offset == ad_offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
+    assert reach_offset_2 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert calls == [
         ("ad_report_daily", date(2026, 8, 22)),
         ("reach_report_daily", date(2026, 8, 22)),
@@ -2109,7 +2109,7 @@ def test_request_telemetry_is_strict_and_only_emitted_when_enabled(monkeypatch):
         {"sync_start_date": "2026-08-22", "emit_request_telemetry": "true"},
     )
 
-    assert plain_offset == {"high_watermark": "2026-08-22"}
+    assert plain_offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
     assert instrumented_offset["high_watermark"] == "2026-08-22"
     assert instrumented_offset["request_telemetry"]["daily_reports_completed"] == 1
     assert set(instrumented_offset["request_telemetry"]) == {
@@ -2289,7 +2289,7 @@ def test_empty_daily_report_advances_normally(monkeypatch):
     rows, offset = connector.read_table("ad_report_daily", None, {"sync_start_date": "2026-08-23"})
 
     assert list(rows) == []
-    assert offset == {"high_watermark": "2026-08-23"}
+    assert offset == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
 
 
 def test_future_start_converges_without_http_calls():
@@ -2304,7 +2304,7 @@ def test_future_start_converges_without_http_calls():
     )
 
     assert list(rows_1) == []
-    assert offset_1 == {"high_watermark": "2026-08-23"}
+    assert offset_1 == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
     assert list(rows_2) == []
     assert offset_2 == offset_1
     assert connector._client_instance is None
@@ -2321,7 +2321,7 @@ def test_completed_checkpoint_never_moves_back_when_upper_bound_is_earlier():
     )
 
     assert list(rows) == []
-    assert offset == {"high_watermark": "2026-08-24"}
+    assert offset == {"high_watermark": "2026-08-24", "upper_bound": "2026-08-23"}
     assert connector._client_instance is None
 
 
@@ -2614,7 +2614,7 @@ def test_placement_ignores_the_pipeline_delivery_country_filter(monkeypatch):
     )
 
     assert [row["placement_id"] for row in rows] == ["500001", "500002"]
-    assert offset == {"high_watermark": "2026-08-22"}
+    assert offset == {"high_watermark": "2026-08-22", "upper_bound": "2026-08-22"}
     assert "dimension-values" not in fake_client.calls
     assert len(inserted_reports) == 1
     assert "country" not in json.dumps(inserted_reports[0])

@@ -130,7 +130,7 @@ Rows of an unfinished cutoff can already be in the destination. Expose a cutoff 
 
 ### Incremental Reads and Deletes
 
-Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days on later runs to capture reporting revisions. Each batch reads one day, including days with no rows. `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
+Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days to capture reporting revisions. The replay runs only when a new day has completed since the last finished read; until then an update reads nothing for that table. Each batch reads one day, including days with no rows. `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
 
 Daily tables do not emit delete records. If a previously reported aggregate row disappears from CM360, an upsert replay does not remove the old destination row. `reach_report_period` uses snapshot ingestion, which lets the framework reconcile rows absent from a subsequent complete snapshot. `reach_report_period_incremental` does not emit deletes.
 
@@ -163,7 +163,7 @@ Values passed to the connector are strings. JSON lists are encoded as strings.
 | `sync_start_date` | 12 calendar months before the upper bound | Inclusive first date, `YYYY-MM-DD`. Required metadata discovery anchor for period reach. |
 | `sync_end_date` | Yesterday for daily tables | Inclusive last date, `YYYY-MM-DD`. Required cutoff for period reach. Current and future reporting days are rejected. |
 | `initial_lookback_months` | `12` | Initial history when no explicit start date is supplied; positive integer. |
-| `lookback_window_days` | `30` | Inclusive revision window replayed by daily tables; positive integer. Each daily table runs one CM360 report per day, so a caught-up table replays this many reports on every update (30 per table by default). |
+| `lookback_window_days` | `30` | Inclusive revision window replayed by daily tables; positive integer. Each daily table runs one CM360 report per day, so a caught-up table replays this many reports (30 per table by default) once per newly completed day. The checkpoint stores the last day it read up to (`upper_bound`); an update that starts while yesterday is still that day runs no reports, so an hourly schedule costs the same as a daily one. A changed `lookback_window_days` takes effect at the next new day. |
 | `reporting_timezone` | `UTC` | IANA timezone used to determine complete days. Set the source account's actual timezone: every export's `Report Time Zone` row must match it. A mismatch fails the read for all tables; a missing row fails period exports and is logged as a warning for daily exports. |
 | `advertiser_ids` | `[]` | JSON list of advertiser ID strings. An empty list reads all advertisers accessible through the profile. |
 | `delivery_country_codes` | Unfiltered for daily tables | Optional single-item JSON list containing `US`, `DE` or `CH`. Required for period reach. Other filters are currently rejected. Placement validates the option but does not apply it. |

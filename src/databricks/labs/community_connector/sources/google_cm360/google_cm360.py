@@ -230,7 +230,7 @@ def _resolve_read_state(
         return ReadState(None, initial_start, effective_upper_bound, initial_start)
 
     keys = set(start_offset)
-    if keys == {"high_watermark"}:
+    if keys in ({"high_watermark"}, {"high_watermark", "upper_bound"}):
         high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
         replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
         return ReadState(
@@ -284,10 +284,19 @@ def _completed_offset(
     state: ReadState, telemetry: RequestTelemetry | None = None
 ) -> dict[str, object]:
     high_watermark = max(state.high_watermark or state.upper_bound, state.upper_bound)
-    offset = {"high_watermark": high_watermark.isoformat()}
+    offset = {
+        "high_watermark": high_watermark.isoformat(),
+        "upper_bound": state.upper_bound.isoformat(),
+    }
     if telemetry is not None:
         offset["request_telemetry"] = telemetry.as_dict()
     return offset
+
+def _completed_at(state_offset: dict | None, upper_bound: date) -> bool:
+    """Whether a completed offset already replayed the lookback window up to upper_bound."""
+    if not state_offset or "next_date" in state_offset or "upper_bound" not in state_offset:
+        return False
+    return _parse_iso_date(state_offset["upper_bound"], "offset upper_bound") == upper_bound
 
 def _read_telemetry(
     start_offset: dict | None, enabled: bool
@@ -551,6 +560,11 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
         )
 
         state = _resolve_read_state(state_offset, options, upper_bound)
+        if _completed_at(state_offset, state.upper_bound):
+            # No new day has completed since the last replay; rerunning the same
+            # lookback reports would only cost API calls.
+            self._terminal_offsets[table_name] = start_offset
+            return iter([]), start_offset
         if state.next_date > state.upper_bound:
             completed_offset = _completed_offset(state, telemetry)
             self._terminal_offsets[table_name] = completed_offset
@@ -571,10 +585,8 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
 
         if state.next_date == state.upper_bound:
             completed_offset = _completed_offset(state, telemetry)
-            # A nonempty replay must advance even when its watermark is unchanged.
-            if completed_offset != start_offset or not rows:
-                self._terminal_offsets[table_name] = completed_offset
-                return iter(rows), completed_offset
+            self._terminal_offsets[table_name] = completed_offset
+            return iter(rows), completed_offset
 
         next_state = ReadState(
             high_watermark=state.high_watermark,

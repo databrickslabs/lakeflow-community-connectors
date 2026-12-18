@@ -322,7 +322,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
 
         rows = list(rows)
         assert rows
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
         assert {row["account_id"] for row in rows} == {"7001"}
         assert {row["delivery_country"] for row in rows} == {
             "Canada",
@@ -363,7 +363,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
 
         rows = list(rows)
         assert rows
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
         assert {row["delivery_country"] for row in rows} == {"United States"}
         assert [entry["operation"] for entry in state["request_log"]] == [
             "profile",
@@ -395,7 +395,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
 
         rows = list(rows)
         assert [row["unique_reach_impression_reach"] for row in rows] == ["1000", "-", None]
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
         assert [entry["operation"] for entry in state["request_log"]] == [
             "profile",
             "dimension-values",
@@ -408,51 +408,73 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
             "delete",
         ]
 
-    @pytest.mark.parametrize(
-        "table_name", ["ad_report_daily", "reach_report_daily", "ad_report_placement_daily"]
-    )
-    @pytest.mark.parametrize("lookback", [None, "1"])
+    _DAILY_TABLES = ["ad_report_daily", "reach_report_daily", "ad_report_placement_daily"]
+
+    @staticmethod
+    def _spark_wrapper(connector, table_name, options):
+        reader = LakeflowStreamReader(
+            {**options, "tableName": table_name},
+            connector.get_table_schema(table_name, {}),
+            connector,
+        )
+        return _SimpleStreamReaderWrapper(reader)
+
+    @pytest.mark.parametrize("table_name", _DAILY_TABLES)
     @pytest.mark.parametrize("telemetry", ["false", "true"])
-    def test_simulator_one_day_checkpoint_replay_advances_spark_offset(
-        self, table_name, lookback, telemetry
+    def test_simulator_completed_checkpoint_skips_replay_while_upper_bound_is_unchanged(
+        self, table_name, telemetry
     ):
         state = self._simulator_state()
         state.clear()
         options = {
-            "sync_start_date": "2026-08-20" if lookback is None else "2026-08-01",
+            "sync_start_date": "2026-08-20",
             "sync_end_date": "2026-08-20",
             "emit_request_telemetry": telemetry,
         }
+        rows, checkpoint = self.connector_class(self.config).read_table(table_name, None, options)
+        assert list(rows)
+        assert checkpoint["upper_bound"] == "2026-08-20"
+        operations = list(state["request_log"])
+
+        # The next update builds a new connector; the upper bound is still 2026-08-20.
+        wrapper = self._spark_wrapper(self.connector_class(self.config), table_name, options)
+        assert wrapper.latestOffset(checkpoint, ReadAllAvailable()) == checkpoint
+        assert state["request_log"] == operations
+
+    @pytest.mark.parametrize("table_name", _DAILY_TABLES)
+    @pytest.mark.parametrize(
+        ("lookback", "replayed_days"),
+        [(None, ["2026-08-19", "2026-08-20", "2026-08-21"]), ("1", ["2026-08-20", "2026-08-21"])],
+    )
+    def test_simulator_replays_lookback_window_when_upper_bound_moves(
+        self, table_name, lookback, replayed_days
+    ):
+        state = self._simulator_state()
+        state.clear()
+        options = {"sync_start_date": "2026-08-19", "sync_end_date": "2026-08-20"}
         if lookback is not None:
             options["lookback_window_days"] = lookback
         first = self.connector_class(self.config)
-        original_rows, checkpoint = first.read_table(
-            table_name, None, {**options, "sync_start_date": "2026-08-20"}
-        )
-        original_rows = list(original_rows)
-        assert original_rows
+        checkpoint = None
+        while True:
+            _, next_offset = first.read_table(table_name, checkpoint, options)
+            if next_offset == checkpoint:
+                break
+            checkpoint = next_offset
+        assert checkpoint == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
+        state["request_log"].clear()
 
-        replay = self.connector_class(self.config)
-        reader = LakeflowStreamReader(
-            {**options, "tableName": table_name}, replay.get_table_schema(table_name, {}), replay
-        )
-        wrapper = _SimpleStreamReaderWrapper(reader)
-        progress = wrapper.latestOffset(checkpoint, ReadAllAvailable())
-        assert progress != checkpoint
-        assert len(list(wrapper.getCache(checkpoint, progress))) == len(original_rows)
-        operations = list(state["request_log"])
-
-        completed = wrapper.latestOffset(progress, ReadAllAvailable())
-        assert completed == checkpoint
-        assert list(wrapper.getCache(progress, completed)) == []
-        assert wrapper.latestOffset(completed, ReadAllAvailable()) == completed
-        assert state["request_log"] == operations
-
-        resumed = self.connector_class(self.config)
-        rows, resumed_offset = resumed.read_table(table_name, progress, options)
-        assert list(rows) == []
-        assert resumed_offset == completed
-        assert state["request_log"] == operations
+        # A new day completed: the next update replays the window and then stops.
+        moved = {**options, "sync_end_date": "2026-08-21"}
+        wrapper = self._spark_wrapper(self.connector_class(self.config), table_name, moved)
+        offset = checkpoint
+        while (progress := wrapper.latestOffset(offset, ReadAllAvailable())) != offset:
+            list(wrapper.getCache(offset, progress))
+            offset = progress
+        assert state["report_dates"][-len(replayed_days):] == replayed_days
+        inserts = [entry for entry in state["request_log"] if entry["operation"] == "insert"]
+        assert len(inserts) == len(replayed_days)
+        assert offset == {"high_watermark": "2026-08-21", "upper_bound": "2026-08-21"}
 
     def test_replay_same_date_keeps_keys_and_advances_file_timestamp(self):
         state = self._simulator_state()
@@ -561,7 +583,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
             },
         )
         assert {row["advertiser_id"] for row in rows} == expected
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
 
     @pytest.mark.parametrize(
         "advertiser_ids, expected",
@@ -589,7 +611,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         rows = list(rows)
         assert {row["advertiser_id"] for row in rows} == expected
         assert len(rows) == 2 * len(expected)
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
 
     def test_simulator_placement_report_matches_campaign_totals(self):
         state = self._simulator_state()
@@ -607,7 +629,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         campaign_rows, _ = connector.read_table("ad_report_daily", None, options)
         campaign_rows = list(campaign_rows)
 
-        assert offset == {"high_watermark": "2026-08-20"}
+        assert offset == {"high_watermark": "2026-08-20", "upper_bound": "2026-08-20"}
         assert placement_operations == [
             "profile",
             "compatible",

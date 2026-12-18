@@ -125,20 +125,17 @@ IANA timezone match. Other locales/formats are unsupported, not guessed.
 
 Each daily call drains one complete day, even above `daily_row_warning_threshold`.
 The default initial history is 12 calendar months ending yesterday in the
-configured timezone. A later connector instance replays 30 inclusive days once,
-bounded by the original start. Empty complete reports advance the date state;
+configured timezone. Once a new day has completed, a later connector instance
+replays 30 inclusive days once, bounded by the original start; while the upper
+bound is unchanged it returns no rows and runs no reports. Empty complete reports advance the date state;
 failed reports return no successful next offset. A terminal call returns no
 rows and the unchanged completed offset.
 
-Completed state: `{"high_watermark":"2026-08-23"}`. In-progress state also
+Completed state: `{"high_watermark":"2026-08-23","upper_bound":"2026-08-23"}`.
+A completed state from an earlier build without `upper_bound` replays once. In-progress state also
 contains `next_date`, `upper_bound` and `initial_start`. Recent source revisions
 are upserted using the file revision timestamp. Disappeared daily rows remain
 because there is no delete feed.
-
-A nonempty one-day replay whose completed checkpoint would equal its input
-returns the existing in-progress form with `next_date` one day beyond the
-bound. The next call returns an empty completed checkpoint, followed by stable
-empty termination. Resuming that in-progress checkpoint does not re-read the day.
 
 ### Request Telemetry
 

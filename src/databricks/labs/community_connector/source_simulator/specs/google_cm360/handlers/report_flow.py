@@ -440,6 +440,7 @@ def _insert_report(prep: PreparedRequest, state: dict) -> Response:
         delivery_country = state.get("resolved_countries", {}).get(country_id)
         assert delivery_country is not None, "report country ID was not resolved"
         assert _COUNTRY_DIMENSIONS[delivery_country] == country_id, "country ID/name mismatch"
+    state.setdefault("report_dates", []).append(body[criteria_name]["dateRange"]["startDate"])
     state["reports"][report_id] = {
         "date": body[criteria_name]["dateRange"]["startDate"],
         "end_date": body[criteria_name]["dateRange"]["endDate"],
