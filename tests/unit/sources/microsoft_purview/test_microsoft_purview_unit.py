@@ -452,7 +452,9 @@ class TestIncrementalEngine:
             conn._incremental_from_iter(iter(arrival), {}, transform=lambda r: r)
         )
         assert {r["id"] for r in records} == {"a", "nocursor"}
-        assert end_offset == {"cursor": "2026-02-01T00:00:00+00:00"}
+        assert end_offset == {
+            "cursor": "2026-02-01T00:00:00+00:00", "uncursored_ids": ["nocursor"],
+        }
 
     def test_purview_7_digit_timestamps_advance_the_offset(self):
         """Purview emits 100-ns precision with a trailing 'Z'. Python 3.10's
@@ -534,30 +536,57 @@ class TestIncrementalEngine:
             conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
                                         label="terms")
 
-    def test_odd_rows_beside_parseable_ones_do_not_fail_the_read(self, caplog):
-        """One record without a parseable cursor, and the rest already ingested:
-        the read must not fail on every trigger. The odd row is skipped with a
-        warning, and the offset is echoed so the read converges."""
+    def test_odd_row_on_a_quiet_table_lands_once_then_converges(self, caplog):
+        """Everything else is already ingested and nothing changes: the row
+        without a parseable cursor still lands, once. Its id is recorded in the
+        offset, so the batch advances (Spark requires it), and the next read
+        skips it and converges instead of failing or re-emitting it."""
         conn = _connector()
         start = {"cursor": "2026-05-01T00:00:00Z"}
-        arrival = [_rec("old", "2026-04-01T00:00:00Z"), _rec("nocursor", None)]
+
+        def arrival():
+            return iter([_rec("old", "2026-04-01T00:00:00Z"), _rec("nocursor", None)])
+
         with caplog.at_level("WARNING", logger=mp.__name__):
-            records, end_offset = _drain(
-                conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
+            records, off1 = _drain(
+                conn._incremental_from_iter(arrival(), start, transform=lambda r: r,
                                             label="terms")
             )
-        assert records == []
-        assert end_offset == start
-        assert "terms: skipping 1 record(s) with no parseable" in caplog.text
+        assert [r["id"] for r in records] == ["nocursor"]
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z", "uncursored_ids": ["nocursor"]}
+        assert "terms: emitting 1 record(s) with no parseable" in caplog.text
 
-    def test_odd_rows_ride_along_with_a_batch_that_advances(self):
+        again, off2 = _drain(
+            conn._incremental_from_iter(arrival(), off1, transform=lambda r: r, label="terms")
+        )
+        assert again == []
+        assert off2 == off1  # converged
+
+    def test_odd_rows_ride_along_once_with_a_batch_that_advances(self):
         conn = _connector()
         start = {"cursor": "2026-05-01T00:00:00Z"}
         arrival = [_rec("nocursor", None), _rec("new", "2026-05-02T00:00:00Z")]
-        records, end_offset = _drain(
+        records, off1 = _drain(
             conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
         )
         assert sorted(r["id"] for r in records) == ["new", "nocursor"]
+        assert off1 == {"cursor": "2026-05-02T00:00:00Z", "uncursored_ids": ["nocursor"]}
+
+        # A later advancing batch keeps the recorded ids and doesn't re-emit them.
+        later = [_rec("nocursor", None), _rec("newer", "2026-05-03T00:00:00Z")]
+        records2, off2 = _drain(
+            conn._incremental_from_iter(iter(later), off1, transform=lambda r: r)
+        )
+        assert [r["id"] for r in records2] == ["newer"]
+        assert off2 == {"cursor": "2026-05-03T00:00:00Z", "uncursored_ids": ["nocursor"]}
+
+    def test_offset_saved_by_1_0_2_resumes_unchanged(self):
+        """Offsets saved before this change have only ``cursor``."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        records, end_offset = _drain(conn._incremental_from_iter(
+            iter([_rec("new", "2026-05-02T00:00:00Z")]), start, transform=lambda r: r))
+        assert [r["id"] for r in records] == ["new"]
         assert end_offset == {"cursor": "2026-05-02T00:00:00Z"}
 
     def test_old_records_without_progress_still_converge(self):

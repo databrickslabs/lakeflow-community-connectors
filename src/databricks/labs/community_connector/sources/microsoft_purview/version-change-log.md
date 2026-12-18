@@ -6,12 +6,13 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 
 ### Changes
 - Compare `systemData.lastModifiedAt` cursors as parsed timestamps with 100-ns precision, not as strings. Purview writes `Z` with 7 fractional digits, which compares wrongly as a string against other ISO-8601 spellings, and Python 3.10's `datetime.fromisoformat` rejects 7 digits.
-- A read in which no record has a parseable cursor now fails with an error that names the table and an example value, instead of Spark's `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`: it means Purview changed its timestamp format. A few records without a parseable cursor beside normal ones are skipped with a warning until a later batch advances the offset, and are emitted with it.
+- A read in which no record has a parseable cursor now fails with an error that names the table and an example value, instead of Spark's `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`: it means Purview changed its timestamp format.
+- A few records without a parseable cursor beside normal ones are emitted once, with a warning, even on a quiet table. Their ids are kept under an optional `uncursored_ids` key in the offset, so the batch advances and later reads don't re-emit them.
 - README: note Microsoft's announcement that Purview Data Governance support ends Nov 12, 2027; correct where table options go for managed and `ingest.py` pipelines.
 
 ### Compatibility
 - Affects `data_products` and `terms`. `business_domains` keeps its behavior.
-- Offsets saved by 1.0.2 and earlier (raw Purview `Z` strings) resume unchanged.
+- Offsets saved by 1.0.2 and earlier (raw Purview `Z` strings) resume unchanged; the optional `uncursored_ids` key is added only when such records appear, and 1.0.2 ignores it on rollback.
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
 
 ### Upgrade instructions

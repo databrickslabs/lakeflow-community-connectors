@@ -6,7 +6,7 @@ The connector performs a **read-only** extract of governance domains (business d
 
 > **Public preview API.** This connector targets the Purview Unified Catalog Data Governance data-plane API at `api-version=2026-03-20-preview`, which is in **public preview**. Field names, endpoint shapes, and the `api-version` string can change before general availability. See [Limitations](#limitations).
 
-> **Purview Data Governance is being retired.** On Nov 12, 2026 Microsoft [announced](https://techcommunity.microsoft.com/blog/microsoft-security-blog/a-next-step-in-the-evolution-of-the-microsoft-data-governance-strategy/4572227) that support for Purview Data Governance ends **Nov 12, 2027**. This connector reads that API, so if you want to keep your domains, glossary terms, and data products in Unity Catalog, land them well before then; the preview API may change or degrade earlier.
+> **Purview Data Governance is being retired.** In November 2026, Microsoft [announced](https://techcommunity.microsoft.com/blog/microsoft-security-blog/a-next-step-in-the-evolution-of-the-microsoft-data-governance-strategy/4572227) that support for Purview Data Governance ends **Nov 12, 2027**. This connector reads that API, so if you want to keep your domains, glossary terms, and data products in Unity Catalog, land them well before then; the preview API may change or degrade earlier.
 
 > **Not affiliated with Microsoft.** This is a community-maintained Lakeflow connector. It is **not** affiliated with, approved, endorsed, or sponsored by Microsoft. "Microsoft Purview", "Microsoft Entra", and "Azure" are trademarks of the Microsoft group of companies, used here solely to identify the source system the connector reads from.
 
@@ -203,7 +203,7 @@ Because the Purview Unified Catalog list endpoints have **no server-side modifie
 - The `data_products` and `terms` readers page through the full collection and apply the saved cursor as a strict `> since` filter (so the boundary record is not re-emitted on resume).
 - At startup the connector records an upper-bound timestamp (`_init_ts`) and skips any record modified after it. This caps a single `Trigger.AvailableNow` microbatch so it terminates; records modified after startup are picked up on the next trigger with a fresh bound.
 - When no new records are emitted, the offset is returned unchanged so the framework sees `end_offset == start_offset` and converges.
-- A non-empty batch always advances the offset. If no record in a read has a parseable `lastModifiedAt` (a Purview timestamp format change), the read fails with an error naming the table and an example value; please report it if you see it. A few records without a parseable `lastModifiedAt` beside normal ones are skipped with a warning and emitted with the next batch that advances.
+- A non-empty batch always advances the offset. If no record in a read has a parseable `lastModifiedAt` (a Purview timestamp format change), the read fails with an error naming the table and an example value; please report it if you see it. A few records without a parseable `lastModifiedAt` beside normal ones are emitted once, with a warning; their ids are kept in the offset (`uncursored_ids`) so later reads don't re-emit them.
 
 Because records are not guaranteed to arrive in cursor order (`orderBy` on the nested `systemData/lastModifiedAt` path is not yet verified against a live tenant), the connector drains the full collection per run rather than truncating by count. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
 

@@ -89,6 +89,11 @@ _ISO_TS = re.compile(
 # Catalog path prefixes (relative to the data-plane endpoint).
 _CATALOG_BASE = "/datagovernance/catalog"
 
+# Optional offset key: ids of records already emitted without a parseable
+# systemData.lastModifiedAt, so they land once and aren't re-emitted. Absent
+# from offsets that never needed it, including every offset saved by 1.0.2.
+_UNCURSORED_IDS = "uncursored_ids"
+
 
 class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
     """LakeflowConnect implementation for the Purview Unified Catalog API."""
@@ -312,6 +317,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         """
         start_offset = start_offset or {}
         since = start_offset.get("cursor")
+        already_emitted = set(start_offset.get(_UNCURSORED_IDS) or [])
         # Compare as parsed datetimes, not strings: Purview emits a trailing 'Z'
         # with 7 fractional digits while _init_ts (datetime.isoformat()) uses
         # '+00:00' with 6, and a string compare of mixed spellings is wrong at
@@ -326,7 +332,9 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         records: list[dict[str, Any]] = []
         max_seen = since
         max_seen_dt = since_dt
-        unparsed: list[Any] = []  # cursors of emitted records that didn't parse
+        # Records without a parseable cursor pass both filters, so they're
+        # emitted once and their ids recorded in the offset.
+        uncursored: dict[str, Any] = {}  # id -> raw cursor, for this batch
         any_parsed = False  # did any record, emitted or skipped, have a cursor?
         for raw in record_iter:
             cursor = self._record_cursor(raw)
@@ -348,40 +356,45 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             if cursor_dt is not None and cursor_dt > init_dt:
                 continue
 
-            records.append(transform(raw))
             if cursor_dt is None:
-                unparsed.append(cursor)
+                record_id = str(raw.get("id"))
+                if record_id in already_emitted:
+                    continue  # landed in an earlier batch
+                uncursored[record_id] = cursor
+            records.append(transform(raw))
             if cursor_dt is not None and (max_seen_dt is None or cursor_dt > max_seen_dt):
                 max_seen, max_seen_dt = cursor, cursor_dt
 
-        if max_seen_dt is None or max_seen == since:
-            # No forward progress — return the offset unchanged so the
-            # framework sees end_offset == start_offset and terminates. The
-            # batch must be empty too: a non-empty batch that doesn't advance
-            # the offset aborts the pipeline (SimpleDataSourceStreamReader
-            # contract). That only happens when every emitted record lacks a
-            # parseable cursor. If no record at all had one, Purview changed
-            # its timestamp format: fail with a clear error. If others did,
-            # these are a few odd rows; failing would stop the pipeline on
-            # every trigger, so skip them now. They're emitted with the next
-            # batch that advances (they pass both cursor filters).
-            if records and any_parsed:
-                _LOG.warning(
-                    "Microsoft Purview %s: skipping %d record(s) with no parseable "
-                    "systemData.lastModifiedAt (e.g. %r) until a later batch advances "
-                    "the offset",
-                    label, len(records), unparsed[0],
-                )
-            elif records:
-                raise RuntimeError(
-                    f"Microsoft Purview {label}: {len(records)} record(s) have no "
-                    f"parseable systemData.lastModifiedAt (e.g. {unparsed[0]!r}), so the "
-                    "offset can't advance. Purview may have changed its timestamp "
-                    "format; please report this on the lakeflow-community-connectors repo."
-                )
+        if uncursored and not any_parsed:
+            # No record in the whole read had a parseable cursor: Purview
+            # changed its timestamp format. Fail rather than guess.
+            raise RuntimeError(
+                f"Microsoft Purview {label}: {len(records)} record(s) have no "
+                f"parseable systemData.lastModifiedAt (e.g. {next(iter(uncursored.values()))!r}), "
+                "so the offset can't advance. Purview may have changed its timestamp "
+                "format; please report this on the lakeflow-community-connectors repo."
+            )
+        progressed = max_seen_dt is not None and max_seen != since
+        if not progressed and not uncursored:
+            # Nothing new: return the offset unchanged so the framework sees
+            # end_offset == start_offset and the trigger converges.
             return iter([]), start_offset
 
-        return iter(records), {"cursor": max_seen}
+        # A few odd rows beside normal ones are emitted now, even on a quiet
+        # table, and their ids saved, so the offset changes (a non-empty batch
+        # must advance it) and later reads skip them instead of re-emitting.
+        if uncursored:
+            _LOG.warning(
+                "Microsoft Purview %s: emitting %d record(s) with no parseable "
+                "systemData.lastModifiedAt (e.g. %r) once; their ids are kept in the "
+                "offset so they aren't re-emitted",
+                label, len(uncursored), next(iter(uncursored.values())),
+            )
+        end_offset: dict[str, Any] = {"cursor": max_seen}
+        emitted = sorted(already_emitted | set(uncursored))
+        if emitted:
+            end_offset[_UNCURSORED_IDS] = emitted
+        return iter(records), end_offset
 
     @staticmethod
     def _parse_ts(value: str | None) -> tuple[datetime, int] | None:
