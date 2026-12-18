@@ -597,22 +597,39 @@ class SimulatedSourceAPI:
 
 # ── singleton management ──────────────────────────────────────────────
 
-_INSTANCE: Optional[SimulatedSourceAPI] = None
-_INSTANCE_LOCK = threading.Lock()
+class _InstanceHolder:
+    """Holds the process-wide API instance and its lock.
+
+    The merged source file inlines this module inside a function, which
+    Spark pickles to its Python workers. A lock cannot be pickled, and a
+    ``global`` statement would not see a function-level variable, so the
+    holder drops its state when pickled and each process starts empty.
+    """
+
+    def __init__(self) -> None:
+        self.instance: Optional[SimulatedSourceAPI] = None
+        self.lock = threading.Lock()
+
+    def __getstate__(self) -> dict:
+        return {}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__init__()
+
+
+_HOLDER = _InstanceHolder()
 
 
 def get_api(username: str, password: str) -> SimulatedSourceAPI:
     """Return the singleton API instance, creating it on first call."""
-    global _INSTANCE  # noqa: PLW0603
-    with _INSTANCE_LOCK:
-        if _INSTANCE is None:
-            _INSTANCE = SimulatedSourceAPI(username, password)
-        return _INSTANCE
+    with _HOLDER.lock:
+        if _HOLDER.instance is None:
+            _HOLDER.instance = SimulatedSourceAPI(username, password)
+        return _HOLDER.instance
 
 
 def reset_api(username: str, password: str) -> SimulatedSourceAPI:
     """Reset the singleton — call between test runs."""
-    global _INSTANCE  # noqa: PLW0603
-    with _INSTANCE_LOCK:
-        _INSTANCE = SimulatedSourceAPI(username, password)
-        return _INSTANCE
+    with _HOLDER.lock:
+        _HOLDER.instance = SimulatedSourceAPI(username, password)
+        return _HOLDER.instance
