@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
@@ -245,6 +246,108 @@ def test_association_batches_match_hubspot_207_shapes():
     linked = _batch_read(CUSTOM_TYPE_ID, "contacts", "5001")
     assert linked.status_code == 200
     assert "errors" not in linked.json() and "numErrors" not in linked.json()
+
+
+@pytest.mark.usefixtures("simulated")
+def test_unknown_parent_gets_reconcilable_object_not_found_error():
+    response = _batch_read("contacts", CUSTOM_TYPE_ID, "deleted-parent")
+
+    assert response.status_code == 207
+    body = response.json()
+    assert body["status"] == "COMPLETE"
+    assert body["results"] == []
+    assert body["errors"] == [{
+        "status": "error",
+        "category": "OBJECT_NOT_FOUND",
+        "message": "contact deleted-parent was not found.",
+        "context": {
+            "fromObjectId": ["deleted-parent"],
+            "fromObjectType": ["contact"],
+            "toObjectType": [CUSTOM_TABLE],
+        },
+    }]
+    assert body["numErrors"] == 1
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_parent_deleted_between_listing_and_hydration_is_reconciled(
+    simulator, generated
+):
+    contacts = simulator.corpus.tables["contacts"]
+    deleted = {"done": False}
+    responses = []
+    original_handler = association_handlers.serve_associations
+
+    def delete_before_batch(prep, spec, corpus):
+        if not deleted["done"]:
+            contacts[:] = [record for record in contacts if record["id"] != "1000"]
+            deleted["done"] = True
+        response = original_handler(prep, spec, corpus)
+        responses.append(response)
+        return response
+
+    conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
+    with mock.patch.object(
+        association_handlers, "serve_associations", side_effect=delete_before_batch
+    ):
+        records, _ = conn.read_table(
+            "contacts", {}, {"associations": CUSTOM_TABLE}
+        )
+
+    rows = {record["id"]: record for record in records}
+    assert deleted["done"]
+    assert rows["1000"][CUSTOM_TABLE] == []
+    assert responses[0].status_code == 207
+    assert any(
+        error["category"] == "OBJECT_NOT_FOUND"
+        and error["context"]["fromObjectId"] == ["1000"]
+        for error in responses[0].json()["errors"]
+    )
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.usefixtures("simulated")
+def test_custom_object_delete_read_uses_archived_route_and_advances_offset(
+    simulator, generated
+):
+    simulator.corpus.tables[CUSTOM_TABLE].append({
+        "id": "5003",
+        "createdAt": "2024-01-07T00:00:00.000Z",
+        "updatedAt": "2024-03-02T00:00:00.000Z",
+        "archivedAt": "2024-03-02T00:00:00.000Z",
+        "archived": True,
+        "properties": {
+            "asset_name": "SIM-ARCHIVED-ASSET",
+            "asset_tier": "bronze",
+            "asset_value": "3000",
+            "hs_createdate": "2024-01-07T00:00:00.000Z",
+            "hs_lastmodifieddate": "2024-03-02T00:00:00.000Z",
+            "hs_object_id": "5003",
+        },
+        "contacts": [],
+    })
+    conn = _connector_class(generated)({"access_token": "simulator-fake-access-token"})
+    requests_seen = []
+    original_get = conn._http.get
+
+    def track_get(url, *, operation, **kwargs):
+        if operation == "object-list GET":
+            requests_seen.append(url)
+        return original_get(url, operation=operation, **kwargs)
+
+    with mock.patch.object(conn._http, "get", side_effect=track_get):
+        records, offset = conn.read_table_deletes(
+            CUSTOM_TABLE, {}, {"custom_object_deletes": "true"}
+        )
+
+    rows = list(records)
+    assert [row["id"] for row in rows] == ["5003"]
+    assert rows[0]["updatedAt"] == "2024-03-02T00:00:00.000Z"
+    assert offset == {"updatedAt": "2024-03-02T00:00:00.000Z"}
+    assert len(requests_seen) == 1
+    parsed = urlparse(requests_seen[0])
+    assert parsed.path == f"/crm/objects/2026-09/{CUSTOM_TYPE_ID}"
+    assert parse_qs(parsed.query)["archived"] == ["true"]
 
 
 @pytest.mark.usefixtures("simulated")

@@ -103,8 +103,7 @@ endpoints:
   # Custom object lfcc_asset, addressed by its objectTypeId.
   - path: /crm/objects/2026-09/2-90000001
     method: GET
-    corpus: lfcc_asset
-    response: {pagination_style: none, wrapper: {records_key: results, extras: {paging: {}}}}
+    handler: databricks.labs.community_connector.source_simulator.specs.hubspot.handlers.objects:serve_custom_objects
   # Any other custom objectTypeId: served via the schemas mapping, or HubSpot's
   # 400 "Unable to infer object type" for ids the corpus does not declare.
   - path: /crm/objects/2026-09/{object_type}

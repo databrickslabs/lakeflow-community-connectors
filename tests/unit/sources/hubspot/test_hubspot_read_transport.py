@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 import pytest
+import requests
 
 from tests.unit.sources.hubspot.test_hubspot_custom_objects import _connector_class, _Response
 
@@ -50,7 +51,7 @@ def test_search_gte_filter_comes_from_the_checkpoint(generated):
 
 @pytest.mark.parametrize("generated", [False, True])
 @pytest.mark.parametrize("route", ["properties", "object-list", "object-search"])
-def test_standard_reads_retry_through_the_shared_client(generated, route):
+def test_standard_reads_retry_through_the_shared_client(generated, route, caplog):
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
     unavailable = _Response(status_code=503, headers={"Retry-After": "0"})
@@ -80,3 +81,60 @@ def test_standard_reads_retry_through_the_shared_client(generated, route):
         assert list(records) == []
     assert failed["done"]
     conn._http._sleep.assert_called_once_with(0.0)
+    assert "retry 1/5 after HTTP 503" in caplog.text
+    assert "path=/crm/" in caplog.text
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        requests.ConnectionError,
+        requests.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+    ],
+)
+def test_transient_transport_retries_log_safe_request_details(
+    generated, error_type, caplog
+):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    url = "https://api.hubapi.com/crm/objects/contacts?access_token=private"
+    with mock.patch(
+        "requests.post",
+        side_effect=[error_type("connection detail"), _Response({})],
+    ) as post:
+        conn._http.post(url, {}, operation="object-search POST")
+
+    assert post.call_count == 2
+    conn._http._sleep.assert_called_once_with(1.0)
+    assert "object-search POST retry 1/5" in caplog.text
+    assert error_type.__name__ in caplog.text
+    assert "/crm/objects/contacts" in caplog.text
+    assert "access_token" not in caplog.text
+    assert "connection detail" not in caplog.text
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        requests.exceptions.SSLError,
+        requests.exceptions.InvalidHeader,
+        requests.exceptions.InvalidURL,
+    ],
+)
+def test_permanent_transport_errors_fail_without_retry(generated, error_type, caplog):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    conn._http._sleep = mock.Mock()
+    url = "https://api.hubapi.com/crm/objects/contacts?access_token=private"
+    with mock.patch("requests.get", side_effect=error_type("private detail")) as get:
+        with pytest.raises(RuntimeError, match=f"request error={error_type.__name__}") as exc:
+            conn._http.get(url, operation="object-list GET")
+
+    get.assert_called_once()
+    conn._http._sleep.assert_not_called()
+    assert "/crm/objects/contacts" in str(exc.value)
+    assert "access_token" not in str(exc.value)
+    assert "private detail" not in str(exc.value)
+    assert "retry" not in caplog.text.lower()

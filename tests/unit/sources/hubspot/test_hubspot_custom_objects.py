@@ -125,13 +125,32 @@ def test_schema_discovery_fails_401_and_caches_403(generated):
     get.assert_called_once()
 
     conn = _connector_class(generated)({"access_token": "test-only-token"})
-    with mock.patch(
-        "requests.get", return_value=_Response(status_code=403)
-    ) as get, pytest.warns(RuntimeWarning, match="HTTP 403") as caught:
-        assert conn.list_tables() == conn.list_tables()
-    get.assert_called_once()
-    # rahulkhanna-dbl, 2026-12-10: a cached 403 must warn, once per instance.
-    assert len([w for w in caught if "HTTP 403" in str(w.message)]) == 1
+    schema_calls = []
+
+    def get(url, **_kwargs):
+        path = urlparse(url).path
+        if path.endswith("/schemas"):
+            schema_calls.append(url)
+            return _Response(status_code=403)
+        if "/crm/properties/" in path:
+            return _Response({"results": []})
+        assert path == "/crm/objects/2026-09/contacts"
+        return _Response({"results": [{
+            "id": "1",
+            "updatedAt": "2024-03-01T00:00:00.000Z",
+            "properties": {},
+        }]})
+
+    with mock.patch("requests.get", side_effect=get), pytest.warns(
+        RuntimeWarning, match="crm.schemas.custom.read"
+    ) as caught:
+        rows, _ = conn.read_table(
+            "contacts", {}, {"associations": ""}
+        )
+
+    assert [row["id"] for row in rows] == ["1"]
+    assert len(schema_calls) == 1
+    assert len(caught) == 1
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -241,6 +260,29 @@ def test_custom_association_definitions_are_order_independent(generated):
         assert conn.read_table_metadata("contacts", {})["associations"] == ["companies", "cars"]
         schema = conn.get_table_schema("cars", {})
         assert all(name in schema.fieldNames() for name in ("cars", "contacts", "garages"))
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("field", ["fromObjectTypeId", "toObjectTypeId"])
+@pytest.mark.parametrize("malformed", [[], {"id": "2-100"}])
+def test_schema_association_object_type_ids_must_be_strings(
+    generated, field, malformed
+):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    definition = {
+        "fromObjectTypeId": "2-100",
+        "toObjectTypeId": "0-1",
+    }
+    definition[field] = malformed
+    schemas = [{"associations": [definition]}]
+    with pytest.raises(
+        RuntimeError, match="Malformed HubSpot association object type ID"
+    ):
+        conn._collect_association_edges(
+            schemas,
+            {"2-100": "cars", "0-1": "contacts"},
+            ["cars", "contacts"],
+        )
 
 
 def test_custom_object_deletes_are_opt_in():
@@ -506,8 +548,8 @@ def test_successful_discovery_still_rejects_unknown_tables(generated):
 
 
 @pytest.mark.parametrize("generated", [False, True])
-def test_discovery_transport_error_is_contained_and_cached(generated):
-    """A transport error reaches discovery as the client's RuntimeError."""
+def test_discovery_transient_transport_error_is_retried_and_cached(generated):
+    """A transient connection failure reaches discovery after bounded retries."""
     conn = _connector_class(generated)({"access_token": "test-only-token"})
     conn._http._sleep = mock.Mock()
     with mock.patch(
@@ -705,6 +747,74 @@ def test_custom_associations_are_complete_in_snapshot_and_incremental(generated,
     assert len(association_calls) == (2 if table == "cars" else 1)
     if table == "cars":
         assert association_calls[1][1]["inputs"] == [{"id": "1", "after": "next-parent-1"}]
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_association_hydration_batches_across_pages_at_api_limit(generated):
+    from databricks.labs.community_connector.sources.hubspot.hubspot_associations import (
+        ASSOCIATION_BATCH_READ_SIZE,
+    )
+
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+    stamp = "2024-03-01T00:00:00.000Z"
+    records = [
+        {"id": str(index), "updatedAt": stamp, "properties": {}}
+        for index in range(ASSOCIATION_BATCH_READ_SIZE + 1)
+    ]
+    association_batches = []
+
+    def get(url, **_kwargs):
+        path = urlparse(url).path
+        if path.endswith("/schemas"):
+            return _Response({"results": []})
+        if "/crm/properties/" in path:
+            return _Response({"results": []})
+        assert path == "/crm/objects/2026-09/contacts"
+        query = parse_qs(urlparse(url).query)
+        start = int((query.get("after") or ["0"])[0])
+        if start == ASSOCIATION_BATCH_READ_SIZE:
+            assert len(association_batches) == 1
+            assert len(association_batches[0]) == ASSOCIATION_BATCH_READ_SIZE
+        page = records[start : start + 100]
+        next_start = start + len(page)
+        paging = (
+            {"next": {"after": str(next_start)}}
+            if next_start < len(records)
+            else {}
+        )
+        return _Response({"results": page, "paging": paging})
+
+    def read(_from_type, to_type, parent_ids, **_kwargs):
+        assert to_type == "companies"
+        association_batches.append(list(parent_ids))
+        return {parent_id: [] for parent_id in parent_ids}
+
+    with mock.patch("requests.get", side_effect=get), mock.patch.object(
+        conn._associations, "read", side_effect=read
+    ):
+        rows, offset = conn.read_table(
+            "contacts", {}, {"associations": "companies"}
+        )
+
+    assert len(rows) == ASSOCIATION_BATCH_READ_SIZE + 1
+    assert [len(batch) for batch in association_batches] == [
+        ASSOCIATION_BATCH_READ_SIZE,
+        1,
+    ]
+    assert len({parent for batch in association_batches for parent in batch}) == len(records)
+    assert offset == {"updatedAt": stamp}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_timestamp_comparison_uses_instants_not_string_order(generated):
+    conn = _connector_class(generated)({"access_token": "test-only-token"})
+
+    assert conn._timestamp_after(
+        "2024-03-01T00:30:00Z", "2024-03-01T01:00:00+01:00"
+    )
+    assert not conn._timestamp_after(
+        "2024-03-01T00:00:00Z", "2024-03-01T01:00:00+01:00"
+    )
 
 
 @pytest.mark.parametrize("generated", [False, True])

@@ -112,6 +112,21 @@ def _no_associations_error(corpus, from_type, to_type, parent_id):
     }
 
 
+def _missing_parent_error(corpus, from_type, to_type, parent_id):
+    from_name = _identity(corpus, from_type)[1]
+    to_name = _identity(corpus, to_type)[1]
+    return {
+        "status": "error",
+        "category": "OBJECT_NOT_FOUND",
+        "message": f"{from_name} {parent_id} was not found.",
+        "context": {
+            "fromObjectId": [parent_id],
+            "fromObjectType": [from_name],
+            "toObjectType": [to_name],
+        },
+    }
+
+
 def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     """POST /crm/associations/2026-09/{from}/{to}/batch/read, shaped like HubSpot.
 
@@ -120,8 +135,10 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     Each parent with no links gets its own
     NO_ASSOCIATIONS_FOUND error instead of an empty ``to`` list; any such
     error turns the response into HTTP 207 with ``numErrors``, and a batch
-    where no parent is linked returns ``results: []``. A fully linked batch is
-    HTTP 200 without ``errors``.
+    where no parent is linked returns ``results: []``. Unknown or deleted
+    parents also get an OBJECT_NOT_FOUND error so the connector can reconcile
+    them against the object route. A fully linked batch is HTTP 200 without
+    ``errors``.
     """
     match = re.search(r"/crm/associations/2026-09/([^/]+)/([^/]+)/batch/read", prep.url or "")
     if not match:
@@ -133,6 +150,9 @@ def serve_associations(prep, spec, corpus):  # pylint: disable=unused-argument
     for item in _parse_body(prep.body).get("inputs", []):
         parent_id = str(item["id"])
         if parent_id not in parents:
+            errors.append(
+                _missing_parent_error(corpus, from_type, to_type, parent_id)
+            )
             continue
         links = _links(parents[parent_id], to_type, corpus)
         if not links:

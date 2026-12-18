@@ -18,13 +18,14 @@ Newest releases first. Versions match `version` in `sources/hubspot/pyproject.to
 ### Compatibility
 - Standard tables gain one nullable association column per discovered custom object associated with them (for example `contacts.<custom_object>`). Existing columns keep their names and types.
 - Custom-object tables stay `cdc` unless `custom_object_deletes=true`.
-- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns; a custom table name the caller requests stays listed and its read raises the discovery error. A 403 lists standard tables only and emits a `RuntimeWarning`.
+- If custom-object discovery fails with anything but HTTP 403, reads fail closed instead of writing rows without the custom association columns; a custom table name the caller requests stays listed and its read raises the discovery error. A 403 lists standard tables only and emits a `RuntimeWarning`; standard rows read during that interval can lack custom association values. After granting the scope, restart the connector and use the documented full-refresh repair if those rows need backfilling.
 - Switching `association_sync_mode` on an existing table changes its ingestion type and needs a full refresh of that table.
 - Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
 
 ### Upgrade instructions
-- No action required.
-- Optional: association columns on rows written by 0.1.0 incremental reads stay empty until the parent changes. To fill them, run `association_sync_mode=full_refresh` once, with a full refresh of the table, then switch back the same way.
+- No destination rebuild is required to upgrade to 0.2.0; the new association columns are nullable and existing pipelines keep their configured ingestion mode by default.
+- Optional historical repair: association columns on rows written by 0.1.0 incremental reads stay empty until the parent changes. To fill them, run `association_sync_mode=full_refresh` with a full refresh of the destination table, then switch back to `incremental` and full-refresh the destination again.
+- If schema discovery returned HTTP 403, grant `crm.schemas.custom.read`, restart the connector to clear its cached discovery result, and use the same optional full-refresh repair for rows read while access was missing.
 
 ### Rollback
 - Downgrading to 0.1.0 brings back empty association columns on incremental reads, and drops support for custom-object tables, their association columns and the new options. Rows already written keep their values.

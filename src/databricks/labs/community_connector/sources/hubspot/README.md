@@ -69,12 +69,22 @@ association columns to standard tables as well as custom tables.
 Custom objects retain `cdc` by default. Set `custom_object_deletes=true` on a
 custom table to opt into `cdc_with_deletes` and remove archived records on later
 runs. A 403 schema response is cached as no custom-object access for the process;
-standard CRM tables remain readable. Other discovery failures are cached for
-the process, leave standard tables listable, and fail CRM reads closed so a
-partial schema cannot be written. Use a new connector instance to retry
-discovery. Explicitly reading a custom table fails closed when it cannot be
-discovered: the table name you request stays in `list_tables()`, and its read
-raises the cached discovery error.
+standard CRM tables remain readable, but their schemas omit custom-object
+association columns and reads during that interval can write incomplete
+association values. Other discovery failures are cached for the process, leave
+standard tables listable, and fail CRM reads closed so a partial schema cannot
+be written. Use a new connector instance to retry discovery. Explicitly reading
+a custom table fails closed when it cannot be discovered: the table name you
+request stays in `list_tables()`, and its read raises the cached discovery
+error.
+
+If schema discovery returned 403, first grant `crm.schemas.custom.read` and
+restart the connector so it discovers the custom objects again. To backfill
+association values omitted while the scope was unavailable, run
+`association_sync_mode=full_refresh` with a full refresh of the destination
+table, then switch back to `incremental` and full-refresh the destination
+again. Switching modes changes the ingestion flow, so each switch requires a
+destination full refresh.
 
 Association columns are ID arrays by default. Source-specific table options can
 change that behavior:

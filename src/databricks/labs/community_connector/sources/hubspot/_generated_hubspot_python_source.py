@@ -49,8 +49,9 @@ from pyspark.sql.types import (
     VariantType,
     VariantVal,
 )
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import base64
+import logging
 import math
 import requests
 import threading
@@ -610,6 +611,7 @@ def register_lakeflow_source(spark):
     HUBSPOT_MAX_BACKOFF_S = 30.0
     HUBSPOT_REQUEST_TIMEOUT_S = 60
     HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
+    logger = logging.getLogger(__name__)
 
 
     class HubspotHttpClient:
@@ -619,11 +621,9 @@ def register_lakeflow_source(spark):
             self,
             auth_header: dict,
             sleep: Optional[Callable[[float], None]] = None,
-            throttle: Optional[Callable[[str, float], None]] = None,
         ) -> None:
             self._auth_header = auth_header
             self._sleep = sleep or time.sleep
-            self._external_throttle = throttle
             self._last_call = {}
 
         @staticmethod
@@ -641,9 +641,6 @@ def register_lakeflow_source(spark):
 
         def _throttle(self, kind: Optional[str], min_interval: float) -> None:
             if not kind or min_interval <= 0:
-                return
-            if self._external_throttle is not None:
-                self._external_throttle(kind, min_interval)
                 return
             now = time.monotonic()
             last = self._last_call.get(kind)
@@ -666,20 +663,47 @@ def register_lakeflow_source(spark):
                 self._throttle(kind, min_interval)
                 try:
                     response = send(url, **request_args)
-                except requests.RequestException:
-                    if attempt < HUBSPOT_MAX_RETRIES:
+                except requests.RequestException as exc:
+                    path = urlsplit(url).path or "/"
+                    retryable = isinstance(
+                        exc,
+                        (
+                            requests.exceptions.ConnectionError,
+                            requests.exceptions.Timeout,
+                            requests.exceptions.ChunkedEncodingError,
+                        ),
+                    ) and not isinstance(exc, requests.exceptions.SSLError)
+                    if retryable and attempt < HUBSPOT_MAX_RETRIES:
+                        logger.warning(
+                            "HubSpot %s retry %d/%d after %s (path=%s)",
+                            operation,
+                            attempt + 1,
+                            HUBSPOT_MAX_RETRIES,
+                            type(exc).__name__,
+                            path,
+                        )
                         self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
                         continue
+                    retry_status = " after retries" if retryable else ""
                     raise RuntimeError(
-                        f"HubSpot {operation} failed after retries (request error)"
+                        f"HubSpot {operation} failed{retry_status} "
+                        f"(request error={type(exc).__name__}, path={path})"
                     ) from None
                 if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
                     if attempt < HUBSPOT_MAX_RETRIES:
+                        logger.warning(
+                            "HubSpot %s retry %d/%d after HTTP %s (path=%s)",
+                            operation,
+                            attempt + 1,
+                            HUBSPOT_MAX_RETRIES,
+                            response.status_code,
+                            urlsplit(url).path or "/",
+                        )
                         self._sleep(self.retry_delay(response, attempt))
                         continue
                     raise RuntimeError(
                         f"HubSpot {operation} failed after retries "
-                        f"(status={response.status_code})"
+                        f"(status={response.status_code}, path={urlsplit(url).path or '/'})"
                     ) from None
                 return response
             raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
@@ -1473,8 +1497,14 @@ def register_lakeflow_source(spark):
                 for definition in definitions:
                     if not isinstance(definition, dict):
                         raise RuntimeError("Malformed HubSpot association definition")
-                    source = names_by_type.get(definition.get("fromObjectTypeId"))
-                    target = names_by_type.get(definition.get("toObjectTypeId"))
+                    from_id = definition.get("fromObjectTypeId")
+                    to_id = definition.get("toObjectTypeId")
+                    if not isinstance(from_id, str) or not isinstance(to_id, str):
+                        raise RuntimeError(
+                            "Malformed HubSpot association object type ID"
+                        )
+                    source = names_by_type.get(from_id)
+                    target = names_by_type.get(to_id)
                     if source is None or target is None:
                         # HubSpot auto-creates association definitions between a new
                         # custom object and internal object types the connector does
@@ -1565,6 +1595,34 @@ def register_lakeflow_source(spark):
                     "association_sync_mode must be incremental or full_refresh"
                 )
             return mode
+
+        @staticmethod
+        def _parse_hubspot_timestamp(value: str) -> datetime:
+            """Parse a HubSpot ISO timestamp as UTC for chronological comparisons."""
+            if not isinstance(value, str) or not value:
+                raise RuntimeError("Malformed HubSpot timestamp")
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise RuntimeError("Malformed HubSpot timestamp") from None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+
+        @classmethod
+        def _timestamp_after(cls, candidate: str, current: str | None) -> bool:
+            """Compare ISO timestamps by instant, independent of their UTC offset."""
+            if not candidate:
+                return False
+            return current is None or cls._parse_hubspot_timestamp(
+                candidate
+            ) > cls._parse_hubspot_timestamp(current)
+
+        @classmethod
+        def _timestamp_at_or_after(cls, candidate: str, current: str) -> bool:
+            return cls._parse_hubspot_timestamp(candidate) >= cls._parse_hubspot_timestamp(
+                current
+            )
 
         @staticmethod
         def _association_value_mode(table_options: Dict[str, str] | None) -> str:
@@ -1879,7 +1937,10 @@ def register_lakeflow_source(spark):
             # so Trigger.AvailableNow can terminate.
             if (
                 start_offset
-                and start_offset.get("updatedAt", "") >= self._init_ts
+                and start_offset.get("updatedAt")
+                and self._timestamp_at_or_after(
+                    start_offset["updatedAt"], self._init_ts
+                )
             ):
                 return [], start_offset
 
@@ -1906,7 +1967,10 @@ def register_lakeflow_source(spark):
 
                 # Filter client-side for incremental deletes based on archivedAt (from raw records)
                 if checkpoint:
-                    records = [r for r in records if r.get("archivedAt", "") > checkpoint]
+                    records = [
+                        record for record in records
+                        if self._timestamp_after(record.get("archivedAt"), checkpoint)
+                    ]
 
                 # Transform records
                 transformed_records = self._transform_records(records, table_name)
@@ -1916,7 +1980,7 @@ def register_lakeflow_source(spark):
                     archived_at = records[i].get("archivedAt")
                     if archived_at:
                         transformed["updatedAt"] = archived_at
-                        if not latest_archived or archived_at > latest_archived:
+                        if self._timestamp_after(archived_at, latest_archived):
                             latest_archived = archived_at
 
                 all_records.extend(transformed_records)
@@ -1934,7 +1998,7 @@ def register_lakeflow_source(spark):
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
-            if latest_archived and latest_archived > self._init_ts:
+            if latest_archived and self._timestamp_after(latest_archived, self._init_ts):
                 latest_archived = self._init_ts
 
             # Return offset with updatedAt key for consistency with normal flow
@@ -1952,7 +2016,10 @@ def register_lakeflow_source(spark):
             if (
                 incremental
                 and start_offset
-                and start_offset.get("updatedAt", "") >= self._init_ts
+                and start_offset.get("updatedAt")
+                and self._timestamp_at_or_after(
+                    start_offset["updatedAt"], self._init_ts
+                )
             ):
                 return [], start_offset
 
@@ -1967,6 +2034,7 @@ def register_lakeflow_source(spark):
             # to drain everything in a single call to keep the snapshot atomic.
             max_records = self._parse_max_records(table_options) if incremental else None
 
+            all_records = []
             raw_records = []
             after = None
             checkpoint = start_offset.get("updatedAt") if start_offset else None
@@ -1982,9 +2050,7 @@ def register_lakeflow_source(spark):
                         start_offset,
                         after,
                     )
-                    if updated_time and (
-                        not latest_updated or updated_time > latest_updated
-                    ):
+                    if self._timestamp_after(updated_time, latest_updated):
                         latest_updated = updated_time
                 else:
                     # Use objects API for full refresh
@@ -2000,35 +2066,51 @@ def register_lakeflow_source(spark):
                 # Update latest timestamp
                 for record in records:
                     updated_at = record.get("updatedAt")
-                    if updated_at and (not latest_updated or updated_at > latest_updated):
+                    if self._timestamp_after(updated_at, latest_updated):
                         latest_updated = updated_at
+
+                # Search pages contain at most 100 records. Accumulate across pages
+                # to use HubSpot's 1,000-parent association batch efficiently, then
+                # release raw records before reading the rest of the table.
+                while len(raw_records) >= ASSOCIATION_BATCH_READ_SIZE:
+                    chunk = raw_records[:ASSOCIATION_BATCH_READ_SIZE]
+                    del raw_records[:ASSOCIATION_BATCH_READ_SIZE]
+                    self._hydrate_associations(
+                        table_name, chunk, associations, association_value_mode
+                    )
+                    all_records.extend(
+                        self._transform_records(
+                            chunk, table_name, associations, association_value_mode
+                        )
+                    )
+                    del chunk
 
                 if not after:
                     break
 
                 # Stop if we've hit the per-microbatch record cap. The next
                 # microbatch resumes from latest_updated via the cursor filter.
-                if max_records is not None and len(raw_records) >= max_records:
+                if max_records is not None and len(all_records) + len(raw_records) >= max_records:
                     break
 
                 # Rate limiting
                 time.sleep(0.1)
 
-            # Hydrate once per read, not once per page: the association batch-read
-            # API accepts 1000 inputs per POST, so collecting parents across
-            # 100-record pages cuts association POST volume by up to 10x. The
-            # association reader still chunks and reconciles per parent.
-            self._hydrate_associations(
-                table_name, raw_records, associations, association_value_mode
-            )
-            # Transform records
-            all_records = self._transform_records(
-                raw_records, table_name, associations, association_value_mode
-            )
+            if raw_records:
+                self._hydrate_associations(
+                    table_name, raw_records, associations, association_value_mode
+                )
+                all_records.extend(
+                    self._transform_records(
+                        raw_records, table_name, associations, association_value_mode
+                    )
+                )
 
             # Cap the returned cursor at the init-time bound so the next call
             # eventually short-circuits.
-            if incremental and latest_updated and latest_updated > self._init_ts:
+            if incremental and latest_updated and self._timestamp_after(
+                latest_updated, self._init_ts
+            ):
                 latest_updated = self._init_ts
 
             offset = {"updatedAt": latest_updated} if latest_updated else {}
@@ -2108,13 +2190,9 @@ def register_lakeflow_source(spark):
             last_updated = start_offset.get("updatedAt", "1970-01-01T00:00:00.000Z")
 
             # Convert to milliseconds for HubSpot
-            try:
-                last_updated_ms = int(
-                    datetime.fromisoformat(last_updated.replace("Z", "+00:00")).timestamp()
-                    * 1000
-                )
-            except:
-                last_updated_ms = 0
+            last_updated_ms = int(
+                self._parse_hubspot_timestamp(last_updated).timestamp() * 1000
+            )
 
             search_body = {
                 "filterGroups": [
@@ -2155,7 +2233,7 @@ def register_lakeflow_source(spark):
             latest_in_batch = last_updated
             for record in records:
                 updated_at = record.get("updatedAt")
-                if updated_at and updated_at > latest_in_batch:
+                if self._timestamp_after(updated_at, latest_in_batch):
                     latest_in_batch = updated_at
 
             return records, next_after, latest_in_batch

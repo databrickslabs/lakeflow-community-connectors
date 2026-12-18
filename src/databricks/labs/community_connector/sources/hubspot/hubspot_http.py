@@ -1,8 +1,10 @@
 """Bounded HTTP transport for idempotent HubSpot reads."""
 
+import logging
 import math
 import time
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -10,6 +12,7 @@ HUBSPOT_MAX_RETRIES = 5
 HUBSPOT_MAX_BACKOFF_S = 30.0
 HUBSPOT_REQUEST_TIMEOUT_S = 60
 HUBSPOT_RETRIABLE_STATUSES = frozenset({429, *range(500, 600)})
+logger = logging.getLogger(__name__)
 
 
 class HubspotHttpClient:
@@ -19,11 +22,9 @@ class HubspotHttpClient:
         self,
         auth_header: dict,
         sleep: Optional[Callable[[float], None]] = None,
-        throttle: Optional[Callable[[str, float], None]] = None,
     ) -> None:
         self._auth_header = auth_header
         self._sleep = sleep or time.sleep
-        self._external_throttle = throttle
         self._last_call = {}
 
     @staticmethod
@@ -41,9 +42,6 @@ class HubspotHttpClient:
 
     def _throttle(self, kind: Optional[str], min_interval: float) -> None:
         if not kind or min_interval <= 0:
-            return
-        if self._external_throttle is not None:
-            self._external_throttle(kind, min_interval)
             return
         now = time.monotonic()
         last = self._last_call.get(kind)
@@ -66,20 +64,47 @@ class HubspotHttpClient:
             self._throttle(kind, min_interval)
             try:
                 response = send(url, **request_args)
-            except requests.RequestException:
-                if attempt < HUBSPOT_MAX_RETRIES:
+            except requests.RequestException as exc:
+                path = urlsplit(url).path or "/"
+                retryable = isinstance(
+                    exc,
+                    (
+                        requests.exceptions.ConnectionError,
+                        requests.exceptions.Timeout,
+                        requests.exceptions.ChunkedEncodingError,
+                    ),
+                ) and not isinstance(exc, requests.exceptions.SSLError)
+                if retryable and attempt < HUBSPOT_MAX_RETRIES:
+                    logger.warning(
+                        "HubSpot %s retry %d/%d after %s (path=%s)",
+                        operation,
+                        attempt + 1,
+                        HUBSPOT_MAX_RETRIES,
+                        type(exc).__name__,
+                        path,
+                    )
                     self._sleep(min(2.0 ** attempt, HUBSPOT_MAX_BACKOFF_S))
                     continue
+                retry_status = " after retries" if retryable else ""
                 raise RuntimeError(
-                    f"HubSpot {operation} failed after retries (request error)"
+                    f"HubSpot {operation} failed{retry_status} "
+                    f"(request error={type(exc).__name__}, path={path})"
                 ) from None
             if response.status_code in HUBSPOT_RETRIABLE_STATUSES:
                 if attempt < HUBSPOT_MAX_RETRIES:
+                    logger.warning(
+                        "HubSpot %s retry %d/%d after HTTP %s (path=%s)",
+                        operation,
+                        attempt + 1,
+                        HUBSPOT_MAX_RETRIES,
+                        response.status_code,
+                        urlsplit(url).path or "/",
+                    )
                     self._sleep(self.retry_delay(response, attempt))
                     continue
                 raise RuntimeError(
                     f"HubSpot {operation} failed after retries "
-                    f"(status={response.status_code})"
+                    f"(status={response.status_code}, path={urlsplit(url).path or '/'})"
                 ) from None
             return response
         raise RuntimeError(f"HubSpot {operation} exhausted retries")  # pragma: no cover
