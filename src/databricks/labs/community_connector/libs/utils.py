@@ -1,9 +1,10 @@
 """Utility functions for data type conversion and parsing."""
 
 import base64
-from decimal import Decimal
+import math
+from decimal import Decimal, InvalidOperation
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 
 from pyspark.sql import Row
 from pyspark.sql.types import (
@@ -71,12 +72,38 @@ def _parse_string(value: Any) -> str:
     return str(value)
 
 
+# Larger exponents would make int() build a huge number before Spark rejects it as
+# out of range for IntegerType/LongType.
+_MAX_INTEGER_EXPONENT = 1000
+
+
 def _parse_integer(value: Any) -> int:
-    """Convert value to integer."""
-    if isinstance(value, str) and value.strip():
-        return int(float(value)) if "." in value else int(value)
-    if isinstance(value, (int, float)):
+    """Convert value to integer, truncating any fractional part toward zero.
+
+    Strings that are not plain integers are parsed with Decimal rather than float, so
+    large integral values such as ``"9007199254740993.0"`` keep every digit.
+    """
+    if isinstance(value, bool):
         return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Cannot convert {value} to integer")
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            number = Decimal(text)
+        except InvalidOperation as e:
+            raise ValueError(f"Cannot convert {value} to integer") from e
+        if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
+            raise ValueError(f"Cannot convert {value} to integer")
+        return int(number)
     raise ValueError(f"Cannot convert {value} to integer")
 
 
@@ -134,15 +161,30 @@ def _parse_timestamp(value: Any) -> datetime:
     raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-def _decode_string_to_bytes(value: str) -> bytes:
-    """Try to decode a string as base64, then hex, then UTF-8."""
+def _decode_base64(value: str) -> Optional[bytes]:
+    """Strictly decode standard base64; ``None`` if the string is not base64.
+
+    Strict, because lenient decoding drops characters outside the alphabet and turns
+    text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+    ignored. base64url is not decoded: it can't be told
+    apart from text such as ``user_123``, so a connector that knows a field is
+    base64url decodes it itself.
+    """
+    compact = value.replace("\r", "").replace("\n", "")
     try:
-        return base64.b64decode(value)
-    except Exception:
-        pass
+        return base64.b64decode(compact, validate=True)
+    except ValueError:  # binascii.Error, or non-ASCII input
+        return None
+
+
+def _decode_string_to_bytes(value: str) -> bytes:
+    """Decode a string as base64, then hex, then UTF-8."""
+    decoded = _decode_base64(value)
+    if decoded is not None:
+        return decoded
     try:
         return bytes.fromhex(value)
-    except Exception:
+    except ValueError:
         pass
     return value.encode("utf-8")
 
