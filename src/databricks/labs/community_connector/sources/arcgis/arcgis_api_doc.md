@@ -53,8 +53,8 @@ Group layers are skipped because they hold no features of their own.
 
 | Table name | Description | Primary Endpoint | Ingestion Type |
 |------------|-------------|------------------|----------------|
-| `layer_<id>_<name>` | Feature layer records (with geometry) | `GET /<service>/FeatureServer/<id>/query` | `cdc` if the layer has editor tracking, else `append` |
-| `table_<id>_<name>` | Non-spatial table records | `GET /<service>/FeatureServer/<id>/query` | `cdc` if the table has editor tracking, else `append` |
+| `layer_<id>_<name>` | Feature layer records (with geometry) | `GET /<service>/FeatureServer/<id>/query` | `cdc` if the layer has editor tracking and UTC dates, else `append` |
+| `table_<id>_<name>` | Non-spatial table records | `GET /<service>/FeatureServer/<id>/query` | `cdc` if the table has editor tracking and UTC dates, else `append` |
 
 `<name>` is the layer name lower-cased, with runs of non-alphanumeric characters
 replaced by `_` (for example `Park Assets` becomes `layer_0_park_assets`).
@@ -200,8 +200,8 @@ Example from layer metadata:
 
 | Table | Ingestion Type | Primary key | Cursor field | Rationale |
 |-------|----------------|-------------|--------------|-----------|
-| layer or table **with** editor tracking | `cdc` | `objectIdField` | `editFieldsInfo.editDateField` | Edits update the edit date, so updated rows are re-read and upserted |
-| layer or table **without** editor tracking | `append` | `objectIdField` | `objectIdField` | Only new rows (higher `OBJECTID`) can be detected |
+| layer or table **with** editor tracking, dates in UTC | `cdc` | `objectIdField` | `editFieldsInfo.editDateField` | Edits update the edit date, so updated rows are re-read and upserted |
+| layer or table **without** editor tracking, or with non-UTC dates | `append` | `objectIdField` | `objectIdField` | Only new rows (higher `OBJECTID`) can be detected |
 
 - Only editor tracking's edit date is used as the cursor: the server sets it on every insert and
   update. A layer without it, or whose `dateFieldsTimeReference` is not UTC, is read as `append`.
@@ -252,9 +252,10 @@ the last row read, in a stable order:
   - bucket: `where=(<where>) AND EditDate >= TIMESTAMP '<r>' AND EditDate < TIMESTAMP '<r + 1 s>'
     AND OBJECTID > <oid>`, `orderByFields=OBJECTID ASC`. This pages through one second of edits,
     so a bulk edit that gives thousands of rows the same edit time still reads in full.
-  The offset is `{"phase": "edits", "cursor": <ms>, "oid": <id or null>}`: every row edited
-  before `cursor` is done, plus rows in `[cursor, cursor + 1 s)` up to `oid` when it is set. A
-  drained run ends at its own start time, so consecutive runs cover time with no gap.
+  The offset is `{"mode": "cdc", "phase": "edits", "cursor": <ms>, "oid": <id or null>}`: every
+  row edited before `cursor` is done, plus rows in `[cursor, cursor + 1 s)` up to `oid` when it is
+  set. Each run queries edits before its own start time, and a drained run checkpoints a minute
+  before that start, so consecutive runs overlap by a minute and leave no gap.
 - A first `cdc` run with no `start_date` first reads rows whose edit date is null (rows loaded
   before editor tracking was enabled), by `OBJECTID`.
 

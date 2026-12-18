@@ -227,11 +227,10 @@ def test_reviewer_case_3000_rows_one_edit_date():
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
     rows, offsets = _drain(connector, "layer_0_assets", {"max_records_per_batch": "2000"})
     assert sorted(r["OBJECTID"] for r in rows) == list(range(1, 3001))
-    # A checkpoint inside the shared edit time carries the OBJECTID; a drained
-    # read ends at the run's start time.
+    # A checkpoint inside the shared edit time carries the OBJECTID.
     assert offsets == [
         {"mode": "cdc", "phase": "edits", "cursor": 1699999999999, "oid": 2000},
-        {"mode": "cdc", "phase": "edits", "cursor": connector._init_time, "oid": None},
+        {"mode": "cdc", "phase": "edits", "cursor": connector._drained_checkpoint, "oid": None},
     ]
 
 
@@ -387,7 +386,7 @@ def test_lookback_rereads_window_once_per_instance():
     second_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
     records, offset = second_run.read_table("layer_0_assets", checkpoint, options)
     assert len(list(records)) == 5
-    assert offset == {"mode": "cdc", "phase": "edits", "cursor": second_run._init_time, "oid": None}
+    assert offset == {"mode": "cdc", "phase": "edits", "cursor": second_run._drained_checkpoint, "oid": None}
     records, again = second_run.read_table("layer_0_assets", offset, options)
     assert list(records) == [] and again == offset
 
@@ -451,20 +450,6 @@ def test_ingestion_mode_change_asks_for_full_refresh(first_tracking, offset_from
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
     with pytest.raises(ValueError, match="full refresh"):
         connector.read_table("layer_0_assets", offset_from_first_run, {})
-
-
-@pytest.mark.parametrize(
-    "edit_tracking, legacy_offset",
-    [(False, {"oid": 1}), (True, {"phase": "edits", "cursor": 1699999999999, "oid": None})],
-)
-@responses.activate
-def test_offsets_without_mode_are_still_read(edit_tracking, legacy_offset):
-    _fake_service(_rows(3, edit_ms=1700000000000), _layer_info(edit_tracking=edit_tracking))
-    records, offset = ArcgisLakeflowConnect({"service_url": HOST_URL}).read_table(
-        "layer_0_assets", legacy_offset, {}
-    )
-    assert len(list(records)) == (2 if not edit_tracking else 3)
-    assert offset["mode"] == ("cdc" if edit_tracking else "append")
 
 
 @responses.activate
@@ -634,3 +619,110 @@ def test_null_edit_dates_span_several_batches():
                           {"max_records_per_batch": "8"})
     assert sorted(r["OBJECTID"] for r in got) == list(range(1, 31))
     assert [o["phase"] for o in offsets[:3]] == ["nulls", "nulls", "nulls"]
+
+
+def test_corpus_test_list_names_real_tests():
+    missing = TestArcgisConnector._CORPUS_TESTS - {
+        name for name in dir(TestArcgisConnector) if name.startswith("test_")
+    }
+    assert not missing
+
+
+@responses.activate
+def test_late_edit_before_run_start_is_read_by_next_run():
+    ten_min_ago = int(time.time() * 1000) - 600_000
+    rows = _rows(3, edit_ms=ten_min_ago)
+    _fake_service(rows, _layer_info())
+    first_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    _, offsets = _drain(first_run, "layer_0_assets", {})
+
+    rows.append({"attributes": {"OBJECTID": 4, "Name": "late", "EditDate": first_run._init_time - 5_000},
+                 "geometry": None})
+    second_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    offset, seen = offsets[-1], []
+    for _ in range(10):
+        records, new = second_run.read_table("layer_0_assets", offset, {})
+        seen += [r["OBJECTID"] for r in records]
+        if new == offset:
+            break
+        offset = new
+    assert 4 in seen
+
+
+@responses.activate
+def test_full_lookback_batch_ending_at_the_checkpoint_keeps_reading():
+    checkpoint = int(time.time() * 1000) - 600_000
+    rows = (
+        [{"attributes": {"OBJECTID": i, "Name": "window", "EditDate": checkpoint - 50 + 10 * i},
+          "geometry": None} for i in range(1, 5)]
+        + [{"attributes": {"OBJECTID": i, "Name": "at", "EditDate": checkpoint}, "geometry": None}
+           for i in (5, 6, 7)]
+        + [{"attributes": {"OBJECTID": i, "Name": "after", "EditDate": checkpoint + 5_000},
+            "geometry": None} for i in (8, 9)]
+    )
+    _fake_service(rows, _layer_info(maxrec=5))
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    offset = {"mode": "cdc", "phase": "edits", "cursor": checkpoint, "oid": None}
+    options = {"lookback_ms": "60000", "max_records_per_batch": "4"}
+    seen = []
+    for _ in range(10):
+        records, new = connector.read_table("layer_0_assets", offset, options)
+        seen += [r["OBJECTID"] for r in records]
+        if new == offset:
+            break
+        offset = new
+    assert {5, 6, 7, 8, 9} <= set(seen)
+
+
+@responses.activate
+def test_checkpoint_never_passes_the_run_start():
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    just_before_start = connector._init_time - 200
+    _fake_service(_rows(3, edit_ms=just_before_start), _layer_info(maxrec=2))
+    _, offset = connector.read_table("layer_0_assets", {}, {"max_records_per_batch": "3"})
+    assert offset["cursor"] <= connector._init_time
+
+
+@responses.activate
+def test_append_read_stops_although_rows_keep_arriving():
+    rows = _rows(5)
+
+    def insert_a_row(body):
+        rows.append({"attributes": {"OBJECTID": 100 + len(rows), "Name": "new"}, "geometry": None})
+        return body
+
+    _fake_service(rows, _layer_info(edit_tracking=False), on_query=insert_a_row)
+    got, _ = _drain(ArcgisLakeflowConnect({"service_url": HOST_URL}), "layer_0_assets",
+                    {"max_records_per_batch": "2"})
+    assert sorted(r["OBJECTID"] for r in got) == [1, 2, 3, 4, 5]
+
+
+def test_retry_after_is_capped_at_a_minute():
+    from urllib3.response import HTTPResponse
+    retry = ArcgisLakeflowConnect({"service_url": HOST_URL})._session.get_adapter(HOST_URL).max_retries
+    for header, expected in (("3600", 60), ("5", 5)):
+        response = HTTPResponse(body=b"", headers={"Retry-After": header}, status=429)
+        assert retry.get_retry_after(response) == expected
+
+
+@responses.activate
+def test_retries_are_logged(monkeypatch, caplog):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    responses.add(responses.GET, HOST_URL, json={"error": {"code": 504, "message": "Timeout"}})
+    responses.add(responses.GET, HOST_URL, json={"layers": []})
+    with caplog.at_level("WARNING", logger="databricks.labs.community_connector.sources.arcgis.arcgis"):
+        ArcgisLakeflowConnect({"service_url": HOST_URL}).list_tables()
+    assert any("retrying" in r.getMessage() and "504" in r.getMessage() for r in caplog.records)
+
+
+@responses.activate
+def test_token_with_trailing_newline_is_stripped():
+    _fake_service(_rows(1), _layer_info(edit_tracking=False))
+    ArcgisLakeflowConnect({"service_url": HOST_URL, "token": "conn-secret\n"}).list_tables()
+    assert responses.calls[0].request.headers["X-Esri-Authorization"] == "Bearer conn-secret"
+
+
+def test_token_with_inner_whitespace_is_rejected_without_printing_it():
+    with pytest.raises(ValueError, match="whitespace or control characters") as err:
+        ArcgisLakeflowConnect({"service_url": HOST_URL, "token": "Zq7xV9 kP2m"})
+    assert "Zq7xV9" not in str(err.value) and "kP2m" not in str(err.value)

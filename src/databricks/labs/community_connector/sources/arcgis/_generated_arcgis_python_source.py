@@ -706,6 +706,7 @@ def register_lakeflow_source(spark):
     }
 
     RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+    _RETRY_WAIT_CAP_S = 60
     DEFAULT_PAGE_SIZE = 1000
     DEFAULT_MAX_RECORDS_PER_BATCH = 5000
     DEFAULT_LOOKBACK_MS = 0
@@ -715,6 +716,13 @@ def register_lakeflow_source(spark):
     # Enterprise servers) while storing them more precisely, so rows are grouped by
     # windows this wide, which covers any granularity of one second or finer.
     _BUCKET_MS = 1000
+
+    # Run start uses the driver clock but edit dates use the ArcGIS server clock, and an
+    # edit can commit after its stamp, so a drained cdc read checkpoints this far back.
+    # The re-read is safe because cdc upserts on the primary key.
+    _SAFETY_LAG_MS = 60_000
+
+    logger = logging.getLogger(__name__)
 
     # Orders offsets across the two cdc phases: rows without an edit date first.
     _PHASE_RANK = {"nulls": 0, "edits": 1}
@@ -785,11 +793,6 @@ def register_lakeflow_source(spark):
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return int(parsed.timestamp() * 1000)
-
-
-    def _stored_mode(offset: dict) -> str:
-        """The read mode an offset was written in; offsets from before "mode" existed lack it."""
-        return offset.get("mode") or ("cdc" if "phase" in offset else "append")
 
 
     def _offset_int(offset: dict, key: str) -> int:
@@ -911,6 +914,24 @@ def register_lakeflow_source(spark):
         geometry_column: Optional[str]
 
 
+    class _CappedRetry(Retry):
+        """urllib3 1.26, still allowed by ``requests>=2.31``, does not cap ``Retry-After``,
+        so ``Retry-After: 3600`` could hold one request for hours."""
+
+        def get_retry_after(self, response):
+            wait = super().get_retry_after(response)
+            return None if wait is None else min(wait, _RETRY_WAIT_CAP_S)
+
+        def sleep(self, response=None):
+            status = getattr(response, "status", None)
+            logger.warning(
+                "ArcGIS request failed%s; retrying (%s retries left)",
+                f" with HTTP {status}" if status else "",
+                self.total,
+            )
+            super().sleep(response)
+
+
     # ---------------------------------------------------------------------------
     # Connector
     # ---------------------------------------------------------------------------
@@ -936,8 +957,13 @@ def register_lakeflow_source(spark):
 
             self._session = requests.Session()
             self._session.headers["Accept"] = "application/json"
-            token = options.get("token")
+            token = (options.get("token") or "").strip()
             if token:
+                if re.search(r"[\s\x00-\x1f\x7f]", token):
+                    raise ValueError(
+                        "ArcGIS 'token' contains whitespace or control characters. "
+                        "Check the connection's token value."
+                    )
                 if urlsplit(service_url).scheme != "https":
                     raise ValueError(
                         "ArcGIS 'service_url' must use https when a 'token' is set, so the token "
@@ -945,7 +971,7 @@ def register_lakeflow_source(spark):
                     )
                 # A header keeps the token out of URLs, proxy logs and exception text.
                 self._session.headers["X-Esri-Authorization"] = f"Bearer {token}"
-            retry = Retry(
+            retry = _CappedRetry(
                 total=self._max_retries,
                 backoff_factor=1,
                 status_forcelist=RETRY_STATUS_CODES,
@@ -959,6 +985,7 @@ def register_lakeflow_source(spark):
 
             # Upper bounds fixed for the life of this instance (one trigger).
             self._init_time = int(datetime.now(timezone.utc).timestamp() * 1000)
+            self._drained_checkpoint = self._init_time - _SAFETY_LAG_MS
             self._oid_ceilings: dict[int, Optional[int]] = {}
             self._lookback_applied: set[str] = set()
 
@@ -1011,11 +1038,12 @@ def register_lakeflow_source(spark):
             settings = TableSettings.from_options(table_options)
             mode = "cdc" if layer.edit_field else "append"
             if start_offset:
-                stored = _stored_mode(start_offset)
+                stored = start_offset.get("mode")
                 if stored != mode:
                     raise ValueError(
                         f"ArcGIS table {table_name!r} was last read as {stored} and is now {mode}, "
-                        "because the layer's editor tracking changed. Run a full refresh of this table."
+                        "because the layer's editor tracking or the time zone of its dates "
+                        "(dateFieldsTimeReference) changed. Run a full refresh of this table."
                     )
             if mode == "cdc":
                 return self._read_cdc(table_name, layer, settings, start_offset or {})
@@ -1083,8 +1111,13 @@ def register_lakeflow_source(spark):
             )
             if lookback:
                 read_from = _Position("edits", None, start.edit_ms - settings.lookback_ms)
-            elif start.edit_ms is not None and start.edit_ms >= self._init_time:
-                # Caught up to this run's start: later edits belong to the next run.
+            elif start.edit_ms is not None and (
+                start.edit_ms >= self._init_time
+                or (start.oid is None and start.edit_ms >= self._drained_checkpoint)
+            ):
+                # Caught up for this run. A scan position at or past the drained
+                # checkpoint was reached by draining; reading again would only find
+                # the safety window, which the next run reads.
                 return iter([]), start_offset
             self._lookback_applied.add(table_name)
 
@@ -1096,7 +1129,6 @@ def register_lakeflow_source(spark):
                     layer,
                     settings,
                     start=end,
-                    progress_floor=start,
                     where_for=lambda p: (
                         f"({settings.where}) AND {layer.edit_field} IS NULL AND {oid} > {p.oid}"
                     ),
@@ -1191,7 +1223,7 @@ def register_lakeflow_source(spark):
                     f"{edit} ASC, {oid} ASC",
                 )
                 if not features:
-                    return _Position("edits", None, self._init_time)
+                    return _Position("edits", None, self._drained_checkpoint)
                 # A cut-off page re-reads its last reported time as a bucket, so a
                 # backfill costs about two requests per page.
                 rows = [(feature, self._attributes(feature)) for feature in features]
@@ -1205,7 +1237,7 @@ def register_lakeflow_source(spark):
                     if not more or attributes[edit] < last_ms:
                         records.append(self._to_record(layer, settings, feature, attributes))
                 if not more:
-                    return _Position("edits", None, self._init_time)
+                    return _Position("edits", None, self._drained_checkpoint)
                 pos = _Position("edits", -1, last_ms)
             return pos
 
@@ -1223,21 +1255,17 @@ def register_lakeflow_source(spark):
             where_for,
             order_by: str,
             advance,
-            progress_floor: Optional[_Position] = None,
         ) -> tuple[list[dict], _Position, bool]:
             """Page through a keyset until the batch is full or the source is drained.
 
             A batch stops at ``max_records_per_batch`` only at a position other than
-            ``progress_floor`` (the checkpoint), so a full batch never hands back the
-            offset it started from, which would end the trigger with rows unread. A
-            lookback batch can end before the checkpoint; the next call carries on
-            from there. Returns ``(records, last position, drained)``.
+            ``start``, so a full batch never hands back the offset it started from,
+            which would end the trigger with rows unread.
             """
-            floor = progress_floor or start
             pos = start
             records: list[dict] = []
             while True:
-                if len(records) >= settings.max_records_per_batch and pos.key() != floor.key():
+                if len(records) >= settings.max_records_per_batch and pos.key() != start.key():
                     return records, pos, False
                 page_start = pos
                 features, more = self._query_page(layer, settings, where_for(pos), order_by)
@@ -1324,7 +1352,12 @@ def register_lakeflow_source(spark):
                     return body
                 code = error.get("code")
                 if code in RETRY_STATUS_CODES and attempt < self._max_retries:
-                    time.sleep(min(2**attempt, 60))
+                    wait = min(2**attempt, _RETRY_WAIT_CAP_S)
+                    logger.warning(
+                        "ArcGIS returned error %s from %s; retrying in %s s (attempt %s of %s)",
+                        code, url, wait, attempt + 1, self._max_retries,
+                    )
+                    time.sleep(wait)
                     continue
                 if code in TOKEN_ERROR_CODES:
                     raise PermissionError(

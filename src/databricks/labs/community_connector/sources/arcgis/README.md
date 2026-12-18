@@ -77,9 +77,9 @@ found by its id, so a pipeline keeps working after the layer is renamed in ArcGI
 **Ingestion type comes from editor tracking.** A layer is read as `cdc` only when it has editor
 tracking (`editFieldsInfo.editDateField`) and its dates are in UTC (no `dateFieldsTimeReference`,
 or one set to UTC). Other date fields are not used as a cursor, because a field the application
-maintains can be empty on insert. Turning editor tracking on or off changes a table between
-`append` and `cdc`; the next read then stops with an error asking for a full refresh of that
-table.
+maintains can be empty on insert. Turning editor tracking on or off, or changing the time zone of
+the layer's dates, changes a table between `append` and `cdc`; the next read then stops with an
+error asking for a full refresh of that table.
 
 **Deletes are not captured.** A feature deleted in ArcGIS stays in the destination table. The
 connector reads through the layer's `query` operation, which only returns features that still
@@ -122,7 +122,10 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
   full across batches. Dates are compared only with `>=` and `<`, which stays correct where
   ArcGIS stores edit dates more precisely than it reports them (to the millisecond on ArcGIS
   Online, to the second on some ArcGIS Enterprise servers). Each run reads edits made before it
-  started and ends at that time; edits made during a run arrive in the next one.
+  started; edits made during a run arrive in the next one. A drained run checkpoints a minute
+  before its start, so the next run reads the last minute again and picks up an edit stamped just
+  before the start (a driver clock ahead of the server, or a late commit). Re-read rows are
+  upserted on the primary key. Retries are logged as warnings on the driver.
 - On a first `cdc` run without `start_date`, rows with no edit date (loaded before editor tracking
   was enabled) are read first.
 - **`append`** pages by `OBJECTID` up to the highest `OBJECTID` when the run started. It picks up
@@ -196,7 +199,8 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 - **HTTP 429 or 5xx after retries**: the service is throttling or unavailable. Schedule less
   often or raise `max_retries`.
 - **`was last read as append and is now cdc`** (or the reverse): editor tracking was turned on or
-  off for the layer. Run a full refresh of that table.
+  off for the layer, or the time zone of its dates (`dateFieldsTimeReference`) changed. Run a full
+  refresh of that table.
 - **`was redirected (HTTP 30x) to ...`**: the service moved. Set `service_url` to the address in
   the message.
 - **`does not support orderByFields`**: the layer cannot be paged in a stable order; upgrade the
