@@ -305,6 +305,16 @@ def _completed_at(state_offset: dict | None, upper_bound: date) -> bool:
         return False
     return _parse_iso_date(state_offset["upper_bound"], "offset upper_bound") == upper_bound
 
+def _is_old_temporary_report(report: dict, cutoff_ms: float) -> bool:
+    """Whether a listed report is this connector's and was last modified before cutoff_ms."""
+    name = report.get("name")
+    modified = report.get("lastModifiedTime")
+    if not isinstance(name, str) or not name.startswith(_TEMPORARY_REPORT_PREFIX):
+        return False
+    if not isinstance(modified, str) or not modified.isdigit():
+        return False
+    return int(modified) <= cutoff_ms and report.get("id") not in (None, "")
+
 def _read_telemetry(
     start_offset: dict | None, enabled: bool
 ) -> tuple[dict | None, RequestTelemetry | None]:
@@ -470,18 +480,9 @@ class GoogleCm360LakeflowConnect(PeriodReportMixin, PeriodReachStreamMixin, Lake
             )
             return
         for report in reports:
-            name = report.get("name")
-            modified = report.get("lastModifiedTime")
-            report_id = report.get("id")
-            if (
-                not isinstance(name, str)
-                or not name.startswith(_TEMPORARY_REPORT_PREFIX)
-                or not isinstance(modified, str)
-                or not modified.isdigit()
-                or int(modified) > cutoff_ms
-                or report_id in (None, "")
-            ):
+            if not _is_old_temporary_report(report, cutoff_ms):
                 continue
+            report_id = report["id"]
             try:
                 self._client.delete_report(str(report_id), **_telemetry_kwargs(telemetry))
                 logger.info(
