@@ -161,6 +161,7 @@ def test_csv_period_must_match_requested_period(monkeypatch):
         "Report Fields\nAdvertiser,Advertiser ID,Campaign,Campaign ID,Country,"
         "Unique Reach: Impression Reach\n"
         "Example,1,Campaign,2,Switzerland,3\n"
+        "Grand Total:,---,---,---,---,---\n"
     )
     monkeypatch.setattr(
         period_module, "_poll_until_available", lambda *args: {"lastModifiedTime": "1792006000000"}
@@ -174,8 +175,12 @@ def test_csv_period_must_match_requested_period(monkeypatch):
         }
     )
     report = module._build_period_reach_report(date(2026, 7, 1), date(2026, 7, 31), "2", "222")
-    with pytest.raises(module.Cm360DataError, match="period"):
+    with pytest.raises(module.Cm360DataError, match="differs from the requested period"):
         source._period_export(report, options, PERIOD_REACH_FIELD_SPECS)
+    # The same file with the requested range parses, so only the range check fails above.
+    source._client_instance.download_file.return_value = (
+        source._client_instance.download_file.return_value.replace("30/07/2026", "31/07/2026"))
+    assert len(source._period_export(report, options, PERIOD_REACH_FIELD_SPECS)) == 1
 
 
 @pytest.mark.parametrize("fields_name", ["CAMPAIGN_PERIOD_FIELD_SPECS", "PERIOD_REACH_FIELD_SPECS"])
