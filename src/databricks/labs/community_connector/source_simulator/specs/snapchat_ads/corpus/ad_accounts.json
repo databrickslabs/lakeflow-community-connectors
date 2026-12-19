@@ -1,0 +1,120 @@
+[
+  {
+    "id": "mike-701-pk0",
+    "name": "oscar-740",
+    "type": "juliet-663",
+    "status": "bravo-317",
+    "organization_id": "november-568",
+    "currency": "zulu-894",
+    "timezone": "whiskey-978",
+    "advertiser": "hotel-764",
+    "advertiser_organization_id": "whiskey-575",
+    "billing_type": "oscar-809",
+    "billing_center_id": "lima-890",
+    "regulations": "charlie-553",
+    "created_at": "2024-01-01T11:24:31Z",
+    "updated_at": "2024-01-22T07:19:11Z",
+    "agency_representing_client": true,
+    "client_paying_invoices": false,
+    "test": false,
+    "funding_source_ids": [
+      "whiskey-312",
+      "delta-602"
+    ],
+    "roles": [
+      "charlie-618"
+    ]
+  },
+  {
+    "id": "kilo-644-pk1",
+    "name": "victor-107",
+    "type": "tango-932",
+    "status": "whiskey-301",
+    "organization_id": "papa-215",
+    "currency": "alpha-947",
+    "timezone": "foxtrot-109",
+    "advertiser": "delta-596",
+    "advertiser_organization_id": "oscar-513",
+    "billing_type": "oscar-882",
+    "billing_center_id": "sierra-903",
+    "regulations": "echo-159",
+    "created_at": "2024-01-14T23:10:41Z",
+    "updated_at": "2024-01-19T07:55:38Z",
+    "agency_representing_client": true,
+    "client_paying_invoices": false,
+    "test": false,
+    "funding_source_ids": [],
+    "roles": []
+  },
+  {
+    "id": "zulu-355-pk2",
+    "name": "uniform-205",
+    "type": "zulu-483",
+    "status": "foxtrot-846",
+    "organization_id": "bravo-650",
+    "currency": "sierra-327",
+    "timezone": "kilo-561",
+    "advertiser": "uniform-846",
+    "advertiser_organization_id": "charlie-243",
+    "billing_type": "golf-495",
+    "billing_center_id": "yankee-821",
+    "regulations": "romeo-664",
+    "created_at": "2024-01-04T20:48:24Z",
+    "updated_at": "2024-01-19T04:14:00Z",
+    "agency_representing_client": false,
+    "client_paying_invoices": true,
+    "test": false,
+    "funding_source_ids": [],
+    "roles": []
+  },
+  {
+    "id": "whiskey--pk3",
+    "name": "kilo-545",
+    "type": "quebec-503",
+    "status": "juliet-830",
+    "organization_id": "kilo-140",
+    "currency": "delta-166",
+    "timezone": "romeo-847",
+    "advertiser": "alpha-331",
+    "advertiser_organization_id": "kilo-172",
+    "billing_type": "kilo-302",
+    "billing_center_id": "xray-311",
+    "regulations": "sierra-113",
+    "created_at": "2024-01-17T08:21:29Z",
+    "updated_at": "2024-01-03T22:22:21Z",
+    "agency_representing_client": true,
+    "client_paying_invoices": false,
+    "test": true,
+    "funding_source_ids": [
+      "xray-255",
+      "quebec-839"
+    ],
+    "roles": []
+  },
+  {
+    "id": "uniform--pk4",
+    "name": "alpha-476",
+    "type": "lima-557",
+    "status": "oscar-456",
+    "organization_id": "november-177",
+    "currency": "echo-500",
+    "timezone": "oscar-886",
+    "advertiser": "yankee-808",
+    "advertiser_organization_id": "bravo-487",
+    "billing_type": "lima-433",
+    "billing_center_id": "juliet-437",
+    "regulations": "alpha-610",
+    "created_at": "2024-01-02T05:51:36Z",
+    "updated_at": "2024-01-01T15:53:54Z",
+    "agency_representing_client": true,
+    "client_paying_invoices": true,
+    "test": false,
+    "funding_source_ids": [
+      "india-991",
+      "xray-307"
+    ],
+    "roles": [
+      "echo-113"
+    ]
+  }
+]
