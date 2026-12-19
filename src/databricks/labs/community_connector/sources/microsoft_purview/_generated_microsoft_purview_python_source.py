@@ -1134,10 +1134,10 @@ def register_lakeflow_source(spark):
     _UNCURSORED_ROWS = "uncursored_rows"
 
 
-    def _fingerprint(raw: dict) -> str:
-        """Short, stable hash of a raw record's content, to notice an edit to a
-        record that has no usable cursor."""
-        return hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    def _fingerprint(record: dict) -> str:
+        """Short, stable hash of a record as it lands in the table, to notice an
+        edit to a record that has no usable cursor."""
+        return hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1364,9 +1364,11 @@ def register_lakeflow_source(spark):
             reads skip it while its content is unchanged and emit it again when it
             changes. Only records still cursor-less in the current read are kept.
 
-            Returns ``(records, end_offset)``. When nothing new is emitted, the
-            offset is returned unchanged so ``end_offset == start_offset`` and the
-            trigger converges.
+            Returns ``(records, end_offset)``. When nothing new is emitted and no
+            tracked cursor-less row has gone, the offset is returned unchanged so
+            ``end_offset == start_offset`` and the trigger converges. A read that
+            only drops a tracked row returns no records with a smaller
+            ``uncursored_rows``; the next read then converges.
             """
             start_offset = start_offset or {}
             since = start_offset.get("cursor")
@@ -1408,13 +1410,21 @@ def register_lakeflow_source(spark):
                 if cursor_key is not None and cursor_key > init_key:
                     continue
 
+                shaped = transform(raw)
                 if cursor_key is None:
                     record_id = str(raw.get("id"))
-                    seen_now[record_id] = _fingerprint(raw)
+                    if record_id in seen_now:
+                        # Listed twice in this read (e.g. edited during the drain,
+                        # or two rows without an id): keep the first copy, or the
+                        # two would replace each other and the offset never settle.
+                        continue
+                    # Fingerprint what lands in the table, so a field that changes
+                    # on every request but isn't ingested can't re-emit the row.
+                    seen_now[record_id] = _fingerprint(shaped)
                     if known.get(record_id) == seen_now[record_id]:
                         continue  # landed earlier and unchanged since
                     new_cursorless.append(cursor)
-                records.append(transform(raw))
+                records.append(shaped)
                 if cursor_key is not None and (max_seen_key is None or cursor_key > max_seen_key):
                     max_seen, max_seen_key = cursor, cursor_key
 

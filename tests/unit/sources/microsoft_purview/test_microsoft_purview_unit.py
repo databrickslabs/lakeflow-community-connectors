@@ -614,6 +614,44 @@ class TestIncrementalEngine:
                                                          transform=lambda r: r))
         assert again == [] and off2 == off1  # then converges
 
+    @pytest.mark.parametrize("rows", [
+        [{"id": "dup", "name": "a"}, {"id": "dup", "name": "b"}],  # same id, different content
+        [{"name": "a"}, {"name": "b"}],  # no id: both key as "None"
+        [{"id": "dup", "name": "a"}, {"id": "dup", "name": "a"}],  # one row on two pages
+    ])
+    def test_duplicate_cursorless_rows_in_one_read_settle(self, rows):
+        """Two cursor-less copies of one id must not replace each other's
+        fingerprint, or each read would re-emit one without moving the offset
+        and Spark would fail every trigger. The first copy wins."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        offset, emitted = start, []
+        for _ in range(3):
+            records, end = _drain(conn._incremental_from_iter(
+                iter([old] + [dict(r) for r in rows]), offset, transform=lambda r: r))
+            assert not (records and end == offset), "non-empty batch did not advance"
+            emitted.append(len(records))
+            offset = end
+        assert emitted == [1, 0, 0]  # lands once, then converges
+
+    def test_field_not_ingested_does_not_re_emit_a_cursorless_row(self):
+        """The fingerprint is taken on the shaped record, so a raw field that
+        changes on every request but isn't ingested can't re-emit the row."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+
+        def shape(r):
+            return {k: v for k, v in r.items() if k != "etag"}
+
+        _, off1 = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), {"id": "odd", "etag": "1"}]), start,
+            transform=shape))
+        again, off2 = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), {"id": "odd", "etag": "2"}]), off1,
+            transform=shape))
+        assert again == [] and off2 == off1
+
     def test_pruning_keeps_rows_still_cursorless(self):
         conn = _connector()
         odd = _rec("odd", None)
