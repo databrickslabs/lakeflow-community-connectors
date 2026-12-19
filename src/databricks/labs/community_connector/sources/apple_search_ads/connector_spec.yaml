@@ -1,0 +1,20 @@
+display_name: Apple Search Ads
+connection:
+  parameters:
+    - name: org_id
+      type: string
+      required: true
+      description: >
+        Apple Ads organization id, sent as X-AP-Context on every call.
+    - name: client_id
+      type: string
+      required: true
+      description: >
+        OAuth client id (for example SEARCHADS.<uuid>) shown after uploading your public key.
+    - name: client_secret
+      type: string
+      required: true
+      secret: true
+      description: >
+        ES256-signed JWT client secret (valid at most 180 days; regenerate before it expires).
+external_options_allowlist: "max_records_per_batch,start_date,lookback_window,timezone,window_days"
