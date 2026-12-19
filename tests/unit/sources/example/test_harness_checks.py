@@ -115,6 +115,24 @@ class RestampingTruncated(Restamping):
     drop_last = True
 
 
+class DerivedKey(_Fake):
+    """The key is derived, so it isn't in the raw corpus: completeness can only
+    compare distinct counts."""
+
+    primary_keys = ["derived"]
+    keep = 3
+
+    def read_table(self, table, start, options):
+        if start:
+            return iter([]), dict(start)
+        rows = ROWS[: self.keep]
+        return iter({**r, "derived": f"d{r['id']}"} for r in rows), {"n": len(rows)}
+
+
+class DerivedKeyTruncated(DerivedKey):
+    keep = 2
+
+
 class _Harness(LakeflowConnectTests):
     """Not collected (no Test prefix); configured per test."""
 
@@ -323,6 +341,14 @@ def test_drain_cap_is_an_error_not_a_partial_pass(harness):
 def _corpus_with_parent(tmp_path):
     rows = [{**r, "parent": "corpus"} for r in ROWS]
     (tmp_path / "items.json").write_text(json.dumps(rows))
+
+
+def test_derived_key_falls_back_to_counts_and_catches_truncation(harness):
+    _fails(harness(DerivedKeyTruncated()).test_read_drains_full_corpus, "counts were compared")
+
+
+def test_derived_key_full_drain_passes_the_count_check(harness):
+    harness(DerivedKey()).test_read_drains_full_corpus()
 
 
 def test_restamped_key_fails_without_an_override(harness, tmp_path):

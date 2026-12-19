@@ -20,7 +20,8 @@ Newest releases first. Versions match `version` in `sources/azure_devops/pyproje
 - Requires framework `lakeflow-community-connectors>=0.2.0`.
 
 ### Upgrade instructions
-- No action required. The affected runs stopped before landing data, so no table needs a full refresh.
+- `workitems`: no action required. Its affected runs stopped on the first batch, before landing data.
+- `workitem_revisions`: if a 0.2.0 run of this table failed with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`, the run before it had appended every revision, and 0.2.1 appends them again. Run a full refresh of `workitem_revisions` after the upgrade, or deduplicate it on `id` and `rev`.
 
 ### Rollback
 - Downgrading to 0.2.0 brings back both aborts.

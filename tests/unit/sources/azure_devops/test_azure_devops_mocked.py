@@ -411,6 +411,13 @@ def test_workitems_ids_key_is_stable_for_equal_numbers(conn):
     assert a["ids"] == b["ids"] == "01,1"
 
 
+def test_workitems_ids_with_non_numeric_values_sort_after_numbers(conn):
+    """"²" is a digit to isdigit() but not decimal; int() would raise on it."""
+    conn._session.get.return_value = _response(json_body=_items((2, "2024-01-01T10:00:00Z")))
+    _, offset = conn._read_workitems({}, {"project": "proj1", "ids": "²,abc,2"})
+    assert offset["ids"] == "2,abc,²"
+
+
 @pytest.mark.parametrize("ids", [",", " , ,"])
 def test_workitems_ids_with_no_ids_raises_instead_of_reading_everything(conn, ids):
     with pytest.raises(ValueError, match="lists no work item IDs"):
