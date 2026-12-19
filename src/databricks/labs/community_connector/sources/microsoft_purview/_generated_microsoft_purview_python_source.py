@@ -1134,10 +1134,26 @@ def register_lakeflow_source(spark):
     _UNCURSORED_ROWS = "uncursored_rows"
 
 
-    def _fingerprint(record: dict) -> str:
+    def _fingerprint(record: dict, schema: StructType | None = None) -> str:
         """Short, stable hash of a record as it lands in the table, to notice an
-        edit to a record that has no usable cursor."""
-        return hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        edit to a record that has no usable cursor. With ``schema``, only the
+        schema's fields are hashed (nested structs too), so a field that isn't
+        stored, such as ``etag``, can't change it."""
+        stored = _project(record, schema) if schema is not None else record
+        return hashlib.sha256(json.dumps(stored, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+    def _project(value: Any, data_type: Any) -> Any:
+        """Keep only the parts of ``value`` that ``data_type`` stores."""
+        if isinstance(data_type, StructType):
+            if not isinstance(value, dict):
+                return value
+            return {f.name: _project(value.get(f.name), f.dataType) for f in data_type.fields}
+        if isinstance(data_type, ArrayType) and isinstance(value, list):
+            return [_project(v, data_type.elementType) for v in value]
+        if isinstance(data_type, MapType) and isinstance(value, dict):
+            return {k: _project(v, data_type.valueType) for k, v in value.items()}
+        return value
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1412,15 +1428,27 @@ def register_lakeflow_source(spark):
 
                 shaped = transform(raw)
                 if cursor_key is None:
+                    if raw.get("id") is None:
+                        _LOG.warning(
+                            "Microsoft Purview %s: a record without a parseable "
+                            "systemData.lastModifiedAt also has no id; it can't be "
+                            "tracked, so only one such record per read is kept", label,
+                        )
                     record_id = str(raw.get("id"))
                     if record_id in seen_now:
-                        # Listed twice in this read (e.g. edited during the drain,
-                        # or two rows without an id): keep the first copy, or the
-                        # two would replace each other and the offset never settle.
+                        # Listed twice in this read (e.g. edited while the read was
+                        # paging): keep the first copy, or the two would replace each
+                        # other and the offset never settle. A transient duplicate
+                        # resolves on the next read, which lists the row once.
+                        _LOG.warning(
+                            "Microsoft Purview %s: record %s has no parseable "
+                            "systemData.lastModifiedAt and is listed twice in one read; "
+                            "keeping the first copy", label, record_id,
+                        )
                         continue
-                    # Fingerprint what lands in the table, so a field that changes
-                    # on every request but isn't ingested can't re-emit the row.
-                    seen_now[record_id] = _fingerprint(shaped)
+                    # Fingerprint what lands in the table (schema fields only), so a
+                    # field that isn't stored can't re-emit the row.
+                    seen_now[record_id] = _fingerprint(shaped, TABLE_SCHEMAS.get(label))
                     if known.get(record_id) == seen_now[record_id]:
                         continue  # landed earlier and unchanged since
                     new_cursorless.append(cursor)

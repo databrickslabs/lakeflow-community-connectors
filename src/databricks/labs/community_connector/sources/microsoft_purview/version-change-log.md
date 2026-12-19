@@ -20,7 +20,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - No action required.
 
 ### Rollback
-- Downgrading to 1.0.2 is safe and brings back the string compare.
+- Prefer a fix forward. Downgrading to 1.0.2 brings back the string compare, and while any record lacks a parseable `lastModifiedAt`, 1.0.2 returns it at an unchanged offset, which Spark rejects (`SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`).
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/286

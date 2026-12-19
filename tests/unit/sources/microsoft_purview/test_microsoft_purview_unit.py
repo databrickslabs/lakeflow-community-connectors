@@ -554,8 +554,8 @@ class TestIncrementalEngine:
                                             label="terms")
             )
         assert [r["id"] for r in records] == ["nocursor"]
-        assert off1 == {"cursor": "2026-05-01T00:00:00Z",
-                        "uncursored_rows": {"nocursor": mp._fingerprint(_rec("nocursor", None))}}
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z", "uncursored_rows": {
+            "nocursor": mp._fingerprint(_rec("nocursor", None), mp.TABLE_SCHEMAS["terms"])}}
         assert "terms: emitting 1 record(s) with no parseable" in caplog.text
         assert "(e.g. missing)" in caplog.text
 
@@ -634,6 +634,51 @@ class TestIncrementalEngine:
             emitted.append(len(records))
             offset = end
         assert emitted == [1, 0, 0]  # lands once, then converges
+
+    def test_transient_duplicate_lands_the_fresh_copy_on_the_next_read(self, caplog):
+        """A row edited while a read pages can be listed twice in that read. The
+        first copy lands (with a warning); the next read lists it once, its
+        fingerprint differs, and the fresh content lands."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        stale = {"id": "x", "name": "stale", "systemData": {}}
+        fresh = {"id": "x", "name": "fresh", "systemData": {}}
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            first, off1 = _drain(conn._incremental_from_iter(
+                iter([old, stale, fresh]), start, transform=lambda r: r))
+        assert [r["name"] for r in first] == ["stale"]
+        assert "listed twice in one read" in caplog.text
+        second, _ = _drain(conn._incremental_from_iter(
+            iter([old, fresh]), off1, transform=lambda r: r))
+        assert [r["name"] for r in second] == ["fresh"]
+
+    def test_real_shaper_etag_change_does_not_re_emit(self):
+        """data_products shaped rows still carry ``etag``, which the table
+        doesn't store; the fingerprint covers schema fields only."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = {"id": "old", "systemData": {"lastModifiedAt": "2026-04-01T00:00:00Z"}}
+
+        def product(etag):
+            return {"id": "odd", "name": "P", "etag": etag, "systemData": {}}
+
+        shape = conn._shape_data_product
+        first, off1 = _drain(conn._incremental_from_iter(
+            iter([old, product("1")]), start, transform=shape, label="data_products"))
+        assert [r["id"] for r in first] == ["odd"]
+        again, off2 = _drain(conn._incremental_from_iter(
+            iter([old, product("2")]), off1, transform=shape, label="data_products"))
+        assert again == [] and off2 == off1
+
+    def test_cursorless_row_without_an_id_warns(self, caplog):
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            conn._incremental_from_iter(
+                iter([_rec("old", "2026-04-01T00:00:00Z"), {"name": "no id"}]), start,
+                transform=lambda r: r)
+        assert "also has no id" in caplog.text
 
     def test_field_not_ingested_does_not_re_emit_a_cursorless_row(self):
         """The fingerprint is taken on the shaped record, so a raw field that
