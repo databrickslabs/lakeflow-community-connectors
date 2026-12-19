@@ -1,0 +1,146 @@
+[
+  {
+    "profileId": 1000,
+    "campaignId": "juliet-9-pk0",
+    "portfolioId": "bravo-148",
+    "name": "kilo-579",
+    "targetingType": "golf-469",
+    "state": "whiskey-739",
+    "startDate": "quebec-429",
+    "endDate": "juliet-224",
+    "budget": {
+      "budgetType": "victor-491",
+      "budget": 645.98
+    },
+    "dynamicBidding": {
+      "strategy": "charlie-705",
+      "placementBidding": []
+    },
+    "tags": {
+      "key_0": "sierra-355",
+      "key_1": "oscar-441"
+    },
+    "extendedData": {
+      "creationDateTime": "india-574",
+      "lastUpdateDateTime": "kilo-859",
+      "servingStatus": "november-799",
+      "servingStatusDetails": [
+        "sierra-476"
+      ]
+    }
+  },
+  {
+    "profileId": 1001,
+    "campaignId": "papa-423-pk1",
+    "portfolioId": "xray-194",
+    "name": "juliet-253",
+    "targetingType": "juliet-336",
+    "state": "quebec-633",
+    "startDate": "papa-717",
+    "endDate": "charlie-532",
+    "budget": {
+      "budgetType": "papa-120",
+      "budget": 285.91
+    },
+    "dynamicBidding": {
+      "strategy": "papa-222",
+      "placementBidding": []
+    },
+    "tags": {},
+    "extendedData": {
+      "creationDateTime": "kilo-743",
+      "lastUpdateDateTime": "golf-240",
+      "servingStatus": "tango-897",
+      "servingStatusDetails": [
+        "zulu-690"
+      ]
+    }
+  },
+  {
+    "profileId": 1002,
+    "campaignId": "zulu-691-pk2",
+    "portfolioId": "tango-774",
+    "name": "india-200",
+    "targetingType": "zulu-315",
+    "state": "foxtrot-854",
+    "startDate": "xray-392",
+    "endDate": "whiskey-401",
+    "budget": {
+      "budgetType": "yankee-566",
+      "budget": 706.66
+    },
+    "dynamicBidding": {
+      "strategy": "romeo-328",
+      "placementBidding": []
+    },
+    "tags": {
+      "key_0": "golf-786"
+    },
+    "extendedData": {
+      "creationDateTime": "november-881",
+      "lastUpdateDateTime": "xray-206",
+      "servingStatus": "lima-308",
+      "servingStatusDetails": [
+        "xray-905"
+      ]
+    }
+  },
+  {
+    "profileId": 1003,
+    "campaignId": "delta-25-pk3",
+    "portfolioId": "golf-394",
+    "name": "alpha-127",
+    "targetingType": "romeo-454",
+    "state": "india-809",
+    "startDate": "sierra-794",
+    "endDate": "oscar-182",
+    "budget": {
+      "budgetType": "golf-458",
+      "budget": 664.62
+    },
+    "dynamicBidding": {
+      "strategy": "juliet-165",
+      "placementBidding": [
+        {
+          "placement": "quebec-203",
+          "percentage": 88804
+        }
+      ]
+    },
+    "tags": {},
+    "extendedData": {
+      "creationDateTime": "alpha-313",
+      "lastUpdateDateTime": "yankee-132",
+      "servingStatus": "lima-215",
+      "servingStatusDetails": [
+        "juliet-843",
+        "tango-832"
+      ]
+    }
+  },
+  {
+    "profileId": 1004,
+    "campaignId": "victor-1-pk4",
+    "portfolioId": "delta-953",
+    "name": "lima-526",
+    "targetingType": "mike-597",
+    "state": "tango-120",
+    "startDate": "tango-584",
+    "endDate": "sierra-862",
+    "budget": {
+      "budgetType": "alpha-121",
+      "budget": 542.35
+    },
+    "dynamicBidding": {
+      "strategy": "tango-293",
+      "placementBidding": []
+    },
+    "tags": {},
+    "extendedData": {
+      "creationDateTime": "sierra-197",
+      "lastUpdateDateTime": "mike-889",
+      "servingStatus": "india-133",
+      "servingStatusDetails": []
+    }
+  }
+]
