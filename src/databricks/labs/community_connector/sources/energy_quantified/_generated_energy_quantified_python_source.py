@@ -994,6 +994,19 @@ def register_lakeflow_source(spark):
     # this.  Tune with the ``tag_max_age_days`` table option.
     DEFAULT_TAG_MAX_AGE_DAYS = 7
 
+    # ``instances``: the query floor sits this far below the oldest kept tag
+    # mark.  EQ publishes tags of one issue time separately, hours apart, so
+    # a tag first seen at (or just after) the oldest mark is still read; the
+    # per-tag marks skip the instances already read in that margin.
+    INSTANCES_PUBLISH_MARGIN_DAYS = 1
+
+    # CDC range tables that may read past today (``forward_days``): values
+    # dated in the future (weather and scenario curves) are re-read on each
+    # run that reaches today and merge on ``fetched_at``.
+    FORWARD_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+    DEFAULT_FORWARD_DAYS = 0
+    MAX_FORWARD_DAYS = 366
+
     # Default partition window for range-query tables.  Each partition
     # covers up to this many days of data; tune via the
     # ``partition_days`` table option per workload.
@@ -1546,6 +1559,13 @@ def register_lakeflow_source(spark):
                 "Check the 'api_key' connection option, and that the key's subscription "
                 f"covers this curve. Response: {resp.text[:500]}"
             )
+        if resp.status_code == 429:
+            raise RuntimeError(
+                f"Energy Quantified kept throttling {label} (429) after {MAX_RETRIES} attempts. "
+                "Too many requests are running at once: run fewer pipelines or tables against "
+                "this API key at the same time, or raise 'partition_days' so each read makes "
+                f"fewer requests. Response: {resp.text[:500]}"
+            )
         if resp.status_code >= 400:
             raise RuntimeError(
                 f"Energy Quantified API error for {label}: {resp.status_code} {resp.text[:500]}"
@@ -1624,6 +1644,45 @@ def register_lakeflow_source(spark):
                 f"whole number, got {raw!r}"
             )
         return value or None
+
+
+    def resolve_curve_names(table_options: dict[str, str], table_name: str) -> list[str]:
+        """Return the curves a curve-scoped table reads, in order, without repeats.
+
+        ``curve_name`` names one curve; ``curve_names`` is a JSON list of
+        curves (e.g. ``["DE Wind Power Production MWh/h 15min Actual", ...]``).
+        Exactly one of the two must be set.
+        """
+        single = (table_options.get("curve_name") or "").strip()
+        many = (table_options.get("curve_names") or "").strip()
+        if single and many:
+            raise ValueError(
+                f"Table '{table_name}' takes either table_options['curve_name'] or "
+                "table_options['curve_names'], not both"
+            )
+        if single:
+            return [single]
+        if not many:
+            raise ValueError(
+                f"Table '{table_name}' requires table_options['curve_name'] "
+                "(one curve) or table_options['curve_names'] (a JSON list of curves)"
+            )
+        try:
+            decoded = json.loads(many)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Table option 'curve_names' must be a JSON list of curve names, got {many!r}"
+            ) from exc
+        if (
+            not isinstance(decoded, list)
+            or not decoded
+            or not all(isinstance(name, str) and name.strip() for name in decoded)
+        ):
+            raise ValueError(
+                f"Table option 'curve_names' must be a non-empty JSON list of curve names, "
+                f"got {many!r}"
+            )
+        return list(dict.fromkeys(name.strip() for name in decoded))
 
 
     def require_option(table_options: dict[str, str], key: str, table_name: str) -> str:
@@ -1780,6 +1839,17 @@ def register_lakeflow_source(spark):
         return parsed is not None and cap is not None and parsed >= cap
 
 
+    def _curve_offsets(offset: dict | None) -> dict[str, dict]:
+        """The per-curve entries of an offset (``{"curves": {curve: {...}}}``)."""
+        return dict((offset or {}).get("curves") or {})
+
+
+    def _curve_options(table_options: dict[str, str], curve: str) -> dict[str, str]:
+        """``table_options`` for one curve: ``curve_name`` set, ``curve_names`` removed."""
+        options = {k: v for k, v in table_options.items() if k != "curve_names"}
+        return {**options, "curve_name": curve}
+
+
     class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """LakeflowConnect implementation for Energy Quantified.
 
@@ -1807,10 +1877,19 @@ def register_lakeflow_source(spark):
                 Date range for range-query tables.  Falls back to
                 ``now() - 30d`` and ``now()`` respectively.  ``start_date``
                 also bounds the first ``instances`` sync by issue date.
+            curve_name / curve_names
+                The curve a curve-scoped table reads, or a JSON list of
+                curves (exactly one of the two).  Each curve keeps its own
+                cursor in the offset, so a curve added later backfills from
+                ``start_date`` on its own.
             lookback_days (optional)
-                Cursor lookback for the ``periods`` CDC table (default 7).
-                Re-scans recently-opened intervals each microbatch to
+                Cursor lookback for the ``timeseries`` and ``periods`` CDC
+                tables (default 7).  Re-reads recent days each microbatch to
                 catch revisions.
+            forward_days (optional)
+                ``timeseries`` and ``periods``: also read this many days
+                after today (default 0) on each run that reaches today, for
+                curves with future values (weather, scenarios).
             partition_days (optional)
                 Per-partition window size for partitioned reads.  Default
                 30 days; tune to balance executor parallelism against
@@ -1886,7 +1965,7 @@ def register_lakeflow_source(spark):
             if table_name == "curves":
                 return self._read_curves(table_options)
             if table_name == "instances":
-                return self._read_instances(start_offset, table_options)
+                return self._read_instances_curves(start_offset, table_options)
 
             # Range-query tables.  They prefer the partitioned path (via
             # ``read_partition``) but must remain usable from the single-
@@ -1915,19 +1994,30 @@ def register_lakeflow_source(spark):
             table_options: dict[str, str],
             start_offset: dict | None = None,
         ) -> dict:
-            """Return the high-water-mark offset, capped at ``_init_ts``.
+            """Return the end offset of the next microbatch: one cursor per curve.
 
             Only invoked for partitioned-streaming tables — see
-            ``is_partitioned``.  The offset value is the ISO 8601 end
-            date that the next microbatch should read up to (exclusive),
-            clamped at the init-time cap.
+            ``is_partitioned``.  Each curve's cursor is the exclusive end
+            date the next microbatch reads up to: ``end_date`` if it is
+            before today, else the init date.  A curve with no saved cursor
+            whose ``start_date`` is at or after that end is left out, so a
+            corrected ``start_date`` still applies on the next run.
             """
             if table_name not in PARTITIONED_TABLES:
                 # Defensive — the framework only calls this for
                 # partitioned tables.
                 return {"cursor": self._init_date}
 
-            return {"cursor": min(self._resolve_end_date(table_options), self._init_date)}
+            cursor_end = self._cursor_end(table_options)
+            saved = _curve_offsets(start_offset)
+            entries: dict[str, dict] = {}
+            for curve in resolve_curve_names(table_options, table_name):
+                has_cursor = bool((saved.get(curve) or {}).get("cursor"))
+                if has_cursor or self._resolve_range_start_date(table_options) < cursor_end:
+                    entries[curve] = {"cursor": cursor_end}
+            if not entries:
+                return start_offset or {}
+            return {"curves": entries}
 
         def get_partitions(
             self,
@@ -1936,7 +2026,7 @@ def register_lakeflow_source(spark):
             start_offset: dict | None = None,
             end_offset: dict | None = None,
         ) -> list[dict]:
-            """Split the date range into per-partition windows.
+            """Split the date range of every curve into per-partition windows.
 
             The framework calls this for every table when the connector
             inherits from ``SupportsPartition`` — ``is_partitioned`` is
@@ -1946,6 +2036,9 @@ def register_lakeflow_source(spark):
             exception from ``get_partitions`` as "this table isn't
             partitionable").
 
+            Each partition is one ``{"curve_name", "begin", "end"}`` window,
+            built by :meth:`_curve_windows` (shared with ``read_table``).
+
             ``max_records_per_batch`` deliberately does not apply here:
             each partition is one whole window, and truncating it would
             drop rows the offset has already moved past.  Batch size on
@@ -1954,47 +2047,105 @@ def register_lakeflow_source(spark):
             if table_name not in PARTITIONED_TABLES:
                 raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
+            curves = resolve_curve_names(table_options, table_name)
+            partitions: list[dict] = []
+            for curve in curves:
+                span = self._partition_span(table_options, curve, start_offset, end_offset)
+                if span is None:
+                    continue
+                start, end, from_saved = span
+                curve_options = _curve_options(table_options, curve)
+                if table_name == "ohlc" and not from_saved:
+                    self._check_ohlc_history(curve_options, start, end)
+                partitions.extend(
+                    {**window, "curve_name": curve}
+                    for window in self._curve_windows(table_name, table_options, start, end, from_saved)
+                )
+            return partitions
+
+        def _partition_span(
+            self,
+            table_options: dict[str, str],
+            curve: str,
+            start_offset: dict | None,
+            end_offset: dict | None,
+        ) -> tuple[str, str, bool] | None:
+            """``(start, end, from_saved)`` for one curve's partitions, or None.
+
+            Batch mode (no offsets) covers ``start_date`` to the cursor end.
+            Streaming covers the saved cursor (or ``start_date``) to the end
+            offset's cursor; a curve with no end cursor, or whose saved
+            cursor equals it (Spark feeds the prior end back as the start
+            when there is nothing new), has nothing to read.
+            """
+            if start_offset is None and end_offset is None:
+                return self._resolve_range_start_date(table_options), self._cursor_end(
+                    table_options
+                ), False
+            end = (_curve_offsets(end_offset).get(curve) or {}).get("cursor")
+            saved = (_curve_offsets(start_offset).get(curve) or {}).get("cursor")
+            if not end or saved == end:
+                return None
+            if saved:
+                return saved, end, True
+            return self._resolve_range_start_date(table_options), end, False
+
+        def _curve_windows(
+            self,
+            table_name: str,
+            table_options: dict[str, str],
+            start: str,
+            end: str,
+            from_saved: bool,
+        ) -> list[dict]:
+            """The ``begin``/``end`` windows one curve reads, shared by both read paths.
+
+            ``[start, end)`` in ``partition_days`` windows, widened back by
+            ``lookback_days`` when ``start`` is a saved cursor of a CDC
+            table.  When ``end`` is the init date, the ``forward_days``
+            windows after it follow (``timeseries`` / ``periods``).
+            """
             partition_days = parse_bounded_int_option(
                 table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
             )
+            if from_saved and table_name in LOOKBACK_TABLES:
+                lookback = parse_bounded_int_option(
+                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
+                )
+                start = _subtract_days_iso_date(start, lookback)
+            windows = _split_date_range_into_partitions(start, end, partition_days)
+            if end == self._init_date:
+                data_end = self._data_end(table_name, table_options)
+                windows += _split_date_range_into_partitions(end, data_end, partition_days)
+            return windows
 
-            if start_offset is None and end_offset is None:
-                # Batch mode — cover the full user-supplied range, clamped
-                # at the init-time cap.
-                start = self._resolve_range_start_date(table_options)
-                end = min(self._resolve_end_date(table_options), self._init_date)
-            else:
-                start = (start_offset or {}).get("cursor")
-                if not start:
-                    start = self._resolve_range_start_date(table_options)
-                end = (end_offset or {}).get("cursor", self._init_date)
-                # Spark's micro-batch loop terminates by feeding the prior
-                # end_offset back as start_offset. When the two match,
-                # there is no new data to scan — return an empty partition
-                # list directly so the CDC lookback widening (below) cannot
-                # synthesize a non-empty range from equal offsets.
-                if start == end:
-                    return []
-                # CDC tables widen the window backward by ``lookback_days``
-                # to catch revisions, but only from a saved cursor: a first
-                # sync starts at ``start_date`` (``initialOffset`` is ``{}``).
-                if table_name in LOOKBACK_TABLES and (start_offset or {}).get("cursor"):
-                    lookback = parse_bounded_int_option(
-                        table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
-                    )
-                    start = _subtract_days_iso_date(start, lookback)
+        def _forward_days(self, table_name: str, table_options: dict[str, str]) -> int:
+            """``forward_days`` for the tables that support it, else 0."""
+            days = parse_bounded_int_option(
+                table_options,
+                "forward_days",
+                DEFAULT_FORWARD_DAYS,
+                minimum=0,
+                maximum=MAX_FORWARD_DAYS,
+            )
+            return days if table_name in FORWARD_TABLES else 0
 
-            if not start or not end or start >= end:
-                return []
+        def _cursor_end(self, table_options: dict[str, str]) -> str:
+            """The furthest a saved cursor goes: ``end_date`` if before today, else today."""
+            return min(self._resolve_end_date(table_options), self._init_date)
 
-            # Curve scope is required for every partitioned table; surface
-            # the missing-option error here rather than waiting for an
-            # executor-side failure.
-            require_option(table_options, "curve_name", table_name)
-            if table_name == "ohlc" and not (start_offset or {}).get("cursor"):
-                self._check_ohlc_history(table_options, start, end)
+        def _data_end(self, table_name: str, table_options: dict[str, str]) -> str:
+            """The exclusive end of the data a read keeps.
 
-            return _split_date_range_into_partitions(start, end, partition_days)
+            The init date, or ``forward_days`` after it for ``timeseries`` /
+            ``periods`` (never past an explicit ``end_date``).
+            """
+            days = self._forward_days(table_name, table_options)
+            if not days:
+                return self._init_date
+            forward = to_iso_date(parse_iso_date_or_datetime(self._init_date) + timedelta(days=days))
+            explicit = (table_options.get("end_date") or "").strip()
+            return min(explicit, forward) if explicit else forward
 
         def read_partition(
             self,
@@ -2002,29 +2153,44 @@ def register_lakeflow_source(spark):
             partition: dict,
             table_options: dict[str, str],
         ) -> Iterator[dict]:
-            """Read records for one partitioned date window.
+            """Read records for one partitioned date window of one curve.
 
-            Runs on Spark executors.  ``partition`` carries the
-            ``begin``/``end`` window; the curve and any per-table
-            parameters come from ``table_options``.
+            Runs on Spark executors.  ``partition`` carries the curve and the
+            ``begin``/``end`` window; any per-table parameters come from
+            ``table_options``.
             """
             if table_name not in PARTITIONED_TABLES:
                 raise ValueError(f"Table '{table_name}' does not support partitioned reads")
+            curve = partition.get("curve_name") or resolve_curve_names(table_options, table_name)[0]
             fetch = self._range_fetcher(table_name)
-            rows = fetch(table_options, partition["begin"], partition["end"])
-            return iter(self._before_init_cap(table_name, rows))
+            rows = fetch(_curve_options(table_options, curve), partition["begin"], partition["end"])
+            return iter(self._before_data_end(table_name, table_options, rows))
 
-        def _before_init_cap(self, table_name: str, rows: list[dict]) -> list[dict]:
-            """Drop rows at or after the init-time cap.
+        def batch_read_follows_offsets(self, table_name: str, table_options: dict[str, str]) -> bool:
+            """A batch read of ``instances`` or a range table follows the offsets to the end.
+
+            Otherwise a direct ``spark.read`` that reads through ``read_table``
+            (always for ``instances``; for a range table when the framework
+            falls back because ``get_partitions`` failed) would stop after
+            the first ``max_records_per_batch`` rows.  Every reader returns
+            its start offset once nothing is left, so following the offsets
+            ends.  Needs framework 0.2.0 or later.
+            """
+            return table_name == "instances" or table_name in PARTITIONED_TABLES
+
+        def _before_data_end(
+            self, table_name: str, table_options: dict[str, str], rows: list[dict]
+        ) -> list[dict]:
+            """Drop rows at or after the data end (the init date, plus ``forward_days``).
 
             Shared by the partitioned and single-driver paths so they agree.
             Compared as datetimes: a value with a local offset (e.g.
-            ``2026-12-10T00:30:00+01:00``) can sort after the cap date as
+            ``2026-12-10T00:30:00+01:00``) can sort after the end date as
             text while still being before it in UTC, and vice versa.
             """
             time_field = RANGE_TABLE_TIME_FIELDS[table_name]
-            init_dt = parse_iso_date_or_datetime(self._init_date)
-            return [row for row in rows if not _at_or_after(row.get(time_field), init_dt)]
+            end_dt = parse_iso_date_or_datetime(self._data_end(table_name, table_options))
+            return [row for row in rows if not _at_or_after(row.get(time_field), end_dt)]
 
         # ================================================================== #
         # curves — paginated catalog (snapshot)
@@ -2123,12 +2289,42 @@ def register_lakeflow_source(spark):
         # instances — cursor walk-backward (append)
         # ================================================================== #
 
+        def _read_instances_curves(
+            self, start_offset: dict, table_options: dict[str, str]
+        ) -> tuple[Iterator[dict], dict]:
+            """Read forecast instances for every curve in turn.
+
+            Each curve keeps its own entry (marks, window) under
+            ``"curves"`` and is read by :meth:`_read_instances`.  Curves are
+            read in order until ``max_records_per_batch`` (default 50,000)
+            is used; the rest keep their entries for the next batch.
+            """
+            curves = resolve_curve_names(table_options, "instances")
+            saved = _curve_offsets(start_offset)
+            max_records = parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS)
+            records: list[dict] = []
+            entries = dict(saved)
+            for curve in curves:
+                budget = None if max_records is None else max_records - len(records)
+                if budget is not None and budget <= 0:
+                    break
+                rows, entry = self._read_instances(curve, saved.get(curve) or {}, table_options, budget)
+                records.extend(rows)
+                if entry:
+                    entries[curve] = entry
+            next_offset = {"curves": entries} if entries else {}
+            if next_offset == (start_offset or {}):
+                return iter([]), start_offset or {}
+            return iter(records), next_offset
+
         def _read_instances(
             self,
+            curve_name: str,
             start_offset: dict,
             table_options: dict[str, str],
-        ) -> tuple[Iterator[dict], dict]:
-            """Read forecast instances for one curve.
+            max_records: int | None,
+        ) -> tuple[list[dict], dict]:
+            """Read forecast instances for one curve; return ``(rows, curve entry)``.
 
             ``/instances/{curve}/`` returns full timeseries data per
             instance, newest first, and pages backward via the inclusive
@@ -2151,7 +2347,6 @@ def register_lakeflow_source(spark):
             carries the newest issue time seen so far per tag as ``highs``.
             The marks only advance once the whole window has been returned.
             """
-            curve_name = require_option(table_options, "curve_name", "instances")
             since = start_offset.get("issued") or self._instances_floor(table_options)
             window_top = start_offset.get("window_top") or self._init_ts
             resume_upper = start_offset.get("next_upper")
@@ -2161,7 +2356,7 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"Invalid instances offset: {start_offset!r}")
             marks = _parse_marks(start_offset.get("tags"))
             if resume_upper is None and since_dt >= top_dt:
-                return iter([]), start_offset
+                return [], start_offset
 
             limit = parse_bounded_int_option(
                 table_options,
@@ -2176,7 +2371,7 @@ def register_lakeflow_source(spark):
                 window=(since_dt, top_dt),
                 marks=marks,
                 upper=resume_upper or window_top,
-                max_records=parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS),
+                max_records=max_records,
             )
             highs = _merge_marks(_parse_marks(start_offset.get("highs")), walk.newest_by_tag)
             if walk.cut_at is not None:
@@ -2187,7 +2382,7 @@ def register_lakeflow_source(spark):
                     "tags": _format_marks(marks),
                     "highs": _format_marks(highs),
                 }
-                return iter(walk.records), offset
+                return walk.records, offset
             return self._finish_instances_window(
                 start_offset,
                 since_dt,
@@ -2210,11 +2405,15 @@ def register_lakeflow_source(spark):
             records: list[dict],
             *,
             max_age: timedelta,
-        ) -> tuple[Iterator[dict], dict]:
+        ) -> tuple[list[dict], dict]:
             """Advance the per-tag marks once a whole window has been read.
 
-            ``issued`` becomes the oldest tag mark: it is the query's lower
-            bound, so every known tag is re-checked from its own mark.  A
+            ``issued`` becomes the oldest tag mark less a publish margin
+            (``INSTANCES_PUBLISH_MARGIN_DAYS``): it is the query's lower
+            bound, so every known tag is re-checked from its own mark, and a
+            tag first seen at (or just after) the oldest mark's issue time is
+            still read; the per-tag marks skip the instances already read in
+            that margin.  A
             mark more than ``max_age`` behind the newest one (a tag that
             stopped, or was filtered out with ``tags`` / ``exclude_tags``)
             is dropped, so the floor never trails by more than ``max_age``
@@ -2224,11 +2423,12 @@ def register_lakeflow_source(spark):
             if new_marks:
                 newest = max(new_marks.values())
                 new_marks = {tag: m for tag, m in new_marks.items() if m >= newest - max_age}
-            floor = min(new_marks.values()) if new_marks else since_dt
+            margin = timedelta(days=INSTANCES_PUBLISH_MARGIN_DAYS)
+            floor = min(new_marks.values()) - margin if new_marks else since_dt
             next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
             if next_offset == start_offset:
-                return iter([]), start_offset
-            return iter(records), next_offset
+                return [], start_offset
+            return records, next_offset
 
         def _instances_floor(self, table_options: dict[str, str]) -> str:
             """Return the exclusive lower bound for a first ``instances`` sync.
@@ -2395,74 +2595,89 @@ def register_lakeflow_source(spark):
             start_offset: dict,
             table_options: dict[str, str],
         ) -> tuple[Iterator[dict], dict]:
-            """Single-driver fallback for range-query tables.
+            """Single-driver path for range-query tables: every curve in turn.
 
-            Walks a date range in partition-sized windows on the driver
-            and returns the union of records plus a forward-advancing
-            cursor capped at ``_init_date``.  Honours
-            ``max_records_per_batch`` for admission control: when the
-            cap is hit mid-walk we stop and return a partial cursor.
+            Reads the curves in order, each from its own saved cursor (see
+            :meth:`_read_range_curve`), until ``max_records_per_batch``
+            (default 50,000) is used; the remaining curves keep their
+            cursors for the next batch.
             """
-            require_option(table_options, "curve_name", table_name)
-            cursor_key = "cursor"
-            since: str | None = start_offset.get(cursor_key)
-            if since and since >= self._init_date:
-                return iter([]), start_offset
-
-            start = since or self._resolve_range_start_date(table_options)
-            if table_name in LOOKBACK_TABLES and since:
-                lookback = parse_bounded_int_option(
-                    table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
-                )
-                start = _subtract_days_iso_date(start, lookback)
-
-            end = min(self._resolve_end_date(table_options), self._init_date)
-            if start >= end:
-                terminal = {cursor_key: self._init_date}
-                if start_offset and start_offset == terminal:
-                    return iter([]), start_offset
-                return iter([]), terminal
-            if table_name == "ohlc" and not since:
-                self._check_ohlc_history(table_options, start, end)
-
-            partition_days = parse_bounded_int_option(
-                table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
-            )
+            curves = resolve_curve_names(table_options, table_name)
+            saved = _curve_offsets(start_offset)
             max_records = parse_max_records(table_options, default=DEFAULT_RANGE_MAX_RECORDS)
-            fetch = self._range_fetcher(table_name)
-
             records: list[dict] = []
-            last_window_end = start
-            cap_hit = False
+            entries = dict(saved)
+            for curve in curves:
+                budget = None if max_records is None else max_records - len(records)
+                if budget is not None and budget <= 0:
+                    break
+                rows, entry = self._read_range_curve(
+                    table_name, curve, saved.get(curve), table_options, budget
+                )
+                records.extend(rows)
+                if entry is not None:
+                    entries[curve] = entry
+            next_offset = {"curves": entries} if entries else {}
+            if next_offset == (start_offset or {}):
+                return iter([]), start_offset or {}
+            return iter(records), next_offset
+
+        def _read_range_curve(  # pylint: disable=too-many-arguments
+            self,
+            table_name: str,
+            curve: str,
+            saved: dict | None,
+            table_options: dict[str, str],
+            max_records: int | None,
+        ) -> tuple[list[dict], dict | None]:
+            """Read one curve's windows on the driver; return ``(rows, cursor entry)``.
+
+            Walks the same windows as the partitioned path and returns the
+            rows plus the curve's next ``{"cursor": ...}`` (the cursor end,
+            or the end of the last whole window when ``max_records`` stopped
+            the walk).  The entry is ``None`` when the curve has no cursor
+            and nothing to read (``start_date`` at or after the end), so a
+            corrected ``start_date`` still applies.
+            """
+            since: str | None = (saved or {}).get("cursor")
+            cursor_end = self._cursor_end(table_options)
+            if since and since >= cursor_end:
+                return [], saved
+            start = since or self._resolve_range_start_date(table_options)
+            if start >= cursor_end:
+                return [], None
+            curve_options = _curve_options(table_options, curve)
+            if table_name == "ohlc" and not since:
+                self._check_ohlc_history(curve_options, start, cursor_end)
+
+            fetch = self._range_fetcher(table_name)
+            records: list[dict] = []
+            cursor_end_dt = parse_iso_date_or_datetime(cursor_end)
             # With a lookback the walk starts behind ``since``; a cut there
             # would return a cursor at or behind the one we resumed from, so
-            # the cap may only stop the walk at a window ending past it.
+            # the limit may only stop the walk at a window ending past it.
             resume_dt = parse_iso_date_or_datetime(since)
-
-            for window in _split_date_range_into_partitions(start, end, partition_days):
-                batch = fetch(table_options, window["begin"], window["end"])
-                records.extend(self._before_init_cap(table_name, batch))
-                last_window_end = window["end"]
-                # Check the cap only after the whole window is kept: the
+            for window in self._curve_windows(
+                table_name, table_options, start, cursor_end, bool(since)
+            ):
+                batch = fetch(curve_options, window["begin"], window["end"])
+                records.extend(self._before_data_end(table_name, table_options, batch))
+                # Check the limit only after the whole window is kept: the
                 # cursor moves window by window, so stopping mid-window
-                # would move it past rows that were never returned.
-                past_resume = (
-                    resume_dt is None or parse_iso_date_or_datetime(last_window_end) > resume_dt
-                )
-                if max_records is not None and len(records) >= max_records and past_resume:
-                    cap_hit = True
-                    break
-
-            if cap_hit:
-                # Resume at the end of the last fully returned window.  A
-                # batch can exceed the cap by up to one window's rows;
-                # lower ``partition_days`` for a tighter bound.
-                return iter(records), {cursor_key: last_window_end}
-
-            terminal = {cursor_key: self._init_date}
-            if start_offset and start_offset == terminal:
-                return iter([]), start_offset
-            return iter(records), terminal
+                # would move it past rows that were never returned.  The
+                # ``forward_days`` windows past the cursor end are not cut.
+                window_end_dt = parse_iso_date_or_datetime(window["end"])
+                if (
+                    max_records is not None
+                    and len(records) >= max_records
+                    and (resume_dt is None or window_end_dt > resume_dt)
+                    and window_end_dt < cursor_end_dt
+                ):
+                    # Resume at the end of the last fully returned window.  A
+                    # batch can exceed the limit by up to one window's rows;
+                    # lower ``partition_days`` for a tighter bound.
+                    return records, {"cursor": window["end"]}
+            return records, {"cursor": cursor_end}
 
         # ------------------------------------------------------------------ #
         # Per-window fetchers (used by both single-driver and partitioned paths)
@@ -2546,10 +2761,11 @@ def register_lakeflow_source(spark):
                 ("fill", "fill"),
                 ("unit", "unit"),
                 ("efficiency", "efficiency"),
-                ("carbon_emissions", "carbon_emissions"),
-                ("api2_tonne_to_mwh", "api2_tonne_to_mwh"),
-                ("gas_therm_to_mwh", "gas_therm_to_mwh"),
-                ("carbon_tax_area", "carbon_tax_area"),
+                # Hyphenated on the wire, as in EQ's own Python client.
+                ("carbon_emissions", "carbon-emissions"),
+                ("api2_tonne_to_mwh", "api2-tonne-to-mwh"),
+                ("gas_therm_to_mwh", "gas-therm-to-mwh"),
+                ("carbon_tax_area", "carbon-tax-area"),
             ):
                 if opt_key in table_options:
                     params[http_key] = table_options[opt_key]

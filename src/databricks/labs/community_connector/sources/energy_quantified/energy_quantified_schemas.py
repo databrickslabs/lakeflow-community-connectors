@@ -352,6 +352,19 @@ LOOKBACK_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
 # this.  Tune with the ``tag_max_age_days`` table option.
 DEFAULT_TAG_MAX_AGE_DAYS = 7
 
+# ``instances``: the query floor sits this far below the oldest kept tag
+# mark.  EQ publishes tags of one issue time separately, hours apart, so
+# a tag first seen at (or just after) the oldest mark is still read; the
+# per-tag marks skip the instances already read in that margin.
+INSTANCES_PUBLISH_MARGIN_DAYS = 1
+
+# CDC range tables that may read past today (``forward_days``): values
+# dated in the future (weather and scenario curves) are re-read on each
+# run that reaches today and merge on ``fetched_at``.
+FORWARD_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+DEFAULT_FORWARD_DAYS = 0
+MAX_FORWARD_DAYS = 366
+
 # Default partition window for range-query tables.  Each partition
 # covers up to this many days of data; tune via the
 # ``partition_days`` table option per workload.

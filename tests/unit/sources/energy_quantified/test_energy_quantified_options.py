@@ -31,8 +31,10 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     FakeInstancesApi,
     _daily_rows,
     _drain,
+    _entry,
     _instance,
     _make_connector,
+    _wrap,
 )
 
 RANGE_OPTIONS = {"curve_name": CURVE, "period": "month", "front": "1"}
@@ -149,14 +151,14 @@ def test_range_table_resumed_from_middle_cursor_reads_only_newer_days(monkeypatc
     options = {**RANGE_OPTIONS, "start_date": "2026-04-01", "partition_days": "4"}
 
     # Act
-    rows, offset = _drain(_make_connector(), table_name, options, {"cursor": "2026-05-10"})
+    rows, offset = _drain(_make_connector(), table_name, options, _wrap({"cursor": "2026-05-10"}))
 
     # Assert
     days = sorted(r[RANGE_TABLE_TIME_FIELDS[table_name]] for r in rows)
     assert calls[0][0] == "2026-05-10"
     assert days[0] == "2026-05-10" and days[-1] == "2026-05-19"
     assert len(days) == len(set(days)) == 10
-    assert offset == {"cursor": INIT_DATE}
+    assert _entry(offset) == {"cursor": INIT_DATE}
 
 
 def test_capped_range_table_resumed_from_middle_cursor_reads_every_day_once(monkeypatch):
@@ -165,12 +167,12 @@ def test_capped_range_table_resumed_from_middle_cursor_reads_every_day_once(monk
     options = {**RANGE_OPTIONS, "partition_days": "3", "max_records_per_batch": "2"}
 
     # Act
-    rows, offset = _drain(_make_connector(), "srmc", options, {"cursor": "2026-05-08"})
+    rows, offset = _drain(_make_connector(), "srmc", options, _wrap({"cursor": "2026-05-08"}))
 
     # Assert
     days = [r["date"] for r in rows]
     assert len(days) == len(set(days)) == 12
-    assert offset == {"cursor": INIT_DATE}
+    assert _entry(offset) == {"cursor": INIT_DATE}
 
 
 def test_timeseries_value_with_local_offset_before_cap_is_kept(monkeypatch):
@@ -233,7 +235,7 @@ def test_instances_default_cap_applies_when_option_absent(monkeypatch):
 
     # Assert: cut after two whole instances, resume point recorded.
     assert len(list(rows)) == 2 * rows_each
-    assert "next_upper" in offset
+    assert "next_upper" in _entry(offset)
 
 
 def test_instances_zero_cap_reads_the_whole_window(monkeypatch):
@@ -247,7 +249,7 @@ def test_instances_zero_cap_reads_the_whole_window(monkeypatch):
 
     # Assert
     assert len(list(rows)) == 3 * rows_each
-    assert "next_upper" not in offset
+    assert "next_upper" not in _entry(offset)
 
 
 def test_instances_published_after_a_sync_is_read_by_the_next_sync(monkeypatch):
@@ -263,10 +265,10 @@ def test_instances_published_after_a_sync_is_read_by_the_next_sync(monkeypatch):
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
     later_rows, _ = _drain(_make_connector(), "instances", options, start_offset=offset)
 
-    # Assert: the cursor stayed at the newest issue read, so the late
-    # instance is not skipped.
-    assert offset == {
-        "issued": "2026-05-17 06:00:00+00:00",
+    # Assert: the mark stayed at the newest issue read (the floor one
+    # publish margin below it), so the late instance is not skipped.
+    assert _entry(offset) == {
+        "issued": "2026-05-16 06:00:00+00:00",
         "tags": {"": "2026-05-17 06:00:00+00:00"},
     }
     assert {r["issued"] for r in first_rows} == {"2026-05-17 06:00:00+00:00"}
@@ -283,7 +285,7 @@ def test_instances_empty_window_keeps_the_floor_as_cursor(monkeypatch):
 
     # Assert
     assert not rows
-    assert offset == {"issued": "2026-04-30 23:59:59+00:00", "tags": {}}
+    assert _entry(offset) == {"issued": "2026-04-30 23:59:59+00:00", "tags": {}}
 
 
 # --------------------------------------------------------------------------- #

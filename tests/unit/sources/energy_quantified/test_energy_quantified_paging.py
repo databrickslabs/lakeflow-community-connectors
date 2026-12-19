@@ -90,6 +90,16 @@ class FakeInstancesApi:
         return selected[: int(params.get("limit", 5))]
 
 
+def _wrap(entry: dict, curve: str = CURVE) -> dict:
+    """An offset holding ``entry`` for ``curve`` (``{"curves": {curve: entry}}``)."""
+    return {"curves": {curve: entry}}
+
+
+def _entry(offset: dict, curve: str = CURVE) -> dict:
+    """The entry ``offset`` holds for ``curve``."""
+    return offset["curves"][curve]
+
+
 def _drain(connector, table_name: str, table_options: dict, start_offset: dict | None = None):
     """Call ``read_table`` until the offset stops moving; return rows + final offset."""
     rows: list[dict] = []
@@ -163,7 +173,7 @@ def test_instances_capped_offset_keeps_window_and_resume_point(monkeypatch):
 
     # Assert: kept the 17th and 16th; resume strictly below the 16th,
     # keep the (empty) marks, and remember the newest read per tag.
-    assert offset == {
+    assert _entry(offset) == {
         "issued": "2026-04-30 23:59:59+00:00",
         "window_top": INIT_TS,
         "next_upper": "2026-05-16 05:59:59+00:00",
@@ -295,7 +305,7 @@ def test_instances_incremental_sync_returns_only_newer_instances(monkeypatch):
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(_seven_hourly_instances()))
     connector = _make_connector()
     options = {"curve_name": CURVE, "start_date": "2026-05-01"}
-    start = {"issued": "2026-05-15 06:00:00+00:00"}
+    start = _wrap({"issued": "2026-05-15 06:00:00+00:00"})
 
     # Act
     rows, _ = _drain(connector, "instances", options, start_offset=start)
@@ -394,7 +404,7 @@ def test_range_table_cap_does_not_skip_rest_of_window(monkeypatch, table_name):
     # Assert
     days = [r[cursor_field] for r in rows]
     assert len(days) == len(set(days)) == 30
-    assert final_offset == {"cursor": INIT_DATE}
+    assert _entry(final_offset) == {"cursor": INIT_DATE}
 
 
 def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
@@ -412,11 +422,11 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
         "lookback_days": "7",
         "max_records_per_batch": "3",
     }
-    offset = {"cursor": "2026-05-01"}
+    offset = _wrap({"cursor": "2026-05-01"})
 
     # Act / Assert: the partitioned path widens the first window back
     # by exactly lookback_days.
-    partitions = connector.get_partitions("periods", options, offset, {"cursor": INIT_DATE})
+    partitions = connector.get_partitions("periods", options, offset, _wrap({"cursor": INIT_DATE}))
     assert partitions[0]["begin"] == "2026-04-24"
     days: list[str] = []
     for _ in range(MAX_BATCHES):
@@ -424,9 +434,9 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
         days.extend(r["begin"] for r in rows)
         if next_offset == offset:
             break
-        assert next_offset["cursor"] > offset["cursor"], "periods cursor did not advance"
+        assert _entry(next_offset)["cursor"] > _entry(offset)["cursor"], "cursor did not advance"
         offset = next_offset
-    assert offset == {"cursor": INIT_DATE}
+    assert _entry(offset) == {"cursor": INIT_DATE}
     # Every day from the lookback start to the cap is read, none lost.
     # Days inside a batch's lookback zone are read again by design (this
     # is a cdc table; the upsert keeps the newest read).
@@ -480,7 +490,7 @@ def test_ohlc_first_sync_warns_and_continues_when_first_week_is_empty(monkeypatc
     assert calls[0] == ("2026-04-01", "2026-04-08")
     assert "start_date" in caplog.text
     assert list(rows)
-    assert offset == {"cursor": INIT_DATE}
+    assert _entry(offset) == {"cursor": INIT_DATE}
 
 
 def test_ohlc_partitioned_first_sync_warns_and_returns_partitions(monkeypatch, caplog):
@@ -494,7 +504,9 @@ def test_ohlc_partitioned_first_sync_warns_and_returns_partitions(monkeypatch, c
     # Act: both the batch and the first streaming call probe.
     with caplog.at_level("WARNING", logger=eq_module.__name__):
         batch = _make_connector().get_partitions("ohlc", OHLC_OPTIONS)
-        stream = _make_connector().get_partitions("ohlc", OHLC_OPTIONS, {}, {"cursor": INIT_DATE})
+        stream = _make_connector().get_partitions(
+            "ohlc", OHLC_OPTIONS, {}, _wrap({"cursor": INIT_DATE})
+        )
 
     # Assert
     warnings = [r for r in caplog.records if r.levelname == "WARNING" and "ohlc" in r.getMessage()]
@@ -531,8 +543,9 @@ def test_ohlc_incremental_sync_does_not_probe(monkeypatch):
     connector = _make_connector()
 
     # Act
-    connector.read_table("ohlc", {"cursor": "2026-05-01"}, OHLC_OPTIONS)
-    connector.get_partitions("ohlc", OHLC_OPTIONS, {"cursor": "2026-05-01"}, {"cursor": INIT_DATE})
+    saved = _wrap({"cursor": "2026-05-01"})
+    connector.read_table("ohlc", saved, OHLC_OPTIONS)
+    connector.get_partitions("ohlc", OHLC_OPTIONS, saved, _wrap({"cursor": INIT_DATE}))
 
     # Assert: only the real window reads, no extra probe.
     assert ("2026-05-01", "2026-05-08") not in calls

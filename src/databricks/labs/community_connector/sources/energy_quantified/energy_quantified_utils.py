@@ -14,6 +14,7 @@ Encapsulates:
   the readers.
 """
 
+import json
 import logging
 import random
 import time
@@ -218,6 +219,13 @@ def api_get(
             "Check the 'api_key' connection option, and that the key's subscription "
             f"covers this curve. Response: {resp.text[:500]}"
         )
+    if resp.status_code == 429:
+        raise RuntimeError(
+            f"Energy Quantified kept throttling {label} (429) after {MAX_RETRIES} attempts. "
+            "Too many requests are running at once: run fewer pipelines or tables against "
+            "this API key at the same time, or raise 'partition_days' so each read makes "
+            f"fewer requests. Response: {resp.text[:500]}"
+        )
     if resp.status_code >= 400:
         raise RuntimeError(
             f"Energy Quantified API error for {label}: {resp.status_code} {resp.text[:500]}"
@@ -296,6 +304,45 @@ def parse_max_records(table_options: dict[str, str], default: int | None = None)
             f"whole number, got {raw!r}"
         )
     return value or None
+
+
+def resolve_curve_names(table_options: dict[str, str], table_name: str) -> list[str]:
+    """Return the curves a curve-scoped table reads, in order, without repeats.
+
+    ``curve_name`` names one curve; ``curve_names`` is a JSON list of
+    curves (e.g. ``["DE Wind Power Production MWh/h 15min Actual", ...]``).
+    Exactly one of the two must be set.
+    """
+    single = (table_options.get("curve_name") or "").strip()
+    many = (table_options.get("curve_names") or "").strip()
+    if single and many:
+        raise ValueError(
+            f"Table '{table_name}' takes either table_options['curve_name'] or "
+            "table_options['curve_names'], not both"
+        )
+    if single:
+        return [single]
+    if not many:
+        raise ValueError(
+            f"Table '{table_name}' requires table_options['curve_name'] "
+            "(one curve) or table_options['curve_names'] (a JSON list of curves)"
+        )
+    try:
+        decoded = json.loads(many)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Table option 'curve_names' must be a JSON list of curve names, got {many!r}"
+        ) from exc
+    if (
+        not isinstance(decoded, list)
+        or not decoded
+        or not all(isinstance(name, str) and name.strip() for name in decoded)
+    ):
+        raise ValueError(
+            f"Table option 'curve_names' must be a non-empty JSON list of curve names, "
+            f"got {many!r}"
+        )
+    return list(dict.fromkeys(name.strip() for name in decoded))
 
 
 def require_option(table_options: dict[str, str], key: str, table_name: str) -> str:

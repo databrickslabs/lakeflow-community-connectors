@@ -286,10 +286,10 @@ Scenario columns (`s[0]`…`s[39]`) should be deferred or handled as a separate 
 `datetime` drives the read range: each sync advances `begin` from the saved cursor, re-reading `lookback_days` (default 7) before it. The connector adds `fetched_at` (UTC read time) and uses it as the CDC sequence column, so the newest read of a value wins.
 
 ### Ingestion Type
-`cdc` — forecast curves (`data_type=FORECAST`) are revised, and actuals can be published late, so the connector re-reads a recent window each sync and merges on `(curve_name, datetime)`.
+`cdc` — forecast curves (`data_type=FORECAST`) are revised, and actuals can be published late, so the connector re-reads a recent window each sync and merges on `(curve_name, datetime)`. Reads end at the start of today (UTC); with `forward_days` they also cover that many days after today (for scenario and weather curves with future values), re-read on each run that reaches today.
 
 ### Required `table_options`
-`curve_name` (string) — the exact curve name, e.g. `"DE Wind Power Production GWh H Actual"`.
+`curve_name` (string) — the exact curve name, e.g. `"DE Wind Power Production GWh H Actual"` — or `curve_names` (a JSON list of curve names).
 
 ### Example Request
 ```
@@ -304,7 +304,7 @@ X-API-Key: <key>
 ### Purpose
 Forecast instances — each row represents one time-stamped value from one forecast *issue* of a curve. For example, a day-ahead wind forecast re-issued at 10:00 every day produces one instance per day; each instance covers the next 24–48 hours. Multiple instances coexist for the same delivery period (one per issue time), enabling forecast accuracy analysis.
 
-**Design note:** The API returns up to 25 instances per request (10 with ensembles), not a flat time-ordered sequence. For connector purposes, `instances/list/` is used first to enumerate available instances (metadata only), then individual instances are fetched or the bulk `load` endpoint is used. For incremental sync, filter by `issued-at-latest` advancing a cursor over issue date.
+**Design note:** The API returns up to 25 instances per request (10 with ensembles), not a flat time-ordered sequence. The connector calls `GET /instances/{curve_name}/` directly, which returns each instance with its full data, newest first; it does not call `instances/list/`. It pages backward with the inclusive `issued-at-latest` bound, between `issued-at-earliest` (one second after the saved floor) and the connector's start time. The offset keeps one mark per tag (the newest issue time read for it), and the floor sits one day below the oldest mark, so a tag published hours after another tag of the same issue time is still read.
 
 ### Endpoints
 
@@ -393,11 +393,11 @@ Returns an array of timeseries objects. Each is the same structure as the `/time
 `append` — once a forecast is issued it does not change. New instances are added over time.
 
 ### Required `table_options`
-`curve_name` (string) — must be a curve with `curve_type=INSTANCE`.
+`curve_name` (string) — must be a curve with `curve_type=INSTANCE` — or `curve_names` (a JSON list of such curves).
 
 ### Example Request
 ```
-GET https://app.energyquantified.com/api/instances/DE%20Wind%20Power%20Production%20GWh%20H%20Forecast/list/?limit=20&issued-at-latest=2024-02-01%2000:00:00
+GET https://app.energyquantified.com/api/instances/DE%20Wind%20Power%20Production%20GWh%20H%20Forecast/?limit=25&issued-at-earliest=2024-01-01%2000:00:01%2B00:00&issued-at-latest=2024-02-01%2000:00:00%2B00:00&timezone=UTC
 X-API-Key: <key>
 ```
 
@@ -465,10 +465,10 @@ Some curves include a `capacity` field per period (for outage data):
 `begin` — filter by `begin >= <last_seen_begin>` on next run. Because periods can be updated (e.g. outage revised), use a lookback window of at least 7 days to catch revisions to recently opened intervals. A revised period keeps its `begin`, so `begin` cannot order versions; the connector's `cursor_field` (the CDC `sequence_by`) is `fetched_at`, so the newest read wins.
 
 ### Ingestion Type
-`cdc` — period boundaries can be revised (especially outage data). Re-fetch overlapping windows on each sync.
+`cdc` — period boundaries can be revised (especially outage data). Re-fetch overlapping windows on each sync. As for `timeseries`, `forward_days` extends the read past today.
 
 ### Required `table_options`
-`curve_name` (string) — must be a curve with `curve_type=PERIOD`.
+`curve_name` (string) — must be a curve with `curve_type=PERIOD` — or `curve_names` (a JSON list of such curves).
 
 ### Example Request
 ```
@@ -566,7 +566,7 @@ Fields `open`, `high`, `low`, `close`, `volume`, `open_interest` may be `null` f
 `append` — once a trading day closes, its OHLC record is final. Settlement prices are not revised.
 
 ### Required `table_options`
-`curve_name` (string) — must be a curve with `curve_type=OHLC`.
+`curve_name` (string) — must be a curve with `curve_type=OHLC` — or `curve_names` (a JSON list of such curves).
 
 ### Example Request
 ```
@@ -606,10 +606,12 @@ For connector purposes, `GET /srmc/{curve_name}/timeseries/` is most convenient 
 | `fill` | string | No | — | Gap fill: `"fill-holes"`, `"forward-fill"` |
 | `unit` | string | No | `"EUR/MWh"` | Output unit |
 | `efficiency` | float | No | Default per curve | Fuel efficiency factor |
-| `carbon_emissions` | float | No | `0.34056` (coal) / `0.202` (gas) | kg CO₂ per kWh fuel |
-| `api2_tonne_to_mwh` | float | No | Default per curve | Coal energy conversion factor |
-| `gas_therm_to_mwh` | float | No | Default per curve | Gas energy conversion factor |
-| `carbon_tax_area` | string | No | — | Area for regional carbon tax (e.g. `"DE"`) |
+| `carbon-emissions` | float | No | `0.34056` (coal) / `0.202` (gas) | kg CO₂ per kWh fuel (table option `carbon_emissions`) |
+| `api2-tonne-to-mwh` | float | No | Default per curve | Coal energy conversion factor (table option `api2_tonne_to_mwh`) |
+| `gas-therm-to-mwh` | float | No | Default per curve | Gas energy conversion factor (table option `gas_therm_to_mwh`) |
+| `carbon-tax-area` | string | No | — | Area for regional carbon tax, e.g. `"DE"` (table option `carbon_tax_area`) |
+
+The wire names are hyphenated, as in Energy Quantified's own Python client (`energyquantified/api/srmc.py`); the connector maps each underscore table option to its hyphenated name.
 
 ### Pagination
 **Not paginated.** Full result in one response.
@@ -668,7 +670,7 @@ The `options` block reflects the factors used in the SRMC calculation (useful fo
 `append` — SRMC values are computed from settled OHLC data; once a trading day closes, the value is stable.
 
 ### Required `table_options`
-- `curve_name` (string) — underlying coal/gas OHLC curve name
+- `curve_name` (string) — underlying coal/gas OHLC curve name — or `curve_names` (a JSON list)
 - `period` (string) — contract period (`"month"`, `"quarter"`, `"year"`)
 - `front` or `delivery` — at least one required to specify the contract
 

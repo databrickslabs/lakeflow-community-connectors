@@ -21,9 +21,11 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     INIT_DATE,
     FakeInstancesApi,
     _drain,
+    _entry,
     _instance,
     _instance_keys,
     _make_connector,
+    _wrap,
 )
 
 OPTIONS = {"curve_name": CURVE, "start_date": "2026-05-01"}
@@ -51,15 +53,16 @@ def test_tag_published_later_at_an_issue_time_already_read_is_still_read(monkeyp
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
     later_rows, later_offset = _drain(_make_connector(), "instances", OPTIONS, offset)
 
-    # Assert: the offset kept a mark per tag, and the late ``ec`` was read.
-    assert offset == {
-        "issued": "2026-05-17 00:00:00+00:00",
+    # Assert: the offset kept a mark per tag (the floor one publish margin
+    # below the oldest), and the late ``ec`` was read.
+    assert _entry(offset) == {
+        "issued": "2026-05-16 00:00:00+00:00",
         "tags": {"ec": "2026-05-17 00:00:00+00:00", "gfs": "2026-05-18 00:00:00+00:00"},
     }
     assert {(r["issued"], r["tag"]) for r in later_rows} == {("2026-05-18 00:00:00+00:00", "ec")}
     keys = _instance_keys(list(first_rows) + later_rows)
     assert len(keys) == len(set(keys)) == 4 * 2
-    assert later_offset["tags"] == {
+    assert _entry(later_offset)["tags"] == {
         "ec": "2026-05-18 00:00:00+00:00",
         "gfs": "2026-05-18 00:00:00+00:00",
     }
@@ -74,10 +77,12 @@ def test_each_tag_is_re_read_only_from_its_own_mark(monkeypatch):
         _instance("2026-05-17 00:00:00+00:00", tag="ec"),
     ]
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
-    start = {
-        "issued": "2026-05-16 00:00:00+00:00",
-        "tags": {"ec": "2026-05-16 00:00:00+00:00", "gfs": "2026-05-17 00:00:00+00:00"},
-    }
+    start = _wrap(
+        {
+            "issued": "2026-05-16 00:00:00+00:00",
+            "tags": {"ec": "2026-05-16 00:00:00+00:00", "gfs": "2026-05-17 00:00:00+00:00"},
+        }
+    )
 
     # Act
     rows, _ = _drain(_make_connector(), "instances", OPTIONS, start)
@@ -106,7 +111,7 @@ def test_capped_batches_with_three_tags_at_one_issue_time_read_each_once(monkeyp
     # Assert: every (issued, tag) once, and all three tags got a mark.
     pairs = [(r["issued"], r["tag"]) for r in rows]
     assert len(pairs) == len(set(pairs)) == 5
-    assert set(offset["tags"]) == {"a", "b", "c"}
+    assert set(_entry(offset)["tags"]) == {"a", "b", "c"}
 
 
 def test_old_single_mark_offset_still_resumes(monkeypatch):
@@ -117,12 +122,12 @@ def test_old_single_mark_offset_still_resumes(monkeypatch):
 
     # Act
     rows, offset = _drain(
-        _make_connector(), "instances", OPTIONS, {"issued": "2026-05-16 06:00:00+00:00"}
+        _make_connector(), "instances", OPTIONS, _wrap({"issued": "2026-05-16 06:00:00+00:00"})
     )
 
     # Assert
     assert {r["issued"] for r in rows} == {"2026-05-17 06:00:00+00:00"}
-    assert offset["tags"] == {"": "2026-05-17 06:00:00+00:00"}
+    assert _entry(offset)["tags"] == {"": "2026-05-17 06:00:00+00:00"}
 
 
 def test_instances_query_uses_energy_quantified_wire_names(monkeypatch):
@@ -253,7 +258,7 @@ def test_option_below_its_minimum_raises(monkeypatch, table_name, key, value):
     monkeypatch.setattr(
         EnergyQuantifiedLakeflowConnect, f"_fetch_{table_name}", lambda *_a, **_k: [], raising=False
     )
-    start = {"cursor": "2026-05-10"} if table_name == "periods" else {}
+    start = _wrap({"cursor": "2026-05-10"}) if table_name == "periods" else {}
 
     # Act / Assert
     with pytest.raises(ValueError, match=key):
@@ -284,7 +289,7 @@ def test_range_tables_have_a_finite_default_batch_cap(monkeypatch):
     _, offset = _make_connector().read_table("timeseries", {}, options)
 
     # Assert: the batch stopped after the first window instead of reading them all.
-    assert offset == {"cursor": "2026-04-11"}
+    assert _entry(offset) == {"cursor": "2026-04-11"}
 
 
 # --------------------------------------------------------------------------- #
@@ -305,10 +310,10 @@ def test_a_stopped_tag_no_longer_holds_the_floor_back(monkeypatch):
     fake.calls.clear()
     rows, again = _drain(_make_connector(), "instances", OPTIONS, offset)
 
-    # Assert: the stale mark was dropped, so the floor is within 7 days
-    # of the newest mark and the empty sync is one cheap request.
-    assert set(offset["tags"]) == {"ec"}
-    assert offset["issued"] == "2026-05-17 00:00:00+00:00"
+    # Assert: the stale mark was dropped, so the floor is one publish
+    # margin below the newest mark and the empty sync is one cheap request.
+    assert set(_entry(offset)["tags"]) == {"ec"}
+    assert _entry(offset)["issued"] == "2026-05-16 00:00:00+00:00"
     assert not rows and again == offset
     assert len(fake.calls) == 1
 
@@ -325,7 +330,7 @@ def test_tag_max_age_days_keeps_older_marks(monkeypatch):
     _, offset = _drain(_make_connector(), "instances", {**OPTIONS, "tag_max_age_days": "30"})
 
     # Assert
-    assert set(offset["tags"]) == {"slow", "ec"}
+    assert set(_entry(offset)["tags"]) == {"slow", "ec"}
 
 
 def test_non_list_instances_body_raises(monkeypatch):
@@ -361,10 +366,9 @@ def test_lookback_applies_from_a_saved_cursor_only(table_name):
     connector = _make_connector()
 
     # Act: the first streaming batch (``initialOffset`` is ``{}``) and a resumed one.
-    first = connector.get_partitions(table_name, options, {}, {"cursor": INIT_DATE})
-    resumed = connector.get_partitions(
-        table_name, options, {"cursor": "2026-05-15"}, {"cursor": INIT_DATE}
-    )
+    end = _wrap({"cursor": INIT_DATE})
+    first = connector.get_partitions(table_name, options, {}, end)
+    resumed = connector.get_partitions(table_name, options, _wrap({"cursor": "2026-05-15"}), end)
 
     # Assert
     assert first[0]["begin"] == "2026-05-01"

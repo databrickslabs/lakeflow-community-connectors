@@ -10,9 +10,10 @@ Newest releases first. Versions match `version` in `sources/energy_quantified/py
 - **Connection:** API key, sent as the `X-API-Key` header.
 - **Tables (6):** `curves`, `instances`, `ohlc`, `periods`, `srmc` and `timeseries`.
 - **Ingestion types:** `append` (3), `cdc` (2), `snapshot` (1).
+- **Curve scope:** `curve_name` (one curve) or `curve_names` (a JSON list, one cursor per curve) on every table except `curves`.
 
 ### Compatibility
-- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
+- Requires framework `lakeflow-community-connectors>=0.2.0,<1.0` (uses `batch_read_follows_offsets`, added in 0.2.0).
 
 ### Upgrade instructions
 - None.

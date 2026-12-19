@@ -25,16 +25,22 @@ connection:
 # parameter of the UC connection to allow them to be passed through.
 # Use a comma-separated string of option names.
 #
-# Scanned from energy_quantified.py and energy_quantified_utils.py for all
-# keys read via table_options.get(...) and table_options[...].
+# Every key the connector reads from table_options: via table_options.get(...),
+# table_options[...], `"x" in table_options`, the option helpers
+# (parse_bounded_int_option, parse_max_records, require_option,
+# resolve_curve_names) and the ("option", "wire-name") tuple maps in
+# _instances_params and _fetch_srmc. test_energy_quantified_curves.py checks
+# that each one is listed here.
 # ============================================================================
 external_options_allowlist: >
   curve_name,
+  curve_names,
   page_size,
   start_date,
   end_date,
   timezone,
   lookback_days,
+  forward_days,
   tag_max_age_days,
   partition_days,
   max_records_per_batch,
