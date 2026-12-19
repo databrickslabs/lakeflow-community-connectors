@@ -1,0 +1,202 @@
+[
+  {
+    "messageId": "kilo-953-pk0",
+    "bulkId": "november-810",
+    "destination": "delta-953",
+    "sender": "bravo-622",
+    "content": {
+      "text": "charlie-540",
+      "dataCoding": 83584,
+      "hex": "charlie-690"
+    },
+    "sentAt": "2024-01-01T00:00:00.000+0000",
+    "doneAt": "echo-105",
+    "messageCount": 42241,
+    "mccMnc": "zulu-581",
+    "price": {
+      "pricePerMessage": 905.89,
+      "currency": "golf-395"
+    },
+    "status": {
+      "groupId": 29249,
+      "groupName": "xray-472",
+      "id": 49319,
+      "name": "whiskey-683",
+      "description": "romeo-372",
+      "action": "kilo-145"
+    },
+    "error": {
+      "groupId": 38772,
+      "groupName": "juliet-592",
+      "id": 74316,
+      "name": "yankee-839",
+      "description": "lima-969",
+      "permanent": true
+    },
+    "campaignReferenceId": "sierra-711",
+    "platform": {
+      "entityId": "november-135",
+      "applicationId": "uniform-185"
+    }
+  },
+  {
+    "messageId": "yankee-9-pk1",
+    "bulkId": "delta-378",
+    "destination": "hotel-447",
+    "sender": "kilo-718",
+    "content": {
+      "text": "xray-175",
+      "dataCoding": 12724,
+      "hex": "bravo-462"
+    },
+    "sentAt": "2024-01-01T00:01:00.000+0000",
+    "doneAt": "bravo-230",
+    "messageCount": 60332,
+    "mccMnc": "whiskey-110",
+    "price": {
+      "pricePerMessage": 750.14,
+      "currency": "juliet-269"
+    },
+    "status": {
+      "groupId": 71695,
+      "groupName": "quebec-952",
+      "id": 52750,
+      "name": "kilo-541",
+      "description": "golf-966",
+      "action": "tango-557"
+    },
+    "error": {
+      "groupId": 81699,
+      "groupName": "uniform-725",
+      "id": 77410,
+      "name": "xray-426",
+      "description": "zulu-880",
+      "permanent": true
+    },
+    "campaignReferenceId": "yankee-725",
+    "platform": {
+      "entityId": "mike-604",
+      "applicationId": "sierra-949"
+    }
+  },
+  {
+    "messageId": "victor-3-pk2",
+    "bulkId": "golf-582",
+    "destination": "yankee-463",
+    "sender": "papa-488",
+    "content": {
+      "text": "sierra-170",
+      "dataCoding": 62067,
+      "hex": "foxtrot-314"
+    },
+    "sentAt": "2024-01-01T00:02:00.000+0000",
+    "doneAt": "quebec-131",
+    "messageCount": 4925,
+    "mccMnc": "oscar-796",
+    "price": {
+      "pricePerMessage": 959.77,
+      "currency": "whiskey-379"
+    },
+    "status": {
+      "groupId": 88040,
+      "groupName": "papa-479",
+      "id": 49622,
+      "name": "whiskey-541",
+      "description": "foxtrot-874",
+      "action": "whiskey-514"
+    },
+    "error": {
+      "groupId": 33004,
+      "groupName": "xray-291",
+      "id": 26625,
+      "name": "charlie-776",
+      "description": "bravo-510",
+      "permanent": true
+    },
+    "campaignReferenceId": "oscar-408",
+    "platform": {
+      "entityId": "papa-725",
+      "applicationId": "papa-737"
+    }
+  },
+  {
+    "messageId": "oscar-62-pk3",
+    "bulkId": "alpha-218",
+    "destination": "foxtrot-598",
+    "sender": "lima-846",
+    "content": {
+      "text": "whiskey-953",
+      "dataCoding": 64075,
+      "hex": "mike-857"
+    },
+    "sentAt": "2024-01-01T00:03:00.000+0000",
+    "doneAt": "juliet-203",
+    "messageCount": 28844,
+    "mccMnc": "romeo-436",
+    "price": {
+      "pricePerMessage": 830.73,
+      "currency": "xray-567"
+    },
+    "status": {
+      "groupId": 37892,
+      "groupName": "papa-843",
+      "id": 61262,
+      "name": "mike-756",
+      "description": "lima-258",
+      "action": "golf-213"
+    },
+    "error": {
+      "groupId": 24125,
+      "groupName": "papa-892",
+      "id": 39334,
+      "name": "juliet-107",
+      "description": "india-534",
+      "permanent": true
+    },
+    "campaignReferenceId": "papa-854",
+    "platform": {
+      "entityId": "lima-393",
+      "applicationId": "foxtrot-617"
+    }
+  },
+  {
+    "messageId": "november-pk4",
+    "bulkId": "hotel-538",
+    "destination": "india-395",
+    "sender": "charlie-168",
+    "content": {
+      "text": "papa-786",
+      "dataCoding": 36928,
+      "hex": "mike-361"
+    },
+    "sentAt": "2024-01-01T00:04:00.000+0000",
+    "doneAt": "romeo-875",
+    "messageCount": 16831,
+    "mccMnc": "november-960",
+    "price": {
+      "pricePerMessage": 895.36,
+      "currency": "november-988"
+    },
+    "status": {
+      "groupId": 33280,
+      "groupName": "romeo-678",
+      "id": 31598,
+      "name": "kilo-243",
+      "description": "golf-194",
+      "action": "kilo-577"
+    },
+    "error": {
+      "groupId": 348,
+      "groupName": "mike-143",
+      "id": 49010,
+      "name": "romeo-834",
+      "description": "bravo-831",
+      "permanent": true
+    },
+    "campaignReferenceId": "alpha-308",
+    "platform": {
+      "entityId": "oscar-399",
+      "applicationId": "echo-662"
+    }
+  }
+]
