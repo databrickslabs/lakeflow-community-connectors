@@ -1,0 +1,110 @@
+[
+  {
+    "attributes": {
+      "ObjectId": 1,
+      "AssetGlobalID": "{00000002-0000-4000-8000-000000000002}",
+      "Inspector": "B. Singh",
+      "Score": 64,
+      "InspectedAt": "2025-03-01T09:30:00.000+11:00",
+      "Notes": null,
+      "CreationDate": 1740873600000,
+      "EditDate": 1740874200000
+    },
+    "geometry": null
+  },
+  {
+    "attributes": {
+      "ObjectId": 2,
+      "AssetGlobalID": "{00000004-0000-4000-8000-000000000004}",
+      "Inspector": "C. Rossi",
+      "Score": 68,
+      "InspectedAt": "2025-03-02T09:30:00.000+11:00",
+      "Notes": "Follow-up 2",
+      "CreationDate": 1740960000000,
+      "EditDate": 1740960600000
+    },
+    "geometry": null
+  },
+  {
+    "attributes": {
+      "ObjectId": 3,
+      "AssetGlobalID": "{00000006-0000-4000-8000-000000000006}",
+      "Inspector": "A. Nguyen",
+      "Score": 72,
+      "InspectedAt": "2025-03-03T09:30:00.000+11:00",
+      "Notes": null,
+      "CreationDate": 1741046400000,
+      "EditDate": 1741047000000
+    },
+    "geometry": null
+  },
+  {
+    "attributes": {
+      "ObjectId": 4,
+      "AssetGlobalID": "{00000008-0000-4000-8000-000000000008}",
+      "Inspector": "B. Singh",
+      "Score": 76,
+      "InspectedAt": "2025-03-04T09:30:00.000+11:00",
+      "Notes": "Follow-up 4",
+      "CreationDate": 1741132800000,
+      "EditDate": 1741133400000
+    },
+    "geometry": null,
+    "_sub_ms": 0.9
+  },
+  {
+    "attributes": {
+      "ObjectId": 5,
+      "AssetGlobalID": "{00000010-0000-4000-8000-000000000010}",
+      "Inspector": "C. Rossi",
+      "Score": 80,
+      "InspectedAt": "2025-03-05T09:30:00.000+11:00",
+      "Notes": null,
+      "CreationDate": 1741219200000,
+      "EditDate": 1741133400000
+    },
+    "geometry": null,
+    "_sub_ms": 0.7
+  },
+  {
+    "attributes": {
+      "ObjectId": 6,
+      "AssetGlobalID": "{00000012-0000-4000-8000-000000000012}",
+      "Inspector": "A. Nguyen",
+      "Score": 84,
+      "InspectedAt": "2025-03-06T09:30:00.000+11:00",
+      "Notes": "Follow-up 6",
+      "CreationDate": 1741305600000,
+      "EditDate": 1741133400000
+    },
+    "geometry": null,
+    "_sub_ms": 0.5
+  },
+  {
+    "attributes": {
+      "ObjectId": 7,
+      "AssetGlobalID": "{00000014-0000-4000-8000-000000000014}",
+      "Inspector": "B. Singh",
+      "Score": 88,
+      "InspectedAt": "2025-03-07T09:30:00.000+11:00",
+      "Notes": null,
+      "CreationDate": 1741392000000,
+      "EditDate": 1741133400000
+    },
+    "geometry": null,
+    "_sub_ms": 0.3
+  },
+  {
+    "attributes": {
+      "ObjectId": 8,
+      "AssetGlobalID": "{00000016-0000-4000-8000-000000000016}",
+      "Inspector": "C. Rossi",
+      "Score": 92,
+      "InspectedAt": "2025-03-08T09:30:00.000+11:00",
+      "Notes": "Follow-up 8",
+      "CreationDate": 1741478400000,
+      "EditDate": 1741479000000
+    },
+    "geometry": null
+  }
+]

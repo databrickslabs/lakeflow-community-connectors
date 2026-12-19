@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-17T22:33:42.994593Z",
+  "endpoints": [
+    {
+      "method": "GET",
+      "spec_path": "/arcgis/rest/services/{service}/FeatureServer",
+      "sample_url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer?f=json",
+      "status": "validated",
+      "calls": 1,
+      "matched": 1,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/arcgis/rest/services/{service}/FeatureServer/{layer}",
+      "sample_url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0?f=json",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/arcgis/rest/services/{service}/FeatureServer/{layer}/query",
+      "sample_url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/Wildfire/FeatureServer/0/query?f=geojson&where=%281%3D1%29+AND+last_edited_date+IS+NULL+AND+objectid+%3E+-1&outFields=%2A&orderByFields=objectid+ASC&returnGeometry=true&resultRecordCount=1000",
+      "status": "validated",
+      "calls": 16,
+      "matched": 16,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 3,
+    "endpoints_validated": 3,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}
