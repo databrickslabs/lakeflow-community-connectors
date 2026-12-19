@@ -2,6 +2,26 @@
 
 Newest releases first. Versions match `version` in the root `pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.3.0 — 2026-12-17 - MINOR
+
+### Changes
+- `find_data_source()` and `register()` resolve connectors declared as `lakeflow.connectors` entry points before the in-tree `sources/<name>` package, so connectors can be shipped as separate wheels.
+- Resolving an entry point registers the connector's package and the framework's `sparkpds`, `interface` and `libs` subpackages for pickling by value for the whole process (this changes process-wide `cloudpickle` state); in-tree `sources.*` classes are not affected. An info message names the distribution and version that served the source, and a warning is logged when an entry point overrides an in-tree source.
+
+### Compatibility
+- Connectors under `sources/` keep working unchanged; the in-tree lookup remains the fallback.
+- Requires Python `>=3.10`.
+
+### Upgrade instructions
+- No action required for connectors under `sources/`. Connectors shipped as separate wheels that declare a `lakeflow.connectors` entry point need framework 0.3.0 or later.
+
+### Rollback
+- Downgrading to 0.2.0 is safe for connectors under `sources/`. Pipelines that run an entry-point connector fail with "Source not found" until the framework is back on 0.3.0 or later.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/337
+- Issue: https://github.com/databrickslabs/lakeflow-community-connectors/issues/336
+
 ## 0.2.0 — 2026-12-16 - MINOR
 
 ### Changes

@@ -110,7 +110,7 @@ The skills below are the building blocks the commands above orchestrate. Invoke 
 
 Each connector runs as an SDP pipeline.
 
-- **Databricks UI** — Click **+New** > **Add or upload data**, then select the source under **Community and custom connectors**. The ingestion wizard installs the connector's prebuilt wheels from [`wheelhouse/`](wheelhouse) and walks you through the connection, the tables, the destination and the schedule. To add a connector that isn't in this repository yet, click **Add Custom Connector**, or publish it with the CLI (`community-connector publish`).
+- **Databricks UI** — Click **+New** > **Add or upload data**, then select the source under **Community and custom connectors**. The ingestion wizard installs the connector's prebuilt wheels from [`wheelhouse/`](wheelhouse) and walks you through the connection, the tables, the destination and the schedule. To add a connector that isn't in this repository yet, click **Add Custom Connector**, or publish it with the CLI (`community-connector publish`). A connector can also live in its own repository and be discovered through a `lakeflow.connectors` entry point; see [tools/community_connector](tools/community_connector/README.md).
 - **CLI tool** — Run `/deploy-connector` in Cursor or Claude Code for guided deployment, or use the CLI directly. See [tools/community_connector](tools/community_connector/README.md).
 
 ### Run a connector from a Git folder
