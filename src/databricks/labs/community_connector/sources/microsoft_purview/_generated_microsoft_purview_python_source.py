@@ -15,6 +15,7 @@ from typing import (
     Sequence,
 )
 import json
+import re
 import time
 
 from pyspark.sql import Row
@@ -46,6 +47,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import hashlib
 import logging
 import math
 import requests
@@ -1113,12 +1115,45 @@ def register_lakeflow_source(spark):
     # survives being copied into a workspace or merged into a single file, where
     # package metadata isn't available. Must equal `version` in pyproject.toml; a
     # unit test enforces that. Answers "which version is my pipeline running?"
-    CONNECTOR_VERSION = "1.0.2"
+    CONNECTOR_VERSION = "1.0.3"
 
-    DEFAULT_MAX_RECORDS_PER_BATCH = 5000
+
+    # ISO-8601 date-time split into (up-to-seconds, fraction, zone). Purview emits
+    # 100-ns precision (7 fractional digits) with a trailing 'Z'.
+    _ISO_TS = re.compile(
+        r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})?$"
+    )
 
     # Catalog path prefixes (relative to the data-plane endpoint).
     _CATALOG_BASE = "/datagovernance/catalog"
+
+    # Optional offset key: {id: fingerprint} of records emitted without a
+    # parseable systemData.lastModifiedAt, so each lands once and again only when
+    # its content changes. Absent from offsets that never needed it, including
+    # every offset saved by 1.0.2.
+    _UNCURSORED_ROWS = "uncursored_rows"
+
+
+    def _fingerprint(record: dict, schema: StructType | None = None) -> str:
+        """Short, stable hash of a record as it lands in the table, to notice an
+        edit to a record that has no usable cursor. With ``schema``, only the
+        schema's fields are hashed (nested structs too), so a field that isn't
+        stored, such as ``etag``, can't change it."""
+        stored = _project(record, schema) if schema is not None else record
+        return hashlib.sha256(json.dumps(stored, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+    def _project(value: Any, data_type: Any) -> Any:
+        """Keep only the parts of ``value`` that ``data_type`` stores."""
+        if isinstance(data_type, StructType):
+            if not isinstance(value, dict):
+                return value
+            return {f.name: _project(value.get(f.name), f.dataType) for f in data_type.fields}
+        if isinstance(data_type, ArrayType) and isinstance(value, list):
+            return [_project(v, data_type.elementType) for v in value]
+        if isinstance(data_type, MapType) and isinstance(value, dict):
+            return {k: _project(v, data_type.valueType) for k, v in value.items()}
+        return value
 
 
     class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
@@ -1176,9 +1211,9 @@ def register_lakeflow_source(spark):
             # Cap incremental cursors at init time so a single Trigger.AvailableNow
             # run only drains data that existed when the connector started; data
             # modified after this point is picked up by the next trigger with a
-            # fresh _init_ts. This is the termination guard. ISO-8601 UTC string to
-            # match the systemData.lastModifiedAt cursor unit (ISO strings compare
-            # lexicographically).
+            # fresh _init_ts. This is the termination guard. Kept as an ISO-8601 UTC
+            # string; the incremental engine parses it and the cursor to datetimes
+            # before comparing (see _parse_ts).
             self._init_ts = datetime.now(timezone.utc).isoformat()
 
         def _configure_auth(self, options: dict[str, str]) -> None:
@@ -1271,7 +1306,7 @@ def register_lakeflow_source(spark):
             url = f"{self.endpoint}{_CATALOG_BASE}/dataProducts"
             record_iter = skip_top_paginate(self._session, url, params, "data_products")
             return self._incremental_from_iter(
-                record_iter, start_offset, transform=self._shape_data_product
+                record_iter, start_offset, transform=self._shape_data_product, label="data_products"
             )
 
         def _read_terms(
@@ -1296,7 +1331,7 @@ def register_lakeflow_source(spark):
             url = f"{self.endpoint}{_CATALOG_BASE}/terms"
             record_iter = skip_top_paginate(self._session, url, params, "terms")
             return self._incremental_from_iter(
-                record_iter, start_offset, transform=self._shape_term
+                record_iter, start_offset, transform=self._shape_term, label="terms"
             )
 
         # ------------------------------------------------------------------ #
@@ -1308,6 +1343,7 @@ def register_lakeflow_source(spark):
             record_iter: Iterator[dict[str, Any]],
             start_offset: dict,
             transform,
+            label: str = "records",
         ) -> tuple[Iterator[dict], dict]:
             """Apply the client-side incremental cursor over a record iterator.
 
@@ -1336,21 +1372,44 @@ def register_lakeflow_source(spark):
             switch to a soft, tie-group-aware count cap like Collibra's sorted
             path.)
 
-            Returns ``(records, end_offset)``. When nothing new is emitted, the
-            offset is returned unchanged so ``end_offset == start_offset`` and the
-            trigger converges.
+            Records without a parseable ``lastModifiedAt`` pass both filters and
+            can't move the watermark. If no record in the read has one (a Purview
+            format change), the read raises ``RuntimeError``. Otherwise each such
+            record is emitted, with a warning, and tracked under the optional
+            ``uncursored_rows`` offset key as ``{id: content fingerprint}``: later
+            reads skip it while its content is unchanged and emit it again when it
+            changes. Only records still cursor-less in the current read are kept.
+
+            Returns ``(records, end_offset)``. When nothing new is emitted and no
+            tracked cursor-less row has gone, the offset is returned unchanged so
+            ``end_offset == start_offset`` and the trigger converges. A read that
+            only drops a tracked row returns no records with a smaller
+            ``uncursored_rows``; the next read then converges.
             """
             start_offset = start_offset or {}
             since = start_offset.get("cursor")
+            # id -> fingerprint of cursor-less rows emitted earlier (see the docstring).
+            known: dict[str, str] = dict(start_offset.get(_UNCURSORED_ROWS) or {})
+            # Compare as parsed keys, not strings: Purview emits a trailing 'Z'
+            # with 7 fractional digits while _init_ts (datetime.isoformat()) uses
+            # '+00:00' with 6, and a string compare of mixed spellings is wrong at
+            # the boundary.
+            since_key = self._parse_ts(since)
+            init_key = self._parse_ts(self._init_ts)
 
             # Already caught up to init time — nothing new can be emitted.
-            if since is not None and since >= self._init_ts:
+            if since_key is not None and since_key >= init_key:
                 return iter([]), start_offset
 
             records: list[dict[str, Any]] = []
-            max_seen = since
+            max_seen, max_seen_key = since, since_key
+            seen_now: dict[str, str] = {}  # cursor-less rows in this read
+            new_cursorless: list[Any] = []  # raw cursors of cursor-less rows emitted now
+            any_parsed = False  # did any record, emitted or skipped, have a cursor?
             for raw in record_iter:
                 cursor = self._record_cursor(raw)
+                cursor_key = self._parse_ts(cursor)
+                any_parsed = any_parsed or cursor_key is not None
                 # Strict `>` boundary: skip records at or below the watermark so a
                 # resumed run never re-emits the boundary record. This is required by
                 # the SimpleDataSourceStreamReader contract — a non-empty batch MUST
@@ -1361,22 +1420,100 @@ def register_lakeflow_source(spark):
                 # systemData.lastModifiedAt carries sub-second (100-ns) precision (e.g.
                 # 2026-09-22T20:32:33.4438881Z), so distinct records effectively never
                 # share an exact cursor value.
-                if since is not None and cursor is not None and cursor <= since:
+                if since_key is not None and cursor_key is not None and cursor_key <= since_key:
                     continue
                 # Init-time cap: skip records modified after the connector started.
-                if cursor is not None and cursor > self._init_ts:
+                if cursor_key is not None and cursor_key > init_key:
                     continue
 
-                records.append(transform(raw))
-                if cursor is not None and (max_seen is None or cursor > max_seen):
-                    max_seen = cursor
+                shaped = transform(raw)
+                if cursor_key is None:
+                    if raw.get("id") is None:
+                        _LOG.warning(
+                            "Microsoft Purview %s: a record without a parseable "
+                            "systemData.lastModifiedAt also has no id; it can't be "
+                            "tracked, so only one such record per read is kept", label,
+                        )
+                    record_id = str(raw.get("id"))
+                    if record_id in seen_now:
+                        # Listed twice in this read (e.g. edited while the read was
+                        # paging): keep the first copy, or the two would replace each
+                        # other and the offset never settle. A transient duplicate
+                        # resolves on the next read, which lists the row once.
+                        _LOG.warning(
+                            "Microsoft Purview %s: record %s has no parseable "
+                            "systemData.lastModifiedAt and is listed twice in one read; "
+                            "keeping the first copy", label, record_id,
+                        )
+                        continue
+                    # Fingerprint what lands in the table (schema fields only), so a
+                    # field that isn't stored can't re-emit the row.
+                    seen_now[record_id] = _fingerprint(shaped, TABLE_SCHEMAS.get(label))
+                    if known.get(record_id) == seen_now[record_id]:
+                        continue  # landed earlier and unchanged since
+                    new_cursorless.append(cursor)
+                records.append(shaped)
+                if cursor_key is not None and (max_seen_key is None or cursor_key > max_seen_key):
+                    max_seen, max_seen_key = cursor, cursor_key
 
-            if not records or max_seen is None or max_seen == since:
-                # No forward progress — return the offset unchanged so the
-                # framework sees end_offset == start_offset and terminates.
-                return iter(records), start_offset
+            example = "missing" if not new_cursorless or new_cursorless[0] is None else repr(
+                new_cursorless[0]
+            )
+            if new_cursorless and not any_parsed:
+                # No record in the whole read had a parseable cursor: Purview
+                # changed its timestamp format. Fail rather than guess.
+                raise RuntimeError(
+                    f"Microsoft Purview {label}: {len(records)} record(s) have no "
+                    f"parseable systemData.lastModifiedAt (e.g. {example}), so the offset "
+                    "can't advance. Purview may have changed its timestamp format; please "
+                    "report this on the lakeflow-community-connectors repo."
+                )
+            progressed = max_seen_key is not None and max_seen != since
+            if not progressed and not new_cursorless and seen_now == known:
+                # Nothing new: return the offset unchanged so the framework sees
+                # end_offset == start_offset and the trigger converges.
+                return iter([]), start_offset
 
-            return iter(records), {"cursor": max_seen}
+            if new_cursorless:
+                _LOG.warning(
+                    "Microsoft Purview %s: emitting %d record(s) with no parseable "
+                    "systemData.lastModifiedAt (e.g. %s); they're tracked in the offset and "
+                    "emitted again only if they change",
+                    label, len(new_cursorless), example,
+                )
+            end_offset: dict[str, Any] = {"cursor": max_seen}
+            if seen_now:
+                # Only rows still cursor-less in this (full) read are kept, so the map
+                # can't grow past the rows that currently lack a cursor.
+                end_offset[_UNCURSORED_ROWS] = dict(sorted(seen_now.items()))
+            return iter(records), end_offset
+
+        @staticmethod
+        def _parse_ts(value: str | None) -> tuple[datetime, int] | None:
+            """Parse an ISO-8601 timestamp into a sortable ``(utc_second, ns)`` key.
+
+            Accepts Purview's spelling (trailing ``Z``, 7 fractional digits) and
+            ``datetime.isoformat()``'s (``+00:00``, 6 digits). The fraction is kept
+            separately as nanoseconds rather than parsed by ``datetime``, which
+            holds only microseconds: truncating would merge records 100 ns apart
+            and skip the later one at the watermark. (``fromisoformat`` on Python
+            3.10 also rejects more than 6 digits.) Returns ``None`` for an absent
+            or unparseable value so it is treated as uncomparable.
+            """
+            if not isinstance(value, str):
+                return None
+            match = _ISO_TS.match(value.strip())
+            if not match:
+                return None
+            base, fraction, zone = match.groups()
+            if zone in (None, "Z", "z"):
+                zone = "+00:00"
+            try:
+                parsed = datetime.fromisoformat(base + zone)
+            except ValueError:
+                return None
+            nanos = int((fraction or "").ljust(9, "0")[:9])
+            return parsed.astimezone(timezone.utc), nanos
 
         @staticmethod
         def _record_cursor(raw: dict[str, Any]) -> str | None:
