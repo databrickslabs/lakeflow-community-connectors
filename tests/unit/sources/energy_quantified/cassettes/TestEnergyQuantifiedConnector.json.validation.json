@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "generated_at": "2026-12-19T20:13:22.052138Z",
+  "generated_at": "2026-12-19T20:29:01.873450Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/instances/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-12+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-19+20%3A13%3A09%2B00%3A00",
+      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-12+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-19+20%3A28%3A49%2B00%3A00",
       "status": "validated",
       "calls": 17,
       "matched": 17,
