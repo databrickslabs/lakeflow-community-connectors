@@ -133,6 +133,19 @@ def get_referenced_shared_libs(
     can name the file. No shared lib imports another today, so a single pass
     is enough. The result keeps OPTIONAL_SHARED_LIBS order.
     """
+    for label, content in _labelled(files):
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                f"{_LIBS_PACKAGE}."
+            ):
+                name = node.module[len(_LIBS_PACKAGE) + 1:]
+                if "." not in name and name != "utils" and name not in OPTIONAL_SHARED_LIBS:
+                    raise SharedLibImportError(
+                        f"{label}:{node.lineno}: imports `{node.module}`, which isn't listed "
+                        "as a shared lib.\n"
+                        f"  Fix: add '{name}' to OPTIONAL_SHARED_LIBS in "
+                        "tools/scripts/merge_python_source.py so the merge can inline it."
+                    )
     referenced = set()
     for lib, label, lineno, found in _shared_lib_imports(files):
         if found is not None:

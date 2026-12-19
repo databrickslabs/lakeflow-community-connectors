@@ -79,7 +79,7 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 # indexing lag) is opt-in: on by default it would re-emit rows on every pass,
 # which an append-only target stores again.
 DEFAULT_MAX_PAGES_PER_BATCH = 50
-DEFAULT_LOOKBACK_SECONDS = 0
+DEFAULT_LOOKBACK_SECONDS = None
 
 # Collibra saved its ``assets`` checkpoint under these names before the shared
 # helper existed; mapping them keeps those checkpoints resuming.
@@ -609,7 +609,9 @@ class CollibraLakeflowConnect(LakeflowConnect):
         )
 
     @staticmethod
-    def _parse_limit(table_options: dict[str, str], key: str, default: int) -> int | None:
+    def _parse_limit(
+        table_options: dict[str, str], key: str, default: int | None
+    ) -> int | None:
         """Parse a limit option. Missing: ``default``. ``0``: ``None`` (turned
         off). A positive integer: that value. Anything else (negative or not a
         number) logs a warning and uses ``default``, so a typo can't silently
@@ -629,7 +631,7 @@ class CollibraLakeflowConnect(LakeflowConnect):
             "Ignoring %s=%r: expected 0 (off) or a positive integer; using the default %s",
             key, raw, default,
         )
-        return default if default > 0 else None
+        return default
 
     @staticmethod
     def _as_cursor(value: Any) -> int | None:

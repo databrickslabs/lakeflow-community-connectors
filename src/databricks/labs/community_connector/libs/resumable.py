@@ -125,12 +125,12 @@ def resumable_cdc_read(
             comparable cursor; such records are always emitted and never move
             the watermark).
         shape: ``raw -> output row``.
-        max_records: Page-granular batch cap, or ``None`` to drain the whole
+        max_records: Page-granular batch cap, or ``None`` / ``0`` to drain the whole
             pass in one batch. With ``None`` the whole pass is held in memory,
             so large collections need a bounded cap (as Collibra does with
             ``_parse_max_records``).
         max_pages: Page cap, counted on pages *scanned* whether or not their
-            records fall in the window, or ``None`` for no page cap. Bounds the
+            records fall in the window, or ``None`` / ``0`` for no page cap. Bounds the
             time of one batch (e.g. inside an access token's lifetime) on a
             source that must page the whole collection every pass.
         lookback: Re-read window below the committed watermark, in the cursor's
@@ -144,6 +144,14 @@ def resumable_cdc_read(
             connector already saves it under, used for both the read and the
             returned offset. Unmapped keys keep their generic names.
 
+    Replay after a restart: a batch that started a fresh pass takes its
+    ``snapshot_ts`` from the process that runs it, so when Spark replays such a
+    batch after a driver restart, the bound differs and the replay can't land
+    on the logged end offset. ``readBetweenOffsets`` then reads on to the end
+    of the pass, and the next batch re-reads from the logged resume point. No
+    row is lost; re-read rows are deduplicated by the CDC merge on the primary
+    key (an append-only target would store them twice).
+
     Returns:
         ``(records, end_offset)``. On a completed pass the offset carries only
         the advanced ``watermark``; mid-pass it carries the held watermark plus
@@ -152,6 +160,8 @@ def resumable_cdc_read(
     """
     keys = _resumable_offset_keys(offset_keys)
     _resumable_check_lookback(lookback, snapshot_ts, label)
+    max_records = _resumable_cap(max_records, "max_records", label)
+    max_pages = _resumable_cap(max_pages, "max_pages", label)
     start_offset = start_offset or {}
     watermark = start_offset.get(keys.watermark)
     resume_token = start_offset.get(keys.resume_token) or ""
@@ -241,6 +251,16 @@ def _resumable_offset_keys(offset_keys: Optional[dict[str, str]]) -> _ResumableO
     return _ResumableOffsetKeys(
         names[RESUMABLE_WATERMARK], names[RESUMABLE_RESUME_TOKEN], names[RESUMABLE_SNAPSHOT_TS]
     )
+
+
+def _resumable_cap(value: Optional[int], name: str, label: str) -> Optional[int]:
+    """A batch cap: ``None`` or ``0`` turns it off (as ``lookback=0`` does); a
+    negative value is a mistake, so it raises instead of capping oddly."""
+    if not value:
+        return None
+    if value < 0:
+        raise ValueError(f"{label}: {name} must be a positive integer, 0 or None; got {value!r}")
+    return value
 
 
 def _resumable_check_lookback(lookback: Any, snapshot_ts: Any, label: str) -> None:

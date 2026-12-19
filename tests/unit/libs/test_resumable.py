@@ -165,7 +165,7 @@ def test_caught_up_converges_without_paging():
     assert ids == []
     assert off == {WATERMARK: 100}
     # Already caught up: the source must not be paged at all.
-    assert paginate.calls == []
+    assert not paginate.calls
 
 
 def test_record_without_cursor_is_emitted_and_does_not_move_watermark():
@@ -319,14 +319,34 @@ def test_lookback_with_a_non_subtractable_cursor_fails_on_the_first_run_too():
     paginate = _paginator([([_rec("a", "2026-01-02T00:00:00Z")], None)])
     with pytest.raises(ValueError, match="can't lower the str cursor"):
         _run_with(paginate, None, "2026-01-03T00:00:00Z", max_records=None, lookback=600)
-    assert paginate.calls == []
+    assert not paginate.calls
+
+
+def test_error_on_a_later_page_propagates_and_returns_no_offset():
+    """A failure after the first page must surface, not be swallowed into a
+    partial batch with an offset that would skip the failed page."""
+    def paginate(_token):
+        yield [_rec("a", 150)], "t1"
+        raise RuntimeError("page 2 failed")
+
+    with pytest.raises(RuntimeError, match="page 2 failed"):
+        _run_with(paginate, {WATERMARK: 100}, 200, max_records=None)
+
+
+@pytest.mark.parametrize("cap", ["max_records", "max_pages"])
+def test_zero_cap_means_off_and_negative_raises(cap):
+    pages = [([_rec("a", 150)], "t1"), ([_rec("b", 160)], None)]
+    ids, off = _run_with(_paginator(pages), {WATERMARK: 100}, 200, **{"max_records": None, cap: 0})
+    assert ids == ["a", "b"] and off == {WATERMARK: 200}
+    with pytest.raises(ValueError, match=f"{cap} must be a positive integer"):
+        _run_with(_paginator(pages), {WATERMARK: 100}, 200, **{"max_records": None, cap: -1})
 
 
 def test_negative_lookback_is_rejected():
     paginate = _paginator([([_rec("a", 150)], None)])
     with pytest.raises(ValueError, match="lookback must not be negative, got -5"):
         _run_with(paginate, {WATERMARK: 100}, 200, max_records=None, lookback=-5)
-    assert paginate.calls == []
+    assert not paginate.calls
 
 
 def test_resume_token_without_snapshot_ts_starts_a_fresh_pass():

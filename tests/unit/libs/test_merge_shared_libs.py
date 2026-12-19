@@ -133,6 +133,13 @@ def test_source_without_the_helper_does_not_inline_it(tmp_path):
     assert "def resumable_cdc_read(" not in source
 
 
+def test_unlisted_libs_module_says_to_add_it_to_the_list():
+    content = f"from {PKG}.newlib import newlib_fn\n"
+    with pytest.raises(merge.SharedLibImportError,
+                       match=r"(?s)x\.py:1: imports .*newlib.*add 'newlib' to OPTIONAL_SHARED_LIBS"):
+        merge.get_referenced_shared_libs([("x.py", content)])
+
+
 def test_import_inside_a_function_stops_the_merge():
     content = f"def f():\n    from {PKG}.resumable import resumable_cdc_read\n"
     with pytest.raises(merge.SharedLibImportError, match=r"x\.py:2: .*not in the leading import block"):
