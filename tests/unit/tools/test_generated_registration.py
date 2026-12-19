@@ -46,6 +46,7 @@ def test_generator_does_not_capture_driver_when_source_references_spark(tmp_path
     monkeypatch.setattr(merge_python_source, "read_file_content", read_source)
     merged = tmp_path / "example_generated.py"
     merge_python_source.merge_files("example", merged)
+    assert "return spark.version" in merged.read_text(encoding="utf-8")
     register = runpy.run_path(str(merged))["register_lakeflow_source"]
 
     driver = Driver()

@@ -1785,7 +1785,7 @@ def _build_lakeflow_source():
                     # records returned without advancing the offset are an error.
                     if _has_records(records):
                         raise RuntimeError(
-                            f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                            f"read() for table {self.table_name!r} returned "
                             f"records without advancing past offset {current}."
                         )
                     reason = "the source returned no new data"
@@ -1799,7 +1799,7 @@ def _build_lakeflow_source():
             _LOGGER.warning(
                 "Replay of table %r from %s stopped at %s without landing on the logged end "
                 "offset %s (%s); records after it may be read again by the next batch.",
-                self.options.get(TABLE_NAME), start, current, end, reason,
+                self.table_name, start, current, end, reason,
             )
 
         def prepareForTriggerAvailableNow(self) -> None:

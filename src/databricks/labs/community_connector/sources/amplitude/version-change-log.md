@@ -9,7 +9,7 @@ Newest releases first. Versions match `version` in `sources/amplitude/pyproject.
 - The generated reader supports the optional AvailableNow hook. This connector keeps its existing trigger behavior.
 
 ### Compatibility
-- All tables retain their existing schemas and offsets. Requires `lakeflow-community-connectors>=0.1.0,<1.0,<1.0`.
+- All tables retain their existing schemas and offsets. Requires `lakeflow-community-connectors>=0.1.0,<1.0`.
 
 ### Upgrade instructions
 - No action required.

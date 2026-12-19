@@ -103,7 +103,7 @@ The connector must ensure `read_table` eventually returns `end_offset == start_o
 1. **End of data:** The API indicates there are no more pages.
 2. **Short-circuit at init time:** If a source system has continuous, high-volume updates and we do not short-circuit, the connector will keep fetching new records indefinitely and the trigger/microbatch will never finish. To prevent the connector from indefinitely chasing data that is actively being written, record `datetime.now(UTC)` in `__init__` (`self._init_ts`). At the top of each incremental read, if `start_offset` already has a cursor >= `_init_ts`, return immediately with `(iter([]), start_offset)`. Do **not** cap the cursor itself to `_init_ts` when yielding records; let the cursor be the last record's actual value so it advances naturally until it hits the short-circuit condition.
 
-If `_init_ts` stays fixed for the reader's lifetime, return `True` for that table as described in the `LakeflowConnect.requires_trigger_available_now` docstring and require `lakeflow-community-connectors>=0.3.0`.
+For a new table that cannot advance beyond a fixed `_init_ts` without a fresh reader, follow the `LakeflowConnect.requires_trigger_available_now` docstring, return `True` and require `lakeflow-community-connectors>=0.3.0`. Keep the default `False` if the reader can refresh its target. The existing Example connector retains `False` for backward compatibility, so its caller must select AvailableNow.
 
 ### Lookback Window
 
