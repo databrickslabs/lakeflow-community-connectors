@@ -1,0 +1,331 @@
+[
+  {
+    "id": "yankee-6-pk0",
+    "slug": "foxtrot-887",
+    "name": "tango-945",
+    "dateCreated": "2024-01-11T15:49:12Z",
+    "firstEvent": "2024-01-05T15:21:43Z",
+    "platform": "tango-457",
+    "isBookmarked": true,
+    "isMember": false,
+    "hasAccess": true,
+    "access": [],
+    "features": [
+      "lima-990"
+    ],
+    "environments": [
+      "kilo-580",
+      "bravo-848"
+    ],
+    "status": "mike-165",
+    "color": "hotel-736",
+    "isPublic": false,
+    "isInternal": true,
+    "firstTransactionEvent": false,
+    "platforms": [
+      "kilo-369"
+    ],
+    "team": {
+      "id": "xray-960",
+      "name": "delta-188",
+      "slug": "golf-100"
+    },
+    "teams": [],
+    "latestRelease": {
+      "version": "yankee-969"
+    },
+    "avatar": {
+      "avatarType": "delta-648",
+      "avatarUuid": "zulu-193",
+      "avatarUrl": "quebec-790"
+    },
+    "hasSessions": false,
+    "hasProfiles": false,
+    "hasReplays": true,
+    "hasFlags": true,
+    "hasMinifiedStackTrace": false,
+    "hasMonitors": true,
+    "hasFeedbacks": false,
+    "hasNewFeedbacks": true,
+    "hasUserReports": false,
+    "hasInsightsHttp": false,
+    "hasInsightsDb": true,
+    "hasInsightsAssets": false,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": false,
+    "hasInsightsVitals": false,
+    "hasInsightsCaches": true,
+    "hasInsightsQueues": true,
+    "hasInsightsAgentMonitoring": true,
+    "hasInsightsMCP": false,
+    "hasLogs": false,
+    "hasTraceMetrics": false,
+    "hasAiConversations": false
+  },
+  {
+    "id": "sierra-1-pk1",
+    "slug": "yankee-586",
+    "name": "alpha-561",
+    "dateCreated": "2024-01-11T01:10:01Z",
+    "firstEvent": "2024-01-17T20:01:36Z",
+    "platform": "hotel-428",
+    "isBookmarked": false,
+    "isMember": false,
+    "hasAccess": false,
+    "access": [
+      "sierra-196",
+      "juliet-574"
+    ],
+    "features": [
+      "mike-731"
+    ],
+    "environments": [],
+    "status": "echo-875",
+    "color": "zulu-179",
+    "isPublic": false,
+    "isInternal": false,
+    "firstTransactionEvent": false,
+    "platforms": [
+      "quebec-443"
+    ],
+    "team": {
+      "id": "hotel-511",
+      "name": "bravo-349",
+      "slug": "romeo-899"
+    },
+    "teams": [
+      {
+        "id": "sierra-482",
+        "name": "victor-741",
+        "slug": "whiskey-279"
+      }
+    ],
+    "latestRelease": {
+      "version": "victor-828"
+    },
+    "avatar": {
+      "avatarType": "hotel-286",
+      "avatarUuid": "juliet-148",
+      "avatarUrl": "november-837"
+    },
+    "hasSessions": false,
+    "hasProfiles": false,
+    "hasReplays": false,
+    "hasFlags": true,
+    "hasMinifiedStackTrace": false,
+    "hasMonitors": false,
+    "hasFeedbacks": false,
+    "hasNewFeedbacks": true,
+    "hasUserReports": false,
+    "hasInsightsHttp": false,
+    "hasInsightsDb": false,
+    "hasInsightsAssets": true,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": false,
+    "hasInsightsVitals": true,
+    "hasInsightsCaches": true,
+    "hasInsightsQueues": false,
+    "hasInsightsAgentMonitoring": false,
+    "hasInsightsMCP": true,
+    "hasLogs": false,
+    "hasTraceMetrics": true,
+    "hasAiConversations": true
+  },
+  {
+    "id": "bravo-33-pk2",
+    "slug": "oscar-799",
+    "name": "oscar-946",
+    "dateCreated": "2024-01-28T06:48:03Z",
+    "firstEvent": "2024-01-13T00:41:37Z",
+    "platform": "foxtrot-521",
+    "isBookmarked": true,
+    "isMember": true,
+    "hasAccess": true,
+    "access": [
+      "golf-522",
+      "november-177"
+    ],
+    "features": [
+      "xray-710",
+      "zulu-353"
+    ],
+    "environments": [
+      "delta-172",
+      "papa-380"
+    ],
+    "status": "charlie-458",
+    "color": "whiskey-166",
+    "isPublic": false,
+    "isInternal": true,
+    "firstTransactionEvent": false,
+    "platforms": [
+      "juliet-687"
+    ],
+    "team": {
+      "id": "lima-364",
+      "name": "india-931",
+      "slug": "whiskey-567"
+    },
+    "teams": [
+      {
+        "id": "lima-108",
+        "name": "oscar-994",
+        "slug": "quebec-423"
+      },
+      {
+        "id": "oscar-731",
+        "name": "kilo-501",
+        "slug": "hotel-596"
+      }
+    ],
+    "latestRelease": {
+      "version": "whiskey-419"
+    },
+    "avatar": {
+      "avatarType": "mike-319",
+      "avatarUuid": "zulu-136",
+      "avatarUrl": "lima-950"
+    },
+    "hasSessions": false,
+    "hasProfiles": false,
+    "hasReplays": true,
+    "hasFlags": true,
+    "hasMinifiedStackTrace": false,
+    "hasMonitors": true,
+    "hasFeedbacks": false,
+    "hasNewFeedbacks": true,
+    "hasUserReports": true,
+    "hasInsightsHttp": true,
+    "hasInsightsDb": true,
+    "hasInsightsAssets": false,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": false,
+    "hasInsightsVitals": true,
+    "hasInsightsCaches": true,
+    "hasInsightsQueues": true,
+    "hasInsightsAgentMonitoring": false,
+    "hasInsightsMCP": true,
+    "hasLogs": true,
+    "hasTraceMetrics": false,
+    "hasAiConversations": false
+  },
+  {
+    "id": "whiskey--pk3",
+    "slug": "yankee-878",
+    "name": "oscar-661",
+    "dateCreated": "2024-01-12T09:40:35Z",
+    "firstEvent": "2024-01-12T19:14:14Z",
+    "platform": "lima-349",
+    "isBookmarked": true,
+    "isMember": true,
+    "hasAccess": true,
+    "access": [
+      "xray-483",
+      "yankee-912"
+    ],
+    "features": [
+      "bravo-123"
+    ],
+    "environments": [],
+    "status": "alpha-768",
+    "color": "sierra-272",
+    "isPublic": false,
+    "isInternal": true,
+    "firstTransactionEvent": true,
+    "platforms": [],
+    "team": {
+      "id": "yankee-143",
+      "name": "india-621",
+      "slug": "alpha-984"
+    },
+    "teams": [],
+    "latestRelease": {
+      "version": "xray-265"
+    },
+    "avatar": {
+      "avatarType": "yankee-913",
+      "avatarUuid": "uniform-272",
+      "avatarUrl": "hotel-544"
+    },
+    "hasSessions": false,
+    "hasProfiles": false,
+    "hasReplays": true,
+    "hasFlags": true,
+    "hasMinifiedStackTrace": false,
+    "hasMonitors": true,
+    "hasFeedbacks": true,
+    "hasNewFeedbacks": false,
+    "hasUserReports": true,
+    "hasInsightsHttp": false,
+    "hasInsightsDb": false,
+    "hasInsightsAssets": false,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": true,
+    "hasInsightsVitals": false,
+    "hasInsightsCaches": false,
+    "hasInsightsQueues": false,
+    "hasInsightsAgentMonitoring": false,
+    "hasInsightsMCP": false,
+    "hasLogs": true,
+    "hasTraceMetrics": true,
+    "hasAiConversations": false
+  },
+  {
+    "id": "golf-131-pk4",
+    "slug": "foxtrot-843",
+    "name": "india-651",
+    "dateCreated": "2024-01-25T04:36:40Z",
+    "firstEvent": "2024-01-25T10:48:30Z",
+    "platform": "papa-135",
+    "isBookmarked": true,
+    "isMember": true,
+    "hasAccess": true,
+    "access": [
+      "whiskey-681"
+    ],
+    "features": [],
+    "environments": [],
+    "status": "delta-755",
+    "color": "xray-355",
+    "isPublic": true,
+    "isInternal": false,
+    "firstTransactionEvent": true,
+    "platforms": [],
+    "team": {
+      "id": "alpha-679",
+      "name": "echo-925",
+      "slug": "victor-376"
+    },
+    "teams": [],
+    "latestRelease": {
+      "version": "charlie-160"
+    },
+    "avatar": {
+      "avatarType": "charlie-843",
+      "avatarUuid": "papa-890",
+      "avatarUrl": "delta-619"
+    },
+    "hasSessions": false,
+    "hasProfiles": true,
+    "hasReplays": true,
+    "hasFlags": true,
+    "hasMinifiedStackTrace": true,
+    "hasMonitors": true,
+    "hasFeedbacks": false,
+    "hasNewFeedbacks": false,
+    "hasUserReports": false,
+    "hasInsightsHttp": true,
+    "hasInsightsDb": true,
+    "hasInsightsAssets": false,
+    "hasInsightsAppStart": false,
+    "hasInsightsScreenLoad": true,
+    "hasInsightsVitals": false,
+    "hasInsightsCaches": false,
+    "hasInsightsQueues": true,
+    "hasInsightsAgentMonitoring": false,
+    "hasInsightsMCP": false,
+    "hasLogs": true,
+    "hasTraceMetrics": true,
+    "hasAiConversations": false
+  }
+]
