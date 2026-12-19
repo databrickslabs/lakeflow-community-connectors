@@ -42,8 +42,8 @@
 #   GET /api/events/     (cdc; time windows + lookback)
 #   GET /api/lists/      (cdc; greater-than only, one second below the cursor)
 #   GET /api/campaigns/  (cdc; required messages.channel filter, 30-day
-#                         updated_at windows; one entry below covers both
-#                         channels, email and sms)
+#                         updated_at windows; one entry below covers every
+#                         channel: email, sms, mobile_push)
 #   GET /api/metrics/    (snapshot; no cursor filter)
 #   GET /api/flows/      (cdc; S-tier 3/s, 60/m — pacing in connector)
 #   GET /api/segments/   (cdc; greater-than only, one second below the cursor)
@@ -136,9 +136,12 @@ endpoints:
   # for campaigns (``MAX_PAGE_SIZE['campaigns'] = 0``), but the spec
   # still declares ``page[size]`` as ``ignore`` to be forward-compatible
   # in case a future revision starts accepting it.  ``page[cursor]`` is
-  # honored.  Also: the ``messages.channel`` filter on this revision
-  # accepts ``email`` and ``sms`` only — not ``mobile_push``.  See
-  # CAMPAIGN_CHANNELS in klaviyo_schemas.py for the active set.
+  # honored.  The connector reads ``email``, ``sms`` and (from revision
+  # 2025-01-15) ``mobile_push``; see ``campaign_channels`` in
+  # klaviyo_schemas.py.  The ``messages.channel`` filter is ignored
+  # here, so in simulate mode every channel's request returns the whole
+  # corpus and each campaign is read once per channel; the channel
+  # filter itself is checked in test_klaviyo_reads.py.
   - path: "/api/campaigns/"
     method: GET
     corpus: campaigns

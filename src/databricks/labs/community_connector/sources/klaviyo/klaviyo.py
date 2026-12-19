@@ -48,7 +48,7 @@ from databricks.labs.community_connector.interface import (
 # later (``pyproject.toml``); update this import if it moves.
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (
-    CAMPAIGN_CHANNELS,
+    campaign_channels,
     CAMPAIGNS_MAX_WINDOWS_PER_BATCH,
     CAMPAIGNS_WINDOW_SECONDS,
     CURSOR_FIELD,
@@ -175,11 +175,11 @@ def _json_encode_columns(row: dict, columns: tuple[str, ...]) -> dict:
     return {**row, **encoded} if encoded else row
 
 
-def _campaign_window_parts(window: dict) -> list[dict]:
+def _campaign_window_parts(window: dict, channels: tuple[str, ...]) -> list[dict]:
     """The ``campaigns`` partitions for one window: one per channel."""
     return [
         {"channel": channel, "since": window["start"], "until": window["end"]}
-        for channel in CAMPAIGN_CHANNELS
+        for channel in channels
     ]
 
 
@@ -207,17 +207,19 @@ def _read_windows_until_limit(
     return rows, None
 
 
-def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str], bool]:
-    """Unpack ``(cursor, seen_ids, drained)`` from a cursor offset."""
+def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str]]:
+    """Unpack ``(cursor, seen_ids)`` from a cursor-walk offset."""
     state = state or {}
-    return state.get("cursor"), frozenset(state.get("seen_ids") or []), bool(state.get("drained"))
+    return state.get("cursor"), frozenset(state.get("seen_ids") or [])
 
 
-def _next_cursor_state(
-    new_rows: list[dict], cursor_field: str, state: dict | None, drained: bool
-) -> dict:
-    """Offset after emitting ``new_rows`` (ascending) on top of ``state``."""
-    cursor, seen, _ = _cursor_state(state)
+def _next_cursor_state(new_rows: list[dict], cursor_field: str, state: dict | None) -> dict:
+    """Offset after emitting ``new_rows`` (ascending) on top of ``state``.
+
+    ``{}`` while nothing has been read, so an empty table's offset does
+    not change and the read ends at once.
+    """
+    cursor, seen = _cursor_state(state)
     if new_rows:
         last = new_rows[-1][cursor_field]
         last_dt = _parse_iso(last)
@@ -232,11 +234,9 @@ def _next_cursor_state(
                 len(seen),
                 cursor,
             )
-    out: dict[str, Any] = {"drained": drained}
-    if cursor is not None:
-        out["cursor"] = cursor
-        out["seen_ids"] = sorted(seen)
-    return out
+    if cursor is None:
+        return {}
+    return {"cursor": cursor, "seen_ids": sorted(seen)}
 
 
 class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -269,6 +269,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         self._api_key = api_key
         self._api_revision = options.get("api_revision") or DEFAULT_API_REVISION
+        self._campaign_channels = campaign_channels(self._api_revision)
 
         self._session = requests.Session()
         self._session.headers.update(
@@ -341,7 +342,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
           which we use to split the cursor range into windows.
         * ``campaigns`` — split by 30-day ``updated_at`` window and by
           channel (the API requires a ``messages.channel`` filter; see
-          ``CAMPAIGN_CHANNELS``); each partition is one window of one
+          ``campaign_channels``); each partition is one window of one
           channel.
 
         Every other table falls back to the single-driver
@@ -475,13 +476,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         first, so the walk stops at the first row at or past the init
         time instead of reading the remaining pages.
         """
-        cursor, seen, _ = _cursor_state(state)
+        cursor, seen = _cursor_state(state)
         cursor_dt = _parse_iso(cursor) if cursor else None
         init_dt = _parse_iso(self._init_ts)
         rows: list[dict] = []
         skipped = 0
         pacer = self._pacer(label)
-        drained = True
         for raw in paginate_get(self._session, url, params, label, pacer=pacer):
             row = transform(raw)
             stamp = _try_parse_iso(row.get(cursor_field))
@@ -498,7 +498,6 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 raise RuntimeError(f"Klaviyo returned {label} out of {cursor_field} order")
             rows.append(row)
             if len(rows) >= max_records:
-                drained = False
                 break
         _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
         _LOG.info(
@@ -508,7 +507,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             cursor,
             self._init_ts,
         )
-        return rows, _next_cursor_state(rows, cursor_field, state, drained=drained)
+        return rows, _next_cursor_state(rows, cursor_field, state)
 
     def _cursor_filter(self, table_name: str, lower: str | None) -> list[str]:
         """Server-side filter parts: a superset of the rows still needed.
@@ -542,7 +541,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         """Single-driver incremental read for the single-cursor tables."""
-        cursor, _, _ = _cursor_state(start_offset)
+        cursor, _ = _cursor_state(start_offset)
         params = self._initial_params(table_name, table_options)
         params["sort"] = CURSOR_FIELD[table_name]
         filters = self._cursor_filter(table_name, cursor)
@@ -766,7 +765,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """The oldest ``updated_at`` across channels (one request each, cached)."""
         if not hasattr(self, "_oldest_campaign"):
             stamps = []
-            for channel in CAMPAIGN_CHANNELS:
+            for channel in self._campaign_channels:
                 params = self._campaign_params({}, channel, None, self._init_ts)
                 pages = paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns")
                 first = next(iter(pages), None)
@@ -813,7 +812,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return [
             part
             for window in _time_windows(start, end, CAMPAIGNS_WINDOW_SECONDS)
-            for part in _campaign_window_parts(window)
+            for part in _campaign_window_parts(window, self._campaign_channels)
         ]
 
     def _read_campaigns(
@@ -822,7 +821,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """Single-driver campaigns read: the streaming partitions, in order.
 
         Same offset and partitions as the partitioned path.  Stops after
-        the window (both channels) that reaches ``max_records_per_batch``
+        the window (every channel) that reaches ``max_records_per_batch``
         and returns that window's end as the offset.  A campaign belongs
         to exactly one channel.
         """
@@ -834,7 +833,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             return iter([]), end_offset
 
         def read_window(window: dict) -> Iterator[dict]:
-            for part in _campaign_window_parts(window):
+            for part in _campaign_window_parts(window, self._campaign_channels):
                 yield from self._read_campaigns_partition(part, table_options)
 
         rows, stopped_at = _read_windows_until_limit(

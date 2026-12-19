@@ -766,16 +766,34 @@ def register_lakeflow_source(spark):
         ]
     )
 
+    # campaigns.send_strategy.options (revision 2025-01-15 and later; static only)
+    CAMPAIGN_SEND_STRATEGY_OPTIONS_STRUCT = StructType(
+        [
+            StructField("is_local", BooleanType(), True),
+            StructField("send_past_recipients_immediately", BooleanType(), True),
+        ]
+    )
+
     # campaigns.send_strategy
     #
-    # Verified live: ``send_strategy`` is a discriminated container, not a
-    # flat ``{method, datetime}`` pair.  ``method`` selects one of
-    # ``options_static`` / ``options_throttled`` / ``options_sto``; the
-    # inactive options are present but set to null.  This matches the
-    # 2024-10-15 response shape exactly.
+    # The shape depends on the revision, and ``api_revision`` can be pinned,
+    # so this struct holds both; each revision fills its own fields and
+    # leaves the others null.
+    #
+    # * 2024-10-15 (verified live): ``method`` selects one of
+    #   ``options_static`` / ``options_throttled`` / ``options_sto``; the
+    #   inactive ones are present but null.
+    # * 2026-07-15 (verified live, and Klaviyo's OpenAPI spec for that
+    #   revision): flat by method — ``datetime`` (static, throttled),
+    #   ``options`` (static: ``is_local``, ``send_past_recipients_immediately``),
+    #   ``throttle_percentage`` (throttled) and ``date`` (smart_send_time).
     CAMPAIGN_SEND_STRATEGY_STRUCT = StructType(
         [
             StructField("method", StringType(), True),
+            StructField("datetime", StringType(), True),
+            StructField("date", StringType(), True),
+            StructField("throttle_percentage", LongType(), True),
+            StructField("options", CAMPAIGN_SEND_STRATEGY_OPTIONS_STRUCT, True),
             StructField(
                 "options_static",
                 CAMPAIGN_SEND_STRATEGY_OPTIONS_STATIC_STRUCT,
@@ -1093,6 +1111,20 @@ def register_lakeflow_source(spark):
     # filter takes ``mobile_push`` too.  Revision 2026-10-15 drops the channel
     # filter (omnichannel campaigns); moving to it needs a campaigns rewrite.
     CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms", "mobile_push")
+
+    # The first revision whose campaigns filter accepts ``mobile_push``.
+    PUSH_CAMPAIGNS_REVISION = "2025-01-15"
+
+
+    def campaign_channels(revision: str) -> tuple[str, ...]:
+        """The channels to read on ``revision`` (``YYYY-MM-DD``, maybe ``.pre``).
+
+        A pinned revision before ``PUSH_CAMPAIGNS_REVISION`` rejects
+        ``mobile_push`` with HTTP 400, so it reads ``email`` and ``sms`` only.
+        """
+        if revision[:10] < PUSH_CAMPAIGNS_REVISION:
+            return tuple(c for c in CAMPAIGN_CHANNELS if c != "mobile_push")
+        return CAMPAIGN_CHANNELS
 
     # Per-table cursor field (after flattening), derived from
     # ``TABLE_METADATA`` so the two cannot drift.  Requests sort by the same
@@ -1575,11 +1607,11 @@ def register_lakeflow_source(spark):
         return {**row, **encoded} if encoded else row
 
 
-    def _campaign_window_parts(window: dict) -> list[dict]:
+    def _campaign_window_parts(window: dict, channels: tuple[str, ...]) -> list[dict]:
         """The ``campaigns`` partitions for one window: one per channel."""
         return [
             {"channel": channel, "since": window["start"], "until": window["end"]}
-            for channel in CAMPAIGN_CHANNELS
+            for channel in channels
         ]
 
 
@@ -1607,17 +1639,19 @@ def register_lakeflow_source(spark):
         return rows, None
 
 
-    def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str], bool]:
-        """Unpack ``(cursor, seen_ids, drained)`` from a cursor offset."""
+    def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str]]:
+        """Unpack ``(cursor, seen_ids)`` from a cursor-walk offset."""
         state = state or {}
-        return state.get("cursor"), frozenset(state.get("seen_ids") or []), bool(state.get("drained"))
+        return state.get("cursor"), frozenset(state.get("seen_ids") or [])
 
 
-    def _next_cursor_state(
-        new_rows: list[dict], cursor_field: str, state: dict | None, drained: bool
-    ) -> dict:
-        """Offset after emitting ``new_rows`` (ascending) on top of ``state``."""
-        cursor, seen, _ = _cursor_state(state)
+    def _next_cursor_state(new_rows: list[dict], cursor_field: str, state: dict | None) -> dict:
+        """Offset after emitting ``new_rows`` (ascending) on top of ``state``.
+
+        ``{}`` while nothing has been read, so an empty table's offset does
+        not change and the read ends at once.
+        """
+        cursor, seen = _cursor_state(state)
         if new_rows:
             last = new_rows[-1][cursor_field]
             last_dt = _parse_iso(last)
@@ -1632,11 +1666,9 @@ def register_lakeflow_source(spark):
                     len(seen),
                     cursor,
                 )
-        out: dict[str, Any] = {"drained": drained}
-        if cursor is not None:
-            out["cursor"] = cursor
-            out["seen_ids"] = sorted(seen)
-        return out
+        if cursor is None:
+            return {}
+        return {"cursor": cursor, "seen_ids": sorted(seen)}
 
 
     class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
@@ -1669,6 +1701,7 @@ def register_lakeflow_source(spark):
 
             self._api_key = api_key
             self._api_revision = options.get("api_revision") or DEFAULT_API_REVISION
+            self._campaign_channels = campaign_channels(self._api_revision)
 
             self._session = requests.Session()
             self._session.headers.update(
@@ -1741,7 +1774,7 @@ def register_lakeflow_source(spark):
               which we use to split the cursor range into windows.
             * ``campaigns`` — split by 30-day ``updated_at`` window and by
               channel (the API requires a ``messages.channel`` filter; see
-              ``CAMPAIGN_CHANNELS``); each partition is one window of one
+              ``campaign_channels``); each partition is one window of one
               channel.
 
             Every other table falls back to the single-driver
@@ -1875,13 +1908,12 @@ def register_lakeflow_source(spark):
             first, so the walk stops at the first row at or past the init
             time instead of reading the remaining pages.
             """
-            cursor, seen, _ = _cursor_state(state)
+            cursor, seen = _cursor_state(state)
             cursor_dt = _parse_iso(cursor) if cursor else None
             init_dt = _parse_iso(self._init_ts)
             rows: list[dict] = []
             skipped = 0
             pacer = self._pacer(label)
-            drained = True
             for raw in paginate_get(self._session, url, params, label, pacer=pacer):
                 row = transform(raw)
                 stamp = _try_parse_iso(row.get(cursor_field))
@@ -1898,7 +1930,6 @@ def register_lakeflow_source(spark):
                     raise RuntimeError(f"Klaviyo returned {label} out of {cursor_field} order")
                 rows.append(row)
                 if len(rows) >= max_records:
-                    drained = False
                     break
             _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
             _LOG.info(
@@ -1908,7 +1939,7 @@ def register_lakeflow_source(spark):
                 cursor,
                 self._init_ts,
             )
-            return rows, _next_cursor_state(rows, cursor_field, state, drained=drained)
+            return rows, _next_cursor_state(rows, cursor_field, state)
 
         def _cursor_filter(self, table_name: str, lower: str | None) -> list[str]:
             """Server-side filter parts: a superset of the rows still needed.
@@ -1942,7 +1973,7 @@ def register_lakeflow_source(spark):
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             """Single-driver incremental read for the single-cursor tables."""
-            cursor, _, _ = _cursor_state(start_offset)
+            cursor, _ = _cursor_state(start_offset)
             params = self._initial_params(table_name, table_options)
             params["sort"] = CURSOR_FIELD[table_name]
             filters = self._cursor_filter(table_name, cursor)
@@ -2166,7 +2197,7 @@ def register_lakeflow_source(spark):
             """The oldest ``updated_at`` across channels (one request each, cached)."""
             if not hasattr(self, "_oldest_campaign"):
                 stamps = []
-                for channel in CAMPAIGN_CHANNELS:
+                for channel in self._campaign_channels:
                     params = self._campaign_params({}, channel, None, self._init_ts)
                     pages = paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns")
                     first = next(iter(pages), None)
@@ -2213,7 +2244,7 @@ def register_lakeflow_source(spark):
             return [
                 part
                 for window in _time_windows(start, end, CAMPAIGNS_WINDOW_SECONDS)
-                for part in _campaign_window_parts(window)
+                for part in _campaign_window_parts(window, self._campaign_channels)
             ]
 
         def _read_campaigns(
@@ -2222,7 +2253,7 @@ def register_lakeflow_source(spark):
             """Single-driver campaigns read: the streaming partitions, in order.
 
             Same offset and partitions as the partitioned path.  Stops after
-            the window (both channels) that reaches ``max_records_per_batch``
+            the window (every channel) that reaches ``max_records_per_batch``
             and returns that window's end as the offset.  A campaign belongs
             to exactly one channel.
             """
@@ -2234,7 +2265,7 @@ def register_lakeflow_source(spark):
                 return iter([]), end_offset
 
             def read_window(window: dict) -> Iterator[dict]:
-                for part in _campaign_window_parts(window):
+                for part in _campaign_window_parts(window, self._campaign_channels):
                     yield from self._read_campaigns_partition(part, table_options)
 
             rows, stopped_at = _read_windows_until_limit(

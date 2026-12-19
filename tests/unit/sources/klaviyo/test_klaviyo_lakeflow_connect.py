@@ -5,7 +5,7 @@ no network) — pulled from
 ``src/databricks/labs/community_connector/source_simulator/specs/klaviyo/``.
 
 Live-mode runs against the real Klaviyo API via env vars:
-``CONNECTOR_TEST_MODE=record CONNECTOR_TEST_CONFIG_JSON='{"api_key":...,
+``CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_JSON='{"api_key":...,
 "api_revision":...}' pytest tests/unit/sources/klaviyo/``
 """
 

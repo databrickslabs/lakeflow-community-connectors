@@ -145,16 +145,34 @@ CAMPAIGN_SEND_STRATEGY_OPTIONS_STO_STRUCT = StructType(
     ]
 )
 
+# campaigns.send_strategy.options (revision 2025-01-15 and later; static only)
+CAMPAIGN_SEND_STRATEGY_OPTIONS_STRUCT = StructType(
+    [
+        StructField("is_local", BooleanType(), True),
+        StructField("send_past_recipients_immediately", BooleanType(), True),
+    ]
+)
+
 # campaigns.send_strategy
 #
-# Verified live: ``send_strategy`` is a discriminated container, not a
-# flat ``{method, datetime}`` pair.  ``method`` selects one of
-# ``options_static`` / ``options_throttled`` / ``options_sto``; the
-# inactive options are present but set to null.  This matches the
-# 2024-10-15 response shape exactly.
+# The shape depends on the revision, and ``api_revision`` can be pinned,
+# so this struct holds both; each revision fills its own fields and
+# leaves the others null.
+#
+# * 2024-10-15 (verified live): ``method`` selects one of
+#   ``options_static`` / ``options_throttled`` / ``options_sto``; the
+#   inactive ones are present but null.
+# * 2026-07-15 (verified live, and Klaviyo's OpenAPI spec for that
+#   revision): flat by method — ``datetime`` (static, throttled),
+#   ``options`` (static: ``is_local``, ``send_past_recipients_immediately``),
+#   ``throttle_percentage`` (throttled) and ``date`` (smart_send_time).
 CAMPAIGN_SEND_STRATEGY_STRUCT = StructType(
     [
         StructField("method", StringType(), True),
+        StructField("datetime", StringType(), True),
+        StructField("date", StringType(), True),
+        StructField("throttle_percentage", LongType(), True),
+        StructField("options", CAMPAIGN_SEND_STRATEGY_OPTIONS_STRUCT, True),
         StructField(
             "options_static",
             CAMPAIGN_SEND_STRATEGY_OPTIONS_STATIC_STRUCT,
@@ -472,6 +490,20 @@ CAMPAIGNS_MAX_WINDOWS_PER_BATCH = 12
 # filter takes ``mobile_push`` too.  Revision 2026-10-15 drops the channel
 # filter (omnichannel campaigns); moving to it needs a campaigns rewrite.
 CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms", "mobile_push")
+
+# The first revision whose campaigns filter accepts ``mobile_push``.
+PUSH_CAMPAIGNS_REVISION = "2025-01-15"
+
+
+def campaign_channels(revision: str) -> tuple[str, ...]:
+    """The channels to read on ``revision`` (``YYYY-MM-DD``, maybe ``.pre``).
+
+    A pinned revision before ``PUSH_CAMPAIGNS_REVISION`` rejects
+    ``mobile_push`` with HTTP 400, so it reads ``email`` and ``sms`` only.
+    """
+    if revision[:10] < PUSH_CAMPAIGNS_REVISION:
+        return tuple(c for c in CAMPAIGN_CHANNELS if c != "mobile_push")
+    return CAMPAIGN_CHANNELS
 
 # Per-table cursor field (after flattening), derived from
 # ``TABLE_METADATA`` so the two cannot drift.  Requests sort by the same

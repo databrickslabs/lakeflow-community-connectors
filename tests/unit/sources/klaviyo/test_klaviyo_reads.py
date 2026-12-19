@@ -833,3 +833,98 @@ def test_pacer_holds_to_sixty_calls_a_minute(monkeypatch):
     # Assert: the 61st call waits until the first leaves the 60 s window.
     assert len(slept) == 1
     assert slept[0] == pytest.approx(60.0 - 60 * 0.4, abs=0.05)
+
+
+# --------------------------------------------------------------------------- #
+# Code review: send_strategy on each revision, channels by revision, empty tables
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("send_strategy", "expected"),
+    [
+        # 2024-10-15 (verified live).
+        (
+            {
+                "method": "static",
+                "options_static": {
+                    "datetime": "2026-01-10T15:32:00+00:00",
+                    "is_local": True,
+                    "send_past_recipients_immediately": True,
+                },
+                "options_throttled": None,
+                "options_sto": None,
+            },
+            {"options_static.datetime": "2026-01-10T15:32:00+00:00"},
+        ),
+        # 2026-07-15 static (verified live).
+        (
+            {
+                "method": "static",
+                "datetime": "2026-01-10T15:32:00+00:00",
+                "options": {"is_local": True, "send_past_recipients_immediately": True},
+            },
+            {"datetime": "2026-01-10T15:32:00+00:00", "options.is_local": True},
+        ),
+        # 2026-07-15 throttled and smart send time (Klaviyo's OpenAPI spec).
+        (
+            {"method": "throttled", "datetime": "2026-01-10T15:32:00+00:00", "throttle_percentage": 10},
+            {"throttle_percentage": 10},
+        ),
+        ({"method": "smart_send_time", "date": "2026-01-10"}, {"date": "2026-01-10"}),
+    ],
+)
+def test_send_strategy_of_each_revision_lands_in_the_schema(send_strategy, expected):
+    # Arrange
+    from databricks.labs.community_connector.libs.utils import (  # pylint: disable=import-outside-toplevel
+        parse_value,
+    )
+
+    field = _connector().get_table_schema("campaigns", {})["send_strategy"].dataType
+
+    # Act
+    row = parse_value(send_strategy, field).asDict(recursive=True)
+
+    # Assert: every value from the response is kept, none comes back null.
+    for path, value in expected.items():
+        got = row
+        for part in path.split("."):
+            got = got[part]
+        assert got == value
+    assert row["method"] == send_strategy["method"]
+
+
+@pytest.mark.parametrize(
+    ("revision", "channels"),
+    [
+        ("2024-10-15", ["email", "sms"]),
+        ("2024-10-15.pre", ["email", "sms"]),
+        ("2025-01-15", ["email", "sms", "mobile_push"]),
+        ("2026-07-15", ["email", "sms", "mobile_push"]),
+    ],
+)
+def test_mobile_push_is_read_only_on_revisions_that_accept_it(monkeypatch, revision, channels):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated_at"))
+    connector = kmod.KlaviyoLakeflowConnect({"api_key": "pk_test", "api_revision": revision})
+    connector._init_ts = INIT_TS  # pylint: disable=protected-access
+
+    # Act
+    parts = connector.get_partitions(
+        "campaigns", {}, {"cursor": "2026-05-01T00:00:00Z"}, {"cursor": INIT_TS}
+    )
+
+    # Assert
+    assert [p["channel"] for p in parts] == channels
+
+
+def test_an_empty_cursor_walk_table_settles_on_its_first_read(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated"))
+
+    # Act
+    records, offset = _connector().read_table("profiles", {}, {})
+
+    # Assert: no new offset, so the read ends without a second request.
+    assert not list(records)
+    assert offset == {}

@@ -672,13 +672,18 @@ sort=updated_at
 | `attributes.tracking_options.custom_tracking_params` | array of objects (nullable) | One entry per tracking param. Each has `type` (`"static"` or `"dynamic"`), `value`, and `name` (only present on dynamic entries). Older docs name this `utm_params`. |
 | `attributes.tracking_options.is_tracking_clicks` | boolean (nullable) | |
 | `attributes.tracking_options.is_tracking_opens` | boolean (nullable) | |
-| `attributes.send_strategy.method` | enum (nullable) | `static`, `throttled`, `smart_send_time` — discriminates which `options_*` sub-object below is populated. |
-| `attributes.send_strategy.options_static.datetime` | datetime (nullable) | Populated when `method = static`. Other `options_*` fields are `null` in this case. |
-| `attributes.send_strategy.options_static.is_local` | boolean (nullable) | |
-| `attributes.send_strategy.options_static.send_past_recipients_immediately` | boolean (nullable) | |
-| `attributes.send_strategy.options_throttled.datetime` | datetime (nullable) | Populated when `method = throttled`. |
-| `attributes.send_strategy.options_throttled.throttle_percentage` | integer (nullable) | |
-| `attributes.send_strategy.options_sto.date` | string (nullable) | Populated when `method = smart_send_time`. |
+| `attributes.send_strategy.method` | enum (nullable) | `static`, `throttled`, `smart_send_time`, `immediate`, … The other fields depend on the revision; the connector's schema holds both shapes and each revision fills its own. |
+| `attributes.send_strategy.datetime` | datetime (nullable) | Revision `2025-01-15`+: set when `method` is `static` or `throttled`. |
+| `attributes.send_strategy.options.is_local` | boolean (nullable) | Revision `2025-01-15`+, `static` only. |
+| `attributes.send_strategy.options.send_past_recipients_immediately` | boolean (nullable) | Revision `2025-01-15`+, `static` only. |
+| `attributes.send_strategy.throttle_percentage` | integer (nullable) | Revision `2025-01-15`+, `throttled` only. |
+| `attributes.send_strategy.date` | string (nullable) | Revision `2025-01-15`+, `smart_send_time` only. |
+| `attributes.send_strategy.options_static.datetime` | datetime (nullable) | Revision `2024-10-15`: populated when `method = static`. Other `options_*` fields are null. |
+| `attributes.send_strategy.options_static.is_local` | boolean (nullable) | Revision `2024-10-15`. |
+| `attributes.send_strategy.options_static.send_past_recipients_immediately` | boolean (nullable) | Revision `2024-10-15`. |
+| `attributes.send_strategy.options_throttled.datetime` | datetime (nullable) | Revision `2024-10-15`: populated when `method = throttled`. |
+| `attributes.send_strategy.options_throttled.throttle_percentage` | integer (nullable) | Revision `2024-10-15`. |
+| `attributes.send_strategy.options_sto.date` | string (nullable) | Revision `2024-10-15`: populated when `method = smart_send_time`. |
 | `attributes.created_at` | datetime | ISO 8601 |
 | `attributes.scheduled_at` | datetime (nullable) | ISO 8601 |
 | `attributes.updated_at` | datetime | ISO 8601; **cursor field** |
