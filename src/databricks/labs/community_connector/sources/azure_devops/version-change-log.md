@@ -21,7 +21,8 @@ Newest releases first. Versions match `version` in `sources/azure_devops/pyproje
 
 ### Upgrade instructions
 - `workitems`: no action required. Its affected runs stopped on the first batch, before landing data.
-- `workitem_revisions`: if a 0.2.0 run of this table failed with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`, the run before it had appended every revision, and 0.2.1 appends them again. Run a full refresh of `workitem_revisions` after the upgrade, or deduplicate it on `id` and `rev`.
+- `workitem_revisions`: if a 0.2.0 run of this table failed with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`, the run before it had appended every revision, and 0.2.1 appends them again. No full refresh is needed: deduplicate the table on `id` and `rev` (for example, keep one row per `id`, `rev`).
+- `workitem_revisions` now stops with a clear error if a batch for any project returns revisions with no `continuationToken` (top-level or in `nextLink`). The run fails before the offset moves, so no rows are lost; set the `project` option to read the other projects meanwhile, and report the response shape.
 
 ### Rollback
 - Downgrading to 0.2.0 brings back both aborts.
