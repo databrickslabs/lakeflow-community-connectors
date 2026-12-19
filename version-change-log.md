@@ -6,6 +6,7 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 
 ### Changes
 - `find_data_source()` and `register()` resolve connectors declared as `lakeflow.connectors` entry points before the in-tree `sources/<name>` package, so connectors can be shipped as separate wheels.
+- Resolving an entry point registers the connector's package and the framework's `sparkpds`, `interface` and `libs` subpackages for pickling by value for the whole process (this changes process-wide `cloudpickle` state); in-tree `sources.*` classes are not affected. An info message names the distribution and version that served the source, and a warning is logged when an entry point overrides an in-tree source.
 
 ### Compatibility
 - Connectors under `sources/` keep working unchanged; the in-tree lookup remains the fallback.

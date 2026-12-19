@@ -1,4 +1,5 @@
 import importlib
+import os
 import sys
 import types
 
@@ -11,7 +12,10 @@ from databricks.labs.community_connector.sparkpds.lakeflow_datasource import Lak
 from pyspark.sql.datasource import DataSource
 
 
+import databricks.labs.community_connector.libs  # noqa: F401  (ensure it is in sys.modules)
+
 FRAMEWORK_PKG = "databricks.labs.community_connector"
+FRAMEWORK_WORKER_PKGS = {f"{FRAMEWORK_PKG}.{p}" for p in ("sparkpds", "interface", "libs")}
 
 
 @pytest.fixture
@@ -171,7 +175,8 @@ def test_find_data_source_resolves_entry_point(
         assert registry.find_data_source(source_name) is _EpDataSource
 
     # The connector's package and the framework are shipped to workers by value.
-    assert FRAMEWORK_PKG in _names(registered_by_value)
+    assert FRAMEWORK_WORKER_PKGS <= set(_names(registered_by_value))
+    assert FRAMEWORK_PKG not in _names(registered_by_value)
 
     warnings = _registry_warnings(caplog)
     if overrides_in_tree:
@@ -245,7 +250,7 @@ def test_register_by_name_uses_entry_point_without_merged_module(registered_by_v
     with _patch_entry_points([_fake_entry_point(_EpDataSource)]), \
             patch.object(registry, "_get_register_function") as mock_get_reg:
         registry.register(mock_spark, "my_source")
-    assert FRAMEWORK_PKG in _names(registered_by_value)
+    assert FRAMEWORK_WORKER_PKGS <= set(_names(registered_by_value))
     mock_spark.dataSource.register.assert_called_once_with(_EpDataSource)
     mock_get_reg.assert_not_called()
 
@@ -273,7 +278,7 @@ def test_entry_point_discovery_with_real_distribution_metadata(
     ds = registry.find_data_source("ep_real")
     assert ds.__name__ == "RealDataSource"
     assert issubclass(ds, LakeflowSource)
-    assert sorted(_names(registered_by_value)) == sorted(["ep_real_pkg", FRAMEWORK_PKG])
+    assert set(_names(registered_by_value)) == {"ep_real_pkg"} | FRAMEWORK_WORKER_PKGS
 
 
 def _make_modules(monkeypatch, modules):
@@ -306,20 +311,14 @@ def _make_modules(monkeypatch, modules):
             id="plain-top-level-package",
         ),
         pytest.param("ghost.mod", {}, None, id="module-not-in-sys-modules"),
-        pytest.param(  # the deduplication of connector root and framework root
-            f"{FRAMEWORK_PKG}.sources.foo", {}, FRAMEWORK_PKG, id="inside-framework-package",
+        pytest.param(  # in-tree connectors are not registered by value
+            f"{FRAMEWORK_PKG}.sources.foo", {}, None, id="inside-framework-package",
         ),
     ],
 )
 def test_pickle_by_value_registers_expected_roots(
     module_name, fake_modules, expected_root, monkeypatch, registered_by_value
 ):
-    # Keep the real "databricks" / "databricks.labs" out of the equation if the
-    # install layout gives them no __file__.
-    for shared in ("databricks", "databricks.labs"):
-        if shared in fake_modules and not getattr(sys.modules.get(shared), "__file__", None):
-            continue
-        fake_modules.pop(shared, None)
     _make_modules(monkeypatch, fake_modules)
 
     source_cls = type(
@@ -328,10 +327,19 @@ def test_pickle_by_value_registers_expected_roots(
     )
     registry._pickle_by_value(source_cls)
 
-    expected = {FRAMEWORK_PKG} | ({expected_root} if expected_root else set())
+    expected = FRAMEWORK_WORKER_PKGS | ({expected_root} if expected_root else set())
     names = _names(registered_by_value)
     assert set(names) == expected
     assert len(names) == len(expected)  # no duplicate registrations
+
+
+def test_find_data_source_logs_resolving_distribution(registered_by_value, caplog):
+    ep = _fake_entry_point(_EpDataSource, dist_name="my-dist")
+    ep.dist.version = "1.2.3"
+    with _patch_entry_points([ep]), caplog.at_level("INFO", logger=registry.logger.name):
+        registry.find_data_source("nonexistent_source_xyz")
+    infos = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert any("my-dist" in m and "1.2.3" in m for m in infos)
 
 
 def test_pickle_by_value_survives_package_removal(tmp_path, monkeypatch):
@@ -350,10 +358,66 @@ def test_pickle_by_value_survives_package_removal(tmp_path, monkeypatch):
             payload = cloudpickle.dumps(module.Conn)
         finally:
             cloudpickle.unregister_pickle_by_value(module)
-            cloudpickle.unregister_pickle_by_value(sys.modules[FRAMEWORK_PKG])
+            for name in FRAMEWORK_WORKER_PKGS:
+                cloudpickle.unregister_pickle_by_value(sys.modules[name])
             sys.modules.pop("byval_pkg", None)
 
     importlib.invalidate_caches()
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("byval_pkg")
     assert cloudpickle.loads(payload)().hello() == "hi"
+
+
+_DUMP_SCRIPT = """
+import sys
+from pyspark import cloudpickle
+from databricks.labs.community_connector.sparkpds import registry
+from byval_src import SrcDataSource
+
+registry._pickle_by_value(SrcDataSource)
+open(sys.argv[1], "wb").write(cloudpickle.dumps(SrcDataSource))
+"""
+
+_LOAD_SCRIPT = """
+import sys
+import importlib.abc
+
+class _Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.startswith("databricks.labs.community_connector") or name == "byval_src":
+            raise ModuleNotFoundError(f"blocked: {name}")
+
+sys.modules.pop("byval_src", None)
+for mod in [m for m in sys.modules if m.startswith("databricks.labs.community_connector")]:
+    del sys.modules[mod]
+sys.meta_path.insert(0, _Block())
+
+from pyspark import cloudpickle
+cls = cloudpickle.loads(open(sys.argv[1], "rb").read())
+assert cls.__name__ == "SrcDataSource"
+assert cls._lakeflow_connect_cls.__name__ == "SrcConnect"
+assert [c.__name__ for c in cls.__mro__ if c.__name__ == "LakeflowSource"]
+"""
+
+
+def test_pickle_by_value_round_trips_lakeflow_source_without_framework(tmp_path):
+    """A real LakeflowSource subclass loads in a process that cannot import the framework."""
+    import subprocess
+
+    (tmp_path / "byval_src.py").write_text(
+        "from databricks.labs.community_connector.interface import LakeflowConnect\n"
+        "from databricks.labs.community_connector.sparkpds import LakeflowSource\n"
+        "class SrcConnect(LakeflowConnect):\n"
+        "    pass\n"
+        "class SrcDataSource(LakeflowSource):\n"
+        "    _lakeflow_connect_cls = SrcConnect\n"
+    )
+    payload = tmp_path / "payload.pkl"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
+    for script in (_DUMP_SCRIPT, _LOAD_SCRIPT):
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(payload)],
+            env=env, capture_output=True, text=True, check=False,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr

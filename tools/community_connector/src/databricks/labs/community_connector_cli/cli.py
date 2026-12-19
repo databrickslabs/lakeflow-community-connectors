@@ -1066,8 +1066,13 @@ def _build_connector_wheel(source_dir: Path, outdir: Path, debug: bool) -> Path:
     return wheels[-1]
 
 
+# Must match ``ENTRY_POINT_GROUP`` in
+# ``databricks.labs.community_connector.sparkpds.registry`` (this CLI does not import it).
+ENTRY_POINT_GROUP = "lakeflow.connectors"
+
+
 def _wheel_declares_entry_point(zf: zipfile.ZipFile, source_name: str) -> bool:
-    """True if the wheel registers ``source_name`` in ``lakeflow.connectors``."""
+    """True if the wheel registers ``source_name`` in the ``ENTRY_POINT_GROUP`` group."""
     for name in zf.namelist():
         if name.count("/") != 1 or not name.endswith(".dist-info/entry_points.txt"):
             continue
@@ -1077,7 +1082,7 @@ def _wheel_declares_entry_point(zf: zipfile.ZipFile, source_name: str) -> bool:
             parser.read_string(zf.read(name).decode("utf-8"))
         except (configparser.Error, UnicodeDecodeError):
             continue
-        if parser.has_option("lakeflow.connectors", source_name):
+        if parser.has_option(ENTRY_POINT_GROUP, source_name):
             return True
     return False
 
@@ -1122,6 +1127,29 @@ def _validate_framework_wheel(wheel_path: Path) -> None:
             f"'{expected_prefix}'. Check the root pyproject.toml."
         )
 
+    _warn_if_framework_wheel_too_old(wheel_path)
+
+
+_MIN_ENTRY_POINT_FRAMEWORK = (0, 3, 0)
+
+
+def _framework_wheel_version(wheel_path: Path) -> Optional[tuple]:
+    """Return the ``(major, minor, patch)`` version in the wheel's filename, if parseable."""
+    match = re.match(r"^[^-]+-(\d+)\.(\d+)\.(\d+)", wheel_path.name)
+    return tuple(int(g) for g in match.groups()) if match else None
+
+
+def _warn_if_framework_wheel_too_old(wheel_path: Path) -> None:
+    """Entry-point connectors are only discovered by framework >= 0.3.0."""
+    version = _framework_wheel_version(wheel_path)
+    if version is not None and version < _MIN_ENTRY_POINT_FRAMEWORK:
+        minimum = ".".join(map(str, _MIN_ENTRY_POINT_FRAMEWORK))
+        click.echo(
+            f"  ⚠️  Framework wheel {wheel_path.name} is older than {minimum}. It cannot "
+            f"discover connectors declared as '{ENTRY_POINT_GROUP}' entry points, so such a "
+            "connector wheel will fail at pipeline run time."
+        )
+
 
 def _find_repo_root(start: Path) -> Optional[Path]:
     """Walk up from ``start`` looking for the framework's repo root.
@@ -1160,16 +1188,28 @@ def _upload_wheel(workspace_client, wheel: Path, dest_dir: str) -> str:
     return dest_path
 
 
-def _resolve_source_dir(source_name: str, source_dir: Optional[str]) -> Path:
-    """Pick the connector source dir from --source-dir or the conventional layout."""
+_PACKAGE_HINT = (
+    "Run from the repo root. For a connector outside this repo, "
+    "pass pre-built connector and framework wheels with --package."
+)
+_SOURCE_DIR_HINT = (
+    "Run from the repo root, or pass --source-dir pointing at the connector's source directory."
+)
+
+
+def _resolve_source_dir(
+    source_name: str, source_dir: Optional[str], hint: str = _PACKAGE_HINT,
+) -> Path:
+    """Pick the connector source dir from --source-dir or the conventional layout.
+
+    ``hint`` tells the user what the calling command accepts instead.
+    """
     if source_dir:
         return Path(source_dir).resolve()
     src = _find_local_source_path(source_name)
     if src is None:
         raise click.ClickException(
-            f"Could not find source directory for '{source_name}'. "
-            "Run from the repo root, or pass --source-dir explicitly. For a connector "
-            "outside this repo, pass pre-built connector and framework wheels with --package."
+            f"Could not find source directory for '{source_name}'. {hint}"
         )
     return src
 
@@ -2878,7 +2918,7 @@ def upload(
     dest_dir = _ensure_volume_directory(workspace_client, volume_path, debug)
     click.echo(f"  Destination: {dest_dir}")
 
-    src = _resolve_source_dir(source_name, source_dir)
+    src = _resolve_source_dir(source_name, source_dir, hint=_SOURCE_DIR_HINT)
     repo_root = _resolve_repo_root_for_upload(src, skip_framework, framework_wheel_path)
 
     cleanup_dir: Optional[Path] = None

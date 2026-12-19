@@ -3017,6 +3017,25 @@ class TestValidateFrameworkWheel:
             _validate_framework_wheel(bad)
 
 
+class TestFrameworkWheelVersionWarning:
+    """Entry-point connectors need framework >= 0.3.0."""
+
+    @pytest.mark.parametrize(
+        "name, warns",
+        [
+            ("lakeflow_community_connectors-0.2.0-py3-none-any.whl", True),
+            ("lakeflow_community_connectors-0.3.0-py3-none-any.whl", False),
+            ("lakeflow_community_connectors-1.0.0-py3-none-any.whl", False),
+            ("weird.whl", False),
+        ],
+    )
+    def test_warning(self, tmp_path, capsys, name, warns):
+        wheel = _make_fake_framework_wheel(tmp_path)
+        renamed = wheel.rename(tmp_path / name)
+        _validate_framework_wheel(renamed)
+        assert ("lakeflow.connectors" in capsys.readouterr().out) is warns
+
+
 class TestFindRepoRoot:
     """Tests for _find_repo_root."""
 
@@ -3322,6 +3341,8 @@ class TestUploadCommand:
 
             assert result.exit_code != 0
             assert "Could not find source directory" in result.output
+            assert "--source-dir" in result.output
+            assert "--package" not in result.output
 
     def test_upload_invalid_volume_path(self, tmp_path):
         """Malformed --volume-path raises before any network call."""

@@ -89,6 +89,12 @@ def _load_entry_point_source(source_name: str):
             source_name, ENTRY_POINT_GROUP, entry_point.value,
             entry_point.dist.name if entry_point.dist else "unknown", _BASE_PKG, source_name,
         )
+    logger.info(
+        "Resolved source '%s' from entry point %s (distribution '%s' %s).",
+        source_name, entry_point.value,
+        entry_point.dist.name if entry_point.dist else "unknown",
+        entry_point.dist.version if entry_point.dist else "?",
+    )
     _pickle_by_value(obj)
     return obj
 
@@ -96,6 +102,17 @@ def _load_entry_point_source(source_name: str):
 # pkgutil-style namespaces have a ``__file__`` and look like regular packages, but
 # pickling one by value would drag in everything under it, e.g. ``databricks.sdk``.
 _SHARED_NAMESPACES = frozenset({"databricks", "databricks.labs"})
+
+_FRAMEWORK_PKG = "databricks.labs.community_connector"
+
+# Framework subpackages that Python workers need. ``sources`` is left out on purpose:
+# cloudpickle matches parent packages, so registering the whole framework would pickle
+# every in-tree source by value for the rest of the process.
+_FRAMEWORK_WORKER_PACKAGES = (
+    f"{_FRAMEWORK_PKG}.sparkpds",
+    f"{_FRAMEWORK_PKG}.interface",
+    f"{_FRAMEWORK_PKG}.libs",
+)
 
 
 def _regular_package_root(module_name: str) -> str:
@@ -115,10 +132,15 @@ def _pickle_by_value(source_cls: type) -> None:
 
     Workers that create the data source cannot always import installed wheels, so
     classes must travel inside the pickle, as the merged ``_generated`` module's do.
+    Only the framework's worker-facing subpackages are registered, not ``sources``.
     """
     from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
 
-    roots = (_regular_package_root(source_cls.__module__), "databricks.labs.community_connector")
+    connector_root = _regular_package_root(source_cls.__module__)
+    roots = list(_FRAMEWORK_WORKER_PACKAGES)
+    # A connector inside the framework package is covered by the in-tree pickling path.
+    if connector_root != _FRAMEWORK_PKG and not connector_root.startswith(_FRAMEWORK_PKG + "."):
+        roots.insert(0, connector_root)
     for name in dict.fromkeys(roots):
         module = sys.modules.get(name)
         if module is not None:
