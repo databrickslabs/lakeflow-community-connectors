@@ -1,0 +1,156 @@
+[
+  {
+    "id": "foxtrot--pk0",
+    "name": "quebec-370",
+    "slug": "sierra-271",
+    "type": "romeo-430",
+    "capabilities": {
+      "sites": {
+        "included": 58052,
+        "used": 2484
+      },
+      "collaborators": {
+        "included": 5896,
+        "used": 59805
+      }
+    },
+    "billing_name": "mike-872",
+    "billing_email": "november-161",
+    "billing_details": "romeo-235",
+    "billing_period": "quebec-267",
+    "payment_method_id": "foxtrot-168",
+    "type_name": "foxtrot-912",
+    "type_id": "romeo-779",
+    "owner_ids": [
+      "papa-178",
+      "charlie-370"
+    ],
+    "roles_allowed": [
+      "quebec-520",
+      "hotel-843"
+    ],
+    "created_at": "2024-01-08T02:02:22Z",
+    "updated_at": "2024-01-24T05:27:11Z"
+  },
+  {
+    "id": "lima-984-pk1",
+    "name": "romeo-553",
+    "slug": "victor-890",
+    "type": "victor-614",
+    "capabilities": {
+      "sites": {
+        "included": 73100,
+        "used": 14220
+      },
+      "collaborators": {
+        "included": 21455,
+        "used": 25251
+      }
+    },
+    "billing_name": "november-328",
+    "billing_email": "papa-158",
+    "billing_details": "foxtrot-255",
+    "billing_period": "mike-554",
+    "payment_method_id": "lima-538",
+    "type_name": "bravo-364",
+    "type_id": "bravo-148",
+    "owner_ids": [
+      "foxtrot-604",
+      "xray-588"
+    ],
+    "roles_allowed": [
+      "whiskey-732"
+    ],
+    "created_at": "2024-01-31T13:21:36Z",
+    "updated_at": "2024-01-07T02:23:33Z"
+  },
+  {
+    "id": "alpha-64-pk2",
+    "name": "uniform-772",
+    "slug": "mike-619",
+    "type": "india-902",
+    "capabilities": {
+      "sites": {
+        "included": 17875,
+        "used": 86419
+      },
+      "collaborators": {
+        "included": 83747,
+        "used": 72783
+      }
+    },
+    "billing_name": "lima-978",
+    "billing_email": "charlie-523",
+    "billing_details": "alpha-383",
+    "billing_period": "kilo-569",
+    "payment_method_id": "mike-657",
+    "type_name": "quebec-682",
+    "type_id": "romeo-172",
+    "owner_ids": [
+      "tango-142"
+    ],
+    "roles_allowed": [],
+    "created_at": "2024-01-26T01:36:47Z",
+    "updated_at": "2024-01-13T06:43:41Z"
+  },
+  {
+    "id": "hotel-41-pk3",
+    "name": "foxtrot-140",
+    "slug": "lima-259",
+    "type": "hotel-158",
+    "capabilities": {
+      "sites": {
+        "included": 60702,
+        "used": 42015
+      },
+      "collaborators": {
+        "included": 66090,
+        "used": 9512
+      }
+    },
+    "billing_name": "quebec-279",
+    "billing_email": "golf-462",
+    "billing_details": "alpha-695",
+    "billing_period": "delta-206",
+    "payment_method_id": "kilo-352",
+    "type_name": "yankee-634",
+    "type_id": "kilo-497",
+    "owner_ids": [
+      "kilo-694"
+    ],
+    "roles_allowed": [
+      "juliet-371"
+    ],
+    "created_at": "2024-01-03T17:31:37Z",
+    "updated_at": "2024-01-28T00:35:37Z"
+  },
+  {
+    "id": "quebec-8-pk4",
+    "name": "yankee-659",
+    "slug": "quebec-591",
+    "type": "tango-501",
+    "capabilities": {
+      "sites": {
+        "included": 41473,
+        "used": 10872
+      },
+      "collaborators": {
+        "included": 36978,
+        "used": 93329
+      }
+    },
+    "billing_name": "uniform-748",
+    "billing_email": "victor-279",
+    "billing_details": "papa-702",
+    "billing_period": "oscar-345",
+    "payment_method_id": "alpha-952",
+    "type_name": "november-554",
+    "type_id": "yankee-442",
+    "owner_ids": [
+      "quebec-674"
+    ],
+    "roles_allowed": [],
+    "created_at": "2024-01-11T15:00:18Z",
+    "updated_at": "2024-01-15T01:01:52Z"
+  }
+]
