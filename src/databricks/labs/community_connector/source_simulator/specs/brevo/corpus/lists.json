@@ -1,0 +1,42 @@
+[
+  {
+    "id": 1000,
+    "name": "oscar-990",
+    "folderId": 92460,
+    "totalSubscribers": 27783,
+    "totalBlacklisted": 41901,
+    "uniqueSubscribers": 16138
+  },
+  {
+    "id": 1001,
+    "name": "yankee-555",
+    "folderId": 90255,
+    "totalSubscribers": 2480,
+    "totalBlacklisted": 5144,
+    "uniqueSubscribers": 98744
+  },
+  {
+    "id": 1002,
+    "name": "tango-204",
+    "folderId": 71191,
+    "totalSubscribers": 20607,
+    "totalBlacklisted": 60348,
+    "uniqueSubscribers": 96475
+  },
+  {
+    "id": 1003,
+    "name": "yankee-277",
+    "folderId": 40049,
+    "totalSubscribers": 97325,
+    "totalBlacklisted": 11329,
+    "uniqueSubscribers": 78006
+  },
+  {
+    "id": 1004,
+    "name": "bravo-489",
+    "folderId": 56652,
+    "totalSubscribers": 26401,
+    "totalBlacklisted": 35048,
+    "uniqueSubscribers": 63977
+  }
+]
