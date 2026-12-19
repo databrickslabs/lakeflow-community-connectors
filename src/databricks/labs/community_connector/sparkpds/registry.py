@@ -1,9 +1,6 @@
 """
 Registry helpers for Lakeflow source DataSources.
 
-Connectors outside this package declare a ``lakeflow.connectors`` entry point;
-:func:`find_data_source` and :func:`register` resolve them by name.
-
 Three ways to register a source with Spark, all valid:
 
 1. Direct import (preferred for wheel-installed connectors)::
@@ -51,15 +48,13 @@ ENTRY_POINT_GROUP = "lakeflow.connectors"
 
 
 def _in_tree_source_exists(source_name: str) -> bool:
-    """Whether ``sources.<source_name>`` exists in-tree, without importing it."""
     try:
         return importlib.util.find_spec(f"{_BASE_PKG}.{source_name}") is not None
     except (ImportError, ValueError):
         return False
 
 
-def _load_entry_point_source(source_name: str):
-    """Return the ``LakeflowSource`` subclass registered under *source_name*, or ``None``."""
+def _load_entry_point_class(source_name: str):
     matches = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP, name=source_name)
     if not matches:
         return None
@@ -95,7 +90,6 @@ def _load_entry_point_source(source_name: str):
         entry_point.dist.name if entry_point.dist else "unknown",
         entry_point.dist.version if entry_point.dist else "?",
     )
-    _pickle_by_value(obj)
     return obj
 
 
@@ -116,7 +110,6 @@ _FRAMEWORK_WORKER_PACKAGES = (
 
 
 def _regular_package_root(module_name: str) -> str:
-    """Return the outermost ancestor of *module_name* that is not a namespace package."""
     parts = module_name.split(".")
     for end in range(1, len(parts) + 1):
         name = ".".join(parts[:end])
@@ -128,23 +121,23 @@ def _regular_package_root(module_name: str) -> str:
 
 
 def _pickle_by_value(source_cls: type) -> None:
-    """Ship the connector and framework to Python workers by value.
-
-    Workers that create the data source cannot always import installed wheels, so
-    classes must travel inside the pickle, as the merged ``_generated`` module's do.
-    Only the framework's worker-facing subpackages are registered, not ``sources``.
-    """
     from pyspark import cloudpickle  # pylint: disable=import-outside-toplevel
 
     connector_root = _regular_package_root(source_cls.__module__)
     roots = list(_FRAMEWORK_WORKER_PACKAGES)
-    # A connector inside the framework package is covered by the in-tree pickling path.
     if connector_root != _FRAMEWORK_PKG and not connector_root.startswith(_FRAMEWORK_PKG + "."):
         roots.insert(0, connector_root)
     for name in dict.fromkeys(roots):
         module = sys.modules.get(name)
         if module is not None:
             cloudpickle.register_pickle_by_value(module)
+
+
+def _resolve_entry_point(source_name: str):
+    source_cls = _load_entry_point_class(source_name)
+    if source_cls is not None:
+        _pickle_by_value(source_cls)
+    return source_cls
 
 
 def find_data_source(source_name: str) -> Type[LakeflowSource]:
@@ -155,18 +148,12 @@ def find_data_source(source_name: str) -> Type[LakeflowSource]:
     classes defined inside the source package so unrelated re-exports (e.g.
     the base ``LakeflowSource`` itself) don't satisfy the search.
 
-    Entry points in the ``lakeflow.connectors`` group take precedence over the
-    in-tree package lookup, with a warning when one overrides an in-tree source.
-    Resolving an entry point also registers its package and the framework for
-    pickling by value, which changes process-wide ``cloudpickle`` state.
+    ``lakeflow.connectors`` entry points take precedence over the in-tree package.
 
     Raises:
-        ValueError: when no entry point or source package matches, the package
-            doesn't expose a :class:`LakeflowSource` subclass, or the entry
-            point is ambiguous, fails to load, or isn't a :class:`LakeflowSource`
-            subclass.
+        ValueError: when no source matches or the entry point is invalid.
     """
-    from_entry_point = _load_entry_point_source(source_name)
+    from_entry_point = _resolve_entry_point(source_name)
     if from_entry_point is not None:
         return from_entry_point
 
@@ -232,10 +219,8 @@ def register(spark: SparkSession, source: str) -> None:
     """Register a source by name.
 
     Legacy shim for existing code (pipeline templates, SDP deployments). A
-    ``lakeflow.connectors`` entry point of that name wins, with the same
-    override warning and pickle-by-value side effect as :func:`find_data_source`.
-    Otherwise it resolves the pre-merged single-file module and registers the
-    ``lakeflow_connect`` format.
+    ``lakeflow.connectors`` entry point of that name wins; otherwise the
+    pre-merged single-file module is used.
 
     Deprecated — to register a source directly, call
     ``spark.dataSource.register(<Source>DataSource)`` (or
@@ -248,9 +233,7 @@ def register(spark: SparkSession, source: str) -> None:
 
     Raises:
         TypeError: If source is not a string.
-        ValueError: If the source name has no source package, or its entry
-            point is ambiguous, fails to load, or isn't a :class:`LakeflowSource`
-            subclass.
+        ValueError: If the source package is missing or the entry point is invalid.
         ModuleNotFoundError: If the source package has no merged module.
         AttributeError: If the merged module lacks ``register_lakeflow_source``.
 
@@ -263,7 +246,7 @@ def register(spark: SparkSession, source: str) -> None:
             f"To register a DataSource class, call spark.dataSource.register(...) "
             f"directly (e.g. spark.dataSource.register(GmailDataSource))."
         )
-    from_entry_point = _load_entry_point_source(source)
+    from_entry_point = _resolve_entry_point(source)
     if from_entry_point is not None:
         spark.dataSource.register(from_entry_point)
         return

@@ -245,6 +245,30 @@ def test_entry_point_import_failure_is_wrapped():
     assert isinstance(ei.value.__cause__, ImportError)
 
 
+def test_load_entry_point_class_has_no_pickling_side_effect(registered_by_value):
+    with _patch_entry_points([_fake_entry_point(_EpDataSource)]):
+        assert registry._load_entry_point_class("x") is _EpDataSource
+    registered_by_value.assert_not_called()
+
+
+def test_load_entry_point_class_returns_none_without_entry_point(registered_by_value):
+    with _patch_entry_points([]):
+        assert registry._load_entry_point_class("x") is None
+    registered_by_value.assert_not_called()
+
+
+def test_resolve_entry_point_loads_then_pickles_by_value(registered_by_value):
+    with _patch_entry_points([_fake_entry_point(_EpDataSource)]):
+        assert registry._resolve_entry_point("x") is _EpDataSource
+    assert FRAMEWORK_WORKER_PKGS <= set(_names(registered_by_value))
+
+
+def test_resolve_entry_point_without_entry_point_does_not_pickle(registered_by_value):
+    with _patch_entry_points([]):
+        assert registry._resolve_entry_point("x") is None
+    registered_by_value.assert_not_called()
+
+
 def test_register_by_name_uses_entry_point_without_merged_module(registered_by_value):
     mock_spark = MagicMock()
     with _patch_entry_points([_fake_entry_point(_EpDataSource)]), \
