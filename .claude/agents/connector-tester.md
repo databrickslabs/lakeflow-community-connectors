@@ -58,13 +58,20 @@ or `CONNECTOR_TEST_CONFIG_*` env var supplied by the caller.
 
 Workflow:
 
-1. Run pytest as a live run:
+1. Run pytest as a live run. Before you run it, check whether the test class mixes in
+   `LakeflowConnectWriteBackTests`. If it does, a live run also runs the
+   write-back tests, which POST, PUT and DELETE records in the account
+   in the config. Ask the developer to confirm before such a run (or run
+   with `-k "not write and not delete"` to leave them out).
    ```bash
    CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
      pytest tests/unit/sources/{source}/ -v
    ```
 2. Inspect `<cassette>.validation.json` and `<cassette>.coverage.json`.
+   Before they are committed, check that no `sample_url` contains a key
+   or a token: the validator stores full request URLs (a connector that
+   sends its key in the query string or path would leak it).
 3. **Treat live-validator drift as the primary signal**: when the
    validator reports wrapper / pagination / filter mismatches, fix the
    simulator `endpoints.yaml` (and optionally re-seed the corpus from

@@ -114,7 +114,7 @@ Iterate until all tests pass. Then exit.
 
 ---
 
-## RECORD MODE
+## LIVE MODE (`mode=record`)
 
 `mode=record` is the phase name. Always set `CONNECTOR_TEST_MODE=live` for it, because `record` skips the drift report.
 
@@ -131,6 +131,8 @@ Verify these exist:
 
 ### R2. Run Live-Mode Tests
 
+Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. Ask the developer to confirm before such a run (or add `-k "not write and not delete"` to leave them out).
+
 ```bash
 source .venv/bin/activate
 CONNECTOR_TEST_MODE=live \
@@ -144,6 +146,8 @@ This:
 2. Writes a cassette of every request/response pair to `tests/unit/sources/{source_name}/cassettes/`.
 3. Runs the **live validator**: every response is diffed against what the spec + corpus would produce; per-endpoint drift is reported next to the cassette as `<cassette>.validation.json`.
 4. Records a coverage report at `<cassette>.coverage.json` — endpoints listed in spec but never hit, or hit but absent from spec, surface as gaps.
+
+Both reports are committed; the raw cassette is not. Before committing them, check that no `sample_url` contains a key or a token: the validator stores full request URLs, so a connector that sends its key in the query string or path would leak it.
 
 ### R3. Re-seed the Corpus from the Cassette
 

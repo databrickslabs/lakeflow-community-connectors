@@ -16,13 +16,15 @@ Usage (on a Databricks cluster terminal or notebook %sh cell):
     # Option B: Using this convenience script (auto-generates config)
     python tests/unit/sources/adme/run_record_mode.py
 
-After a successful run, these files will be created locally:
+A successful run rewrites these files:
     tests/unit/sources/adme/cassettes/TestADMEConnector.json
     tests/unit/sources/adme/cassettes/TestADMEConnector.json.validation.json
     tests/unit/sources/adme/cassettes/TestADMEConnector.json.coverage.json
 
-The self-review check B11/B12 will pass once these files exist locally.
-These files are gitignored and not committed to the repository.
+The raw cassette (the first) is gitignored. The validation and coverage
+reports are committed as evidence of the live run, so commit them after
+a successful run (self-review checks B11/B12 read them). The script
+reports success only when pytest passed and both reports were rewritten.
 
 Configuration (dev_config.json):
     {
@@ -83,15 +85,19 @@ def main():
     print(f"Config: {CONFIG_PATH}")
     print()
 
-    result = subprocess.run(cmd, env=env, cwd=str(REPO_ROOT))
-
     cassette_dir = SCRIPT_DIR / "cassettes"
     validation = cassette_dir / "TestADMEConnector.json.validation.json"
     coverage = cassette_dir / "TestADMEConnector.json.coverage.json"
+    # Both reports are committed, so they exist before the run; record
+    # their times so an old report is never reported as this run's.
+    before = {path: _mtime(path) for path in (validation, coverage)}
 
+    result = subprocess.run(cmd, env=env, cwd=str(REPO_ROOT))
+
+    rewritten = all(_mtime(path) > before[path] for path in (validation, coverage))
     print()
     print("=" * 60)
-    if validation.exists() and coverage.exists():
+    if result.returncode == 0 and rewritten:
         with open(validation) as f:
             v = json.load(f)
         with open(coverage) as f:
@@ -102,14 +108,23 @@ def main():
         print(f"  Mismatched: {s.get('endpoints_mismatched', 0)}")
         print(f"  Coverage: {len(c.get('endpoints', []))} endpoints hit")
         print()
-        print("Self-review B11/B12 will now PASS.")
+        print("Commit the two reports; self-review B11/B12 read them.")
     else:
-        print("LIVE RUN FAILED — cassette artifacts not generated.")
-        print(f"  Expected: {validation}")
-        print(f"  Expected: {coverage}")
+        print("LIVE RUN FAILED")
+        if result.returncode != 0:
+            print(f"  pytest exited with {result.returncode}.")
+        if not rewritten:
+            print("  The reports were not rewritten by this run:")
+            print(f"    {validation}")
+            print(f"    {coverage}")
 
     print("=" * 60)
     sys.exit(result.returncode)
+
+
+def _mtime(path: Path) -> float:
+    """The file's modification time, or -1 if it does not exist."""
+    return path.stat().st_mtime if path.exists() else -1.0
 
 
 if __name__ == "__main__":
