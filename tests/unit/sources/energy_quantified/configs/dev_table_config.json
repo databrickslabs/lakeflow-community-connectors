@@ -4,7 +4,7 @@
     "page_size": "250"
   },
   "timeseries": {
-    "curve_name": "AL>XK Exchange Day-Ahead Capacity MW H Actual",
+    "curve_names": "[\"AL>XK Exchange Day-Ahead Capacity MW H Actual\", \"DE>PL Exchange Day-Ahead Capacity MW H Actual\"]",
     "start_date": "2026-05-01",
     "end_date": "2026-05-10"
   },

@@ -40,7 +40,12 @@ _LIVE_MODES = frozenset({"live", "record"})
 # so the one-instance-per-batch walk (312 rows per instance vs.
 # ``max_records_per_batch=50``) converges within test_read_terminates'
 # 50-iteration limit.
-_LIVE_LOOKBACK_DAYS = {"ohlc": 20, "srmc": 20, "instances": 7}
+_LIVE_LOOKBACK_DAYS = {"ohlc": 20, "srmc": 20, "instances": 7, "timeseries": 3}
+
+# Extra options in live mode: ``timeseries`` also reads two days past
+# today (day-ahead capacity is published for tomorrow), so the live run
+# covers ``forward_days``.
+_LIVE_EXTRA_OPTIONS = {"timeseries": {"forward_days": "2"}}
 
 
 def _is_live_mode() -> bool:
@@ -66,10 +71,13 @@ class TestEnergyQuantifiedConnector(LakeflowConnectTests, SupportsPartitionedStr
         if not _is_live_mode():
             return configs
         return {
-            table: (
-                _with_rolling_window(opts, _LIVE_LOOKBACK_DAYS[table])
-                if table in _LIVE_LOOKBACK_DAYS
-                else opts
-            )
+            table: {
+                **(
+                    _with_rolling_window(opts, _LIVE_LOOKBACK_DAYS[table])
+                    if table in _LIVE_LOOKBACK_DAYS
+                    else opts
+                ),
+                **_LIVE_EXTRA_OPTIONS.get(table, {}),
+            }
             for table, opts in configs.items()
         }
