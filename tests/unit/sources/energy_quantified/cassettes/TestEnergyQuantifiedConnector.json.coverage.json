@@ -17,7 +17,7 @@
     {
       "method": "GET",
       "url": "https://app.energyquantified.com/api/metadata/curves/",
-      "count": 77,
+      "count": 78,
       "param_shapes": [
         [
           "only-subscribed",
@@ -67,7 +67,19 @@
     {
       "method": "GET",
       "url": "https://app.energyquantified.com/api/timeseries/AL%3EXK%20Exchange%20Day-Ahead%20Capacity%20MW%20H%20Actual/",
-      "count": 2,
+      "count": 4,
+      "param_shapes": [
+        [
+          "begin",
+          "end",
+          "timezone"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://app.energyquantified.com/api/timeseries/DE%3EPL%20Exchange%20Day-Ahead%20Capacity%20MW%20H%20Actual/",
+      "count": 4,
       "param_shapes": [
         [
           "begin",
