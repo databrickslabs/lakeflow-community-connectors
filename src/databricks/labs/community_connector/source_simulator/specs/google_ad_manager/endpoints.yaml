@@ -1,0 +1,130 @@
+# Google Ad Manager REST API v1 (https://admanager.googleapis.com).
+#
+# List endpoints are served as one page: the `filter` expression
+# (updateTime >= "...") cannot be modelled declaratively, so it is ignored and
+# the whole corpus is returned. Report endpoints (create, run, fetchRows) use
+# small hand-written corpora in corpus/.
+
+endpoints:
+  # Service-account JWT exchange (oauth2.googleapis.com/token).
+  - path: /token
+    method: POST
+    corpus: oauth_token
+    response: {single_entity: true, pagination_style: none}
+
+  - path: "/v1/networks"
+    method: GET
+    corpus: networks
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: networks
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+
+  - path: "/v1/networks/{network_code}/orders"
+    method: GET
+    corpus: orders
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: orders
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+    synthesize_future_records: {cursor_field: updateTime, count: 3}
+
+  - path: "/v1/networks/{network_code}/lineItems"
+    method: GET
+    corpus: line_items
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: lineItems
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+    synthesize_future_records: {cursor_field: updateTime, count: 3}
+
+  - path: "/v1/networks/{network_code}/adUnits"
+    method: GET
+    corpus: ad_units
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: adUnits
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+    synthesize_future_records: {cursor_field: updateTime, count: 3}
+
+  - path: "/v1/networks/{network_code}/placements"
+    method: GET
+    corpus: placements
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: placements
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+    synthesize_future_records: {cursor_field: updateTime, count: 3}
+
+  - path: "/v1/networks/{network_code}/companies"
+    method: GET
+    corpus: companies
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: companies
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
+      filter: {role: ignore}
+      orderBy: {role: ignore}
+      skip: {role: ignore}
+    synthesize_future_records: {cursor_field: updateTime, count: 3}
+
+  # delivery_report_daily: create -> run -> poll -> fetchRows.
+  - path: "/v1/networks/{network_code}/reports"
+    method: POST
+    corpus: report
+    response: {single_entity: true, pagination_style: none}
+
+  # The run response is not done yet, so the connector polls the operation.
+  - path: "/v1/networks/{network_code}/reports/{report_id}:run"
+    method: POST
+    corpus: report_run
+    response: {single_entity: true, pagination_style: none}
+
+  - path: "/v1/networks/{network_code}/operations/reports/runs/{run_id}"
+    method: GET
+    corpus: report_operation
+    response: {single_entity: true, pagination_style: none}
+
+  - path: "/v1/networks/{network_code}/reports/{report_id}/results/{result_id}:fetchRows"
+    method: GET
+    corpus: report_rows
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: rows
+    params:
+      pageSize: {role: ignore}
+      pageToken: {role: ignore}
