@@ -2,21 +2,10 @@ name: Generate Merged Source File
 # This is needed because SDP does not support module imports for Python Data Source implementations.
 
 on:
+  # Required check on every PR, even when no sources need regeneration.
   pull_request:
-    # No workflow-level `paths:` filter on PR events: branch protection
-    # requires `Generate Merged Source File / generate-merged-sources`,
-    # so the workflow must fire on every PR. The `changed-files` step
-    # below short-circuits when no source/interface files changed; the
-    # job then reports success with no work done.
   push:
-    branches:
-      - master
-    paths:
-      - 'src/databricks/labs/community_connector/sources/**/*.py'
-      - 'src/databricks/labs/community_connector/libs/utils.py'
-      - 'src/databricks/labs/community_connector/interface/lakeflow_connect.py'
-      - 'src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py'
-      - '!src/databricks/labs/community_connector/sources/**/test/**'
+    branches: [master]
 
 permissions:
   contents: read
@@ -30,9 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # Need full history so the diff between base and head SHAs is
-          # reachable (the default shallow clone does not include the base).
+          # On PRs the default checkout tests the merge result against its base.
           fetch-depth: 0
+          persist-credentials: false
 
       # setup-uv instead of actions/setup-python: on runners with no cached Python,
       # setup-python upgrades pip from pypi.org, which the protected runners can't reach.
@@ -48,126 +37,54 @@ jobs:
           uv venv --python 3.10 "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
-      - name: Compute changed files
-        id: changed-files
-        env:
-          # Route github.event values through env to prevent expression
-          # interpolation directly into the run block. Same defense-in-depth
-          # pattern used elsewhere in this repo.
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          PUSH_AFTER_SHA: ${{ github.event.after }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            BASE_SHA="$PR_BASE_SHA"
-            HEAD_SHA="$PR_HEAD_SHA"
-          else
-            BASE_SHA="$PUSH_BEFORE_SHA"
-            HEAD_SHA="$PUSH_AFTER_SHA"
-          fi
-
-          # Handle initial commit or force push where BASE_SHA is unreachable.
-          if ! git cat-file -e "$BASE_SHA" 2>/dev/null; then
-            BASE_SHA=$(git rev-parse HEAD~1 2>/dev/null || echo "")
-          fi
-
-          if [ -z "$BASE_SHA" ]; then
-            DIFF=$(git ls-files)
-          else
-            DIFF=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
-          fi
-
-          # Mirror the path filters previously enforced by
-          # tj-actions/changed-files: source/library/interface/registration .py
-          # files, excluding generated outputs and test directories.
-          all_changed=$(echo "$DIFF" | grep -E '^src/databricks/labs/community_connector/(sources/.+\.py|libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py)$' \
-              | grep -vE '/sources/.*/_generated_.*\.py$' \
-              | grep -vE '/sources/.*/test/' || true)
-
-          all_generated=$(echo "$DIFF" | grep -E '^src/databricks/labs/community_connector/sources/.*/_generated_.*\.py$' || true)
-
-          # Multi-line outputs use the heredoc form per GitHub Actions docs.
-          {
-            echo "all_changed_files<<EOF"
-            echo "$all_changed"
-            echo "EOF"
-            echo "all_changed_generated<<EOF"
-            echo "$all_generated"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-          echo "Source files changed:"
-          echo "$all_changed"
-          echo "Generated files changed:"
-          echo "$all_generated"
-
       - name: Determine sources to regenerate
         id: sources
         env:
-          # Read step outputs via env to prevent shell injection from filenames
-          # chosen by PR authors (e.g. `foo;evil.py`).
-          ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
-          ALL_CHANGED_GENERATED: ${{ steps.changed-files.outputs.all_changed_generated }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          SOURCES_TO_REGENERATE=""
-          SOURCES_DIR="src/databricks/labs/community_connector/sources"
+          python -I - <<'PYTHON'
+          import os
+          import subprocess
+          from pathlib import Path
 
-          # Check if shared files changed (affects all sources)
-          SHARED_CHANGED="false"
-          for file in $ALL_CHANGED_FILES; do
-            if [[ "$file" == "src/databricks/labs/community_connector/libs/utils.py" ]] || \
-               [[ "$file" == "src/databricks/labs/community_connector/interface/lakeflow_connect.py" ]] || \
-               [[ "$file" == "src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py" ]]; then
-              SHARED_CHANGED="true"
-              break
-            fi
-          done
-          
-          if [[ "$SHARED_CHANGED" == "true" ]]; then
-            # Regenerate all sources that have a main source file
-            for dir in ${SOURCES_DIR}/*/; do
-              source_name=$(basename "$dir")
-              # Skip interface directory and check if main source file exists
-              if [[ "$source_name" != "interface" ]] && [[ -f "${SOURCES_DIR}/${source_name}/${source_name}.py" ]]; then
-                SOURCES_TO_REGENERATE="$SOURCES_TO_REGENERATE $source_name"
-              fi
-            done
-          else
-            # Check sources whose source files changed
-            for file in $ALL_CHANGED_FILES; do
-              if [[ "$file" == ${SOURCES_DIR}/*/[!_]*.py ]]; then
-                # Extract source name from path like src/databricks/labs/community_connector/sources/zendesk/zendesk.py
-                source_name=$(basename "$(dirname "$file")")
-                # Check if main source file exists and it's not interface
-                if [[ "$source_name" != "interface" ]] && [[ -f "${SOURCES_DIR}/${source_name}/${source_name}.py" ]]; then
-                  # Add to list if not already present
-                  if [[ ! " $SOURCES_TO_REGENERATE " =~ " $source_name " ]]; then
-                    SOURCES_TO_REGENERATE="$SOURCES_TO_REGENERATE $source_name"
-                  fi
-                fi
-              fi
-            done
-            
-            # Also check sources whose generated files changed
-            for file in $ALL_CHANGED_GENERATED; do
-              # Extract source name from path like src/databricks/labs/community_connector/sources/zendesk/_generated_zendesk_python_source.py
-              source_name=$(basename "$(dirname "$file")")
-              # Check if main source file exists and it's not interface
-              if [[ "$source_name" != "interface" ]] && [[ -f "${SOURCES_DIR}/${source_name}/${source_name}.py" ]]; then
-                # Add to list if not already present
-                if [[ ! " $SOURCES_TO_REGENERATE " =~ " $source_name " ]]; then
-                  SOURCES_TO_REGENERATE="$SOURCES_TO_REGENERATE $source_name"
-                fi
-              fi
-            done
-          fi
-          
-          # Trim leading/trailing whitespace
-          SOURCES_TO_REGENERATE=$(echo "$SOURCES_TO_REGENERATE" | xargs)
-          echo "sources=$SOURCES_TO_REGENERATE" >> $GITHUB_OUTPUT
-          echo "Sources to regenerate: $SOURCES_TO_REGENERATE"
+          root = Path("src/databricks/labs/community_connector")
+          sources = root / "sources"
+          shared_dirs = (
+              root / "interface", root / "libs", root / "sparkpds", Path("tools/scripts")
+          )
+          connectors = {
+              d.name for d in sources.iterdir()
+              if (d / f"{d.name}.py").is_file()
+          }
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          if subprocess.run(["git", "cat-file", "-e", base], capture_output=True).returncode:
+              # A force push can leave the old commit unreachable.
+              selected = connectors
+          else:
+              diff = subprocess.check_output(
+                  ["git", "diff", "--no-renames", "--name-only", "-z", base, head]
+              )
+              changed = {Path(os.fsdecode(name)) for name in diff.split(b"\0") if name}
+              if any(directory in path.parents for path in changed for directory in shared_dirs):
+                  selected = connectors
+              else:
+                  selected = set()
+                  for path in changed:
+                      if path.suffix != ".py" or not path.is_relative_to(sources):
+                          continue
+                      parts = path.relative_to(sources).parts
+                      if parts[0] in connectors and "test" not in parts[1:-1]:
+                          selected.add(parts[0])
+
+          if any(not name.isidentifier() for name in selected):
+              raise ValueError("Expected Python package names for connector directories")
+          names = " ".join(sorted(selected))
+          print(f"Sources to regenerate: {names}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"sources={names}", file=output)
+          PYTHON
 
       - name: Regenerate merged source files
         if: steps.sources.outputs.sources != ''

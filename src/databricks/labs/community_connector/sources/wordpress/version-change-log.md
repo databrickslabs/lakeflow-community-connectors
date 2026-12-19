@@ -2,6 +2,24 @@
 
 Newest releases first. Versions match `version` in `sources/wordpress/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.1.2 — 2026-12-17 - PATCH
+
+### Changes
+- The generated Spark source can be registered without serializing the driver's Spark session.
+- The generated reader supports the optional AvailableNow hook. This connector keeps its existing trigger behavior.
+
+### Compatibility
+- All tables retain their existing schemas and offsets. Requires `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Downgrading to 0.1.1 is safe for existing tables and restores the previous generated Spark registration code.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/339
+
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
@@ -18,3 +36,20 @@ Newest releases first. Versions match `version` in `sources/wordpress/pyproject.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/387
+
+## 0.1.0 — 2026-11-12 - INITIAL
+
+### Changes
+- Added WordPress connector for Lakeflow Community Connectors.
+
+### Compatibility
+- Requires `lakeflow-community-connectors>=0.1.0`.
+
+### Upgrade instructions
+- Initial release.
+
+### Rollback
+- No earlier release.
+
+### References
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/239
