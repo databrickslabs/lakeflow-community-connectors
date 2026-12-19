@@ -74,7 +74,7 @@ DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 # batch so a batch stays short. The access token usually lasts an hour
 # (``expires_in: 3600``), though some instances issue tokens of a few minutes;
 # either way a failed batch loses at most one batch of pages, and the next run
-# resumes from the last saved page.
+# resumes from the last completed batch.
 # ``lookback_seconds`` (re-read a window below the watermark, for clock skew and
 # indexing lag) is opt-in: on by default it would re-emit rows on every pass,
 # which an append-only target stores again.

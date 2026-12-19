@@ -182,19 +182,23 @@ def resumable_cdc_read(
 
     records: list[dict[str, Any]] = []
     next_resume: Optional[str] = None
-    pass_complete = True
     pages_read = 0
     pages = _resumable_open_pages(
         paginate, resume_token, label, f"watermark {watermark}, snapshot {pass_ts}"
     )
+    # Records left out of the window (for the log), and the last page's token.
+    dropped: dict[str, Any] = {"below_floor": 0, "above_snapshot": 0, "last_token": None}
     for batch, next_token in pages:
         pages_read += 1
+        dropped["last_token"] = next_token
         for raw in batch:
             cursor = cursor_of(raw)
             # Incremental window: (floor, snapshot_ts].
             if floor is not None and cursor is not None and cursor <= floor:
+                dropped["below_floor"] += 1
                 continue
             if cursor is not None and cursor > pass_ts:
+                dropped["above_snapshot"] += 1
                 continue
             records.append(shape(raw))
 
@@ -208,23 +212,34 @@ def resumable_cdc_read(
             or (max_pages is not None and pages_read >= max_pages)
         ):
             next_resume = next_token
-            pass_complete = False
             break
 
-    if pass_complete:
-        # Whole key-space scanned under one snapshot: advance the committed
-        # watermark to the snapshot bound and clear the pass state.
+    if next_resume is None and dropped["last_token"]:
+        # The iterator ended although its last page announced another: it
+        # stopped early, so the pass isn't complete and the watermark mustn't move.
+        raise ValueError(
+            f"{label}: paginate stopped after a page that returned next token "
+            f"{dropped['last_token']!r}; the last page must return a falsy token (None or \"\")"
+        )
+    if next_resume is None:
+        # No cap stopped the pass, so the whole key-space was scanned under
+        # one snapshot: advance the committed watermark to the snapshot bound
+        # and clear the pass state.
         new_watermark = pass_ts if watermark is None else max(watermark, pass_ts)
         _RESUMABLE_LOG.info(
             "%s: pass complete, watermark %s -> %s (snapshot %s), %d records, "
-            "%d pages", label, watermark, new_watermark, pass_ts, len(records), pages_read,
+            "%d pages, %d below the floor, %d above the snapshot", label, watermark,
+            new_watermark, pass_ts, len(records), pages_read, dropped["below_floor"],
+            dropped["above_snapshot"],
         )
         return iter(records), {keys.watermark: new_watermark}
 
     # Mid-pass: hold the watermark, persist the resume point + frozen bound.
     _RESUMABLE_LOG.info(
         "%s: mid-pass, watermark held at %s (snapshot %s), %d records, %d pages, "
-        "resuming next trigger", label, watermark, pass_ts, len(records), pages_read,
+        "%d below the floor, %d above the snapshot, resuming next trigger", label,
+        watermark, pass_ts, len(records), pages_read, dropped["below_floor"],
+        dropped["above_snapshot"],
     )
     return iter(records), {
         keys.watermark: watermark,

@@ -389,6 +389,15 @@ def test_limit_parsing(raw, expected):
     assert CollibraLakeflowConnect._parse_limit(opts, "max_pages_per_batch", 50) == expected
 
 
+def test_invalid_lookback_falls_back_to_off(caplog):
+    """lookback_seconds defaults to None (off): a bad value warns and stays off."""
+    with caplog.at_level("WARNING"):
+        value = CollibraLakeflowConnect._parse_limit(
+            {"lookback_seconds": "abc"}, "lookback_seconds", collibra_mod.DEFAULT_LOOKBACK_SECONDS)
+    assert value is None
+    assert "Ignoring lookback_seconds='abc'" in caplog.text
+
+
 def test_negative_max_records_keeps_the_default_cap(caplog):
     with caplog.at_level("WARNING"):
         assert CollibraLakeflowConnect._parse_max_records({"max_records_per_batch": "-1"}) == 5000

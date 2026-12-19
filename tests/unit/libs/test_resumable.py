@@ -260,6 +260,9 @@ def test_cap_inside_a_page_keeps_the_rest_of_the_page():
     ]
     paginate = _paginator(pages)
     ids1, off1 = _run(paginate, None, snapshot_ts=100, max_records=2)
+    # The cap is page-granular: the whole first page lands, then it stops there.
+    assert ids1 == ["a", "b", "c"]
+    assert off1 == {WATERMARK: None, RESUME_TOKEN: "t1", SNAPSHOT_TS: 100}
     ids2, _ = _run(paginate, off1, snapshot_ts=999, max_records=2)
     assert ids1 + ids2 == ["a", "b", "c", "d"]
 
@@ -340,6 +343,23 @@ def test_zero_cap_means_off_and_negative_raises(cap):
     assert ids == ["a", "b"] and off == {WATERMARK: 200}
     with pytest.raises(ValueError, match=f"{cap} must be a positive integer"):
         _run_with(_paginator(pages), {WATERMARK: 100}, 200, **{"max_records": None, cap: -1})
+
+
+def test_paginator_ending_with_a_token_still_set_raises():
+    """A last page that still returns a next token means the iterator stopped
+    early: completing the pass would move the watermark past unread pages."""
+    def paginate(_token):
+        yield [_rec("a", 150)], "t1"  # announces more, then ends
+
+    with pytest.raises(ValueError, match="paginate stopped after a page that returned next token 't1'"):
+        _run_with(paginate, {WATERMARK: 100}, 200, max_records=None)
+
+
+def test_log_counts_records_outside_the_window(caplog):
+    pages = [([_rec("old", 50), _rec("in", 150), _rec("future", 999)], None)]
+    with caplog.at_level("INFO"):
+        _run_with(_paginator(pages), {WATERMARK: 100}, 200, max_records=None, label="t")
+    assert "1 records, 1 pages, 1 below the floor, 1 above the snapshot" in caplog.text
 
 
 def test_negative_lookback_is_rejected():
