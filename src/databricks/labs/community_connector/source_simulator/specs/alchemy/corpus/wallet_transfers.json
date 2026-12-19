@@ -1,0 +1,92 @@
+[
+  {
+    "network": "eth-mainnet",
+    "category": "erc20",
+    "blockNum": "0x1958529",
+    "blockHash": "0xcffd8d9500e3056e82f734dc95213aff55d433e75cd267ed6504f94c02eb2fda",
+    "blockTimestamp": "2026-12-07T05:12:59.000Z",
+    "hash": "0xc708f560b9bd1d739cfbf30aeb0044d28846fcac1531d8f4ab838a6e39677195",
+    "from": "0x0000000000000000000000000000000000000000",
+    "to": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "contractAddress": "0xf97ee9ad63acba6651f66bcbd477c3b5d5fd9223",
+    "uniqueId": "0xc708f560b9bd1d739cfbf30aeb0044d28846fcac1531d8f4ab838a6e39677195:log:250",
+    "fungible": {
+      "rawValue": "0x2386f26fc10000",
+      "value": 10000000.0,
+      "decimals": 9,
+      "asset": "MATH"
+    }
+  },
+  {
+    "network": "eth-mainnet",
+    "category": "erc20",
+    "blockNum": "0x195852e",
+    "blockHash": "0x454aed2bd56035e17aa46cdcf4e66cddf051fba57c0719159404b7867410f7f4",
+    "blockTimestamp": "2026-12-07T05:13:59.000Z",
+    "hash": "0x4421d8f15044bf54f9080fa220da666e4581aa1f9ea335b84826bcb5dcdfee10",
+    "from": "0x0000000000000000000000000000000000000000",
+    "to": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "contractAddress": "0x19f898916d15159c29761c63d8fe329a1616e29f",
+    "uniqueId": "0x4421d8f15044bf54f9080fa220da666e4581aa1f9ea335b84826bcb5dcdfee10:log:194",
+    "fungible": {
+      "rawValue": "0x2386f26fc10000",
+      "value": 10000000.0,
+      "decimals": 9,
+      "asset": "P"
+    }
+  },
+  {
+    "network": "eth-mainnet",
+    "blockNum": "0x1621d6f",
+    "blockHash": "0xabababababababababababababababababababababababababababababababab",
+    "blockTimestamp": "2026-12-08T12:00:11.000Z",
+    "category": "erc721",
+    "hash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "from": "0x0000000000000000000000000000000000000000",
+    "to": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "contractAddress": "0xefefefefefefefefefefefefefefefefefefefef",
+    "uniqueId": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:log:7",
+    "nfts": {
+      "tokens": [
+        {
+          "tokenId": "0x1a4",
+          "amount": "0x1"
+        }
+      ]
+    }
+  },
+  {
+    "network": "eth-mainnet",
+    "category": "external",
+    "blockNum": "0x195ac47",
+    "blockHash": "0xb7b8346143ddaf088881566be3ea715219937634192f01c4cd0bc5a2a7dd4158",
+    "blockTimestamp": "2026-12-08T14:49:47.000Z",
+    "hash": "0x6c7e061a2637978d54a8f7aa29e30ff47690a2a3394a1b86f2a00741548b8490",
+    "from": "0x7d4e4abd877478e8273e8d23f1b05f71118e496f",
+    "to": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "uniqueId": "0x6c7e061a2637978d54a8f7aa29e30ff47690a2a3394a1b86f2a00741548b8490:external",
+    "fungible": {
+      "rawValue": "0x9184e72a000",
+      "value": 1e-05,
+      "decimals": 18,
+      "asset": "ETH"
+    }
+  },
+  {
+    "network": "eth-mainnet",
+    "category": "external",
+    "blockNum": "0x195c4b6",
+    "blockHash": "0xb621db440c612f7696fcedd82e1a642cd4f597d7c2eec7fa4751f36cbe7b2b5f",
+    "blockTimestamp": "2026-12-09T11:50:11.000Z",
+    "hash": "0xee0f8267e6d7823b48b0cc6e2ef30118a9e1f12a4934e4a9c0dd87b2f9a583cf",
+    "from": "0x2c24254e0d1b836bb7d2dc4c2b6df7e87fad3b42",
+    "to": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+    "uniqueId": "0xee0f8267e6d7823b48b0cc6e2ef30118a9e1f12a4934e4a9c0dd87b2f9a583cf:external",
+    "fungible": {
+      "rawValue": "0x2162ccbe87",
+      "value": 1.43391506055e-07,
+      "decimals": 18,
+      "asset": "ETH"
+    }
+  }
+]

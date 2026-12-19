@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-17T20:06:18.074186Z",
+  "endpoints": [
+    {
+      "method": "POST",
+      "spec_path": "/data/v1/{api_key}/assets/nfts/contracts/by-address",
+      "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/nfts/contracts/by-address",
+      "status": "validated",
+      "calls": 16,
+      "matched": 16,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/data/v1/{api_key}/assets/tokens/balances/by-address",
+      "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/balances/by-address",
+      "status": "validated",
+      "calls": 164,
+      "matched": 164,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/data/v1/{api_key}/assets/tokens/by-address",
+      "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/assets/tokens/by-address",
+      "status": "validated",
+      "calls": 164,
+      "matched": 164,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/data/v1/{api_key}/transfers/by-address",
+      "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/transfers/by-address",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/nft/v3/getContractMetadata",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getContractMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/nft/v3/getFloorPrice",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getFloorPrice?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/nft/v3/getNFTMetadata",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTMetadata?contractAddress=0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D&tokenId=1",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/nft/v3/getNFTsForOwner",
+      "sample_url": "https://eth-mainnet.g.alchemy.com/nft/v3/getNFTsForOwner?owner=0x28C6c06298d514Db089934071355E5743bf21d60&withMetadata=true&pageSize=100",
+      "status": "validated",
+      "calls": 11,
+      "matched": 11,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/prices/v1/{api_key}/tokens/by-address",
+      "sample_url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-address",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/prices/v1/{api_key}/tokens/by-symbol",
+      "sample_url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/by-symbol?symbols=ETH&symbols=BTC",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "POST",
+      "spec_path": "/prices/v1/{api_key}/tokens/historical",
+      "sample_url": "https://api.g.alchemy.com/prices/v1/{api_key}/tokens/historical",
+      "status": "validated",
+      "calls": 2,
+      "matched": 2,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 11,
+    "endpoints_validated": 11,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}
