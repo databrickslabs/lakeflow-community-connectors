@@ -1,0 +1,54 @@
+{
+  "table": "cdc_demo",
+  "version": 3,
+  "schema": {
+    "fields": [
+      {
+        "name": "id",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": true
+      },
+      {
+        "name": "text",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "updated_at",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": true
+      },
+      {
+        "name": "vector",
+        "type": {
+          "type": "fixed_size_list",
+          "fields": [
+            {
+              "name": "item",
+              "type": {
+                "type": "float"
+              },
+              "nullable": true
+            }
+          ],
+          "length": 2
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 0,
+    "num_fragments": 2
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.1"
+  }
+}
