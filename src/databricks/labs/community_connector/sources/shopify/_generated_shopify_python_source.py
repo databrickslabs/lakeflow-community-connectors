@@ -1487,26 +1487,28 @@ def register_lakeflow_source(spark):
             ``cursor_field > watermark`` and capped at ``self._init_time``.
 
             Honors ``max_records_per_batch`` for admission control: when
-            reached, finishes reading the current order in full. Later
-            orders are then looked ahead only while the order's own
-            ``updated_at`` is not after the batch's maximum child cursor;
-            the first later order updated after that maximum ends the
-            batch. Orders are requested with ``order=updated_at asc`` so
-            that stop is well-defined. From those later orders, children
-            whose cursor is at or before the batch maximum are emitted, so
-            same-timestamp ties in later orders are not skipped by the next
-            exclusive resume, and older children in those orders are kept
-            as well. Children whose cursor is strictly greater are left for
-            the next read.
-            Request cost: after the cap, the look-ahead adds one
-            sub-resource request per later order whose ``updated_at`` is at
-            or before the batch maximum, not one per remaining order in the
-            window. Those extra requests repeat on every capped batch.
-            The child cursor is not monotonic across orders, so the cap
-            point is not a well-defined child-cursor cut. An order edited
-            again after the batch maximum can still hold a tied or older
-            child; the look-ahead stops before that order, and the next
-            exclusive resume can skip those children, as in 0.1.1.
+            reached, finishes reading the current order in full, then keeps
+            fetching later orders in the window and emits only children
+            whose cursor equals the batch's maximum child cursor. The
+            offset stays ``{cursor_field: max_seen}``. Shopify can bump an
+            order's ``updated_at`` past an older child's cursor, so a
+            look-ahead that stops at the first later order with
+            ``updated_at`` after the batch's maximum child cursor would
+            skip tied children on the next exclusive resume. Parent-order
+            cursor redesign is left to a follow-up.
+
+            Request cost: after the cap, the look-ahead issues one
+            sub-resource GET per remaining order in the ``updated_at``
+            window, every capped batch. A small ``max_records_per_batch``
+            therefore repeats that full-window walk and can hit Shopify
+            rate limits. If the cursor is still unset when the cap is
+            reached, the look-ahead stops immediately.
+
+            The child cursor is not monotonic across orders — parents are
+            not sorted by the child's cursor — so the cap point is not a
+            well-defined child-cursor cut. A later exclusive resume can
+            still skip children on later orders whose cursor is older than
+            the batch maximum but newer than the start offset.
             """
             start_offset = start_offset or {}
             since: str | None = start_offset.get(cursor_field)
@@ -1520,10 +1522,6 @@ def register_lakeflow_source(spark):
             orders_params: dict[str, str] = {
                 "limit": "250",
                 "status": "any",
-                # Ascending order ``updated_at`` so the post-cap look-ahead
-                # can stop at the first later order updated after the batch
-                # maximum child cursor.
-                "order": "updated_at asc",
                 # Cap the parent walk at init_time so we don't chase orders
                 # that arrived after the connector started.
                 "updated_at_max": self._init_time,
@@ -1535,8 +1533,8 @@ def register_lakeflow_source(spark):
             max_seen: str | None = since
             cap_hit = False
             # After the cap, the rest of the current order is read in full.
-            # Once that order is done, later orders are a bounded look-ahead
-            # for boundary ties and older children.
+            # Once that order is done, later orders only contribute children
+            # whose cursor equals the batch's maximum child cursor.
             drain_boundary_ties = False
 
             for order in paginate_get(
@@ -1547,17 +1545,9 @@ def register_lakeflow_source(spark):
                 "orders",
             ):
                 if cap_hit:
-                    drain_boundary_ties = True
-                    # Bound the look-ahead. A child at ``max_seen`` moves its
-                    # order's ``updated_at`` to at least ``max_seen``, so once
-                    # orders are sorted by ``updated_at`` ascending, the first
-                    # later order updated after ``max_seen`` ends the batch.
-                    # An order edited again after ``max_seen`` can still hold a
-                    # tied child; that child is left to the next read, which
-                    # skips it, the same as stopping at the order boundary.
-                    order_updated = order.get("updated_at")
-                    if order_updated and max_seen and order_updated > max_seen:
+                    if max_seen is None:
                         break
+                    drain_boundary_ties = True
                 order_id = order.get("id")
                 if not order_id:
                     continue
@@ -1583,14 +1573,13 @@ def register_lakeflow_source(spark):
                     # Defensive: drop records past init_time cap.
                     if ts and ts > self._init_time:
                         continue
-                    # Later orders in the bounded look-ahead: keep boundary
-                    # ties and children with an older cursor. A child with a
-                    # strictly greater cursor is left for the next read.
-                    # Older children do not move ``max_seen``.
+                    # Later orders after the cap: keep only boundary ties
+                    # (``ts == max_seen``). A child with a strictly greater
+                    # cursor is left for the next read. A child with an
+                    # older cursor is the pre-existing cross-order gap
+                    # described above.
                     if drain_boundary_ties and (
-                        not ts
-                        or max_seen is None
-                        or ts > max_seen
+                        not ts or ts != max_seen
                     ):
                         continue
                     rec = dict(item)

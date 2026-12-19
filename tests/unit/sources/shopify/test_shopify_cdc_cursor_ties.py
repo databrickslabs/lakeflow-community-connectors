@@ -77,6 +77,39 @@ def test_cdc_soft_cap_does_not_skip_tied_updated_at(monkeypatch):
     assert [r["id"] for r in records2] == [5]
 
 
+def test_cdc_soft_cap_stops_on_missing_updated_at_after_cap(monkeypatch):
+    """A record with no ``updated_at`` after the cap ends the drain.
+
+    Two tied records then a missing timestamp, cap 1: emit the ties and
+    stop so the missing-timestamp row (and anything after it) is not
+    appended. Fails on master, which hard-stops at the cap and never
+    reaches the missing-timestamp guard.
+    """
+    conn = _connector()
+    tie = "2024-06-15T16:30:00Z"
+    arrival = [
+        {"id": 1, "updated_at": tie},
+        {"id": 2, "updated_at": tie},
+        {"id": 3},
+        {"id": 4, "updated_at": "2024-06-15T16:30:01Z"},
+    ]
+
+    monkeypatch.setattr(
+        shopify_mod, "paginate_get", lambda *args, **kwargs: iter(arrival)
+    )
+
+    records, end_offset = _drain(
+        conn._read_cdc_table(
+            {},
+            {"max_records_per_batch": "1"},
+            table_name="customers",
+            response_key="customers",
+        )
+    )
+    assert [r["id"] for r in records] == [1, 2]
+    assert end_offset == {"updated_at": tie}
+
+
 def _stub_per_order(monkeypatch, orders, by_order):
     """Stub order discovery and per-order sub-resource reads.
 
@@ -126,9 +159,9 @@ def _chain_per_order(conn, sub_resource, cursor_field, cap, limit=10):
 
 def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
     """Fulfillments sharing ``updated_at`` in the same order must not be
-    split at ``max_records_per_batch``; the next strict ``> since`` resume
-    would skip the rest of the group. The next order was updated after
-    the tie, so the look-ahead stops before fetching it."""
+    split at ``max_records_per_batch``; the next exclusive resume would
+    skip the rest of the group. The look-ahead still fetches later
+    orders in the window but emits only boundary ties from them."""
     conn = _connector()
     tie = "2024-07-25T14:00:00-07:00"
     later = "2024-07-25T14:00:01-07:00"
@@ -147,7 +180,7 @@ def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
             {"id": 5, "order_id": 102, "updated_at": later},
         ],
     }
-    fetched, discovery_params = _stub_per_order(monkeypatch, orders, by_order)
+    fetched, _params = _stub_per_order(monkeypatch, orders, by_order)
 
     records, end_offset = _drain(
         conn._read_per_order_table(
@@ -159,15 +192,14 @@ def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
     )
     assert [r["id"] for r in records] == [1, 2, 3, 4]
     assert end_offset == {"updated_at": tie}
-    # Cap landed in order 101. Order 102 was updated after the tie, so it
-    # is not fetched in this batch.
-    assert fetched == [101]
-    assert discovery_params.get("order") == "updated_at asc"
+    # Cap landed in order 101. Order 102 is still fetched; its later
+    # child is left for the next exclusive resume.
+    assert fetched == [101, 102]
 
     fetched.clear()
     records2, _end2 = _drain(
         conn._read_per_order_table(
-            {"updated_at": tie},
+            end_offset,
             {"max_records_per_batch": "2"},
             sub_resource="fulfillments",
             cursor_field="updated_at",
@@ -176,12 +208,13 @@ def test_per_order_soft_cap_does_not_skip_tied_cursor(monkeypatch):
     assert [r["id"] for r in records2] == [5]
 
 
-def test_per_order_cap_does_not_fetch_later_orders_updated_after_boundary(monkeypatch):
-    """After the cap, the look-ahead stops at the first later order whose
-    own ``updated_at`` is after the boundary cursor. Later orders updated
-    after the boundary are not fetched, even when they are empty, hold
-    only older children, or hold only newer children, so a capped batch
-    does not walk the rest of the order list."""
+def test_per_order_cap_looks_ahead_through_later_orders_in_window(monkeypatch):
+    """After the cap, the look-ahead fetches every remaining order in
+    the window. Only children whose cursor equals the frozen boundary
+    are emitted; older children in later orders are a known limit, and
+    newer children wait for the next exclusive resume. The first-read
+    ``fetched == [101]`` assertion passed on master, so the chained
+    second read is what guards completeness of later children."""
     conn = _connector()
     older = "2024-07-25T13:00:00-07:00"
     tie = "2024-07-25T14:00:00-07:00"
@@ -218,16 +251,88 @@ def test_per_order_cap_does_not_fetch_later_orders_updated_after_boundary(monkey
     )
     assert [r["id"] for r in records] == [1, 2]
     assert end_offset == {"updated_at": tie}
-    # Only the capped order is fetched; the look-ahead stops at order 102.
-    assert fetched == [101]
+    assert fetched == [101, 102, 103, 104]
+
+    fetched.clear()
+    records2, _end2 = _drain(
+        conn._read_per_order_table(
+            end_offset,
+            {"max_records_per_batch": "2"},
+            sub_resource="fulfillments",
+            cursor_field="updated_at",
+        )
+    )
+    # Known limit: child 3 is older than the frozen boundary. Child 4
+    # is newer and is emitted on the chained second read.
+    assert [r["id"] for r in records2] == [4]
+    assert 3 not in [r["id"] for r in records2]
 
 
-def test_per_order_cap_looks_ahead_only_through_orders_updated_by_boundary(monkeypatch):
-    """A later order updated at or before the boundary is fetched by the
-    look-ahead, and the look-ahead stops at the first later order updated
-    after the boundary. The tied child and the older child in the fetched
-    later order are emitted; the newer child there is left for the next
-    read. Orders past the stop are not fetched."""
+def test_per_order_cap_keeps_tied_child_in_later_order_updated_after_boundary(
+    monkeypatch,
+):
+    """Later-order tie: cap 1, order 101 at the tie with child 1 at the
+    tie, order 102 updated after the tie with child 2 at the tie and
+    child 3 after. Full-window look-ahead must emit [1, 2] in the first
+    read. Stopping at the first later order with ``updated_at`` after
+    the boundary permanently loses child 2. The chained second read
+    from that offset must return [3]. Fails on master and on e391658."""
+    conn = _connector()
+    tie = "2024-07-25T14:00:00Z"
+    later = "2024-07-25T14:00:01Z"
+    orders = [
+        {"id": 101, "updated_at": tie},
+        {"id": 102, "updated_at": later},
+    ]
+    by_order = {
+        101: [{"id": 1, "order_id": 101, "updated_at": tie}],
+        102: [
+            {"id": 2, "order_id": 102, "updated_at": tie},
+            {"id": 3, "order_id": 102, "updated_at": later},
+        ],
+    }
+    fetched, _params = _stub_per_order(monkeypatch, orders, by_order)
+
+    emitted, batches, final_offset = _chain_per_order(
+        conn, "fulfillments", "updated_at", 1
+    )
+    # Completeness across chained reads. Master and e391658 lose child 2
+    # (``batches[0] == [1]``, ``batches[1] == [3]``).
+    assert emitted == [1, 2, 3]
+    assert batches[0] == [1, 2]
+    assert batches[1] == [3]
+    assert final_offset == {"updated_at": _FAR_FUTURE}
+
+    fetched.clear()
+    records, end_offset = _drain(
+        conn._read_per_order_table(
+            {},
+            {"max_records_per_batch": "1"},
+            sub_resource="fulfillments",
+            cursor_field="updated_at",
+        )
+    )
+    assert [r["id"] for r in records] == [1, 2]
+    assert end_offset == {"updated_at": tie}
+    assert fetched == [101, 102]
+
+    fetched.clear()
+    records2, _end2 = _drain(
+        conn._read_per_order_table(
+            end_offset,
+            {"max_records_per_batch": "1"},
+            sub_resource="fulfillments",
+            cursor_field="updated_at",
+        )
+    )
+    assert [r["id"] for r in records2] == [3]
+
+
+def test_per_order_cap_looks_ahead_through_window_for_boundary_ties(monkeypatch):
+    """The look-ahead fetches later orders even when they were updated
+    after the boundary, and emits only children whose cursor equals the
+    frozen boundary. Older children in those orders are a known limit;
+    newer children wait for the next read."""
     conn = _connector()
     older = "2024-07-25T13:00:00-07:00"
     tie = "2024-07-25T14:00:00-07:00"
@@ -262,9 +367,9 @@ def test_per_order_cap_looks_ahead_only_through_orders_updated_by_boundary(monke
             cursor_field="updated_at",
         )
     )
-    assert [r["id"] for r in records] == [1, 2, 3]
+    assert [r["id"] for r in records] == [1, 3, 5]
     assert end_offset == {"updated_at": tie}
-    assert fetched == [101, 102]
+    assert fetched == [101, 102, 103, 104]
 
 
 def test_per_order_cap_keeps_older_child_listed_after_cap(monkeypatch):
@@ -333,10 +438,9 @@ def test_per_order_cap_keeps_tied_children_in_later_orders(monkeypatch):
 
 def test_refunds_cap_keeps_tied_children_in_later_orders(monkeypatch):
     """Same cross-order tie for ``refunds``, whose cursor is ``created_at``.
-    Orders 101 and 102 were updated at the tie, so the look-ahead reads
-    order 102 and emits its tied refund. Order 103 was updated after the
-    tie, so the look-ahead stops before it and its newer refund is left
-    for the next read. Fails on master, which loses id 2."""
+    The look-ahead reads later orders in the window and emits the tied
+    refund on order 102. Order 103's newer refund is left for the next
+    exclusive resume. Fails on master, which loses id 2."""
     conn = _connector()
     tie = "2024-07-25T14:00:00-07:00"
     later = "2024-07-25T14:00:01-07:00"
@@ -362,9 +466,10 @@ def test_refunds_cap_keeps_tied_children_in_later_orders(monkeypatch):
     )
     assert [r["id"] for r in records] == [1, 2]
     assert end_offset == {"created_at": tie}
-    assert fetched == [101, 102]
+    assert fetched == [101, 102, 103]
 
     emitted, batches, end_offset = _chain_per_order(conn, "refunds", "created_at", 1)
-    assert sorted(emitted) == [1, 2, 3]
+    assert emitted == [1, 2, 3]
+    assert batches[0] == [1, 2]
     assert batches[1] == [3]
     assert end_offset == {"created_at": _FAR_FUTURE}
