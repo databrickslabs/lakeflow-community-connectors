@@ -421,3 +421,53 @@ def test_pickle_by_value_round_trips_lakeflow_source_without_framework(tmp_path)
             cwd=tmp_path,
         )
         assert result.returncode == 0, result.stderr
+
+
+def test_worker_packages_cover_what_the_datasource_imports():
+    """Every framework subpackage the worker-side code imports must be pickled by value.
+
+    A subpackage missing from ``_FRAMEWORK_WORKER_PACKAGES`` only fails on a cluster
+    whose workers cannot import the installed wheel, so catch it here instead.
+    """
+    import json
+    import subprocess
+
+    script = (
+        "import sys, json\n"
+        "import databricks.labs.community_connector.sparkpds.lakeflow_datasource\n"
+        "import databricks.labs.community_connector.sparkpds.ingestion_agent_datasource\n"
+        "import databricks.labs.community_connector.interface\n"
+        f"prefix = {FRAMEWORK_PKG + '.'!r}\n"
+        "print(json.dumps(sorted({k[len(prefix):].split('.')[0]\n"
+        "                         for k in sys.modules if k.startswith(prefix)})))\n"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    imported = {f"{FRAMEWORK_PKG}.{name}" for name in json.loads(result.stdout)}
+    assert imported <= set(registry._FRAMEWORK_WORKER_PACKAGES), (
+        f"Worker-side code imports {sorted(imported - set(registry._FRAMEWORK_WORKER_PACKAGES))}; "
+        "add them to _FRAMEWORK_WORKER_PACKAGES in registry.py"
+    )
+
+
+def test_cli_entry_point_group_matches_registry():
+    """The CLI cannot import the framework, so it keeps its own copy of the group name."""
+    import ast
+    import pathlib
+
+    cli = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "tools/community_connector/src/databricks/labs/community_connector_cli/cli.py"
+    )
+    tree = ast.parse(cli.read_text())
+    values = [
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", None) == "ENTRY_POINT_GROUP" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+    ]
+    assert values == [registry.ENTRY_POINT_GROUP]
