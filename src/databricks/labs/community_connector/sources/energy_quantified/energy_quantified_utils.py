@@ -28,6 +28,7 @@ import requests
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
     INITIAL_BACKOFF,
     MAX_RETRIES,
+    MAX_RETRY_AFTER_SECONDS,
     MIN_INTERVAL_BETWEEN_REQUESTS,
     REQUEST_CONNECT_TIMEOUT,
     REQUEST_READ_TIMEOUT,
@@ -122,7 +123,7 @@ def _sleep_with_retry_after(
     # Jitter to avoid the thundering-herd problem.
     wait += random.uniform(0, 1)
     # Hard cap so a misbehaving Retry-After header can't stall the run.
-    wait = min(wait, 64.0)
+    wait = min(wait, MAX_RETRY_AFTER_SECONDS)
     _LOG.warning(
         # The API key is sent in a header, so the URL is safe to log.
         "Energy Quantified request to %s failed (%s); retry %d of %d in %.2fs",

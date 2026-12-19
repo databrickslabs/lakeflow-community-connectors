@@ -286,7 +286,7 @@ Scenario columns (`s[0]`…`s[39]`) should be deferred or handled as a separate 
 `datetime` drives the read range: each sync advances `begin` from the saved cursor, re-reading `lookback_days` (default 7) before it. The connector adds `fetched_at` (UTC read time) and uses it as the CDC sequence column, so the newest read of a value wins.
 
 ### Ingestion Type
-`cdc` — forecast curves (`data_type=FORECAST`) are revised, and actuals can be published late, so the connector re-reads a recent window each sync and merges on `(curve_name, datetime)`. Reads end at the start of today (UTC); with `forward_days` they also cover that many days after today (for scenario and weather curves with future values), re-read on each run that reaches today.
+`cdc` — forecast curves (`data_type=FORECAST`) are revised, and actuals can be published late, so the connector re-reads a recent window each sync and merges on `(curve_name, datetime)`. Reads end at the start of today (UTC); with `forward_days` they also cover that many days after today (for scenario and weather curves with future values), re-read on every run.
 
 ### Required `table_options`
 `curve_name` (string) — the exact curve name, e.g. `"DE Wind Power Production GWh H Actual"` — or `curve_names` (a JSON list of curve names).

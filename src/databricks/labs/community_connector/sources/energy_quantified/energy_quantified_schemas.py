@@ -320,6 +320,11 @@ PARTITIONED_TABLES: frozenset[str] = frozenset(RANGE_TABLE_TIME_FIELDS)
 # read timeouts, with exponential backoff + jitter.
 RETRIABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 MAX_RETRIES = 5
+
+# Upper bound on one wait before a retry, including an honoured
+# ``Retry-After`` (a longer server-requested wait is cut to this).
+MAX_RETRY_AFTER_SECONDS = 300.0
+
 INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
 REQUEST_CONNECT_TIMEOUT = 5
 REQUEST_READ_TIMEOUT = 30

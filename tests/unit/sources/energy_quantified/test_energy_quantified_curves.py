@@ -27,6 +27,7 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
 from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     CURVE,
     INIT_DATE,
+    INIT_TS,
     FakeInstancesApi,
     _daily_rows,
     _drain,
@@ -37,6 +38,8 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
 )
 
 OTHER = "Other Curve MWh/h H Actual"
+# A timeseries / periods entry once its read reaches today, in this run.
+DONE = {"cursor": INIT_DATE, "as_of": INIT_TS}
 TWO_CURVES = f'["{CURVE}", "{OTHER}"]'
 SOURCE_DIR = Path(eq_module.__file__).parent
 
@@ -73,7 +76,7 @@ def test_curve_names_reads_every_curve_with_its_own_cursor(monkeypatch):
     # Assert: ten days for each curve, and one cursor per curve.
     assert sorted({r["curve_name"] for r in rows}) == sorted([CURVE, OTHER])
     assert len(rows) == 2 * 10
-    assert offset == {"curves": {CURVE: {"cursor": INIT_DATE}, OTHER: {"cursor": INIT_DATE}}}
+    assert offset == {"curves": {CURVE: DONE, OTHER: DONE}}
 
 
 def test_a_curve_added_later_backfills_from_start_date_alone(monkeypatch):
@@ -91,7 +94,7 @@ def test_a_curve_added_later_backfills_from_start_date_alone(monkeypatch):
     # Assert: only ``OTHER`` is read, from ``start_date``.
     assert {r["curve_name"] for r in rows} == {OTHER}
     assert min(begin for curve, begin, _ in calls if curve == OTHER) == "2026-05-10"
-    assert _entry(offset, OTHER) == {"cursor": INIT_DATE}
+    assert _entry(offset, OTHER) == DONE
 
 
 def test_partitions_carry_the_curve_and_read_it(monkeypatch):
@@ -113,7 +116,7 @@ def test_partitions_carry_the_curve_and_read_it(monkeypatch):
         (curve, begin) for curve in (CURVE, OTHER) for begin in ("2026-05-10", "2026-05-15")
     )
     assert {(r["curve_name"]) for r in rows} == {CURVE, OTHER}
-    assert end == {"curves": {CURVE: {"cursor": INIT_DATE}, OTHER: {"cursor": INIT_DATE}}}
+    assert end == {"curves": {CURVE: DONE, OTHER: DONE}}
 
 
 def test_the_batch_limit_leaves_later_curves_for_the_next_batch(monkeypatch):
@@ -133,7 +136,7 @@ def test_the_batch_limit_leaves_later_curves_for_the_next_batch(monkeypatch):
 
     # Assert: the first curve fills the batch; the second has no entry yet.
     assert {r["curve_name"] for r in records} == {CURVE}
-    assert offset == {"curves": {CURVE: {"cursor": INIT_DATE}}}
+    assert offset == {"curves": {CURVE: DONE}}
 
 
 def test_instances_keeps_marks_per_curve(monkeypatch):
@@ -192,7 +195,7 @@ def test_forward_days_reads_values_after_today_without_moving_the_cursor(monkeyp
         "2026-05-21",
         "2026-05-22",
     ]
-    assert _entry(offset) == {"cursor": INIT_DATE}
+    assert _entry(offset) == DONE
 
 
 def test_forward_days_partitions_follow_the_cursor_end(monkeypatch):
@@ -206,7 +209,7 @@ def test_forward_days_partitions_follow_the_cursor_end(monkeypatch):
     parts = connector.get_partitions("periods", options, {}, end)
 
     # Assert
-    assert _entry(end) == {"cursor": INIT_DATE}
+    assert _entry(end) == DONE
     assert [(p["begin"], p["end"]) for p in parts] == [
         ("2026-05-18", "2026-05-20"),
         ("2026-05-20", "2026-05-23"),
@@ -302,7 +305,7 @@ def test_latest_offset_returns_end_date_when_it_is_before_today():
     )
 
     # Assert
-    assert end == _wrap({"cursor": "2026-05-10"})
+    assert end == _wrap({"cursor": "2026-05-10", "as_of": INIT_TS})
 
 
 # --------------------------------------------------------------------------- #
@@ -418,3 +421,101 @@ def test_batch_reads_follow_offsets_for_instances_and_range_tables():
     for table in ("instances", "timeseries", "periods", "ohlc", "srmc"):
         assert connector.batch_read_follows_offsets(table, {})
     assert not connector.batch_read_follows_offsets("curves", {})
+
+
+# --------------------------------------------------------------------------- #
+# Code review: stale tags at the floor, a new run re-reads, removed curves,
+# Retry-After
+# --------------------------------------------------------------------------- #
+
+
+def test_a_stale_tag_between_the_floor_and_the_age_limit_is_not_emitted_twice(monkeypatch):
+    # Arrange: ``A`` publishes daily up to the 17th; ``B``'s mark (10th
+    # 12:00) sets the floor a day below it, at the 9th 12:00.  ``X`` has
+    # one instance at the 9th 18:00: above the floor, but more than
+    # ``tag_max_age_days`` (7) behind ``A``.
+    published = [_instance(f"2026-05-{day:02d} 00:00:00+00:00", tag="A") for day in range(10, 18)]
+    published += [
+        _instance("2026-05-10 12:00:00+00:00", tag="B"),
+        _instance("2026-05-09 18:00:00+00:00", tag="X"),
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    options = {"curve_name": CURVE, "start_date": "2026-05-09"}
+    first, offset = _drain(_make_connector(), "instances", options)
+
+    # Act: a new instance moves the offset, so the window is walked again.
+    published.append(_instance("2026-05-18 00:00:00+00:00", tag="A"))
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    later, _ = _drain(_make_connector(), "instances", options, offset)
+
+    # Assert: ``X`` was read once, and only the new ``A`` instance after that.
+    x_rows = [r for r in first + later if r["tag"] == "X"]
+    assert len({r["issued"] for r in x_rows}) == 1 and len(x_rows) == 2
+    assert {(r["issued"], r["tag"]) for r in later} == {("2026-05-18 00:00:00+00:00", "A")}
+
+
+@pytest.mark.parametrize("path", ["read_table", "partitions"])
+def test_a_new_run_re_reads_the_lookback_and_forward_windows(monkeypatch, path):
+    # Arrange: the cursor is already at today, saved by an earlier run.
+    calls: list = []
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", _fake_timeseries(calls))
+    options = {"curve_name": CURVE, "lookback_days": "2", "forward_days": "1"}
+    earlier_run = _wrap({"cursor": INIT_DATE, "as_of": "2026-05-20 00:00:00+00:00"})
+    this_run = _wrap(DONE)
+    connector = _make_connector()
+    connector._init_ts = "2026-05-20 09:00:00+00:00"  # pylint: disable=protected-access
+
+    # Act
+    if path == "read_table":
+        rows, offset = connector.read_table("timeseries", earlier_run, options)
+        again, settled = connector.read_table("timeseries", offset, options)
+        days = sorted(r["datetime"] for r in rows)
+        assert not list(again) and settled == offset
+    else:
+        end = connector.latest_offset("timeseries", options, earlier_run)
+        parts = connector.get_partitions("timeseries", options, earlier_run, end)
+        days = [p["begin"] for p in parts]
+        assert connector.get_partitions("timeseries", options, end, end) == []
+        offset = end
+
+    # Assert: two lookback days and one forward day, then the entry settles.
+    assert days[0] == "2026-05-18" and days[-1] in ("2026-05-20", "2026-05-21")
+    assert _entry(offset) == {"cursor": INIT_DATE, "as_of": "2026-05-20 09:00:00+00:00"}
+    assert this_run != offset
+
+
+def test_a_curve_removed_from_the_list_keeps_its_entry_on_both_paths(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_ohlc", lambda *_a: [])
+    options = {"curve_name": CURVE, "period": "month", "front": "1", "start_date": "2026-05-15"}
+    saved = {"curves": {OTHER: {"cursor": "2026-05-12"}}}
+    connector = _make_connector()
+
+    # Act
+    end = connector.latest_offset("ohlc", options, saved)
+    _, offset = connector.read_table("ohlc", saved, options)
+
+    # Assert
+    assert _entry(end, OTHER) == _entry(offset, OTHER) == {"cursor": "2026-05-12"}
+
+
+def test_a_long_retry_after_is_honoured_up_to_five_minutes(monkeypatch):
+    # Arrange
+    throttled = requests.Response()
+    throttled.status_code = 429
+    throttled.headers["Retry-After"] = "120"
+    slept: list[float] = []
+    monkeypatch.setattr(eq_utils.time, "sleep", slept.append)
+
+    # Act
+    eq_utils._sleep_with_retry_after(  # pylint: disable=protected-access
+        throttled, 1, 1.0, "HTTP 429", "https://example.invalid/"
+    )
+    throttled.headers["Retry-After"] = "100000"
+    eq_utils._sleep_with_retry_after(  # pylint: disable=protected-access
+        throttled, 2, 1.0, "HTTP 429", "https://example.invalid/"
+    )
+
+    # Assert: 120 s (plus jitter) is waited; an absurd value is cut to 300 s.
+    assert 120 <= slept[0] <= 121
+    assert slept[1] == 300

@@ -436,7 +436,7 @@ def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
             break
         assert _entry(next_offset)["cursor"] > _entry(offset)["cursor"], "cursor did not advance"
         offset = next_offset
-    assert _entry(offset) == {"cursor": INIT_DATE}
+    assert _entry(offset) == {"cursor": INIT_DATE, "as_of": INIT_TS}
     # Every day from the lookback start to the cap is read, none lost.
     # Days inside a batch's lookback zone are read again by design (this
     # is a cdc table; the upsert keeps the newest read).

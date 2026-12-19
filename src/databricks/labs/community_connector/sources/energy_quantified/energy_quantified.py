@@ -36,7 +36,7 @@ timezone, and other per-table notes.
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 import requests
 from pyspark.sql.types import StructType
@@ -167,6 +167,38 @@ def _curve_offsets(offset: dict | None) -> dict[str, dict]:
     return dict((offset or {}).get("curves") or {})
 
 
+def _read_each_curve(
+    curves: list[str],
+    start_offset: dict | None,
+    max_records: int | None,
+    read_curve: Callable[[str, dict | None, int | None], tuple[list[dict], dict | None]],
+) -> tuple[Iterator[dict], dict]:
+    """Read ``curves`` in order on the driver, sharing one ``max_records`` budget.
+
+    ``read_curve(curve, saved entry, budget)`` returns the curve's rows
+    and its next entry (``None`` or ``{}`` for none).  Stops once the
+    budget is used; the remaining curves keep their entries for the next
+    batch.  Entries of curves no longer configured are kept, so a curve
+    removed and later re-added resumes where it stopped.  Returns the
+    start offset unchanged when no entry moved.
+    """
+    saved = _curve_offsets(start_offset)
+    records: list[dict] = []
+    entries = dict(saved)
+    for curve in curves:
+        budget = None if max_records is None else max_records - len(records)
+        if budget is not None and budget <= 0:
+            break
+        rows, entry = read_curve(curve, saved.get(curve), budget)
+        records.extend(rows)
+        if entry:
+            entries[curve] = entry
+    next_offset = {"curves": entries} if entries else {}
+    if next_offset == (start_offset or {}):
+        return iter([]), start_offset or {}
+    return iter(records), next_offset
+
+
 def _curve_options(table_options: dict[str, str], curve: str) -> dict[str, str]:
     """``table_options`` for one curve: ``curve_name`` set, ``curve_names`` removed."""
     options = {k: v for k, v in table_options.items() if k != "curve_names"}
@@ -207,11 +239,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             ``start_date`` on its own.
         lookback_days (optional)
             Cursor lookback for the ``timeseries`` and ``periods`` CDC
-            tables (default 7).  Re-reads recent days each microbatch to
-            catch revisions.
+            tables (default 7).  Re-reads recent days on every run
+            (each new connector instance) to catch revisions.
         forward_days (optional)
             ``timeseries`` and ``periods``: also read this many days
-            after today (default 0) on each run that reaches today, for
+            after today (default 0) on every run, for
             curves with future values (weather, scenarios).
         partition_days (optional)
             Per-partition window size for partitioned reads.  Default
@@ -331,16 +363,33 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             # partitioned tables.
             return {"cursor": self._init_date}
 
-        cursor_end = self._cursor_end(table_options)
         saved = _curve_offsets(start_offset)
-        entries: dict[str, dict] = {}
+        # Curves no longer configured keep their entries, so one removed
+        # and later re-added resumes where it stopped (as on read_table).
+        entries = dict(saved)
         for curve in resolve_curve_names(table_options, table_name):
             has_cursor = bool((saved.get(curve) or {}).get("cursor"))
-            if has_cursor or self._resolve_range_start_date(table_options) < cursor_end:
-                entries[curve] = {"cursor": cursor_end}
+            if has_cursor or self._resolve_range_start_date(table_options) < self._cursor_end(
+                table_options
+            ):
+                entries[curve] = self._end_entry(table_name, table_options)
         if not entries:
             return start_offset or {}
         return {"curves": entries}
+
+    def _end_entry(self, table_name: str, table_options: dict[str, str]) -> dict:
+        """A curve's entry once its read reaches the cursor end.
+
+        For the CDC tables (``timeseries``, ``periods``) it also records
+        the run (``as_of``, the init time), so each new run re-reads the
+        lookback and ``forward_days`` windows even when the cursor date
+        has not moved; within one run the entry is stable, so
+        ``Trigger.AvailableNow`` still ends.
+        """
+        entry = {"cursor": self._cursor_end(table_options)}
+        if table_name in LOOKBACK_TABLES:
+            entry["as_of"] = self._init_ts
+        return entry
 
     def get_partitions(
         self,
@@ -399,15 +448,18 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         Streaming covers the saved cursor (or ``start_date``) to the end
         offset's cursor; a curve with no end cursor, or whose saved
         cursor equals it (Spark feeds the prior end back as the start
-        when there is nothing new), has nothing to read.
+        when there is nothing new), has nothing to read.  A saved entry
+        with the same cursor date but an earlier ``as_of`` (a new run)
+        re-reads the lookback and ``forward_days`` windows.
         """
         if start_offset is None and end_offset is None:
             return self._resolve_range_start_date(table_options), self._cursor_end(
                 table_options
             ), False
-        end = (_curve_offsets(end_offset).get(curve) or {}).get("cursor")
-        saved = (_curve_offsets(start_offset).get(curve) or {}).get("cursor")
-        if not end or saved == end:
+        end_entry = _curve_offsets(end_offset).get(curve) or {}
+        saved_entry = _curve_offsets(start_offset).get(curve) or {}
+        end, saved = end_entry.get("cursor"), saved_entry.get("cursor")
+        if not end or saved_entry == end_entry:
             return None
         if saved:
             return saved, end, True
@@ -622,23 +674,14 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         read in order until ``max_records_per_batch`` (default 50,000)
         is used; the rest keep their entries for the next batch.
         """
-        curves = resolve_curve_names(table_options, "instances")
-        saved = _curve_offsets(start_offset)
-        max_records = parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS)
-        records: list[dict] = []
-        entries = dict(saved)
-        for curve in curves:
-            budget = None if max_records is None else max_records - len(records)
-            if budget is not None and budget <= 0:
-                break
-            rows, entry = self._read_instances(curve, saved.get(curve) or {}, table_options, budget)
-            records.extend(rows)
-            if entry:
-                entries[curve] = entry
-        next_offset = {"curves": entries} if entries else {}
-        if next_offset == (start_offset or {}):
-            return iter([]), start_offset or {}
-        return iter(records), next_offset
+        return _read_each_curve(
+            resolve_curve_names(table_options, "instances"),
+            start_offset,
+            parse_max_records(table_options, default=DEFAULT_INSTANCES_MAX_RECORDS),
+            lambda curve, entry, budget: self._read_instances(
+                curve, entry or {}, table_options, budget
+            ),
+        )
 
     def _read_instances(
         self,
@@ -739,15 +782,20 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         that margin.  A
         mark more than ``max_age`` behind the newest one (a tag that
         stopped, or was filtered out with ``tags`` / ``exclude_tags``)
-        is dropped, so the floor never trails by more than ``max_age``
-        and syncs don't re-download every other tag since then.  If such
-        a tag comes back, it is read from the floor onward.
+        no longer sets the floor, so the floor never trails by more than
+        ``max_age`` plus the margin and syncs don't re-download every
+        other tag since then.  Its mark is still kept while it is at or
+        after the floor, so its instances in the queried range are not
+        emitted again; it is dropped once the floor passes it.  If such a
+        tag comes back, it is read from its mark (or the floor) onward.
         """
         if new_marks:
             newest = max(new_marks.values())
-            new_marks = {tag: m for tag, m in new_marks.items() if m >= newest - max_age}
-        margin = timedelta(days=INSTANCES_PUBLISH_MARGIN_DAYS)
-        floor = min(new_marks.values()) - margin if new_marks else since_dt
+            fresh = [m for m in new_marks.values() if m >= newest - max_age]
+            floor = min(fresh) - timedelta(days=INSTANCES_PUBLISH_MARGIN_DAYS)
+            new_marks = {tag: m for tag, m in new_marks.items() if m >= floor}
+        else:
+            floor = since_dt
         next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
         if next_offset == start_offset:
             return [], start_offset
@@ -925,25 +973,14 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         (default 50,000) is used; the remaining curves keep their
         cursors for the next batch.
         """
-        curves = resolve_curve_names(table_options, table_name)
-        saved = _curve_offsets(start_offset)
-        max_records = parse_max_records(table_options, default=DEFAULT_RANGE_MAX_RECORDS)
-        records: list[dict] = []
-        entries = dict(saved)
-        for curve in curves:
-            budget = None if max_records is None else max_records - len(records)
-            if budget is not None and budget <= 0:
-                break
-            rows, entry = self._read_range_curve(
-                table_name, curve, saved.get(curve), table_options, budget
-            )
-            records.extend(rows)
-            if entry is not None:
-                entries[curve] = entry
-        next_offset = {"curves": entries} if entries else {}
-        if next_offset == (start_offset or {}):
-            return iter([]), start_offset or {}
-        return iter(records), next_offset
+        return _read_each_curve(
+            resolve_curve_names(table_options, table_name),
+            start_offset,
+            parse_max_records(table_options, default=DEFAULT_RANGE_MAX_RECORDS),
+            lambda curve, entry, budget: self._read_range_curve(
+                table_name, curve, entry, table_options, budget
+            ),
+        )
 
     def _read_range_curve(  # pylint: disable=too-many-arguments
         self,
@@ -964,10 +1001,13 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         """
         since: str | None = (saved or {}).get("cursor")
         cursor_end = self._cursor_end(table_options)
-        if since and since >= cursor_end:
+        terminal = self._end_entry(table_name, table_options)
+        if since and (since > cursor_end or saved == terminal):
+            return [], saved
+        if since == cursor_end and table_name not in LOOKBACK_TABLES:
             return [], saved
         start = since or self._resolve_range_start_date(table_options)
-        if start >= cursor_end:
+        if not since and start >= cursor_end:
             return [], None
         curve_options = _curve_options(table_options, curve)
         if table_name == "ohlc" and not since:
@@ -1000,7 +1040,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 # batch can exceed the limit by up to one window's rows;
                 # lower ``partition_days`` for a tighter bound.
                 return records, {"cursor": window["end"]}
-        return records, {"cursor": cursor_end}
+        return records, terminal
 
     # ------------------------------------------------------------------ #
     # Per-window fetchers (used by both single-driver and partitioned paths)
