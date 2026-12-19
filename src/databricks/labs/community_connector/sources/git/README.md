@@ -5,6 +5,7 @@ This documentation provides setup instructions and reference information for the
 ## Prerequisites
 
 - A `git` executable, version 2.44 or newer, on the `PATH` of the environment that runs the pipeline. Version 2.44 added `GIT_NO_LAZY_FETCH`, which the connector relies on.
+- git must be on the driver as well as the workers: `commits` and `file_changes` call git while Spark plans each micro-batch, which runs on the driver. On serverless pipelines I tested, the `PREVIEW` channel has git on both. The `CURRENT` channel had no git on the driver, so `commits` and `file_changes` failed there with `needs the 'git' executable` while the snapshot tables worked.
 - Network access from the pipeline to the repository host.
 - Read access to the repository. For a private repository, a token (`https_token`) or a deploy key (`ssh_key`) that can read it.
 
@@ -116,7 +117,7 @@ These are set directly under each `table` object in the pipeline spec:
 | `source_table` | Yes | One of `commits`, `file_changes`, `refs`, `tags`, `files`. |
 | `destination_catalog` | No | Target catalog (defaults to pipeline's default). |
 | `destination_schema` | No | Target schema (defaults to pipeline's default). |
-| `destination_table` | No | Target table name. Use it to keep the same source table for several repositories apart. |
+| `destination_table` | No | Target table name. Defaults to the source table name. |
 
 ### Common `table_configuration` options
 
@@ -129,7 +130,7 @@ These are set directly under each `table` object in the pipeline spec:
 
 ### Connector table options
 
-Set these inside `table_configuration`, next to the common options.
+Set these under `connector_options.community_connector_options.options` in a managed ingestion pipeline, or inside `table_configuration` in an `ingest.py` pipeline (see [Step 2](#step-2-configure-your-pipeline)).
 
 | Option | Tables | Required | Default | Description |
 |---|---|---|---|---|
@@ -193,50 +194,65 @@ If a target table must not be emptied, do not point a snapshot at a repository t
 Follow the Lakeflow Community Connector UI, which will guide you through setting up a pipeline using the selected source connector code.
 
 ### Step 2: Configure Your Pipeline
-1. Update the `pipeline_spec` in the main pipeline file (e.g., `ingest.py`).
-2. Add one `table` object per repository and per table. The same source table can be configured several times with different `repo_url` values, using a distinct `destination_table` for each.
 
-```json
-{
-  "pipeline_spec": {
-      "connection_name": "...",
-      "object": [
+Add one `table` object per table. Where the connector options (`repo_url`, `branches`, `since`, ...) go depends on how the pipeline was created.
+
+**Managed ingestion pipelines** (created from the "Add data" UI or `community-connector create_pipeline`): put the connector options under `connector_options.community_connector_options.options`. `table_configuration` only takes ingestion controls (`scd_type`, `primary_keys`, `sequence_by`); other keys there are not passed to the connector, so a `repo_url` there fails the read with `table option 'repo_url' is required`.
+
+```yaml
+connection_name: my_git_connection
+objects:
+  - table:
+      source_table: commits
+      destination_table: acme_api_commits
+      connector_options:
+        community_connector_options:
+          options:
+            repo_url: https://github.com/acme/api.git
+            branches: main,release/*
+            since: "2024-01-01"
+  - table:
+      source_table: files
+      destination_table: acme_api_files
+      connector_options:
+        community_connector_options:
+          options:
+            repo_url: https://github.com/acme/api.git
+            include_content: "true"
+            include_paths: "src/**,*.md"
+```
+
+Use one repository per managed pipeline for now. Some workspaces still apply the last object's connector options to every table of a managed pipeline, so two repositories in one pipeline would both be read from the last one's `repo_url`. Every row carries `repo_url`, so you can check which repository a table holds.
+
+**`ingest.py` pipelines**: put the connector options in `table_configuration`:
+
+```python
+pipeline_spec = {
+    "connection_name": "my_git_connection",
+    "objects": [
         {
-          "table": {
-            "source_table": "commits",
-            "destination_table": "acme_api_commits",
-            "table_configuration": {
-              "repo_url": "https://github.com/acme/api.git",
-              "branches": "main,release/*",
-              "since": "2024-01-01"
+            "table": {
+                "source_table": "commits",
+                "destination_table": "acme_api_commits",
+                "table_configuration": {
+                    "repo_url": "https://github.com/acme/api.git",
+                    "branches": "main,release/*",
+                    "since": "2024-01-01",
+                },
             }
-          }
         },
         {
-          "table": {
-            "source_table": "file_changes",
-            "destination_table": "acme_api_file_changes",
-            "table_configuration": {
-              "repo_url": "https://github.com/acme/api.git",
-              "max_records_per_batch": "500"
+            "table": {
+                "source_table": "tags",
+                "destination_table": "acme_api_tags",
+                "table_configuration": {"repo_url": "https://github.com/acme/api.git"},
             }
-          }
         },
-        {
-          "table": {
-            "source_table": "tags",
-            "destination_table": "acme_api_tags",
-            "table_configuration": {
-              "repo_url": "https://github.com/acme/api.git"
-            }
-          }
-        }
-      ]
-  }
+    ],
 }
 ```
 
-3. (Optional) Customize the source connector code if needed for special use cases.
+An `ingest.py` pipeline can list each source table only once. To read a second repository, use a second pipeline.
 
 ### Step 3: Run and Schedule the Pipeline
 

@@ -17,7 +17,7 @@ Newest releases first. Versions match `version` in `sources/git/pyproject.toml`.
 
 ### Compatibility
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
-- Requires `git` 2.44 or newer on the `PATH` of the pipeline environment (for `GIT_NO_LAZY_FETCH`). No Python dependency beyond the framework.
+- Requires `git` 2.44 or newer on the driver and workers of the pipeline environment (for `GIT_NO_LAZY_FETCH`). git is looked up on `PATH`, then in `/usr/bin`, `/usr/local/bin` and `/bin`. No Python dependency beyond the framework.
 
 ### Upgrade instructions
 - No action required.

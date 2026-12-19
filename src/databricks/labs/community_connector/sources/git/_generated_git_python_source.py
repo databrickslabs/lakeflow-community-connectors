@@ -1008,11 +1008,23 @@ def register_lakeflow_source(spark):
             return _ROOT.path
 
 
+    # Root-owned system directories searched after PATH. Some Spark worker processes (the streaming
+    # source runner on some runtimes) start with a PATH that leaves these out.
+    _SYSTEM_BIN_DIRS = ("/usr/bin", "/usr/local/bin", "/bin")
+
+
+    def _search_path() -> str:
+        """PATH with the system directories appended, for git and for the ssh that git starts."""
+        entries = [e for e in os.environ.get("PATH", os.defpath).split(os.pathsep) if e]
+        return os.pathsep.join(entries + [d for d in _SYSTEM_BIN_DIRS if d not in entries])
+
+
     def _git_binary() -> str:
-        path = shutil.which("git")
+        path = shutil.which("git", path=_search_path())
         if path is None:
             raise RuntimeError(
-                "The git connector needs the 'git' executable on PATH, but none was found. "
+                "The git connector needs the 'git' executable, but it is not on PATH "
+                f"({os.environ.get('PATH', '')!r}) or in {', '.join(_SYSTEM_BIN_DIRS)}. "
                 "Install git on the cluster or host and retry."
             )
         version_out = subprocess.run(
@@ -1560,7 +1572,7 @@ def register_lakeflow_source(spark):
             # GIT_TRACE, a credential helper) changes what this connector does.
             protocols = ALLOWED_SCHEMES if local_repos_allowed() else _NETWORK_SCHEMES
             env = {
-                "PATH": os.environ.get("PATH", os.defpath),
+                "PATH": _search_path(),
                 "HOME": str(root),
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
@@ -2358,8 +2370,9 @@ def register_lakeflow_source(spark):
             if local_repos_allowed() or not is_local_repo(repo_url):
                 return
             raise ValueError(
-                "table option 'repo_url' names a repository on this machine (a file:// URL or a "
-                "loopback host), which is refused. Local repositories are not read in production."
+                "table option 'repo_url' names a repository on this machine (a file:// URL, or a "
+                "loopback, link-local or metadata address), which is refused. Local repositories are "
+                "not read in production."
             )
 
         def _use(self, repo: GitRepo) -> GitRepo:

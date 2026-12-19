@@ -623,7 +623,7 @@ def test_ssh_key_is_written_0600_and_host_checking_is_strict(tmp_path):
 
 
 def test_missing_git_binary_is_a_clear_error(monkeypatch):
-    monkeypatch.setattr(_git_cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_git_cli.shutil, "which", lambda name, path=None: None)
     with pytest.raises(RuntimeError, match="needs the 'git' executable"):
         _git_cli._git_binary()  # pylint: disable=protected-access
 
@@ -2298,3 +2298,13 @@ def test_error_text_from_the_remote_is_cleaned():
     assert "\x1b" not in text and "\x07" not in text and "\r" not in text and "\x9b" not in text
     assert "\nline two\tok" in text
     assert text.endswith(" ... (truncated)") and len(text) < 4100
+
+
+def test_git_is_found_in_system_directories_when_path_leaves_them_out(monkeypatch):
+    # Some Spark worker processes start with a PATH that has no /usr/bin.
+    if not os.access("/usr/bin/git", os.X_OK):
+        pytest.skip("needs /usr/bin/git")
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert _git_cli._git_binary() == "/usr/bin/git"  # pylint: disable=protected-access
+    repo = GitRepo("https://example.com/org/repo.git", GitAuth())
+    assert "/usr/bin" in repo._env["PATH"].split(os.pathsep)  # pylint: disable=protected-access

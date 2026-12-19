@@ -239,8 +239,9 @@ class GitLakeflowConnect(LakeflowConnect):
         if local_repos_allowed() or not is_local_repo(repo_url):
             return
         raise ValueError(
-            "table option 'repo_url' names a repository on this machine (a file:// URL or a "
-            "loopback host), which is refused. Local repositories are not read in production."
+            "table option 'repo_url' names a repository on this machine (a file:// URL, or a "
+            "loopback, link-local or metadata address), which is refused. Local repositories are "
+            "not read in production."
         )
 
     def _use(self, repo: GitRepo) -> GitRepo:
