@@ -1,9 +1,13 @@
 """Tests for how the test harness resolves ``CONNECTOR_TEST_MODE``.
 
 Pins the mode each value resolves to, with and without a simulator spec,
-and whether the spec and corpus are handed to the simulator (which is
-what makes a live run write the drift report). ``record`` is a
-deprecated alias of ``live`` and must behave exactly like it.
+whether the spec and corpus are handed to the simulator (which is what
+makes a live run write the drift report), and when the write-back tests
+run. ``record`` is a deprecated alias of ``live``: it resolves the same,
+but the write-back tests stay skipped for it.
+
+Lives under ``tests/unit/libs/`` so the CI libs job collects it; that job
+also runs when ``tests/unit/sources/test_suite.py`` changes.
 """
 
 import warnings
@@ -11,12 +15,14 @@ import warnings
 import pytest
 
 from databricks.labs.community_connector.source_simulator import (
+    MODE_ENV,
     MODE_LIVE,
     MODE_REPLAY,
     MODE_SIMULATE,
 )
 from tests.unit.sources import test_suite
 from tests.unit.sources.test_suite import LakeflowConnectTests
+from tests.unit.sources.test_write_back_suite import LakeflowConnectWriteBackTests
 
 
 class _FakeConnectorTests(LakeflowConnectTests):
@@ -47,7 +53,7 @@ class _WithoutSpec(_FakeConnectorTests):
 
 @pytest.fixture(autouse=True)
 def _reset_record_warning(monkeypatch):
-    monkeypatch.setattr(test_suite, "_RECORD_ALIAS_WARNED", False)
+    monkeypatch.setattr(test_suite, "_RECORD_ALIAS_WARNED", False, raising=False)
 
 
 @pytest.mark.parametrize(
@@ -69,9 +75,9 @@ def _reset_record_warning(monkeypatch):
 def test_each_mode_value_resolves_as_documented(monkeypatch, env_value, simulator_source, expected):
     # Arrange: ``None`` means the variable is unset.
     if env_value is None:
-        monkeypatch.delenv("CONNECTOR_TEST_MODE", raising=False)
+        monkeypatch.delenv(MODE_ENV, raising=False)
     else:
-        monkeypatch.setenv("CONNECTOR_TEST_MODE", env_value)
+        monkeypatch.setenv(MODE_ENV, env_value)
 
     # Act
     with warnings.catch_warnings():
@@ -87,7 +93,7 @@ def test_each_mode_value_resolves_as_documented(monkeypatch, env_value, simulato
 @pytest.mark.parametrize("env_value", ["live", "record"])
 def test_live_and_record_with_a_spec_pass_the_spec_to_the_simulator(monkeypatch, env_value):
     # Arrange
-    monkeypatch.setenv("CONNECTOR_TEST_MODE", env_value)
+    monkeypatch.setenv(MODE_ENV, env_value)
 
     # Act
     with warnings.catch_warnings():
@@ -103,7 +109,7 @@ def test_live_and_record_with_a_spec_pass_the_spec_to_the_simulator(monkeypatch,
 @pytest.mark.parametrize("env_value", ["live", "record"])
 def test_live_and_record_without_a_spec_pass_no_spec(monkeypatch, env_value):
     # Arrange
-    monkeypatch.setenv("CONNECTOR_TEST_MODE", env_value)
+    monkeypatch.setenv(MODE_ENV, env_value)
 
     # Act
     with warnings.catch_warnings():
@@ -117,7 +123,7 @@ def test_live_and_record_without_a_spec_pass_no_spec(monkeypatch, env_value):
 
 def test_simulate_default_passes_the_spec_without_a_cassette(monkeypatch):
     # Arrange
-    monkeypatch.delenv("CONNECTOR_TEST_MODE", raising=False)
+    monkeypatch.delenv(MODE_ENV, raising=False)
 
     # Act
     kwargs = _WithSpec._resolve_mode_and_simulator_args()  # pylint: disable=protected-access
@@ -130,7 +136,7 @@ def test_simulate_default_passes_the_spec_without_a_cassette(monkeypatch):
 
 def test_record_warns_once_per_session(monkeypatch):
     # Arrange
-    monkeypatch.setenv("CONNECTOR_TEST_MODE", "record")
+    monkeypatch.setenv(MODE_ENV, "record")
 
     # Act
     with warnings.catch_warnings(record=True) as caught:
@@ -146,7 +152,7 @@ def test_record_warns_once_per_session(monkeypatch):
 
 def test_live_does_not_warn(monkeypatch):
     # Arrange
-    monkeypatch.setenv("CONNECTOR_TEST_MODE", "live")
+    monkeypatch.setenv(MODE_ENV, "live")
 
     # Act
     with warnings.catch_warnings(record=True) as caught:
@@ -155,3 +161,47 @@ def test_live_does_not_warn(monkeypatch):
 
     # Assert
     assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+
+class _WriteBackWithSpec(LakeflowConnectWriteBackTests, _WithSpec):
+    """A write-back test class with a simulator spec."""
+
+
+class _WriteBackWithoutSpec(LakeflowConnectWriteBackTests, _WithoutSpec):
+    """A write-back test class without a simulator spec."""
+
+
+@pytest.mark.parametrize(
+    ("env_value", "runs"),
+    [(None, False), ("simulate", False), ("replay", False), ("record", False), ("live", True)],
+)
+def test_write_back_tests_run_only_on_explicit_live_with_a_spec(monkeypatch, env_value, runs):
+    # Arrange: ``record`` reads like ``live`` but must never write.
+    if env_value is None:
+        monkeypatch.delenv(MODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MODE_ENV, env_value)
+
+    # Act
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            _WriteBackWithSpec._skip_if_simulate_mode()  # pylint: disable=protected-access
+            skipped = False
+        except pytest.skip.Exception:
+            skipped = True
+
+    # Assert
+    assert skipped is not runs
+
+
+@pytest.mark.parametrize("env_value", [None, "record", "live"])
+def test_write_back_tests_always_run_without_a_spec(monkeypatch, env_value):
+    # Arrange
+    if env_value is None:
+        monkeypatch.delenv(MODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(MODE_ENV, env_value)
+
+    # Act / Assert: no simulator, so the real source is used in every mode.
+    _WriteBackWithoutSpec._skip_if_simulate_mode()  # pylint: disable=protected-access

@@ -37,6 +37,7 @@ from databricks.labs.community_connector.interface.supports_partition import (
 )
 from databricks.labs.community_connector.libs.utils import parse_value
 from databricks.labs.community_connector.source_simulator import (
+    MODE_ENV,
     MODE_LIVE,
     MODE_RECORD,
     MODE_REPLAY,
@@ -64,8 +65,9 @@ def _resolve_env_mode_for_simulator(simulator_source: Optional[str]) -> str:
     ``live`` as the default.
 
     ``record`` is a deprecated alias of ``live`` and resolves to ``live``
-    here, so every check against ``MODE_LIVE`` (the drift report, the
-    write-back tests) treats it the same.  It warns once per session.
+    here, so the drift report treats it the same.  The write-back tests
+    still need an explicit ``live`` (see :func:`write_back_tests_enabled`),
+    as before this alias existed.  It warns once per session.
     """
     raw_env = os.environ.get("CONNECTOR_TEST_MODE", "").strip().lower()
     if simulator_source and raw_env in ("", "simulate", "replay"):
@@ -77,6 +79,21 @@ def _resolve_env_mode_for_simulator(simulator_source: Optional[str]) -> str:
     return mode
 
 
+def write_back_tests_enabled(simulator_source: Optional[str]) -> bool:
+    """Whether the write-back tests (POST / PUT / DELETE on the source) run.
+
+    With a simulator spec they run only when ``CONNECTOR_TEST_MODE`` is
+    exactly ``live``: the deprecated ``record`` alias reads like ``live``
+    but keeps skipping them, as it did before, so a ``record`` run never
+    writes to the account.  Without a spec they always run (the harness
+    talks to the real source in every mode).
+    """
+    if not simulator_source:
+        return True
+    raw_env = os.environ.get(MODE_ENV, "").strip().lower()
+    return raw_env == MODE_LIVE
+
+
 def _warn_record_alias_once() -> None:
     global _RECORD_ALIAS_WARNED  # pylint: disable=global-statement
     if _RECORD_ALIAS_WARNED:
@@ -84,7 +101,8 @@ def _warn_record_alias_once() -> None:
     _RECORD_ALIAS_WARNED = True
     warnings.warn(
         "CONNECTOR_TEST_MODE=record is a deprecated alias of live and now runs as live "
-        "(drift report and write-back tests included). Use CONNECTOR_TEST_MODE=live.",
+        "(the drift report included; the write-back tests stay skipped). "
+        "Use CONNECTOR_TEST_MODE=live.",
         DeprecationWarning,
         stacklevel=3,
     )
