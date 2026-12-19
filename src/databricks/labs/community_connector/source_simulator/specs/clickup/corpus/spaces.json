@@ -1,0 +1,106 @@
+[
+  {
+    "id": "whiskey--pk0",
+    "name": "bravo-168",
+    "color": "delta-447",
+    "private": true,
+    "avatar": "november-190",
+    "admin_can_manage": false,
+    "archived": true,
+    "multiple_assignees": true,
+    "statuses": [
+      {
+        "id": "alpha-842",
+        "status": "lima-197",
+        "type": "yankee-953",
+        "orderindex": "oscar-182",
+        "color": "zulu-181"
+      }
+    ],
+    "features": "romeo-191",
+    "team_id": "sierra-377"
+  },
+  {
+    "id": "yankee-5-pk1",
+    "name": "foxtrot-581",
+    "color": "alpha-256",
+    "private": false,
+    "avatar": "golf-284",
+    "admin_can_manage": false,
+    "archived": true,
+    "multiple_assignees": false,
+    "statuses": [
+      {
+        "id": "foxtrot-630",
+        "status": "bravo-311",
+        "type": "november-796",
+        "orderindex": "victor-439",
+        "color": "sierra-915"
+      }
+    ],
+    "features": "romeo-650",
+    "team_id": "romeo-334"
+  },
+  {
+    "id": "foxtrot--pk2",
+    "name": "november-218",
+    "color": "xray-869",
+    "private": false,
+    "avatar": "bravo-194",
+    "admin_can_manage": true,
+    "archived": true,
+    "multiple_assignees": false,
+    "statuses": [],
+    "features": "november-261",
+    "team_id": "november-477"
+  },
+  {
+    "id": "hotel-16-pk3",
+    "name": "foxtrot-809",
+    "color": "romeo-521",
+    "private": false,
+    "avatar": "xray-298",
+    "admin_can_manage": false,
+    "archived": false,
+    "multiple_assignees": true,
+    "statuses": [
+      {
+        "id": "echo-714",
+        "status": "golf-596",
+        "type": "kilo-890",
+        "orderindex": "oscar-328",
+        "color": "lima-414"
+      }
+    ],
+    "features": "xray-441",
+    "team_id": "yankee-967"
+  },
+  {
+    "id": "golf-443-pk4",
+    "name": "sierra-373",
+    "color": "sierra-280",
+    "private": false,
+    "avatar": "uniform-794",
+    "admin_can_manage": false,
+    "archived": false,
+    "multiple_assignees": true,
+    "statuses": [
+      {
+        "id": "sierra-867",
+        "status": "india-936",
+        "type": "mike-202",
+        "orderindex": "golf-312",
+        "color": "india-250"
+      },
+      {
+        "id": "oscar-736",
+        "status": "golf-691",
+        "type": "november-403",
+        "orderindex": "hotel-903",
+        "color": "alpha-507"
+      }
+    ],
+    "features": "delta-771",
+    "team_id": "oscar-144"
+  }
+]
