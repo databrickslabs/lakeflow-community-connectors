@@ -229,8 +229,7 @@ def validate_and_report(spec: dict) -> Optional[str]:
         Error message string if validation fails, None if valid.
     """
     try:
-        warnings = validate_pipeline_spec(spec)
-        # Log warnings but don't fail
+        validate_pipeline_spec(spec)
         return None
     except PipelineSpecValidationError as e:
         return str(e)
