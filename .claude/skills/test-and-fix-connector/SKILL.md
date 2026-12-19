@@ -116,6 +116,8 @@ Iterate until all tests pass. Then exit.
 
 ## RECORD MODE
 
+`mode=record` is the phase name. Always set `CONNECTOR_TEST_MODE=live` for it, because `record` skips the drift report.
+
 You're in this mode when the invocation says `mode=record`. Skip this whole section if you're in simulate mode.
 
 ### R1. Confirm Inputs
@@ -127,11 +129,11 @@ Verify these exist:
 - A test file `tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py`
 - Live credentials reachable via `CONNECTOR_TEST_CONFIG_JSON` or `CONNECTOR_TEST_CONFIG_PATH` (or a `dev_config.json` written by `authenticate-source`)
 
-### R2. Run Record-Mode Tests
+### R2. Run Live-Mode Tests
 
 ```bash
 source .venv/bin/activate
-CONNECTOR_TEST_MODE=record \
+CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
   pytest tests/unit/sources/{source_name}/ -v
 ```
@@ -163,7 +165,7 @@ The validation report names every endpoint where the spec disagrees with reality
 - **Filter param mismatch** — adjust `params.<name>.{role, op, field}`.
 - **URL mismatch** — coverage shows requests with no matching spec entry; add the missing endpoint.
 
-Re-run record mode after each spec edit. The cassette + corpus refresh as new requests get exercised.
+Re-run in live mode (`CONNECTOR_TEST_MODE=live`) after each spec edit. The cassette + corpus refresh as new requests get exercised.
 
 ### R5. Table Options (`dev_table_config.json`)
 
