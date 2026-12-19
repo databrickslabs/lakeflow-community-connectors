@@ -460,7 +460,7 @@ def test_partition_days_above_the_interval_maximum_is_reduced_with_a_warning(cap
 
 
 # --------------------------------------------------------------------------- #
-# Round 4: offsets never move backward, end_time, NATIVE, redaction, guards
+# Offsets never move backward, end_time, NATIVE, redaction and guards
 # --------------------------------------------------------------------------- #
 
 
@@ -531,7 +531,9 @@ def test_native_token_address_becomes_the_sentinel(monkeypatch, table, native):
     (row,) = list(_make_connector().read_table(table, {}, {"wallet_address": WALLET})[0])
 
     # Assert: tokenAddress is part of the primary key, so never null.
-    assert row["tokenAddress"] == alchemy_utils.NATIVE_TOKEN_SENTINEL
+    # The literal: tokenAddress is part of the key on two tables, so a
+    # changed value would need a full refresh.
+    assert row["tokenAddress"] == "NATIVE"
 
 
 def test_nft_floor_prices_rejects_a_network_other_than_eth_mainnet(monkeypatch):
@@ -572,3 +574,84 @@ def test_skipped_transfers_are_counted_in_one_warning(monkeypatch, caplog):
     assert len(list(records)) == 1
     skipped = [r for r in caplog.records if "Skipped" in r.getMessage()]
     assert len(skipped) == 1 and "Skipped 2" in skipped[0].getMessage()
+
+
+# --------------------------------------------------------------------------- #
+# First run with nothing to read, partition_days on read_table, missing keys,
+# skipped-transfer warnings
+# --------------------------------------------------------------------------- #
+
+
+def test_an_empty_first_run_saves_no_cursor_so_the_next_run_reads_the_start_point(monkeypatch):
+    # Arrange: on the first run start_time is the end of the sync.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {"symbol": "ETH", "start_time": INIT_TS, "partition_days": "1"}
+    first = _make_connector()
+
+    # Act: both paths of the first run, then a run two days later.
+    first_end = first.latest_offset(TABLE, options, {})
+    first_rows, first_offset = first.read_table(TABLE, {}, options)
+    later = _make_connector()
+    later._init_ts = "2026-05-22T00:00:00+00:00"  # pylint: disable=protected-access
+    rows, _ = _stream(later, options)
+
+    # Assert: no cursor was saved, so the point at start_time is read.
+    assert first_end == {} and first_offset == {} and not list(first_rows)
+    assert rows[0]["timestamp"] == INIT_TS
+
+
+def test_read_table_uses_partition_days_for_its_windows(monkeypatch):
+    # Arrange: 1-day windows of one daily point; a cap of 3 records.
+    _patch_inclusive_fetch(monkeypatch)
+    options = {
+        "symbol": "ETH",
+        "start_time": "2026-05-01T00:00:00+00:00",
+        "partition_days": "1",
+        "max_records_per_batch": "3",
+    }
+
+    # Act
+    _, offset = _make_connector().read_table(TABLE, {}, options)
+
+    # Assert: three 1-day windows in the first batch.
+    assert offset == {"cursor": "2026-05-04T00:00:00+00:00"}
+
+
+@pytest.mark.parametrize(
+    ("table", "options", "body"),
+    [
+        ("token_prices_by_symbol", {"symbols": "ETH"}, {"error": "x"}),
+        ("token_prices_by_address", {"addresses": "eth-mainnet:0xabc"}, {}),
+        ("tokens_by_wallet", {"wallet_address": WALLET}, {}),
+        ("nfts_by_wallet", {"wallet_address": WALLET}, {"totalCount": 0}),
+    ],
+)
+def test_a_200_without_its_data_key_raises_naming_the_table(monkeypatch, table, options, body):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", lambda *_a, **_k: body)
+
+    # Act / Assert: never read as an empty page that would clear a snapshot.
+    with pytest.raises(RuntimeError, match=table):
+        records, _ = _make_connector().read_table(table, {}, options)
+        list(records)
+
+
+def test_skipped_transfers_are_logged_with_wallet_and_network_even_on_error(monkeypatch, caplog):
+    # Arrange: one row without a timestamp, then two rows out of order.
+    page = {
+        "transfers": [
+            {"uniqueId": "no-time"},
+            _transfer(20),
+            _transfer(10),
+        ],
+        "pageKey": None,
+    }
+    monkeypatch.setattr(alchemy_module, "api_call", lambda *_a, **_k: page)
+
+    # Act
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="out of order"):
+        _make_connector().read_table("wallet_transfers", {}, {"wallet_address": WALLET})
+
+    # Assert
+    assert "Skipped 1 wallet_transfers" in caplog.text
+    assert WALLET in caplog.text and "eth-mainnet" in caplog.text

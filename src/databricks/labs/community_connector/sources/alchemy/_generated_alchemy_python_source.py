@@ -1697,14 +1697,17 @@ def register_lakeflow_source(spark):
                 # whose ``is_partitioned`` returns False.
                 return {"cursor": self._init_ts}
 
-            end = _earliest(self._resolve_end_time(table_options), self._init_ts)
+            end = _earlier_of(self._resolve_end_time(table_options), self._init_ts)
             cursor = (start_offset or {}).get("cursor")
             start = cursor or self._resolve_start_time(table_options)
             _require_time_range(start, end)
             if _parse_iso(start) >= _parse_iso(end):
                 # Nothing to read.  Never move the offset backward (an
-                # ``end_time`` earlier than the cursor would re-read points).
-                return start_offset if cursor else {"cursor": start}
+                # ``end_time`` earlier than the cursor would re-read points),
+                # and with no cursor keep the offset unset: a cursor at
+                # ``start_time`` would make the next run skip that point,
+                # because a saved cursor is exclusive.
+                return start_offset or {}
             days = _historical_partition_days(table_options)
             windows = _split_time_range_into_partitions(start, end, days, include_start=True)
             max_windows = _historical_windows_per_batch(table_options, days)
@@ -1740,7 +1743,7 @@ def register_lakeflow_source(spark):
             if start_offset is None and end_offset is None:
                 # Batch mode: cover the full user-supplied range.
                 start = self._resolve_start_time(table_options)
-                end = _earliest(self._resolve_end_time(table_options), self._init_ts)
+                end = _earlier_of(self._resolve_end_time(table_options), self._init_ts)
                 include_start = True
             else:
                 start = (start_offset or {}).get("cursor")
@@ -1885,49 +1888,59 @@ def register_lakeflow_source(spark):
             seen: frozenset[str],
             max_records: int,
         ) -> list[dict]:
-            """Page forward; return up to ``max_records`` new transfers, oldest first."""
+            """Page forward; return up to ``max_records`` new transfers, oldest first.
+
+            Rows without ``blockTimestamp`` / ``uniqueId`` are skipped and
+            counted in one warning naming the wallet and network, logged on
+            every exit (including the out-of-order error).
+            """
             url = self._portfolio_url("wallet_transfers")
             init_dt = _parse_iso(self._init_ts)
             cursor_dt = _parse_iso(cursor)
+            network = body["networks"][0]
             rows: list[dict] = []
             skipped = 0
             page_key: str | None = None
-
-            def finish() -> list[dict]:
+            try:
+                while True:
+                    # Ask only for the rows still allowed, so a capped batch does
+                    # not fetch a full page and then re-fetch its tail next time.
+                    request = {**body, "maxCount": min(body["maxCount"], max_records - len(rows))}
+                    if page_key:
+                        request["pageKey"] = page_key
+                    page = self._transfers_page(url, request)
+                    transfers = page.get("transfers") or []
+                    for transfer in transfers:
+                        row = _transfer_row(transfer, wallet, network)
+                        stamp = _parse_iso(row.get("blockTimestamp"))
+                        if stamp is None or not row.get("uniqueId"):
+                            skipped += 1
+                            continue
+                        if rows and stamp < _parse_iso(rows[-1]["blockTimestamp"]):
+                            # The offset relies on ascending order; fail loudly
+                            # rather than silently skipping older transfers.
+                            raise RuntimeError(
+                                "wallet_transfers: Alchemy returned transfers out of order"
+                            )
+                        if stamp > init_dt or (cursor_dt is not None and stamp < cursor_dt):
+                            continue
+                        if stamp == cursor_dt and row["uniqueId"] in seen:
+                            continue
+                        rows.append(row)
+                        if len(rows) >= max_records:
+                            return rows
+                    page_key = page.get("pageKey")
+                    if not transfers or not page_key:
+                        return rows
+            finally:
                 if skipped:
                     _LOG.warning(
-                        "Skipped %d wallet_transfers rows without blockTimestamp/uniqueId", skipped
+                        "Skipped %d wallet_transfers rows without blockTimestamp/uniqueId "
+                        "(wallet %s, network %s)",
+                        skipped,
+                        wallet,
+                        network,
                     )
-                return rows
-
-            while True:
-                # Ask only for the rows still allowed, so a capped batch does
-                # not fetch a full page and then re-fetch its tail next time.
-                request = {**body, "maxCount": min(body["maxCount"], max_records - len(rows))}
-                if page_key:
-                    request["pageKey"] = page_key
-                page = self._transfers_page(url, request)
-                transfers = page.get("transfers") or []
-                for transfer in transfers:
-                    row = _transfer_row(transfer, wallet, body["networks"][0])
-                    stamp = _parse_iso(row.get("blockTimestamp"))
-                    if stamp is None or not row.get("uniqueId"):
-                        skipped += 1
-                        continue
-                    if rows and stamp < _parse_iso(rows[-1]["blockTimestamp"]):
-                        # The offset relies on ascending order; fail loudly
-                        # rather than silently skipping older transfers.
-                        raise RuntimeError("wallet_transfers: Alchemy returned transfers out of order")
-                    if stamp > init_dt or (cursor_dt is not None and stamp < cursor_dt):
-                        continue
-                    if stamp == cursor_dt and row["uniqueId"] in seen:
-                        continue
-                    rows.append(row)
-                    if len(rows) >= max_records:
-                        return finish()
-                page_key = page.get("pageKey")
-                if not transfers or not page_key:
-                    return finish()
 
         def _transfers_page(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
             """One ``transfers/by-address`` call, retrying partial network failures.
@@ -1986,7 +1999,7 @@ def register_lakeflow_source(spark):
                 "token_prices_by_symbol",
                 params={"symbols": symbols},
             )
-            records = [dict(entry) for entry in body.get("data", [])]
+            records = [dict(entry) for entry in _required(body, "data", "token_prices_by_symbol")]
             return iter(records), {}
 
         def _read_token_prices_by_address(
@@ -2015,7 +2028,7 @@ def register_lakeflow_source(spark):
                 "token_prices_by_address",
                 json_body={"addresses": addr_objects},
             )
-            records = [dict(entry) for entry in body.get("data", [])]
+            records = [dict(entry) for entry in _required(body, "data", "token_prices_by_address")]
             return iter(records), {}
 
         def _read_token_prices_historical(
@@ -2029,9 +2042,8 @@ def register_lakeflow_source(spark):
             """
             table = "token_prices_historical"
             end_offset = self.latest_offset(table, table_options, start_offset)
-            if end_offset == (start_offset or {}) or end_offset.get("cursor") == (
-                start_offset or {}
-            ).get("cursor"):
+            # An offset holds only ``cursor``, so comparing it is enough.
+            if end_offset.get("cursor") == (start_offset or {}).get("cursor"):
                 return iter([]), start_offset
             rows = [
                 row
@@ -2183,7 +2195,7 @@ def register_lakeflow_source(spark):
                     params=params,
                     headers=self._nft_headers(),
                 )
-                for nft in body.get("ownedNfts", []) or []:
+                for nft in _required(body, "ownedNfts", "nfts_by_wallet") or []:
                     rec = normalise_nft_record(dict(nft))
                     rec["owner"] = wallet
                     rec["network"] = network
@@ -2313,7 +2325,7 @@ def register_lakeflow_source(spark):
                     label,
                     json_body=request_body,
                 )
-                data = page.get("data") or {}
+                data = _required(page, "data", label) or {}
                 yield data
                 next_key = data.get("pageKey")
                 if not next_key:
@@ -2329,14 +2341,13 @@ def register_lakeflow_source(spark):
             explicit = table_options.get("start_time")
             if explicit:
                 return explicit
-            end_dt = _parse_iso(self._resolve_end_time(table_options)) or datetime.now(timezone.utc)
+            end_dt = _parse_iso(self._resolve_end_time(table_options))
             return (end_dt - timedelta(days=_interval_window_days(table_options))).isoformat()
 
         def _resolve_end_time(self, table_options: dict[str, str]) -> str:
             explicit = table_options.get("end_time")
             if explicit:
-                # ``_earliest`` falls back to the other side when one does not
-                # parse, which would hide a bad ``end_time``; check it here.
+                # Checked here so the error names the option.
                 if _parse_iso(explicit) is None:
                     raise ValueError(f"token_prices_historical: unparseable end_time {explicit!r}")
                 return explicit
@@ -2420,13 +2431,30 @@ def register_lakeflow_source(spark):
         return parsed.astimezone(timezone.utc)
 
 
-    def _earliest(first: str, second: str) -> str:
-        """Return whichever ISO 8601 time is earlier, compared as datetimes."""
+    def _required(body: dict[str, Any], key: str, label: str) -> Any:
+        """``body[key]``, raising if the key is missing.
+
+        A 200 response without it would otherwise read as an empty page,
+        and on a snapshot table an empty read removes the stored rows.  A
+        present but empty value (``[]``, ``null``) is returned as is.
+        """
+        if not isinstance(body, dict) or key not in body:
+            raise RuntimeError(
+                f"Alchemy returned a response for {label} without {key!r}; "
+                "not treating it as empty, so stored rows are not removed"
+            )
+        return body[key]
+
+
+    def _earlier_of(first: str, second: str) -> str:
+        """Return whichever ISO 8601 time is earlier, compared as datetimes.
+
+        Both must parse (callers pass validated values); a bad one raises
+        rather than being replaced by the other.
+        """
         first_dt, second_dt = _parse_iso(first), _parse_iso(second)
-        if first_dt is None:
-            return second
-        if second_dt is None:
-            return first
+        if first_dt is None or second_dt is None:
+            raise ValueError(f"Cannot compare times {first!r} and {second!r}")
         return first if first_dt <= second_dt else second
 
 
