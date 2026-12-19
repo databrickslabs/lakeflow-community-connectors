@@ -13,10 +13,10 @@ Newest releases first. Versions match `version` in the root `pyproject.toml`. Se
 - Requires Python `>=3.10`.
 
 ### Upgrade instructions
-- No action required.
+- No action required for connectors under `sources/`. Connectors shipped as separate wheels that declare a `lakeflow.connectors` entry point need framework 0.3.0 or later.
 
 ### Rollback
-- Downgrading to 0.2.0 is safe; entry-point connectors are no longer discovered.
+- Downgrading to 0.2.0 is safe for connectors under `sources/`. Pipelines that run an entry-point connector fail with "Source not found" until the framework is back on 0.3.0 or later.
 
 ### References
 - PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/337

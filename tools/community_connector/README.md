@@ -298,11 +298,11 @@ my_source = "my_package:MySourceDataSource"
 
 ```bash
 community-connector upload my_source --source-dir . \
-  --framework-wheel ./lakeflow_community_connectors-0.3.0-py3-none-any.whl \
+  --framework-wheel ./lakeflow_community_connectors-<version>-py3-none-any.whl \
   --volume-path /Volumes/main/default/community_connector/packages
 ```
 
-For `create_pipeline` and `update_pipeline`, pass the connector wheel and the
+The framework wheel must be version 0.3.0 or later. For `create_pipeline` and `update_pipeline`, pass the connector wheel and the
 framework wheel with `--package` (the wheels are not built outside the repo), and
 pass `--spec <path>` to `create_connection`. `publish` has not been verified for
 connectors outside the repo layout.
