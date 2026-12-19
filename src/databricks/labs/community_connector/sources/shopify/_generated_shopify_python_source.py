@@ -1358,10 +1358,12 @@ def register_lakeflow_source(spark):
               even on a busy store. Records edited after init time are picked
               up by the next trigger with a fresh ``_init_time``.
             - Admission control via ``max_records_per_batch`` table option.
-              When set and reached mid-walk, returns a partial cursor at the
-              last-emitted record's ``updated_at`` so the next microbatch
-              resumes from there. Records are sorted ascending by
-              ``updated_at`` server-side, so the cap point is well-defined.
+              When set and reached mid-walk, keeps draining records that
+              share the last-emitted ``updated_at`` and stops at the first
+              strictly greater value, then returns a partial cursor at that
+              tie so the next microbatch's exclusive ``>`` resume does not
+              skip it. Records are sorted ascending by ``updated_at``
+              server-side, so the cap point is well-defined.
             - Pagination via Link-header cursor (``page_info``) — see utils.
             """
             start_offset = start_offset or {}
@@ -1402,6 +1404,15 @@ def register_lakeflow_source(spark):
                 # have slipped through if the server ignored updated_at_max.
                 if rec_updated and rec_updated > self._init_time:
                     continue
+                # Soft cap: past the limit we only keep draining the boundary
+                # tie group; a missing timestamp or a strictly greater cursor
+                # ends it.
+                if cap_hit and (
+                    not rec_updated
+                    or max_seen is None
+                    or rec_updated > max_seen
+                ):
+                    break
                 rec = dict(raw)
                 rec["shop"] = self.shop
                 records.append(rec)
@@ -1411,7 +1422,6 @@ def register_lakeflow_source(spark):
                     max_seen = rec_updated
                 if max_records is not None and len(records) >= max_records:
                     cap_hit = True
-                    break
 
             if cap_hit:
                 # Resume from the last emitted record on the next call.
@@ -1477,8 +1487,26 @@ def register_lakeflow_source(spark):
             ``cursor_field > watermark`` and capped at ``self._init_time``.
 
             Honors ``max_records_per_batch`` for admission control: when
-            reached mid-walk, stops at the next order boundary and returns
-            a partial cursor at the last-emitted record's cursor.
+            reached, finishes reading the current order in full. Later
+            orders are then looked ahead only while the order's own
+            ``updated_at`` is not after the batch's maximum child cursor;
+            the first later order updated after that maximum ends the
+            batch. Orders are requested with ``order=updated_at asc`` so
+            that stop is well-defined. From those later orders, children
+            whose cursor is at or before the batch maximum are emitted, so
+            same-timestamp ties in later orders are not skipped by the next
+            exclusive resume, and older children in those orders are kept
+            as well. Children whose cursor is strictly greater are left for
+            the next read.
+            Request cost: after the cap, the look-ahead adds one
+            sub-resource request per later order whose ``updated_at`` is at
+            or before the batch maximum, not one per remaining order in the
+            window. Those extra requests repeat on every capped batch.
+            The child cursor is not monotonic across orders, so the cap
+            point is not a well-defined child-cursor cut. An order edited
+            again after the batch maximum can still hold a tied or older
+            child; the look-ahead stops before that order, and the next
+            exclusive resume can skip those children, as in 0.1.1.
             """
             start_offset = start_offset or {}
             since: str | None = start_offset.get(cursor_field)
@@ -1492,6 +1520,10 @@ def register_lakeflow_source(spark):
             orders_params: dict[str, str] = {
                 "limit": "250",
                 "status": "any",
+                # Ascending order ``updated_at`` so the post-cap look-ahead
+                # can stop at the first later order updated after the batch
+                # maximum child cursor.
+                "order": "updated_at asc",
                 # Cap the parent walk at init_time so we don't chase orders
                 # that arrived after the connector started.
                 "updated_at_max": self._init_time,
@@ -1502,6 +1534,10 @@ def register_lakeflow_source(spark):
             all_records: list[dict[str, Any]] = []
             max_seen: str | None = since
             cap_hit = False
+            # After the cap, the rest of the current order is read in full.
+            # Once that order is done, later orders are a bounded look-ahead
+            # for boundary ties and older children.
+            drain_boundary_ties = False
 
             for order in paginate_get(
                 self._session,
@@ -1510,6 +1546,18 @@ def register_lakeflow_source(spark):
                 f"{sub_resource}-discovery",
                 "orders",
             ):
+                if cap_hit:
+                    drain_boundary_ties = True
+                    # Bound the look-ahead. A child at ``max_seen`` moves its
+                    # order's ``updated_at`` to at least ``max_seen``, so once
+                    # orders are sorted by ``updated_at`` ascending, the first
+                    # later order updated after ``max_seen`` ends the batch.
+                    # An order edited again after ``max_seen`` can still hold a
+                    # tied child; that child is left to the next read, which
+                    # skips it, the same as stopping at the order boundary.
+                    order_updated = order.get("updated_at")
+                    if order_updated and max_seen and order_updated > max_seen:
+                        break
                 order_id = order.get("id")
                 if not order_id:
                     continue
@@ -1535,14 +1583,23 @@ def register_lakeflow_source(spark):
                     # Defensive: drop records past init_time cap.
                     if ts and ts > self._init_time:
                         continue
+                    # Later orders in the bounded look-ahead: keep boundary
+                    # ties and children with an older cursor. A child with a
+                    # strictly greater cursor is left for the next read.
+                    # Older children do not move ``max_seen``.
+                    if drain_boundary_ties and (
+                        not ts
+                        or max_seen is None
+                        or ts > max_seen
+                    ):
+                        continue
                     rec = dict(item)
                     rec["shop"] = self.shop
                     all_records.append(rec)
                     if ts and (max_seen is None or ts > max_seen):
                         max_seen = ts
-                if max_records is not None and len(all_records) >= max_records:
-                    cap_hit = True
-                    break
+                    if max_records is not None and len(all_records) >= max_records:
+                        cap_hit = True
 
             if cap_hit:
                 return iter(all_records), {cursor_field: max_seen}
