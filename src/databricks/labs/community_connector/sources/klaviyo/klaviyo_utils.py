@@ -235,11 +235,12 @@ def api_get(
     params: dict[str, str] | None,
     label: str,
     pacer: RatePacer | None = None,
-) -> tuple[dict[str, Any], requests.Response]:
-    """GET a Klaviyo endpoint and return ``(json_body, response)``.
+) -> dict[str, Any]:
+    """GET a Klaviyo endpoint and return the JSON body.
 
-    Raises ``RuntimeError`` with a descriptive label on non-200 status.
-    The response is returned too, but the connector reads only the body.
+    Raises ``RuntimeError`` with a descriptive label on non-200 status;
+    the message names the ``revision`` header sent, since a retired or
+    unknown revision is one cause of a 400.
     """
     response = request_with_retry(session, url, params=params, pacer=pacer)
     if response.status_code in AUTH_ERROR_STATUS_CODES:
@@ -249,10 +250,12 @@ def api_get(
             f"that it has read access to {label}. Response: {response.text[:500]}"
         )
     if response.status_code != 200:
+        revision = session.headers.get("revision")
         raise RuntimeError(
-            f"Klaviyo API error for {label}: {response.status_code} {response.text[:500]}"
+            f"Klaviyo API error for {label} (revision {revision}): "
+            f"{response.status_code} {response.text[:500]}"
         )
-    return response.json(), response
+    return response.json()
 
 
 # --------------------------------------------------------------------------- #
@@ -301,7 +304,7 @@ def paginate_get(
     """
     params = dict(initial_params)
     while True:
-        body, _ = api_get(session, url, params, label, pacer=pacer)
+        body = api_get(session, url, params, label, pacer=pacer)
         data = body.get("data")
         if isinstance(data, list):
             yield from data

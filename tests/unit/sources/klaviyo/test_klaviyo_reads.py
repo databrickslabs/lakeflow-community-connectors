@@ -4,7 +4,7 @@ Reuses the filter-aware ``FakePages`` from ``test_klaviyo_paging``.
 Covers rows sharing one timestamp across several capped batches, the
 ``events`` read path shared by ``read_table`` and the streaming
 partitions (including the drained lookback and the 500-window limit),
-``links.next`` pagination, the stop at the init-time cap, skipped-row
+``links.next`` pagination, the stop at the init time, skipped-row
 logging, and HTTP retries on 429 / 503 / dropped connections.
 """
 
@@ -38,7 +38,7 @@ URL = "https://a.klaviyo.com/api/profiles/"
 
 
 def test_five_rows_at_one_timestamp_are_each_emitted_once_across_batches(monkeypatch):
-    # Arrange: five profiles share one ``updated`` second; a cap of 2
+    # Arrange: five profiles share one ``updated`` second; a batch limit of 2
     # means three batches end inside that second, so ``seen_ids`` must
     # carry over between batches.
     tied = _stamp(5)
@@ -70,11 +70,11 @@ def test_many_ids_at_one_timestamp_log_a_warning(monkeypatch, caplog):
 
 
 # --------------------------------------------------------------------------- #
-# Walk stops at the cap; skipped rows logged once
+# Walk stops at the init time; skipped rows logged once
 # --------------------------------------------------------------------------- #
 
 
-def test_walk_stops_at_the_first_row_past_the_init_cap(monkeypatch):
+def test_walk_stops_at_the_first_row_past_the_init_time(monkeypatch):
     # Arrange: count how many records the walk pulls from the pages.
     pulled: list[str] = []
     recs = [
@@ -177,7 +177,7 @@ def test_events_drained_streaming_batch_starts_one_lookback_back(monkeypatch):
 
 
 def test_events_drained_lookback_never_makes_a_batch_over_the_window_limit(monkeypatch):
-    # Arrange: a drained offset far behind the cap, so the 500-window
+    # Arrange: a drained offset far behind the init time, so the 500-window
     # limit applies; the lookback must not add a 501st window.
     monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
     connector = _connector()
@@ -195,7 +195,7 @@ def test_events_drained_lookback_never_makes_a_batch_over_the_window_limit(monke
 
 
 def test_events_read_table_cap_stops_after_a_window_and_resumes(monkeypatch):
-    # Arrange: one event per day, 1-day windows, cap of 3 rows.
+    # Arrange: one event per day, 1-day windows, batch limit of 3 rows.
     _events_fake(monkeypatch, days=10)
     options = {"start_timestamp": "2026-04-01T00:00:00Z", "max_records_per_batch": "3"}
 
@@ -203,7 +203,7 @@ def test_events_read_table_cap_stops_after_a_window_and_resumes(monkeypatch):
     batches, offset = _drain_batches(_connector(), "events", options)
 
     # Assert: the first batch stops after the third window; every event
-    # once (no drained lookback mid-backfill), ending at the cap.
+    # once (no drained lookback mid-backfill), ending at the init time.
     first, _ = _connector().read_table("events", {}, options)
     assert len(list(first)) == 3
     _, first_offset = _connector().read_table("events", {}, options)
@@ -213,18 +213,18 @@ def test_events_read_table_cap_stops_after_a_window_and_resumes(monkeypatch):
     assert offset == {"cursor": INIT_TS, "drained": True}
 
 
-def test_events_offset_at_the_cap_does_not_move(monkeypatch):
+def test_events_offset_at_the_init_time_does_not_move(monkeypatch):
     # Arrange
     monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
-    at_cap = {"cursor": INIT_TS, "drained": True}
+    at_init = {"cursor": INIT_TS, "drained": True}
 
     # Act
-    records, offset = _connector().read_table("events", at_cap, {})
-    end = _connector().latest_offset("events", {}, at_cap)
+    records, offset = _connector().read_table("events", at_init, {})
+    end = _connector().latest_offset("events", {}, at_init)
 
     # Assert
     assert not list(records)
-    assert offset == end == at_cap
+    assert offset == end == at_init
 
 
 # --------------------------------------------------------------------------- #
@@ -246,7 +246,7 @@ def test_paginate_get_follows_links_next_with_page_cursor(monkeypatch):
     def fake_api_get(_session, _url, params, _label, pacer=None):
         del pacer
         sent.append(dict(params or {}))
-        return pages.pop(0), None
+        return pages.pop(0)
 
     monkeypatch.setattr(kutils, "api_get", fake_api_get)
 
@@ -382,7 +382,7 @@ def _drain_batches(connector, table, options, offset=None):
     return batches, offset
 
 
-def test_capped_batches_each_stay_within_the_cap(monkeypatch):
+def test_limited_batches_each_stay_within_the_batch_limit(monkeypatch):
     # Arrange
     recs = [_record(f"p{i}", "updated", _stamp(i)) for i in range(7)]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
@@ -390,7 +390,7 @@ def test_capped_batches_each_stay_within_the_cap(monkeypatch):
     # Act
     batches, _ = _drain_batches(_connector(), "profiles", {"max_records_per_batch": "3"})
 
-    # Assert: the cap really splits the read, not just the total.
+    # Assert: the batch limit really splits the read, not just the total.
     non_empty = [b for b in batches if b]
     assert len(non_empty) > 1
     assert all(len(b) <= 3 for b in batches)
@@ -398,12 +398,12 @@ def test_capped_batches_each_stay_within_the_cap(monkeypatch):
     assert len(ids) == len(set(ids)) == 7
 
 
-def test_campaign_partition_reads_only_since_up_to_the_cap(monkeypatch):
-    # Arrange: rows before ``since``, inside, at the cap and after it.
+def test_campaign_partition_reads_only_since_up_to_until(monkeypatch):
+    # Arrange: rows before ``since``, inside, at the init time and after it.
     recs = [
         _record("before", "updated_at", "2026-05-01T00:00:00+00:00"),
         _record("inside", "updated_at", "2026-05-10T00:00:00+00:00"),
-        _record("at_cap", "updated_at", INIT_TS.replace("Z", "+00:00")),
+        _record("at_init", "updated_at", INIT_TS.replace("Z", "+00:00")),
         _record("after", "updated_at", "2026-05-21T00:00:00+00:00"),
     ]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
@@ -532,10 +532,9 @@ def test_batch_read_of_a_non_partitioned_table_is_one_whole_table_partition(monk
 def test_batch_reads_follow_offsets_for_cursor_walk_tables():
     # Act / Assert
     connector = _connector()
-    for table in ("profiles", "lists", "flows", "segments", "templates"):
+    for table in ("profiles", "lists", "flows", "segments", "templates", "events", "campaigns"):
         assert connector.batch_read_follows_offsets(table, {})
-    for table in ("events", "campaigns", "metrics"):
-        assert not connector.batch_read_follows_offsets(table, {})
+    assert not connector.batch_read_follows_offsets("metrics", {})
 
 
 # --------------------------------------------------------------------------- #
@@ -543,17 +542,17 @@ def test_batch_reads_follow_offsets_for_cursor_walk_tables():
 # --------------------------------------------------------------------------- #
 
 
-def _campaign(rid: str, updated_at: str) -> dict:
-    return _record(rid, "updated_at", updated_at)
+def _campaign(rid: str, updated_at: str, channel: str | None = None) -> dict:
+    extra = {"_channel": channel} if channel else {}
+    return _record(rid, "updated_at", updated_at, **extra)
 
 
-def test_campaigns_read_table_stops_after_the_window_that_reaches_the_cap(monkeypatch):
-    # Arrange: one campaign in each of three 30-day windows.  The fake
-    # ignores the channel filter, so each window gives 2 rows.
+def test_campaigns_read_table_stops_after_the_window_that_reaches_the_batch_limit(monkeypatch):
+    # Arrange: one campaign in each of three 30-day windows, one per channel.
     recs = [
-        _campaign("jan", "2026-01-01T00:00:00+00:00"),
-        _campaign("feb", "2026-02-15T00:00:00+00:00"),
-        _campaign("apr", "2026-04-01T00:00:00+00:00"),
+        _campaign("jan", "2026-01-01T00:00:00+00:00", "email"),
+        _campaign("feb", "2026-02-15T00:00:00+00:00", "sms"),
+        _campaign("apr", "2026-04-01T00:00:00+00:00", "mobile_push"),
     ]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
     options = {"max_records_per_batch": "1"}
@@ -561,19 +560,20 @@ def test_campaigns_read_table_stops_after_the_window_that_reaches_the_cap(monkey
     # Act
     batches, offset = _drain_batches(_connector(), "campaigns", options)
 
-    # Assert: the first batch is the first window only; every
-    # (channel, id) once; the drained offset is the init cap.
-    assert sorted(r["id"] for r in batches[0]) == ["jan", "jan"]
+    # Assert: the first batch is the first window only; each campaign
+    # once, on its own channel; the drained offset is the init time.
+    assert [r["id"] for r in batches[0]] == ["jan"]
     _, first_offset = _connector().read_table("campaigns", {}, options)
-    assert first_offset == {"cap": "2026-01-31T00:00:00Z"}
-    pairs = [(r["channel"], r["id"]) for b in batches for r in b]
-    assert len(pairs) == len(set(pairs)) == 6
-    assert offset == {"cap": INIT_TS}
+    assert first_offset == {"cursor": "2026-01-31T00:00:00Z"}
+    pairs = sorted((r["channel"], r["id"]) for b in batches for r in b)
+    assert pairs == [("email", "jan"), ("mobile_push", "apr"), ("sms", "feb")]
+    assert offset == {"cursor": INIT_TS}
 
 
 def test_campaigns_streaming_batch_spans_at_most_the_window_limit(monkeypatch):
-    # Arrange: the oldest campaign is years before the cap.
+    # Arrange: the oldest campaign is years before the init time.
     from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (  # pylint: disable=import-outside-toplevel
+        CAMPAIGN_CHANNELS,
         CAMPAIGNS_MAX_WINDOWS_PER_BATCH,
     )
 
@@ -586,15 +586,15 @@ def test_campaigns_streaming_batch_spans_at_most_the_window_limit(monkeypatch):
     parts = connector.get_partitions("campaigns", {}, {}, end)
     resumed = connector.latest_offset("campaigns", {}, end)
 
-    # Assert: 12 windows x 2 channels, ending at the batch end; the next
+    # Assert: 12 windows x 3 channels, ending at the batch end; the next
     # batch carries on from there.
-    assert len(parts) == CAMPAIGNS_MAX_WINDOWS_PER_BATCH * 2
+    assert len(parts) == CAMPAIGNS_MAX_WINDOWS_PER_BATCH * len(CAMPAIGN_CHANNELS)
     assert parts[0]["since"] == "2024-01-01T00:00:00+00:00"
-    assert parts[-1]["until"] == end["cap"] == "2024-12-26T00:00:00Z"
-    assert resumed["cap"] > end["cap"]
+    assert parts[-1]["until"] == end["cursor"] == "2024-12-26T00:00:00Z"
+    assert resumed["cursor"] > end["cursor"]
 
 
-def test_campaigns_with_no_rows_go_straight_to_the_cap(monkeypatch):
+def test_campaigns_with_no_rows_go_straight_to_the_init_time(monkeypatch):
     # Arrange
     monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated_at"))
 
@@ -603,7 +603,7 @@ def test_campaigns_with_no_rows_go_straight_to_the_cap(monkeypatch):
 
     # Assert
     assert not list(records)
-    assert offset == {"cap": INIT_TS}
+    assert offset == {"cursor": INIT_TS}
 
 
 @pytest.mark.parametrize(
@@ -728,3 +728,108 @@ def test_fractional_seconds_of_any_length_parse(value, micro):
 def test_cursor_walk_tables_are_the_non_partitioned_cdc_tables():
     # Act / Assert
     assert kmod.CURSOR_WALK_TABLES == {"profiles", "lists", "flows", "segments", "templates"}
+
+
+# --------------------------------------------------------------------------- #
+# Round 6
+# --------------------------------------------------------------------------- #
+
+
+def test_campaigns_first_read_starts_at_the_oldest_stamp_across_channels(monkeypatch):
+    # Arrange: ``sms`` has an older campaign than ``email``.
+    recs = [
+        _campaign("mail", "2026-03-01T00:00:00+00:00", "email"),
+        _campaign("text", "2026-01-01T00:00:00+00:00", "sms"),
+    ]
+    fake = FakePages(recs, "updated_at")
+    monkeypatch.setattr(kmod, "paginate_get", fake)
+    connector = _connector()
+
+    # Act
+    parts = connector.get_partitions("campaigns", {}, {}, {"cursor": INIT_TS})
+    email_rows = [
+        r for p in parts if p["channel"] == "email"
+        for r in connector.read_partition("campaigns", p, {})
+    ]
+
+    # Assert: the first window starts at the ``sms`` stamp, and the
+    # ``email`` partitions never see the ``sms`` campaign.
+    assert parts[0]["since"] == "2026-01-01T00:00:00+00:00"
+    assert [r["id"] for r in email_rows] == ["mail"]
+    assert any("equals(messages.channel,'mobile_push')" in c["filter"] for c in fake.calls)
+
+
+def test_out_of_order_rows_raise(monkeypatch):
+    # Arrange: the API is asked for ``sort=updated`` but returns a row
+    # older than the one before it.
+    recs = [_record("b", "updated", _stamp(9)), _record("a", "updated", _stamp(5))]
+    monkeypatch.setattr(kmod, "paginate_get", lambda *a, **k: iter(recs))
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="out of updated order"):
+        _connector().read_table("profiles", {}, {})
+
+
+def test_every_attempt_timing_out_raises_naming_the_url(monkeypatch):
+    # Arrange
+    session = _scripted_session(monkeypatch, [requests.Timeout("slow")])
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=f"{URL}.*Timeout"):
+        kutils.request_with_retry(session, URL)
+
+
+def test_a_400_names_the_label_and_the_revision(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kutils, "request_with_retry", lambda *a, **k: _response(400))
+    session = requests.Session()
+    session.headers["revision"] = "2026-07-15"
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=r"profiles \(revision 2026-07-15\): 400"):
+        kutils.api_get(session, URL, None, "profiles")
+
+
+def test_pacer_makes_the_fourth_call_in_one_second_wait(monkeypatch):
+    # Arrange: a fake clock that only moves when the pacer sleeps.
+    clock = {"now": 1000.0}
+    slept: list[float] = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(kutils.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(kutils.time, "sleep", fake_sleep)
+    pacer = kutils.RatePacer(burst_per_sec=3, steady_per_min=60)
+
+    # Act
+    for _ in range(4):
+        pacer.acquire()
+
+    # Assert: three calls go straight through; the fourth waits about 1 s.
+    assert len(slept) == 1
+    assert 1.0 <= slept[0] <= 1.05
+
+
+def test_pacer_holds_to_sixty_calls_a_minute(monkeypatch):
+    # Arrange: time moves 0.4 s per call, so the per-second budget never binds.
+    clock = {"now": 1000.0}
+    slept: list[float] = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(kutils.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(kutils.time, "sleep", fake_sleep)
+    pacer = kutils.RatePacer(burst_per_sec=3, steady_per_min=60)
+
+    # Act
+    for _ in range(61):
+        pacer.acquire()
+        clock["now"] += 0.4
+
+    # Assert: the 61st call waits until the first leaves the 60 s window.
+    assert len(slept) == 1
+    assert slept[0] == pytest.approx(60.0 - 60 * 0.4, abs=0.05)

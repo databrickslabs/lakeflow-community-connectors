@@ -29,7 +29,7 @@ All requests to `https://a.klaviyo.com/api/` require two headers:
 | Header | Value | Notes |
 |--------|-------|-------|
 | `Authorization` | `Klaviyo-API-Key <pk_…>` | Private key from Klaviyo account settings. Prefix must be included literally. |
-| `revision` | `2024-10-15` (recommended pin) | ISO 8601 date string identifying the API version. Required on every request. Omitting it defaults to the latest revision, which can cause unexpected breaking changes. |
+| `revision` | `2026-07-15` (recommended pin) | ISO 8601 date string identifying the API version. Required on every request. Omitting it defaults to the latest revision, which can cause unexpected breaking changes. |
 
 **Key formats:**
 - Private keys (server-side, `pk_…`): used for all `/api/` endpoints documented here.
@@ -43,7 +43,7 @@ All requests to `https://a.klaviyo.com/api/` require two headers:
 ```http
 GET https://a.klaviyo.com/api/profiles/
 Authorization: Klaviyo-API-Key pk_abc123...
-revision: 2024-10-15
+revision: 2026-07-15
 accept: application/json
 ```
 
@@ -155,11 +155,11 @@ The `include` parameter embeds related resources in the `included` array, avoidi
 
 ### API Revision Strategy
 
-Klaviyo follows a **2-year revision lifecycle**: Stable (year 1) → Deprecated (year 2) → Retired. Each revision is pinned via the `revision` header.
+Klaviyo follows a **2-year revision lifecycle**: Stable (year 1) → Deprecated (year 2) → Retired. Each revision is pinned via the `revision` header. A retired revision is answered, as a best effort, with the next-oldest revision's behavior ("fall forward").
 
 - **Pin your revision** in connector config. Do not rely on the default (latest) revision — a new default can break response shapes.
-- **Recommended pin:** `2024-10-15` — confirmed stable as of May 2026.
-- **Update cadence:** Plan to update the revision pin every 12–18 months. Subscribe to the [Klaviyo developer changelog](https://developers.klaviyo.com/en/docs/changelog).
+- **Recommended pin:** `2026-07-15` — stable until 2027-07-15, retired on 2028-07-15. The connector was first built on `2024-10-15` (retired on 2026-10-15) and moved to `2026-07-15`, the newest revision before `2026-10-15` replaces channel campaigns with omnichannel campaigns (no `messages.channel` filter). Between the two, the changelog lists two changes to the GETs this connector uses: push campaigns (`2025-01-15`, so `mobile_push` is a channel), and Get Events also returning events whose metric cannot be resolved (`2026-07-15`; their `metric_id` is empty).
+- **Update cadence:** Plan to update the revision pin every 12 months. Subscribe to the [Klaviyo developer changelog](https://developers.klaviyo.com/en/docs/changelog).
 
 ### Rate Limits
 
@@ -446,7 +446,7 @@ sort=datetime
 
 #### Ingestion Strategy
 
-- **Type:** `cdc`. Events are immutable, but Klaviyo can record them late with a back-dated `datetime`. After a read reaches the cap, the connector re-reads a lookback window (`lookback_seconds`, default 3600), and re-read events merge on `id` instead of duplicating.
+- **Type:** `cdc`. Events are immutable, but Klaviyo can record them late with a back-dated `datetime`. After a read reaches the connector's start time, the connector re-reads a lookback window (`lookback_seconds`, default 3600), and re-read events merge on `id` instead of duplicating.
 - **Cursor field:** `datetime`
 - **Sort:** `sort=datetime` (ascending)
 - **Filter:** `filter=greater-or-equal(datetime,<window start>),less-than(datetime,<window end>)`. The range from the cursor to the connector's start time is split into `window_seconds` windows (default one day), one request walk per window.
@@ -573,13 +573,14 @@ GET https://a.klaviyo.com/api/campaigns/{campaign_id}   (single record)
 | `include` | No | string[] | — | — | `campaign-messages`, `tags` |
 | `page[cursor]` | No | string | — | — | From `links.next` |
 
-**`page[size]`:** not accepted — revision `2024-10-15` rejects it with HTTP 400 (`'page_size' is not a valid field`); the server default page size applies and `page[cursor]` still paginates.
+**`page[size]`:** not accepted — revision `2024-10-15` rejected it with HTTP 400 (`'page_size' is not a valid field`); the server default page size applies and `page[cursor]` still paginates.
 
-**IMPORTANT:** The `filter` parameter is **required** and must include a channel specifier. On revision `2024-10-15` the filter accepts only two channel values (verified live):
+**IMPORTANT:** The `filter` parameter is **required** and must include a channel specifier. The connector sends one of:
 - `equals(messages.channel,'email')`
 - `equals(messages.channel,'sms')`
+- `equals(messages.channel,'mobile_push')`
 
-Klaviyo's general docs also describe `mobile_push` as a campaign channel, but supplying `equals(messages.channel,'mobile_push')` on this revision returns `HTTP 400 'channel' must be one of: email, sms (got mobile_push)`. The connector's `CAMPAIGN_CHANNELS` tuple (see `klaviyo_schemas.py`) reflects the live-accepted set. A connector syncing all campaigns must make **one paginated request per accepted channel** and union the results — two requests on revision `2024-10-15`.
+Revision `2024-10-15` accepted only `email` and `sms` (verified live: `mobile_push` returned `HTTP 400 'channel' must be one of: email, sms`). Push campaigns were added in `2025-01-15`, so on the pinned `2026-07-15` all three are accepted. The connector's `CAMPAIGN_CHANNELS` tuple (see `klaviyo_schemas.py`) is the set it reads. A connector syncing all campaigns must make **one paginated request per channel** and union the results.
 
 #### Filter Fields & Operators
 
@@ -690,9 +691,9 @@ sort=updated_at
 - **Type:** `cdc`
 - **Cursor field:** `updated_at`
 - **Sort:** `sort=updated_at`
-- **Filter:** `equals(messages.channel,'<channel>'),greater-or-equal(updated_at,<window start>),less-than(updated_at,<window end>)`. The range from the saved `cap` (or the oldest campaign) to the connector's start time is split into 30-day windows, at most 12 per microbatch, and each window is read once per channel; results are unioned. A single-driver batch stops after the window that reaches `max_records_per_batch`.
+- **Filter:** `equals(messages.channel,'<channel>'),greater-or-equal(updated_at,<window start>),less-than(updated_at,<window end>)`. The range from the saved `cursor` (or the oldest campaign) to the connector's start time is split into 30-day windows, at most 12 per microbatch, and each window is read once per channel; results are unioned. A single-driver batch stops after the window that reaches `max_records_per_batch`.
 - **Primary key:** `id`
-- **Quirk:** Must make separate paginated requests per channel — on revision `2024-10-15` the accepted values are `email` and `sms` only. Store channel as an additional column or handle in the connector.
+- **Quirk:** Must make separate paginated requests per channel (`email`, `sms`, `mobile_push` on `2026-07-15`). Store channel as an additional column or handle in the connector.
 
 #### Rate Limits
 

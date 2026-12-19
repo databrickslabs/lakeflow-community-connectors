@@ -17,7 +17,7 @@ Ingest data from the **Klaviyo JSON:API** into Databricks Delta tables via Lakef
 | Name | Type | Required | Description | Example |
 |------|------|----------|-------------|---------|
 | `api_key` | string (secret) | yes | Klaviyo private API key. Must begin with `pk_`. Sent on every request as `Authorization: Klaviyo-API-Key <key>`. | `pk_abc123…` |
-| `api_revision` | string | no | Klaviyo API revision date, sent as the `revision` request header. Pins response shape so an upstream default change cannot break the connector. Defaults to `2024-10-15`. See [Klaviyo's revision strategy](https://developers.klaviyo.com/en/docs/api_versioning_and_deprecation_policy). | `2024-10-15` |
+| `api_revision` | string | no | Klaviyo API revision date, sent as the `revision` request header. Pins response shape so an upstream default change cannot break the connector. Defaults to `2026-07-15`. See [Klaviyo's revision strategy](https://developers.klaviyo.com/en/docs/api_versioning_and_deprecation_policy). | `2026-07-15` |
 | `externalOptionsAllowList` | string | no | Comma-separated allow-list of per-table options that the framework will forward to the connector. Required only if you want to override defaults per table. See **Table options** below. | `max_records_per_batch,lookback_seconds,page_size,window_seconds,start_timestamp` |
 
 ### Obtaining the API key
@@ -31,7 +31,7 @@ Ingest data from the **Klaviyo JSON:API** into Databricks Delta tables via Lakef
 
 ### Pinning the API revision
 
-Klaviyo follows a 2-year revision lifecycle (Stable → Deprecated → Retired). Each revision is pinned by sending the `revision` header on every request. **Always set `api_revision`** rather than letting Klaviyo default to "latest" — a new default can change response shapes without warning. The connector defaults to `2024-10-15` (the revision the schemas in this repo were derived from). Subscribe to the [Klaviyo developer changelog](https://developers.klaviyo.com/en/docs/changelog) and plan to update the pin every 12–18 months.
+Klaviyo keeps each revision stable for one year and deprecated for a second year, then retires it. Each revision is pinned by sending the `revision` header on every request. **Always set `api_revision`** rather than letting Klaviyo default to "latest" — a new default can change response shapes without warning. The connector defaults to `2026-07-15`, the revision the connector was last verified against with a live run; it is stable until 2027-07-15 and retired on 2028-07-15. Subscribe to the [Klaviyo developer changelog](https://developers.klaviyo.com/en/docs/changelog) and plan to update the pin every 12 months.
 
 ### Create a Unity Catalog Connection
 
@@ -49,7 +49,7 @@ TYPE lakeflow_community_connector
 OPTIONS (
   source = 'klaviyo',
   api_key = SECRET('my_scope', 'klaviyo_api_key'),
-  api_revision = '2024-10-15',
+  api_revision = '2026-07-15',
   externalOptionsAllowList = 'max_records_per_batch,lookback_seconds,page_size,window_seconds,start_timestamp'
 );
 ```
@@ -63,7 +63,7 @@ The Klaviyo connector exposes **8 tables**:
 | `profiles` | Customer contact records — the central identity object in Klaviyo (one per identifiable person). | `id` | `updated` | `cdc` | Open-ended `properties` (custom attributes) stored as `VARIANT`. |
 | `events` | Event log — every action a profile took (Placed Order, Opened Email, …). High-volume. | `id` | `datetime` | `cdc` | Merged on `id` so the late-arrival lookback is safe: after a read reaches the current time, the next read re-reads `lookback_seconds` (default 3600) before the cursor to pick up events Klaviyo recorded late with a back-dated `datetime`. `event_properties` is a `VARIANT` (nested values stay queryable). |
 | `lists` | Static subscriber list definitions. | `id` | `updated` | `cdc` | Server filter is `greater-than`-only; the connector asks for one second below the cursor and skips ids it already emitted at the cursor timestamp. |
-| `campaigns` | Email / SMS marketing campaign objects, with audience, scheduling, and tracking settings. | `id` | `updated_at` | `cdc` | **Channel fan-out**: Klaviyo *requires* a `messages.channel` filter on every request, so the connector reads each channel (`email`, `sms`) separately and unions the results. Reads go in 30-day `updated_at` windows (one partition per window and channel, at most 12 windows per microbatch). The offset is `{"cap": <time>}`: every channel has been read up to that time. A `channel` column is stamped onto each record. Klaviyo's general docs list `mobile_push` as a campaign channel, but on revision `2024-10-15` the `messages.channel` filter rejects it (HTTP 400) — see `CAMPAIGN_CHANNELS` in `klaviyo_schemas.py` for the active set, and expand the tuple + re-record cassettes if a future revision adds support. |
+| `campaigns` | Email / SMS / push marketing campaign objects, with audience, scheduling, and tracking settings. | `id` | `updated_at` | `cdc` | **Split by 30-day window and channel**: Klaviyo *requires* a `messages.channel` filter on every request, so the connector reads each channel (`email`, `sms`, `mobile_push`) separately and unions the results. Reads go in 30-day `updated_at` windows (one partition per window and channel, at most 12 windows per microbatch). The offset is `{"cursor": <time>}`: every channel has been read up to that time. A `channel` column is stamped onto each record. See `CAMPAIGN_CHANNELS` in `klaviyo_schemas.py` for the channel set. |
 | `metrics` | Metric definitions — categories of events (e.g. "Placed Order"). Reference / lookup table. | `id` | — | `snapshot` | No timestamp filter exists on this endpoint, so every sync re-fetches the full set. Small table (typically < 200 records). |
 | `flows` | Marketing automation flows (multi-step sequences). | `id` | `updated` | `cdc` | **Strictest rate limit of all eight tables: 3/s burst, 60/m steady.** The connector paces requests accordingly. Max page size is 50. |
 | `segments` | Dynamic audience segments (condition-based, not static). | `id` | `updated` | `cdc` | Server filter is `greater-than`-only (handled as for `lists`). `definition` (the condition tree, whose shape is arbitrary) is stored as `VARIANT`. Max page size is 10. |
@@ -86,8 +86,8 @@ These are forwarded per-call when the option name appears in `externalOptionsAll
 
 | Option | Applies to | Default | Description |
 |--------|------------|---------|-------------|
-| `max_records_per_batch` | single-driver reads of all incremental tables | 10,000 | Admission-control cap per microbatch. For the cursor-walk tables (`profiles`, `lists`, `flows`, `segments`, `templates`), a batch can stop anywhere — even inside a group of rows sharing one timestamp — and the next batch continues exactly after the last row emitted. `events` is read in `window_seconds` windows on both paths: a single-driver batch stops after the window that reaches the cap (rows re-read by the lookback count too), and a streaming microbatch covers at most 500 windows. `campaigns` is read in 30-day windows the same way: a single-driver batch stops after the window that reaches the cap, and a streaming microbatch covers at most 12 windows. A direct batch `spark.read` follows the offsets to the end. |
-| `page_size` | `profiles`, `events`, `lists`, `flows`, `segments`, `templates` | per-endpoint max (`profiles` 100, `events` 1000, `lists` 10, `flows` 50, `segments` 10, `templates` 10) | Value sent as `page[size]`; a value above the endpoint's documented maximum is reduced to it, with a warning. Ignored for `campaigns` and `metrics` — revision `2024-10-15` rejects `page[size]` on those endpoints with HTTP 400, so the connector omits the parameter and lets the server choose its default page size (cursor pagination still works). |
+| `max_records_per_batch` | single-driver reads of all incremental tables | 10,000 | The batch limit: the most rows one single-driver read aims to return. For the cursor-walk tables (`profiles`, `lists`, `flows`, `segments`, `templates`), a batch can stop anywhere — even inside a group of rows sharing one timestamp — and the next batch continues exactly after the last row emitted; when very many rows share one second, each later batch fetches and skips the rows already emitted at that second, so a bulk import of more than 10,000 rows in one second is slow (no row is lost or repeated). `events` and `campaigns` are read in windows (`window_seconds`, and 30 days): a single-driver batch reads whole windows and stops after the window that reaches the limit, so it can go over the limit by up to one window's rows (rows re-read by the `events` lookback count too). A streaming microbatch covers at most 500 `events` windows or 12 `campaigns` windows. A direct batch `spark.read` follows the offsets to the end. |
+| `page_size` | `profiles`, `events`, `lists`, `flows`, `segments`, `templates` | per-endpoint max (`profiles` 100, `events` 1000, `lists` 10, `flows` 50, `segments` 10, `templates` 10) | Value sent as `page[size]`; a value above the endpoint's documented maximum is reduced to it, with a warning. Ignored for `campaigns` and `metrics` — revision `2024-10-15` rejected `page[size]` on those endpoints with HTTP 400, so the connector omits the parameter and lets the server choose its default page size (cursor pagination still works). |
 | `lookback_seconds` | `events` | 3600 | Late-arrival re-read window, applied after a read reaches the current time (not during a capped backfill). `0` turns it off. Each run that has caught up re-reads this window, so with frequent triggers (e.g. every 5 minutes) most reads are repeats; lower it if late events are rare. For example, with the default one-hour lookback and a 15-minute schedule, each run reads about 75 minutes of events for 15 new minutes, roughly five times the rows. It must be less than 500 windows of `window_seconds`, and never reaches before `start_timestamp`. |
 | `window_seconds` | `events` | 86400 (one day) | Time-window size when splitting `events` across executors. One day is a good balance — small accounts get one cheap partition per window; large accounts get parallelism on multi-day backfills. |
 | `start_timestamp` | `events` | the account's oldest event | Backfill start for the first `events` sync (ISO 8601, e.g. `2024-01-01T00:00:00Z`). Without it the connector looks up the oldest event and backfills from there; long backfills are split into microbatches of at most 500 windows. |
@@ -144,13 +144,13 @@ To override per-table options (for example, to backfill events from a specific d
 
 ### Step 3: Run the pipeline
 
-The first run does a full backfill across all tables. `metrics` is a snapshot table and reloads fully on every run. Incremental (CDC) tables resume from the last committed cursor on subsequent runs. For `campaigns`, the saved offset is the time up to which both channels were read (`{"cap": …}`); the next run reads each channel from there, in 30-day windows.
+The first run does a full backfill across all tables. `metrics` is a snapshot table and reloads fully on every run. Incremental (CDC) tables resume from the last committed cursor on subsequent runs. For `campaigns`, the saved offset is the time up to which every channel was read (`{"cursor": …}`); the next run reads each channel from there, in 30-day windows.
 
 ## Authentication notes
 
 - **Header shape.** The connector sends `Authorization: Klaviyo-API-Key <pk_…>` on every request. The literal `Klaviyo-API-Key` prefix is mandatory — `Bearer` will return 401.
-- **Revision pin.** Every request also carries `revision: <api_revision>` (default `2024-10-15`). Without an explicit pin, Klaviyo would return the latest revision, and any future shape change would surface as a schema mismatch in the destination tables.
-- **Revision lifecycle.** Klaviyo keeps each revision stable for one year and deprecated for a second year, then retires it ([policy](https://developers.klaviyo.com/en/docs/api_versioning_and_deprecation_policy)). `2024-10-15` was retired on 2026-10-15. Klaviyo still answers requests that send a retired revision, as a best effort, with the next-oldest revision's behavior; the live test run on 2026-12-18 passed for all 8 tables this way. That fall-forward can change response shapes without notice, so re-pin `api_revision` to a stable revision (and re-check the schemas in `klaviyo_schemas.py` with a live run) before relying on the connector long term, and again each year.
+- **Revision pin.** Every request also carries `revision: <api_revision>` (default `2026-07-15`). Without an explicit pin, Klaviyo would return the latest revision, and any future shape change would surface as a schema mismatch in the destination tables.
+- **Revision lifecycle.** Klaviyo keeps each revision stable for one year and deprecated for a second year, then retires it ([policy](https://developers.klaviyo.com/en/docs/api_versioning_and_deprecation_policy)). The default `2026-07-15` is stable until 2027-07-15 and retired on 2028-07-15. Klaviyo answers a retired revision with the next-oldest revision's behavior, as a best effort, which can change response shapes without notice (new or missing fields show up as empty columns, not errors), so re-pin `api_revision` each year and re-check the schemas in `klaviyo_schemas.py` with a live run. A `400` error names the revision that was sent. Revision `2026-10-15` replaces channel campaigns with omnichannel campaigns (no `messages.channel` filter), so moving past `2026-07-15` needs a change to the `campaigns` reader.
 - **Scopes.** The eight read scopes listed under **Prerequisites** are the minimum — narrower scopes will produce 403 on the affected endpoint.
 - **OAuth.** Klaviyo also supports OAuth for tech partners. The connector accepts only private API keys (`pk_…`) — no interactive OAuth flow.
 
@@ -178,9 +178,11 @@ When Klaviyo returns 429 with a `Retry-After` header, the connector waits for th
 Two tables opt in to partitioned streaming so the Spark engine can spread reads across executors:
 
 - **`events`** — split by time window. The connector uses `greater-or-equal(datetime,start) AND less-than(datetime,end)` to read each window independently. Window size is controlled by `window_seconds` (default 1 day).
-- **`campaigns`** — split by channel. Because Klaviyo *requires* a `messages.channel` filter on every request, the two accepted channel values on revision `2024-10-15` (`email`, `sms`) form a natural two-way partition; each executor walks one channel's cursor pages. `mobile_push` is documented by Klaviyo as a campaign channel but rejected by the filter on this revision — see `CAMPAIGN_CHANNELS` in `klaviyo_schemas.py`.
+- **`campaigns`** — split by 30-day `updated_at` window and by channel. Klaviyo *requires* a `messages.channel` filter on every request, so each partition reads one window of one channel (`email`, `sms`, `mobile_push`; see `CAMPAIGN_CHANNELS` in `klaviyo_schemas.py`).
 
-Every other table falls back to a single-driver read. Their per-second budgets are too low to benefit from parallelism (`lists` / `segments` cap at 10 records per page; `metrics` is a snapshot), or the endpoint is the strict-tier `flows`.
+Klaviyo's rate limits are per account, and only `flows` is paced by the connector. `events` and `campaigns` partitions run in parallel on every executor core, so a large backfill can get many `429` responses at once. The connector retries them (honouring `Retry-After`), but a task fails after 6 attempts. If a backfill fails this way, run it with fewer executor cores, then return to the normal cluster size.
+
+Every other table falls back to a single-driver read. Their per-second budgets are too low to benefit from parallelism (`lists` / `segments` allow 10 records per page; `metrics` is a snapshot), or the endpoint is the strict-tier `flows`.
 
 ## Troubleshooting
 
@@ -191,7 +193,7 @@ Every other table falls back to a single-driver read. Their per-second budgets a
 **Fix:** verify the key still exists in **Settings → API keys**. Confirm it begins with `pk_` (public keys are not accepted). Test with curl:
 ```
 curl -H "Authorization: Klaviyo-API-Key pk_…" \
-     -H "revision: 2024-10-15" \
+     -H "revision: 2026-07-15" \
      https://a.klaviyo.com/api/metrics/
 ```
 
@@ -209,7 +211,7 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 ### `campaigns` table has fewer records than expected
 
-**Cause:** each run reads every channel (`email`, `sms`) from the previous cap up to the moment the run starts (a long history spans several microbatches of up to 12 30-day windows), so a campaign updated after the run started appears in the next run. Channels outside `CAMPAIGN_CHANNELS` (e.g. `mobile_push`) are not read on revision `2024-10-15`.
+**Cause:** each run reads every channel (`email`, `sms`, `mobile_push`) from the saved cursor up to the moment the run starts (a long history spans several microbatches of up to 12 30-day windows), so a campaign updated after the run started appears in the next run.
 
 **Fix:** rerun the pipeline; the next run picks up campaigns updated since the previous one.
 
@@ -223,14 +225,14 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 **Cause:** Klaviyo released a new API revision and the default response shape changed.
 
-**Fix:** confirm `api_revision` is set on the UC connection (it should be — `2024-10-15` is the default). If you want to adopt a newer revision, update it intentionally and verify the schemas in `klaviyo_schemas.py` still match the response.
+**Fix:** confirm `api_revision` is set on the UC connection (it should be — `2026-07-15` is the default). If you want to adopt a newer revision, update it intentionally and verify the schemas in `klaviyo_schemas.py` still match the response.
 
 ## Limitations
 
 - **Invalid options fail fast** — a non-integer or out-of-range `max_records_per_batch`, `page_size`, `window_seconds` or `lookback_seconds` (for example `10k`, `0`, or a negative lookback) raises an error naming the option instead of falling back to a default.
 
 - **Deletes are not captured.** Klaviyo's list endpoints return only existing records, so a profile, list, campaign or other record deleted in Klaviyo stays in the target table. To remove deleted records, run a full refresh of the table now and then (for example, weekly); the full refresh replaces the table with the records that still exist.
-- **`campaigns` offset is a time, not a per-channel cursor.** Both read paths save `{"cap": <time>}`: every channel was read up to that time, in 30-day `updated_at` windows.
+- **`campaigns` offset is a time, not a per-channel cursor.** Both read paths save `{"cursor": <time>}`: every channel was read up to that time, in 30-day `updated_at` windows.
 - **Rows without a cursor value are skipped.** A record whose cursor field (`updated`, `updated_at` or `datetime`) is missing or cannot be parsed has no place in a cursor read, so it is skipped; each read logs one warning with the count (`Skipped N <table> records without …`).
 - **Large groups of records sharing one timestamp are costly.** The offset keeps every id already emitted at the cursor timestamp, so a batch can stop inside the group. If very many records share one second (for example a bulk import of 100,000 profiles), the offset holds all their ids and each batch re-reads the group to skip them. The connector logs a warning above 1,000 ids; raise `max_records_per_batch` so such a group fits in fewer batches.
 - **`metrics` is snapshot-only.** Klaviyo's metrics endpoint exposes no timestamp filter, so every sync re-fetches all metric definitions. The table is small (typically < 200 records) so this is cheap, but it means you cannot do incremental ingestion of metrics.
@@ -253,7 +255,7 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 - **Source**: Klaviyo JSON:API (`https://a.klaviyo.com/api/`)
 - **Supported Objects**: 8 tables (`profiles`, `events`, `lists`, `campaigns`, `metrics`, `flows`, `segments`, `templates`)
-- **API Revision**: `2024-10-15` (default, configurable via `api_revision`)
+- **API Revision**: `2026-07-15` (default, configurable via `api_revision`)
 - **Authentication**: Private API key (`pk_…`) sent as `Authorization: Klaviyo-API-Key <key>`
 - **Supported Ingestion Types**: `cdc`, `snapshot`
 - **Partitioned Reads**: `events` (time window), `campaigns` (30-day window x channel)

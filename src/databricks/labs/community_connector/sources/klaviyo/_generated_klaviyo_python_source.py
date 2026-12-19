@@ -1066,7 +1066,7 @@ def register_lakeflow_source(spark):
 
     # Klaviyo can record events with a back-dated ``datetime``.  ``events``
     # is a CDC table (merged on ``id``), so after a read reaches the init
-    # cap the next one re-reads this many seconds before the cursor to pick
+    # time the next one re-reads this many seconds before the cursor to pick
     # up late arrivals; re-read rows merge harmlessly.
     EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 
@@ -1087,21 +1087,19 @@ def register_lakeflow_source(spark):
     # request, so the connector issues one request per channel and unions
     # the results.
     #
-    # API revision 2024-10-15 only accepts ``email`` and ``sms`` for this
-    # filter — verified live: ``mobile_push`` returns HTTP 400 ``'channel'
-    # must be one of: email, sms (got mobile_push)``.  The Klaviyo docs
-    # advertise ``mobile_push`` as a channel value but the campaigns filter
-    # does not accept it on this revision.  If a future revision adds
-    # support, expand this tuple and re-record the cassette.
-    CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms")
+    # Revision 2024-10-15 accepted only ``email`` and ``sms`` (verified live:
+    # ``mobile_push`` returned HTTP 400).  Push campaigns were added in
+    # revision 2025-01-15, so on the pinned revision (``2026-07-15``) the
+    # filter takes ``mobile_push`` too.  Revision 2026-10-15 drops the channel
+    # filter (omnichannel campaigns); moving to it needs a campaigns rewrite.
+    CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms", "mobile_push")
 
     # Per-table cursor field (after flattening), derived from
-    # ``TABLE_METADATA`` so the two cannot drift.  Results are sorted by the
-    # same field.
+    # ``TABLE_METADATA`` so the two cannot drift.  Requests sort by the same
+    # field (``sort=<cursor field>``).
     CURSOR_FIELD: dict[str, str] = {
         table: meta["cursor_field"] for table, meta in TABLE_METADATA.items() if "cursor_field" in meta
     }
-    SORT_FIELD: dict[str, str] = dict(CURSOR_FIELD)
 
 
     ########################################################
@@ -1321,11 +1319,12 @@ def register_lakeflow_source(spark):
         params: dict[str, str] | None,
         label: str,
         pacer: RatePacer | None = None,
-    ) -> tuple[dict[str, Any], requests.Response]:
-        """GET a Klaviyo endpoint and return ``(json_body, response)``.
+    ) -> dict[str, Any]:
+        """GET a Klaviyo endpoint and return the JSON body.
 
-        Raises ``RuntimeError`` with a descriptive label on non-200 status.
-        The response is returned too, but the connector reads only the body.
+        Raises ``RuntimeError`` with a descriptive label on non-200 status;
+        the message names the ``revision`` header sent, since a retired or
+        unknown revision is one cause of a 400.
         """
         response = request_with_retry(session, url, params=params, pacer=pacer)
         if response.status_code in AUTH_ERROR_STATUS_CODES:
@@ -1335,10 +1334,12 @@ def register_lakeflow_source(spark):
                 f"that it has read access to {label}. Response: {response.text[:500]}"
             )
         if response.status_code != 200:
+            revision = session.headers.get("revision")
             raise RuntimeError(
-                f"Klaviyo API error for {label}: {response.status_code} {response.text[:500]}"
+                f"Klaviyo API error for {label} (revision {revision}): "
+                f"{response.status_code} {response.text[:500]}"
             )
-        return response.json(), response
+        return response.json()
 
 
     # --------------------------------------------------------------------------- #
@@ -1387,7 +1388,7 @@ def register_lakeflow_source(spark):
         """
         params = dict(initial_params)
         while True:
-            body, _ = api_get(session, url, params, label, pacer=pacer)
+            body = api_get(session, url, params, label, pacer=pacer)
             data = body.get("data")
             if isinstance(data, list):
                 yield from data
@@ -1475,23 +1476,24 @@ def register_lakeflow_source(spark):
 
 
     BASE_URL = "https://a.klaviyo.com/api"
-    DEFAULT_API_REVISION = "2024-10-15"
+    DEFAULT_API_REVISION = "2026-07-15"
     _ONE_SECOND = timedelta(seconds=1)
 
     # Tables read through ``SupportsPartitionedStream`` (time windows /
     # channels); every other table uses ``read_table``.
     PARTITIONED_TABLES: frozenset[str] = frozenset({"events", "campaigns"})
 
-    # Incremental tables read by the single-driver cursor walk (every cdc
-    # table that is not partitioned, derived from ``TABLE_METADATA``); a batch
-    # read of these follows the offsets to the end (``batch_read_follows_offsets``).
+    # Incremental tables read by the single-driver cursor walk: every cdc
+    # table that is not partitioned, derived from ``TABLE_METADATA``.
     CURSOR_WALK_TABLES: frozenset[str] = frozenset(
         table
         for table, meta in TABLE_METADATA.items()
         if meta.get("ingestion_type") == "cdc" and table not in PARTITIONED_TABLES
     )
 
-    # Free-form JSON columns sent as JSON strings and stored as VARIANT.
+    # Free-form JSON columns sent as JSON strings and stored as VARIANT, for
+    # the cursor-walk tables.  ``events.event_properties`` is VARIANT too and
+    # is encoded in ``_event_row``.
     VARIANT_COLUMNS: dict[str, tuple[str, ...]] = {
         "profiles": ("properties",),
         "segments": ("definition",),
@@ -1587,14 +1589,15 @@ def register_lakeflow_source(spark):
             _LOG.warning("Skipped %d %s records without %s", count, label, missing)
 
 
-    def _read_windows_until_cap(
+    def _read_windows_until_limit(
         windows: list[dict], read_window: Callable[[dict], Iterator[dict]], max_records: int
     ) -> tuple[list[dict], str | None]:
         """Read ``windows`` in order, stopping after the one that reaches ``max_records``.
 
         Returns the rows and the end of the last window read, or ``None``
-        when every window was read.  Shared by the ``events`` and
-        ``campaigns`` single-driver reads.
+        when every window was read.  Each window is read in full, so a batch
+        can go over ``max_records`` by up to one window's rows.  Shared by
+        the ``events`` and ``campaigns`` single-driver reads.
         """
         rows: list[dict] = []
         for index, window in enumerate(windows):
@@ -1642,13 +1645,13 @@ def register_lakeflow_source(spark):
         Connection options:
             api_key       (required, secret) — Klaviyo private API key
                           (prefix ``pk_``).
-            api_revision  (optional, default ``2024-10-15``) — API revision
+            api_revision  (optional, default ``2026-07-15``) — API revision
                           sent as the ``revision`` header.
 
         Per-table options (read from ``table_options`` per call):
-            max_records_per_batch — single-driver batch cap (default 10,000);
-                                    events stop after the window that
-                                    reaches it.
+            max_records_per_batch — the batch limit for single-driver reads
+                                    (default 10,000); events and campaigns
+                                    stop after the window that reaches it.
             page_size             — page size (clamped to the endpoint max).
             lookback_seconds      — events late-arrival re-read window
                                     (default 3600; 0 turns it off).
@@ -1676,8 +1679,7 @@ def register_lakeflow_source(spark):
                 }
             )
 
-            # Admission-control cap.  Incremental tables cap their
-            # returned cursor at this value so ``Trigger.AvailableNow``
+            # The init time.  Incremental reads stop at this value so ``Trigger.AvailableNow``
             # converges even on a busy account: once the stream drains to
             # ``_init_ts`` the next ``latest_offset`` / ``read_table`` call
             # returns a stable (no-progress) offset.  A subsequent trigger
@@ -1721,7 +1723,6 @@ def register_lakeflow_source(spark):
                 return self._read_snapshot_table(table_name, table_options)
             if table_name == "campaigns":
                 return self._read_campaigns(start_offset, table_options)
-            # (``campaigns`` uses the same offset and partitions as streaming.)
             if table_name == "events":
                 return self._read_events(start_offset, table_options)
             # All remaining tables share the same paginated incremental
@@ -1738,15 +1739,14 @@ def register_lakeflow_source(spark):
             * ``events`` — XL rate limit (350/s), high volume, supports
               ``greater-or-equal(datetime,...) AND less-than(datetime,...)``
               which we use to split the cursor range into windows.
-            * ``campaigns`` — the required ``messages.channel`` filter on
-              revision 2024-10-15 only accepts ``email`` and ``sms`` (see
-              ``CAMPAIGN_CHANNELS`` for the live-verified set), so this is
-              a two-way partition; each executor handles one channel's
-              cursor-paginated walk.
+            * ``campaigns`` — split by 30-day ``updated_at`` window and by
+              channel (the API requires a ``messages.channel`` filter; see
+              ``CAMPAIGN_CHANNELS``); each partition is one window of one
+              channel.
 
             Every other table falls back to the single-driver
             ``read_table`` path: their per-second budgets are too low to
-            benefit from parallelism (lists/segments cap at 10/page;
+            benefit from parallelism (lists/segments allow 10 per page;
             metrics is a snapshot lookup), or they have strict rate limits
             (flows: 3/s).
             """
@@ -1778,9 +1778,10 @@ def register_lakeflow_source(spark):
         ) -> list[dict]:
             """Split a streaming offset range into per-executor partitions.
 
-            * ``events`` — split the ``(start_cursor, end_cursor]`` time
-              range into fixed-size windows; each window is one partition
-              and ``read_partition`` queries it via
+            * ``events`` — split ``[read start, end cursor)`` into
+              ``window_seconds`` windows, where the read start is the saved
+              cursor (minus the lookback once drained) or the first start;
+              each window ``[start, end)`` is one partition, queried with
               ``greater-or-equal``/``less-than`` filters.
             * ``campaigns`` — one partition per ``updated_at`` window and
               channel (the API requires a channel filter).
@@ -1815,7 +1816,7 @@ def register_lakeflow_source(spark):
         ) -> Iterator[dict]:
             """Stream one partition's records page by page (runs on an executor)."""
             if partition.get("whole_table") == table_name:
-                return self._read_whole_table(table_name, table_options or {})
+                return read_whole_table(self, table_name, table_options or {})
             if table_name not in PARTITIONED_TABLES:
                 raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
@@ -1827,20 +1828,16 @@ def register_lakeflow_source(spark):
             return self._read_campaigns_partition(partition, table_options)
 
         def batch_read_follows_offsets(self, table_name: str, table_options: dict[str, str]) -> bool:
-            """A batch read of a cursor-walk table follows the offsets to the end.
+            """A batch read of any incremental table follows the offsets to the end.
 
-            Otherwise a direct ``spark.read`` would stop after the first
-            ``max_records_per_batch`` rows.
+            Otherwise a direct ``spark.read`` would stop after the batch
+            limit: for the cursor-walk tables always, and for ``events`` /
+            ``campaigns`` when the framework falls back to ``read_table``
+            (``get_partitions`` failed).  Every reader returns its start
+            offset once it reaches the init time, so following the offsets
+            ends.
             """
-            return table_name in CURSOR_WALK_TABLES
-
-        def _read_whole_table(self, table_name: str, table_options: dict[str, str]) -> Iterator[dict]:
-            """Yield every row of a non-partitioned table.
-
-            Uses the framework's ``read_whole_table``, so the call limit and
-            offset comparison match a batch read without partitions.
-            """
-            return read_whole_table(self, table_name, table_options)
+            return table_name in CURSOR_WALK_TABLES or table_name in PARTITIONED_TABLES
 
         # ================================================================== #
         # Snapshot tables (metrics)
@@ -1874,9 +1871,9 @@ def register_lakeflow_source(spark):
 
             Emits rows after the stored cursor (plus rows at the cursor
             timestamp whose ``id`` was not yet emitted) and before the init
-            cap, stopping after ``max_records`` rows.  Rows come back oldest
-            first, so the walk stops at the first row at or past the cap
-            instead of reading the remaining pages.
+            time, stopping after ``max_records`` rows.  Rows come back oldest
+            first, so the walk stops at the first row at or past the init
+            time instead of reading the remaining pages.
             """
             cursor, seen, _ = _cursor_state(state)
             cursor_dt = _parse_iso(cursor) if cursor else None
@@ -1904,6 +1901,13 @@ def register_lakeflow_source(spark):
                     drained = False
                     break
             _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
+            _LOG.info(
+                "Read %d %s rows after cursor %s (init time %s)",
+                len(rows),
+                label,
+                cursor,
+                self._init_ts,
+            )
             return rows, _next_cursor_state(rows, cursor_field, state, drained=drained)
 
         def _cursor_filter(self, table_name: str, lower: str | None) -> list[str]:
@@ -1940,7 +1944,7 @@ def register_lakeflow_source(spark):
             """Single-driver incremental read for the single-cursor tables."""
             cursor, _, _ = _cursor_state(start_offset)
             params = self._initial_params(table_name, table_options)
-            params["sort"] = SORT_FIELD[table_name]
+            params["sort"] = CURSOR_FIELD[table_name]
             filters = self._cursor_filter(table_name, cursor)
             if filters:
                 params["filter"] = ",".join(filters)
@@ -2025,7 +2029,7 @@ def register_lakeflow_source(spark):
             """Start of the events range to read after ``start_offset``.
 
             The offset cursor, moved back by ``lookback_seconds`` when the
-            previous read reached the cap (CDC merge on ``id``); with no
+            previous read reached the init time (CDC merge on ``id``); with no
             offset, ``start_timestamp`` or the oldest event.
             """
             cursor = (start_offset or {}).get("cursor")
@@ -2043,11 +2047,11 @@ def register_lakeflow_source(spark):
         def _events_end_offset(self, table_options: dict[str, str], start_offset: dict | None) -> dict:
             """End offset of the next events batch, shared by both read paths.
 
-            The init cap, or the end of ``EVENTS_MAX_WINDOWS_PER_BATCH``
+            The init time, or the end of ``EVENTS_MAX_WINDOWS_PER_BATCH``
             windows counted from the read start (after the lookback), so a
             long backfill spans batches and no batch exceeds 500 windows.
-            ``drained`` marks an offset at the cap.  An offset already at
-            the cap is returned unchanged, so ``Trigger.AvailableNow`` ends.
+            ``drained`` marks an offset at the init time.  An offset already
+            there is returned unchanged, so ``Trigger.AvailableNow`` ends.
             """
             self._validate_events_options(table_options)
             cursor = (start_offset or {}).get("cursor")
@@ -2082,7 +2086,7 @@ def register_lakeflow_source(spark):
             start = self._events_read_start(table_options, start_offset)
             if end_offset == start_offset or start is None:
                 return iter([]), start_offset
-            rows, stopped_at = _read_windows_until_cap(
+            rows, stopped_at = _read_windows_until_limit(
                 self._events_windows(table_options, start, end_offset["cursor"]),
                 lambda window: self._read_events_partition(window, table_options),
                 self._max_records(table_options),
@@ -2098,7 +2102,7 @@ def register_lakeflow_source(spark):
 
             Streaming: the same windows ``read_table`` would read for
             ``start_offset``, up to ``end_offset``.  Batch (no offsets): the
-            whole history up to the cap.
+            whole history up to the init time.
             """
             self._validate_events_options(table_options)
             if start_offset is not None and end_offset is not None and start_offset == end_offset:
@@ -2116,16 +2120,16 @@ def register_lakeflow_source(spark):
 
             The server filter already bounds the window; rows are checked on
             the client too (oldest first: skip before ``start``, stop at
-            ``end``), as the other readers do, so the cap holds even if the
+            ``end``), as the other readers do, so the window holds even if the
             filter is not applied.
             """
             params = self._initial_params("events", table_options)
-            params["sort"] = SORT_FIELD["events"]
+            params["sort"] = CURSOR_FIELD["events"]
             params["filter"] = (
                 f"greater-or-equal(datetime,{partition['start']}),less-than(datetime,{partition['end']})"
             )
             start_dt, end_dt = _parse_iso(partition["start"]), _parse_iso(partition["end"])
-            skipped = 0
+            skipped = emitted = 0
             for raw in paginate_get(self._session, f"{BASE_URL}/events/", params, "events"):
                 row = self._event_row(raw)
                 stamp = _try_parse_iso(row.get("datetime"))
@@ -2136,8 +2140,12 @@ def register_lakeflow_source(spark):
                     continue
                 if stamp >= end_dt:
                     break
+                emitted += 1
                 yield row
             _log_skipped(skipped, "events", "a parsable datetime")
+            _LOG.info(
+                "Read %d events rows in [%s, %s)", emitted, partition["start"], partition["end"]
+            )
 
         # ================================================================== #
         # Campaigns — time windows x channels
@@ -2147,7 +2155,7 @@ def register_lakeflow_source(spark):
             self, table_options: dict[str, str], channel: str, since: str | None, until: str
         ) -> dict:
             params = self._initial_params("campaigns", table_options)
-            params["sort"] = SORT_FIELD["campaigns"]
+            params["sort"] = CURSOR_FIELD["campaigns"]
             filters = [f"equals(messages.channel,'{channel}')"]
             filters += self._cursor_filter("campaigns", since)
             filters.append(f"less-than(updated_at,{until})")
@@ -2169,39 +2177,39 @@ def register_lakeflow_source(spark):
             return self._oldest_campaign
 
         def _campaigns_read_start(self, start_offset: dict | None) -> str | None:
-            """The saved ``cap``, or the oldest campaign on a first read."""
-            return (start_offset or {}).get("cap") or self._oldest_campaign_updated_at()
+            """The saved ``cursor``, or the oldest campaign on a first read."""
+            return (start_offset or {}).get("cursor") or self._oldest_campaign_updated_at()
 
         def _campaigns_end_offset(self, start_offset: dict | None) -> dict:
             """End offset of the next campaigns batch, shared by both read paths.
 
-            The init cap, or the end of ``CAMPAIGNS_MAX_WINDOWS_PER_BATCH``
+            The init time, or the end of ``CAMPAIGNS_MAX_WINDOWS_PER_BATCH``
             windows after the read start, so a long history spans batches.
-            An offset already at the cap is returned unchanged.
+            An offset already at the init time is returned unchanged.
             """
-            cap = (start_offset or {}).get("cap")
-            if cap and _parse_iso(cap) >= _parse_iso(self._init_ts):
-                return {"cap": cap}
+            cursor = (start_offset or {}).get("cursor")
+            if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
+                return {"cursor": cursor}
             start = self._campaigns_read_start(start_offset)
             if start is None:
-                return {"cap": self._init_ts}
+                return {"cursor": self._init_ts}
             limit = _add_seconds(start, CAMPAIGNS_WINDOW_SECONDS * CAMPAIGNS_MAX_WINDOWS_PER_BATCH)
-            return {"cap": min(limit, self._init_ts, key=_parse_iso)}
+            return {"cursor": min(limit, self._init_ts, key=_parse_iso)}
 
         def _campaigns_partitions(
             self, start_offset: dict | None, end_offset: dict | None
         ) -> list[dict]:
             """One partition per window and channel, ordered by window.
 
-            Streaming: ``[start cap, end cap)``.  Batch (no offsets): the
-            whole history up to the init cap.
+            Streaming: ``[start cursor, end cursor)``.  Batch (no offsets):
+            the whole history up to the init time.
             """
             if start_offset is not None and end_offset is not None and start_offset == end_offset:
                 return []
             start = self._campaigns_read_start(start_offset)
             if start is None:
                 return []
-            end = (end_offset or {}).get("cap") or self._init_ts
+            end = (end_offset or {}).get("cursor") or self._init_ts
             return [
                 part
                 for window in _time_windows(start, end, CAMPAIGNS_WINDOW_SECONDS)
@@ -2219,7 +2227,7 @@ def register_lakeflow_source(spark):
             to exactly one channel.
             """
             end_offset = self._campaigns_end_offset(start_offset)
-            if (start_offset or {}).get("cap") == end_offset["cap"]:
+            if (start_offset or {}).get("cursor") == end_offset["cursor"]:
                 return iter([]), start_offset
             start = self._campaigns_read_start(start_offset)
             if start is None:
@@ -2229,13 +2237,13 @@ def register_lakeflow_source(spark):
                 for part in _campaign_window_parts(window):
                     yield from self._read_campaigns_partition(part, table_options)
 
-            rows, stopped_at = _read_windows_until_cap(
-                _time_windows(start, end_offset["cap"], CAMPAIGNS_WINDOW_SECONDS),
+            rows, stopped_at = _read_windows_until_limit(
+                _time_windows(start, end_offset["cursor"], CAMPAIGNS_WINDOW_SECONDS),
                 read_window,
                 self._max_records(table_options),
             )
             if stopped_at is not None:
-                return iter(rows), {"cap": stopped_at}
+                return iter(rows), {"cursor": stopped_at}
             return iter(rows), end_offset
 
         def _read_campaigns_partition(
@@ -2247,7 +2255,7 @@ def register_lakeflow_source(spark):
             until = partition["until"]
             since_dt, until_dt = _parse_iso(since), _parse_iso(until)
             params = self._campaign_params(table_options, channel, since, until)
-            skipped = 0
+            skipped = emitted = 0
             for raw in paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns"):
                 row = {**flatten_record(raw), "channel": channel}
                 stamp = _try_parse_iso(row.get("updated_at"))
@@ -2259,8 +2267,10 @@ def register_lakeflow_source(spark):
                     break
                 if stamp < since_dt:
                     continue
+                emitted += 1
                 yield row
             _log_skipped(skipped, "campaigns", "a parsable updated_at")
+            _LOG.info("Read %d %s campaigns rows in [%s, %s)", emitted, channel, since, until)
 
         # ================================================================== #
         # Helpers
@@ -2275,7 +2285,7 @@ def register_lakeflow_source(spark):
         def _initial_params(self, table_name: str, table_options: dict[str, str]) -> dict[str, str]:
             """Return ``page[size]`` (clamped to the endpoint max) when supported.
 
-            ``metrics`` and ``campaigns`` reject ``page[size]`` with HTTP 400
+            ``metrics`` and ``campaigns`` rejected ``page[size]`` with HTTP 400
             on revision 2024-10-15 (``MAX_PAGE_SIZE`` 0), so it is omitted and
             the server default applies; ``page[cursor]`` still paginates.
             """

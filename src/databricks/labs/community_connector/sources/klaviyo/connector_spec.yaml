@@ -22,7 +22,7 @@ connection:
       required: false
       description: >
         Klaviyo API revision sent as the "revision" request header. Controls
-        the shape and behavior of responses. Defaults to "2024-10-15".
+        the shape and behavior of responses. Defaults to "2026-07-15".
         See https://developers.klaviyo.com/en/docs/api_versioning for revision
         strategy.
 

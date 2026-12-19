@@ -1,7 +1,7 @@
 """Focused tests for Klaviyo cursor reads, caps, lookback, and retries.
 
 The simulator suite serves every endpoint as one page and ignores
-filters, so ties at the cap, back-dated rows, the lookback, events
+filters, so ties at the batch limit, back-dated rows, the lookback, events
 windowing, and transient-failure retries are exercised here with a
 stubbed ``paginate_get`` (or HTTP session).
 """
@@ -36,6 +36,7 @@ def _record(rid: str, field: str, value: str, **attrs) -> dict:
 
 
 _FILTER = re.compile(r"(greater-or-equal|greater-than|less-than)\((\w+),([^)]+)\)")
+_CHANNEL = re.compile(r"equals\(messages\.channel,'(\w+)'\)")
 
 
 def _parse(value: str) -> datetime:
@@ -47,7 +48,9 @@ class FakePages:
 
     Applies the time filters on ``field`` (``greater-or-equal``,
     ``greater-than``, ``less-than``) like the API, so windowed reads
-    only see their own window.
+    only see their own window.  A record with a ``_channel`` attribute is
+    served only to requests whose ``equals(messages.channel,...)`` filter
+    names that channel; a record without one is served to every channel.
     """
 
     def __init__(self, records: list[dict], field: str) -> None:
@@ -63,7 +66,11 @@ class FakePages:
             for op, field, value in _FILTER.findall(params.get("filter", ""))
             if field == self.field
         ]
+        channel = _CHANNEL.search(params.get("filter", ""))
         for rec in self.records:
+            rec_channel = rec["attributes"].get("_channel")
+            if channel and rec_channel and rec_channel != channel.group(1):
+                continue
             stamp = _parse(rec["attributes"][self.field])
             if all(_FILTER_OPS[op](stamp, bound) for op, bound in bounds):
                 yield rec
@@ -90,7 +97,7 @@ def _drain(connector, table, options, offset=None):
 
 @pytest.mark.parametrize("table", ["profiles", "lists", "segments", "flows", "templates"])
 def test_tied_rows_at_the_cap_are_all_emitted_once(monkeypatch, table):
-    # Arrange: three rows share one timestamp; the cap (2) splits them.
+    # Arrange: three rows share one timestamp; the batch limit (2) splits them.
     recs = [_record(r, "updated", _stamp(5)) for r in ("a", "b", "c")] + [
         _record("d", "updated", _stamp(9))
     ]
@@ -152,7 +159,7 @@ def test_events_lookback_reemits_back_dated_events_after_a_drained_read(monkeypa
     # Act
     records, _ = _connector().read_table("events", offset, {})
 
-    # Assert: windows start one lookback before the cursor and end at the cap.
+    # Assert: windows start one lookback before the cursor and end at the init time.
     assert sorted(r["id"] for r in records) == ["backdated", "new"]
     assert fake.calls[0]["filter"].startswith("greater-or-equal(datetime,2026-05-01T09:00:00Z)")
     assert f"less-than(datetime,{INIT_TS})" in fake.calls[-1]["filter"]
@@ -219,8 +226,8 @@ def test_events_default_start_is_the_oldest_event(monkeypatch):
 
 
 def test_campaigns_read_table_uses_the_streaming_offset_and_partitions(monkeypatch):
-    # Arrange: the fake ignores the channel filter, so both channels see
-    # the same rows; each channel's read must still cover all of them.
+    # Arrange: records without ``_channel`` are served to every channel;
+    # each channel's read must cover all of them.
     recs = [_record(f"c{i}", "updated_at", _stamp(i)) for i in range(3)]
     monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated_at"))
     connector = _connector()
@@ -231,9 +238,9 @@ def test_campaigns_read_table_uses_the_streaming_offset_and_partitions(monkeypat
 
     # Assert: one offset shape for both paths, every (channel, id) once.
     assert sorted((r["channel"], r["id"]) for r in rows) == sorted(
-        (ch, f"c{i}") for ch in ("email", "sms") for i in range(3)
+        (ch, f"c{i}") for ch in ("email", "sms", "mobile_push") for i in range(3)
     )
-    assert offset == stream_end == {"cap": INIT_TS}
+    assert offset == stream_end == {"cursor": INIT_TS}
 
 
 # --------------------------------------------------------------------------- #

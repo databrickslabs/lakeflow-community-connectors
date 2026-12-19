@@ -29,12 +29,12 @@
 #     (``attributes.<field>``) on the JSON:API tables and to the flat
 #     path on the synthetic ones.
 #
-# AvailableNow termination cap:
+# AvailableNow termination (the init time):
 #   The connector caps cursors at ``_init_ts`` via either client-side
 #   filtering (lists, segments, profiles, flows, templates) or
 #   server-side ``less-than`` (events, campaigns).  Cursor-bearing
 #   endpoints declare ``synthesize_future_records`` so the simulator
-#   injects a few records past ``_init_ts``; if the cap doesn't work
+#   injects a few records past ``_init_ts``; if that stop doesn't work
 #   ``test_read_terminates`` won't converge.
 #
 # Connector flow:
@@ -118,10 +118,10 @@ endpoints:
 
   # ---- campaigns (cdc, cursor=attributes.updated_at; channel fan-out) ----
   #
-  # Klaviyo requires ``filter=equals(messages.channel,'email'|'sms')``
-  # on every request (revision 2024-10-15).  The connector issues two
-  # independent paginated requests (one per channel) per refresh; from
-  # the simulator's perspective these are two calls against the same
+  # Klaviyo requires ``filter=equals(messages.channel,'<channel>')`` on
+  # every request (``email``, ``sms``, ``mobile_push`` on revision
+  # 2026-07-15).  The connector issues one paginated request per channel
+  # and 30-day window; from the simulator's perspective these are calls against the same
   # URL with different filter strings.  We model them as a single
   # endpoint with the full filter (and channel selection) opaque to
   # the simulator and let the connector's own dedup-by-id keep the

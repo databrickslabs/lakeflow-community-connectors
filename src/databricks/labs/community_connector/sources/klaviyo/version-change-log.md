@@ -6,7 +6,7 @@ Newest releases first. Versions match `version` in `sources/klaviyo/pyproject.to
 
 ### Changes
 - First version published as a prebuilt wheel under `wheelhouse/`.
-- **Source:** Klaviyo (JSON:API, revision `2024-10-15`).
+- **Source:** Klaviyo (JSON:API, revision `2026-07-15`).
 - **Connection:** private API key (`pk_…`), plus an optional `api_revision`.
 - **Tables (8):** `campaigns`, `events`, `flows`, `lists`, `metrics`, `profiles`, `segments` and `templates`.
 - **Ingestion types:** `cdc` (7), `snapshot` (1).

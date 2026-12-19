@@ -1,7 +1,8 @@
 """Static schema and metadata definitions for the Klaviyo connector.
 
-Schemas are derived from the Klaviyo JSON:API stable revision
-``2024-10-15``.  See ``klaviyo_api_doc.md`` for field references and
+Schemas were derived from Klaviyo JSON:API revision ``2024-10-15`` and
+are checked against the pinned revision ``2026-07-15`` by the live drift
+report.  See ``klaviyo_api_doc.md`` for field references and
 per-table edge cases.
 
 Schema design choices
@@ -444,7 +445,7 @@ SEEN_IDS_WARN_THRESHOLD = 1_000
 
 # Klaviyo can record events with a back-dated ``datetime``.  ``events``
 # is a CDC table (merged on ``id``), so after a read reaches the init
-# cap the next one re-reads this many seconds before the cursor to pick
+# time the next one re-reads this many seconds before the cursor to pick
 # up late arrivals; re-read rows merge harmlessly.
 EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 
@@ -465,18 +466,16 @@ CAMPAIGNS_MAX_WINDOWS_PER_BATCH = 12
 # request, so the connector issues one request per channel and unions
 # the results.
 #
-# API revision 2024-10-15 only accepts ``email`` and ``sms`` for this
-# filter — verified live: ``mobile_push`` returns HTTP 400 ``'channel'
-# must be one of: email, sms (got mobile_push)``.  The Klaviyo docs
-# advertise ``mobile_push`` as a channel value but the campaigns filter
-# does not accept it on this revision.  If a future revision adds
-# support, expand this tuple and re-record the cassette.
-CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms")
+# Revision 2024-10-15 accepted only ``email`` and ``sms`` (verified live:
+# ``mobile_push`` returned HTTP 400).  Push campaigns were added in
+# revision 2025-01-15, so on the pinned revision (``2026-07-15``) the
+# filter takes ``mobile_push`` too.  Revision 2026-10-15 drops the channel
+# filter (omnichannel campaigns); moving to it needs a campaigns rewrite.
+CAMPAIGN_CHANNELS: tuple[str, ...] = ("email", "sms", "mobile_push")
 
 # Per-table cursor field (after flattening), derived from
-# ``TABLE_METADATA`` so the two cannot drift.  Results are sorted by the
-# same field.
+# ``TABLE_METADATA`` so the two cannot drift.  Requests sort by the same
+# field (``sort=<cursor field>``).
 CURSOR_FIELD: dict[str, str] = {
     table: meta["cursor_field"] for table, meta in TABLE_METADATA.items() if "cursor_field" in meta
 }
-SORT_FIELD: dict[str, str] = dict(CURSOR_FIELD)

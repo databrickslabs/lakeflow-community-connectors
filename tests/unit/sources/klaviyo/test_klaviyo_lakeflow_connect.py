@@ -24,5 +24,5 @@ class TestKlaviyoConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
     # constructible without requiring a real Klaviyo private key.
     replay_config = {
         "api_key": "pk_simulator_fake_key",
-        "api_revision": "2024-10-15",
+        "api_revision": "2026-07-15",
     }
