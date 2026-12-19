@@ -1,0 +1,26 @@
+display_name: Datadog
+connection:
+  parameters:
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Datadog API key, sent as the DD-API-KEY header.
+    - name: app_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Datadog application key, sent as the DD-APPLICATION-KEY header. It must
+        belong to a user or service account with read permissions for the tables you ingest.
+    - name: site
+      type: string
+      required: false
+      description: >
+        Datadog site, for example datadoghq.com (default), us3.datadoghq.com,
+        us5.datadoghq.com, datadoghq.eu, ap1.datadoghq.com, ddog-gov.com.
+
+external_options_allowlist: "name,tags,monitor_tags,group_states,with_downtimes,filter_shared,filter_deleted,ids,query,tags_query,metrics_query,is_deleted,filter,filter_status,sort,sort_dir"
+
+experimental: true

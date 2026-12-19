@@ -1,0 +1,222 @@
+[
+  {
+    "id": "zulu-415-pk0",
+    "type": "juliet-412",
+    "attributes": {
+      "public_id": 75567,
+      "title": "juliet-586",
+      "state": "victor-866",
+      "severity": "india-578",
+      "visibility": "oscar-427",
+      "created": "2024-01-21T18:20:34Z",
+      "declared": "2024-01-09T06:55:50Z",
+      "detected": "2024-01-14T15:21:34Z",
+      "modified": "2024-01-24T07:36:15Z",
+      "resolved": "2024-01-01T16:37:44Z",
+      "archived": "2024-01-01T12:47:01Z",
+      "customer_impacted": false,
+      "customer_impact_scope": "kilo-333",
+      "customer_impact_start": "2024-01-08T21:21:45Z",
+      "customer_impact_end": "2024-01-04T12:51:15Z",
+      "customer_impact_duration": 80967,
+      "time_to_detect": 56370,
+      "time_to_internal_response": 56338,
+      "time_to_repair": 1153,
+      "time_to_resolve": 18274,
+      "case_id": 60346,
+      "declared_by": {
+        "name": "mike-755",
+        "image_48_px": "echo-652"
+      },
+      "declared_by_uuid": "india-451",
+      "non_datadog_creator": {
+        "name": "zulu-825",
+        "image_48_px": "hotel-584"
+      },
+      "notification_handles": [],
+      "incident_type_uuid": "whiskey-622",
+      "is_test": false,
+      "fields": "victor-288"
+    },
+    "relationships": "charlie-298"
+  },
+  {
+    "id": "november-pk1",
+    "type": "lima-140",
+    "attributes": {
+      "public_id": 50884,
+      "title": "papa-617",
+      "state": "charlie-552",
+      "severity": "juliet-105",
+      "visibility": "bravo-331",
+      "created": "2024-01-05T17:50:47Z",
+      "declared": "2024-01-13T05:02:44Z",
+      "detected": "2024-01-21T13:14:19Z",
+      "modified": "2024-01-22T21:24:38Z",
+      "resolved": "2024-01-11T00:35:01Z",
+      "archived": "2024-01-15T16:50:25Z",
+      "customer_impacted": false,
+      "customer_impact_scope": "romeo-324",
+      "customer_impact_start": "2024-01-02T19:45:53Z",
+      "customer_impact_end": "2024-01-02T09:51:21Z",
+      "customer_impact_duration": 77615,
+      "time_to_detect": 56111,
+      "time_to_internal_response": 94460,
+      "time_to_repair": 30962,
+      "time_to_resolve": 92203,
+      "case_id": 93004,
+      "declared_by": {
+        "name": "charlie-232",
+        "image_48_px": "delta-533"
+      },
+      "declared_by_uuid": "charlie-126",
+      "non_datadog_creator": {
+        "name": "alpha-439",
+        "image_48_px": "november-522"
+      },
+      "notification_handles": [
+        {
+          "display_name": "india-323",
+          "handle": "alpha-236"
+        }
+      ],
+      "incident_type_uuid": "charlie-702",
+      "is_test": true,
+      "fields": "kilo-427"
+    },
+    "relationships": "lima-959"
+  },
+  {
+    "id": "zulu-519-pk2",
+    "type": "bravo-957",
+    "attributes": {
+      "public_id": 44306,
+      "title": "oscar-877",
+      "state": "india-151",
+      "severity": "zulu-536",
+      "visibility": "alpha-262",
+      "created": "2024-01-01T10:45:14Z",
+      "declared": "2024-01-11T15:57:52Z",
+      "detected": "2024-01-15T04:25:33Z",
+      "modified": "2024-01-24T09:30:08Z",
+      "resolved": "2024-01-15T15:05:09Z",
+      "archived": "2024-01-16T05:38:36Z",
+      "customer_impacted": true,
+      "customer_impact_scope": "xray-461",
+      "customer_impact_start": "2024-01-06T06:05:35Z",
+      "customer_impact_end": "2024-01-09T12:58:34Z",
+      "customer_impact_duration": 31232,
+      "time_to_detect": 8041,
+      "time_to_internal_response": 68000,
+      "time_to_repair": 22143,
+      "time_to_resolve": 30831,
+      "case_id": 70894,
+      "declared_by": {
+        "name": "echo-689",
+        "image_48_px": "juliet-705"
+      },
+      "declared_by_uuid": "juliet-660",
+      "non_datadog_creator": {
+        "name": "echo-530",
+        "image_48_px": "bravo-196"
+      },
+      "notification_handles": [],
+      "incident_type_uuid": "delta-618",
+      "is_test": true,
+      "fields": "bravo-741"
+    },
+    "relationships": "bravo-785"
+  },
+  {
+    "id": "xray-129-pk3",
+    "type": "juliet-150",
+    "attributes": {
+      "public_id": 39488,
+      "title": "yankee-269",
+      "state": "kilo-931",
+      "severity": "kilo-893",
+      "visibility": "mike-564",
+      "created": "2024-01-21T17:01:39Z",
+      "declared": "2024-01-08T23:48:12Z",
+      "detected": "2024-01-11T19:52:57Z",
+      "modified": "2024-01-07T10:12:06Z",
+      "resolved": "2024-01-15T22:56:06Z",
+      "archived": "2024-01-15T17:07:22Z",
+      "customer_impacted": false,
+      "customer_impact_scope": "charlie-825",
+      "customer_impact_start": "2024-01-03T01:11:02Z",
+      "customer_impact_end": "2024-01-02T06:32:52Z",
+      "customer_impact_duration": 70302,
+      "time_to_detect": 81525,
+      "time_to_internal_response": 23122,
+      "time_to_repair": 83623,
+      "time_to_resolve": 8350,
+      "case_id": 35783,
+      "declared_by": {
+        "name": "tango-524",
+        "image_48_px": "whiskey-354"
+      },
+      "declared_by_uuid": "india-630",
+      "non_datadog_creator": {
+        "name": "charlie-124",
+        "image_48_px": "zulu-292"
+      },
+      "notification_handles": [
+        {
+          "display_name": "echo-338",
+          "handle": "november-230"
+        }
+      ],
+      "incident_type_uuid": "foxtrot-823",
+      "is_test": false,
+      "fields": "delta-181"
+    },
+    "relationships": "yankee-667"
+  },
+  {
+    "id": "romeo-65-pk4",
+    "type": "lima-437",
+    "attributes": {
+      "public_id": 17676,
+      "title": "bravo-493",
+      "state": "lima-237",
+      "severity": "yankee-586",
+      "visibility": "victor-909",
+      "created": "2024-01-22T03:05:21Z",
+      "declared": "2024-01-23T19:46:42Z",
+      "detected": "2024-01-11T21:04:56Z",
+      "modified": "2024-01-25T06:26:51Z",
+      "resolved": "2024-01-09T15:11:19Z",
+      "archived": "2024-01-29T05:01:16Z",
+      "customer_impacted": true,
+      "customer_impact_scope": "tango-285",
+      "customer_impact_start": "2024-01-17T06:12:17Z",
+      "customer_impact_end": "2024-01-13T16:30:34Z",
+      "customer_impact_duration": 3560,
+      "time_to_detect": 67480,
+      "time_to_internal_response": 72086,
+      "time_to_repair": 21578,
+      "time_to_resolve": 31785,
+      "case_id": 7539,
+      "declared_by": {
+        "name": "golf-354",
+        "image_48_px": "alpha-150"
+      },
+      "declared_by_uuid": "oscar-842",
+      "non_datadog_creator": {
+        "name": "uniform-458",
+        "image_48_px": "uniform-360"
+      },
+      "notification_handles": [
+        {
+          "display_name": "november-593",
+          "handle": "foxtrot-973"
+        }
+      ],
+      "incident_type_uuid": "foxtrot-911",
+      "is_test": false,
+      "fields": "romeo-715"
+    },
+    "relationships": "romeo-961"
+  }
+]
