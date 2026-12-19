@@ -1,0 +1,171 @@
+[
+  {
+    "project_key": "xray-184-pk0",
+    "_id": "whiskey--pk0",
+    "key": "quebec-751",
+    "name": "lima-279",
+    "color": "quebec-563",
+    "defaultTtl": 46145,
+    "secureMode": true,
+    "defaultTrackEvents": true,
+    "requireComments": true,
+    "confirmChanges": true,
+    "tags": [
+      "uniform-265"
+    ],
+    "critical": false,
+    "approvalSettings": "quebec-509",
+    "resourceApprovalSettings": "november-692",
+    "_access": {
+      "denied": [
+        {
+          "action": "xray-910"
+        },
+        {
+          "action": "oscar-351"
+        }
+      ],
+      "allowed": [
+        {
+          "action": "papa-517"
+        }
+      ]
+    },
+    "_links": {}
+  },
+  {
+    "project_key": "november-pk1",
+    "_id": "lima-952-pk1",
+    "key": "bravo-594",
+    "name": "sierra-916",
+    "color": "mike-986",
+    "defaultTtl": 64336,
+    "secureMode": true,
+    "defaultTrackEvents": true,
+    "requireComments": false,
+    "confirmChanges": true,
+    "tags": [
+      "golf-913",
+      "delta-494"
+    ],
+    "critical": false,
+    "approvalSettings": "charlie-420",
+    "resourceApprovalSettings": "kilo-385",
+    "_access": {
+      "denied": [],
+      "allowed": [
+        {
+          "action": "india-467"
+        },
+        {
+          "action": "quebec-805"
+        }
+      ]
+    },
+    "_links": {
+      "key_0": {
+        "href": "romeo-441",
+        "type": "golf-764"
+      }
+    }
+  },
+  {
+    "project_key": "zulu-354-pk2",
+    "_id": "bravo-36-pk2",
+    "key": "juliet-673",
+    "name": "alpha-511",
+    "color": "zulu-625",
+    "defaultTtl": 1546,
+    "secureMode": true,
+    "defaultTrackEvents": true,
+    "requireComments": false,
+    "confirmChanges": false,
+    "tags": [
+      "victor-875"
+    ],
+    "critical": false,
+    "approvalSettings": "romeo-580",
+    "resourceApprovalSettings": "golf-780",
+    "_access": {
+      "denied": [
+        {
+          "action": "victor-949"
+        },
+        {
+          "action": "romeo-279"
+        }
+      ],
+      "allowed": []
+    },
+    "_links": {
+      "key_0": {
+        "href": "quebec-923",
+        "type": "sierra-847"
+      }
+    }
+  },
+  {
+    "project_key": "uniform--pk3",
+    "_id": "echo-467-pk3",
+    "key": "november-426",
+    "name": "hotel-565",
+    "color": "echo-641",
+    "defaultTtl": 26922,
+    "secureMode": false,
+    "defaultTrackEvents": false,
+    "requireComments": false,
+    "confirmChanges": false,
+    "tags": [
+      "yankee-376",
+      "mike-468"
+    ],
+    "critical": false,
+    "approvalSettings": "victor-630",
+    "resourceApprovalSettings": "romeo-196",
+    "_access": {
+      "denied": [],
+      "allowed": []
+    },
+    "_links": {
+      "key_0": {
+        "href": "charlie-901",
+        "type": "echo-353"
+      }
+    }
+  },
+  {
+    "project_key": "juliet-1-pk4",
+    "_id": "tango-16-pk4",
+    "key": "tango-208",
+    "name": "mike-759",
+    "color": "charlie-824",
+    "defaultTtl": 43927,
+    "secureMode": false,
+    "defaultTrackEvents": true,
+    "requireComments": false,
+    "confirmChanges": true,
+    "tags": [],
+    "critical": true,
+    "approvalSettings": "charlie-684",
+    "resourceApprovalSettings": "xray-386",
+    "_access": {
+      "denied": [
+        {
+          "action": "romeo-239"
+        },
+        {
+          "action": "xray-679"
+        }
+      ],
+      "allowed": [
+        {
+          "action": "victor-502"
+        },
+        {
+          "action": "tango-931"
+        }
+      ]
+    },
+    "_links": {}
+  }
+]
