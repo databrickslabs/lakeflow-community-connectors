@@ -13,9 +13,8 @@
 # a registry-side swap or a compromised mirror, instead of trusting PyPI's
 # re-upload prohibition as the sole integrity guarantee.
 #
-# RUN ON A LINUX HOST with PyPI access (e.g. arca). Running on macOS will
-# resolve different wheels than CI uses. Running off the corp network may
-# hit proxy throttling; arca avoids both issues.
+# RUN ON A LINUX HOST with PyPI access. Running on macOS will resolve
+# different wheels than CI uses.
 #
 # Requires: uv (https://docs.astral.sh/uv/).
 #   Install: curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -56,7 +55,7 @@ compile() {
     # upload-time metadata for some versions, so uv cannot validate them
     # against `--exclude-newer` and refuses every pip version. Pip is the
     # bootstrap and is hash-pinned in the resulting lock — the cutoff is
-    # not the integrity control, the hash is. No-op on arca/direct PyPI.
+    # not the integrity control, the hash is. No-op on direct PyPI.
     uv pip compile "$@" \
         --generate-hashes \
         --exclude-newer "${CUTOFF}" \

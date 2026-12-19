@@ -59,7 +59,7 @@ connection:
       required: true
       description: >
         Collibra Cloud subdomain (e.g., "databricks" for
-        https://databricks.collibra.com). Alternatively, pass base_url
+        https://acme.collibra.com). Alternatively, pass base_url
         with the full REST base URL.
 
     - name: base_url
@@ -67,7 +67,7 @@ connection:
       required: false
       description: >
         Full Collibra REST base URL (e.g.,
-        https://databricks.collibra.com/rest/2.0). If provided, overrides
+        https://acme.collibra.com/rest/2.0). If provided, overrides
         org-based URL construction. Useful for on-premises or custom URL
         routing.
 
@@ -87,7 +87,7 @@ connection:
   #   token_url      — Collibra Cloud token endpoint. `{org}` is interpolated
   #                    from the user-supplied org option by the CLI
   #                    (see the connector-spec parameter-templating support).
-  #   (no scopes)    — live-validated (databricks.collibra.com, 2026-07-25):
+  #   (no scopes)    — live-validated (2026-07-25):
   #                    Collibra Integration (m2m) apps reject a `scope`
   #                    parameter on the token request (`invalid_scope`); they
   #                    are permissioned by app configuration, not a requested

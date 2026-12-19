@@ -539,10 +539,14 @@ class LakeflowConnectTests:
                 )
             try:
                 schema = self.connector.get_table_schema(table, self._opts(table))
-                missing = [pk for pk in pks if not self._field_in_schema(pk, schema)]
+                # Managed ingestion only supports top-level key columns (a dotted name is
+                # quoted as one identifier, not walked as a struct path).
+                missing = [pk for pk in pks if pk not in schema.fieldNames()]
                 if missing:
+                    hints = "".join(self._nested_path_hint(pk, schema) for pk in missing)
                     return (
-                        f"[{table}] primary_keys {missing} not in schema {schema.fieldNames()}.\n"
+                        f"[{table}] primary_keys {missing} are not top-level columns of "
+                        f"schema {schema.fieldNames()}.\n{hints}"
                         "  Fix: Add them to get_table_schema() or fix the primary_keys list."
                     )
             except Exception:
@@ -563,9 +567,13 @@ class LakeflowConnectTests:
                 )
             try:
                 schema = self.connector.get_table_schema(table, self._opts(table))
-                if not self._field_in_schema(cf, schema):
+                # Managed ingestion validates sequence_by against top-level column names
+                # only, so a nested path (e.g. 'attributes.updated_at') fails at pipeline
+                # analysis with SEQUENCE_BY_COLUMN_NOT_FOUND.
+                if cf not in schema.fieldNames():
                     return (
-                        f"[{table}] cursor_field '{cf}' not in schema {schema.fieldNames()}.\n"
+                        f"[{table}] cursor_field '{cf}' is not a top-level column of "
+                        f"schema {schema.fieldNames()}.\n{self._nested_path_hint(cf, schema)}"
                         "  Fix: Add it to get_table_schema() or choose a different cursor_field."
                     )
             except Exception:
@@ -669,6 +677,66 @@ class LakeflowConnectTests:
                     "  Fix: read_table() must handle receiving its own "
                     "previously-returned offset."
                 )
+        if errors:
+            pytest.fail("\n\n".join(errors))
+
+    def test_snapshot_batch_read_is_complete(self):
+        """A batch read of a snapshot table returns the whole table.
+
+        A snapshot apply deletes every row the batch read does not return.
+        By default the batch read calls ``read_table`` once from ``None``, so a
+        snapshot table whose next call (from the returned offset) yields rows
+        the first call did not is losing them: it must return
+        ``batch_read_follows_offsets(...) == True``. Re-reading the same rows
+        from the offset is fine. A table that opts in is read the way the
+        framework reads it and must not return a primary key twice.
+        """
+        from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+            read_whole_table,
+        )
+
+        tables = [
+            t for t in self._non_partitioned_tables() if self._ingestion_type(t) == "snapshot"
+        ]
+        if not tables:
+            pytest.skip("No non-partitioned snapshot tables")
+        errors = []
+        for table in tables:
+            opts = self._opts(table)
+            pks = self.connector.read_table_metadata(table, opts).get("primary_keys") or []
+
+            def key(record, pks=pks):
+                if pks:
+                    return tuple(json.dumps(record.get(pk), sort_keys=True, default=str) for pk in pks)
+                return json.dumps(record, sort_keys=True, default=str)
+
+            try:
+                if self.connector.batch_read_follows_offsets(table, opts):
+                    keys = [key(r) for r in read_whole_table(self.connector, table, opts)]
+                    if len(keys) != len(set(keys)):
+                        errors.append(
+                            f"[{table}] Batch read that follows offsets returned a primary key "
+                            "more than once.\n"
+                            "  Fix: return each row on exactly one page."
+                        )
+                    continue
+                first, offset = self.connector.read_table(table, None, opts)
+                first_keys = {key(r) for r in first}
+                if offset is None or offset == {}:
+                    continue
+                more, _ = self.connector.read_table(table, offset, opts)
+                missed = {key(r) for r in more} - first_keys
+                if missed:
+                    errors.append(
+                        f"[{table}] read_table(None) returned offset {offset!r}, and the next "
+                        f"call returned {len(missed)} row(s) the first call did not. A batch "
+                        "read calls read_table once, so those rows would be deleted by the "
+                        "snapshot apply.\n"
+                        "  Fix: return True from batch_read_follows_offsets() for this table, "
+                        "or return the whole table from read_table(None)."
+                    )
+            except Exception as e:
+                errors.append(f"[{table}] Snapshot batch-read check error: {e}")
         if errors:
             pytest.fail("\n\n".join(errors))
 
@@ -1030,6 +1098,14 @@ class LakeflowConnectTests:
             if len(out) >= max_records:
                 break
         return out
+
+    def _nested_path_hint(self, path: str, schema) -> str:
+        if not self._field_in_schema(path, schema):
+            return ""
+        return (
+            f"  '{path}' looks like a nested path; promote it to a top-level "
+            "column in get_table_schema() and every record.\n"
+        )
 
     def _field_in_schema(self, path: str, schema) -> bool:
         if "." not in path:

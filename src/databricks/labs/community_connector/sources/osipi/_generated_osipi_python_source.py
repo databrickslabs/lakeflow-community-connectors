@@ -7,7 +7,7 @@
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
     Dict,
@@ -48,6 +48,8 @@ from pyspark.sql.types import (
     VariantVal,
 )
 import base64
+import logging
+import math
 import requests
 
 
@@ -103,12 +105,38 @@ def register_lakeflow_source(spark):
         return str(value)
 
 
+    # Larger exponents would make int() build a huge number before Spark rejects it as
+    # out of range for IntegerType/LongType.
+    _MAX_INTEGER_EXPONENT = 1000
+
+
     def _parse_integer(value: Any) -> int:
-        """Convert value to integer."""
-        if isinstance(value, str) and value.strip():
-            return int(float(value)) if "." in value else int(value)
-        if isinstance(value, (int, float)):
+        """Convert value to integer, truncating any fractional part toward zero.
+
+        Strings that are not plain integers are parsed with Decimal rather than float, so
+        large integral values such as ``"9007199254740993.0"`` keep every digit.
+        """
+        if isinstance(value, bool):
             return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            try:
+                return int(text)
+            except ValueError:
+                pass
+            try:
+                number = Decimal(text)
+            except InvalidOperation as e:
+                raise ValueError(f"Cannot convert {value} to integer") from e
+            if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(number)
         raise ValueError(f"Cannot convert {value} to integer")
 
 
@@ -166,15 +194,30 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    def _decode_string_to_bytes(value: str) -> bytes:
-        """Try to decode a string as base64, then hex, then UTF-8."""
+    def _decode_base64(value: str) -> Optional[bytes]:
+        """Strictly decode standard base64; ``None`` if the string is not base64.
+
+        Strict, because lenient decoding drops characters outside the alphabet and turns
+        text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+        ignored. base64url is not decoded: it can't be told
+        apart from text such as ``user_123``, so a connector that knows a field is
+        base64url decodes it itself.
+        """
+        compact = value.replace("\r", "").replace("\n", "")
         try:
-            return base64.b64decode(value)
-        except Exception:
-            pass
+            return base64.b64decode(compact, validate=True)
+        except ValueError:  # binascii.Error, or non-ASCII input
+            return None
+
+
+    def _decode_string_to_bytes(value: str) -> bytes:
+        """Decode a string as base64, then hex, then UTF-8."""
+        decoded = _decode_base64(value)
+        if decoded is not None:
+            return decoded
         try:
             return bytes.fromhex(value)
-        except Exception:
+        except ValueError:
             pass
         return value.encode("utf-8")
 
@@ -337,6 +380,11 @@ def register_lakeflow_source(spark):
             read the entire table in one batch. Non-checkpointable synthetic offsets can
             be used to split the data into multiple batches.
 
+            A batch read (used for snapshot tables) calls read_table once with
+            start_offset None, and a snapshot apply deletes every row it does not
+            return. A table that pages across calls must opt in through
+            :meth:`batch_read_follows_offsets`.
+
             Args:
                 table_name: The name of the table to read.
                 start_offset: The offset to start reading from. None only on the
@@ -354,6 +402,25 @@ def register_lakeflow_source(spark):
                     values according to get_table_schema(); the framework handles that.
                 offset: A dict representing the position after this batch.
             """
+
+        def batch_read_follows_offsets(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> bool:
+            """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+            The default False makes a batch read call read_table once with
+            start_offset None. Return True for a table whose read_table returns the
+            table across several calls: the batch read then keeps calling it with
+            the previous end offset, keeping every call's records, until the
+            returned offset is None, {} or equal to its start_offset.
+
+            Args:
+                table_name: The name of the table being read.
+                table_options: The read's table options.
+            Returns:
+                True to follow offsets in batch reads of the table.
+            """
+            return False
 
         def read_table_deletes(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -447,6 +514,11 @@ def register_lakeflow_source(spark):
         micro-batches. A connector implementing this mixin automatically supports
         both partitioned batch reads (via the inherited interface) and partitioned
         streaming reads.
+
+        Partitioned streaming covers upserted records only. For a table whose
+        ``ingestion_type`` is ``"cdc_with_deletes"``, the delete stream always uses
+        the simple stream reader, which calls
+        :meth:`LakeflowConnect.read_table_deletes`; implement that method as usual.
 
         Usage::
 
@@ -1584,7 +1656,13 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/osipi/osipi_http.py
     ########################################################
 
+    logger = logging.getLogger(__name__)
+
     _SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+
+    # Statuses that mean the server will not accept POST /piwebapi/batch at all
+    # (CSRF defense / permissions / method disabled), as opposed to a transient error.
+    _BATCH_REFUSED_STATUSES = (403, 405)
 
 
     def _redact_headers(headers: Any) -> Dict[str, str]:
@@ -1650,9 +1728,18 @@ def register_lakeflow_source(spark):
                     self.base_url = scheme_host.rstrip("/")
 
             self.session = requests.Session()
-            self.session.headers.update({"Accept": "application/json"})
+            # PI Web API rejects POST /piwebapi/batch with 403 when CSRF defense is
+            # enabled (EnableCSRFDefense=true, the default on many installs) unless the
+            # request identifies itself as an XHR. Sending X-Requested-With on every
+            # call keeps the batch endpoints working without disabling server security.
+            self.session.headers.update(
+                {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
+            )
             self.verify_ssl = as_bool(options.get("verify_ssl"), default=True)
             self._auth_resolved = False
+            # Set once POST /piwebapi/batch is refused so later groups and
+            # microbatches go straight to per-tag GETs instead of re-sending it.
+            self.batch_refused = False
 
             # OIDC token cache
             self._oidc_access_token: Optional[str] = None
@@ -1867,6 +1954,36 @@ def register_lakeflow_source(spark):
             resp_json = self.post_json("/piwebapi/batch", payload)
             return batch_response_items(resp_json)
 
+        def batch_execute_or_none(self, requests_list: List[dict]) -> Optional[List[Tuple[str, dict]]]:
+            """Execute a batch request, or return None when the server refuses batch.
+
+            Only 403/405 count as a refusal (CSRF defense, per-endpoint permissions,
+            or batch disabled). The refusal is remembered on the client and logged
+            once. Anything else (429, 5xx, auth failures) raises, so an overloaded
+            server is not answered with one GET per tag.
+
+            Args:
+                requests_list: List of request dictionaries.
+
+            Returns:
+                List of (request_id, response_dict) tuples, or None if batch is refused.
+            """
+            if self.batch_refused:
+                return None
+            try:
+                return self.batch_execute(requests_list)
+            except requests.exceptions.HTTPError as e:
+                status = getattr(e.response, "status_code", None)
+                if status not in _BATCH_REFUSED_STATUSES:
+                    raise
+                self.batch_refused = True
+                logger.warning(
+                    "PI Web API refused POST /piwebapi/batch (HTTP %s); "
+                    "falling back to per-tag GET requests for the rest of this run.",
+                    status,
+                )
+                return None
+
 
     # =============================================================================
     # Time range and pagination helpers
@@ -2064,6 +2181,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/osipi/osipi.py
     ########################################################
 
+    logger = logging.getLogger(__name__)
+
+
     class OsipiLakeflowConnect(LakeflowConnect):
         """OSI PI Lakeflow Community Connector.
 
@@ -2098,6 +2218,10 @@ def register_lakeflow_source(spark):
             # instance; threaded into compute_time_range so the read window cannot
             # chase utcnow() across microbatches.
             self._init_time = utcnow()
+
+            # Asset servers skipped on 401/403 during the current read (for the
+            # skip-count warning in _read_event_frames).
+            self._skipped_asset_servers: set = set()
 
         def list_tables(self) -> List[str]:
             """Return a list of all supported table names."""
@@ -2425,63 +2549,29 @@ def register_lakeflow_source(spark):
                             if not webid:
                                 continue
                             for item in stream.get("Items", []) or []:
-                                ts = item.get("Timestamp")
-                                if not ts:
+                                if not item.get("Timestamp"):
                                     continue
-                                yield {
-                                    "tag_webid": webid,
-                                    "timestamp": parse_ts(ts),
-                                    "value": try_float(item.get("Value")),
-                                    "good": as_bool(item.get("Good"), default=True),
-                                    "questionable": as_bool(item.get("Questionable"), default=False),
-                                    "substituted": as_bool(item.get("Substituted"), default=False),
-                                    "annotated": as_bool(item.get("Annotated"), default=False),
-                                    "units": item.get("UnitsAbbreviation", ""),
-                                    "ingestion_timestamp": ingest_ts,
-                                }
+                                yield self._value_row(webid, item, ingest_ts)
 
                 return iterator(), next_offset
 
-            # Fallback: Batch execute
+            # Fallback: per-tag recorded (batch, or per-tag GETs if the server
+            # refuses batch).
+            params = {
+                "startTime": start_str,
+                "endTime": end_str,
+                "maxCount": str(max_count),
+            }
+
             def batch_iterator() -> Iterator[dict]:
                 for group in groups:
                     if not group:
                         continue
-                    reqs = [
-                        {
-                            "Method": "GET",
-                            "Resource": f"/piwebapi/streams/{webid}/recorded",
-                            "Parameters": {
-                                "startTime": start_str,
-                                "endTime": end_str,
-                                "maxCount": str(max_count),
-                            },
-                        }
-                        for webid in group
-                    ]
-                    responses = self._client.batch_execute(reqs)
-                    for idx, (_rid, resp) in enumerate(responses):
-                        if resp.get("Status") != 200:
-                            continue
-                        webid = group[idx] if idx < len(group) else None
-                        if not webid:
-                            continue
-                        content = resp.get("Content", {}) or {}
+                    for webid, content in self._get_per_tag(group, "recorded", params):
                         for item in content.get("Items", []) or []:
-                            ts = item.get("Timestamp")
-                            if not ts:
+                            if not item.get("Timestamp"):
                                 continue
-                            yield {
-                                "tag_webid": webid,
-                                "timestamp": parse_ts(ts),
-                                "value": try_float(item.get("Value")),
-                                "good": as_bool(item.get("Good"), default=True),
-                                "questionable": as_bool(item.get("Questionable"), default=False),
-                                "substituted": as_bool(item.get("Substituted"), default=False),
-                                "annotated": as_bool(item.get("Annotated"), default=False),
-                                "units": item.get("UnitsAbbreviation", ""),
-                                "ingestion_timestamp": ingest_ts,
-                            }
+                            yield self._value_row(webid, item, ingest_ts)
 
             return batch_iterator(), next_offset
 
@@ -2520,20 +2610,9 @@ def register_lakeflow_source(spark):
                         if not webid:
                             continue
                         for item in stream.get("Items", []) or []:
-                            ts = item.get("Timestamp")
-                            if not ts:
+                            if not item.get("Timestamp"):
                                 continue
-                            yield {
-                                "tag_webid": webid,
-                                "timestamp": parse_ts(ts),
-                                "value": try_float(item.get("Value")),
-                                "good": as_bool(item.get("Good"), default=True),
-                                "questionable": as_bool(item.get("Questionable"), default=False),
-                                "substituted": as_bool(item.get("Substituted"), default=False),
-                                "annotated": as_bool(item.get("Annotated"), default=False),
-                                "units": item.get("UnitsAbbreviation", ""),
-                                "ingestion_timestamp": ingest_ts,
-                            }
+                            yield self._value_row(webid, item, ingest_ts)
 
             return iterator(), {"offset": end_str}
 
@@ -2545,6 +2624,16 @@ def register_lakeflow_source(spark):
             start_str, end_str = compute_time_range(
                 start_offset, table_options, apply_window_seconds=False, init_time=self._init_time
             )
+
+            # Guard against a zero-width (or inverted) window. Once the stream has
+            # caught up to init_time, start and end collapse to the same instant.
+            # Querying PI then can return the boundary sample, and a non-empty batch
+            # with an unchanged offset trips the framework's
+            # SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE check. Empty rows with an
+            # unchanged offset is the framework's "caught up" signal, so return that
+            # without calling the server.
+            if parse_ts(start_str) >= parse_ts(end_str):
+                return iter(()), dict(start_offset or {"offset": end_str})
 
             interval = (
                 table_options.get("interval") or table_options.get("sampleInterval") or "1m"
@@ -2560,20 +2649,9 @@ def register_lakeflow_source(spark):
 
             def emit_items(wid: str, items: List[dict]) -> Iterator[dict]:
                 for item in items or []:
-                    ts = item.get("Timestamp")
-                    if not ts:
+                    if not item.get("Timestamp"):
                         continue
-                    yield {
-                        "tag_webid": wid,
-                        "timestamp": parse_ts(ts),
-                        "value": try_float(item.get("Value")),
-                        "good": as_bool(item.get("Good"), default=True),
-                        "questionable": as_bool(item.get("Questionable"), default=False),
-                        "substituted": as_bool(item.get("Substituted"), default=False),
-                        "annotated": as_bool(item.get("Annotated"), default=False),
-                        "units": item.get("UnitsAbbreviation", ""),
-                        "ingestion_timestamp": ingest_ts,
-                    }
+                    yield self._value_row(wid, item, ingest_ts)
 
             def iterator() -> Iterator[dict]:  # pylint: disable=too-many-branches
                 for group in groups:
@@ -2608,34 +2686,21 @@ def register_lakeflow_source(spark):
                             else:
                                 raise
 
-                    # Fallback: per-tag interpolated via batch
-                    reqs = [
-                        {
-                            "Method": "GET",
-                            "Resource": f"/piwebapi/streams/{wid}/interpolated",
-                            "Parameters": {
-                                "startTime": start_str,
-                                "endTime": end_str,
-                                "interval": interval,
-                                "maxCount": str(max_count),
-                            },
-                        }
-                        for wid in group
-                    ]
+                    # Fallback: per-tag interpolated (batch, or per-tag GETs if the
+                    # server refuses batch).
+                    params = {
+                        "startTime": start_str,
+                        "endTime": end_str,
+                        "interval": interval,
+                        "maxCount": str(max_count),
+                    }
                     try:
-                        responses = self._client.batch_execute(reqs)
+                        for wid, content in self._get_per_tag(group, "interpolated", params):
+                            yield from emit_items(wid, content.get("Items", []) or [])
                     except requests.exceptions.HTTPError as e:
                         if getattr(e.response, "status_code", None) == 404:
                             return
                         raise
-                    for idx, (_rid, resp) in enumerate(responses):
-                        if resp.get("Status") != 200:
-                            continue
-                        wid = group[idx] if idx < len(group) else None
-                        if not wid:
-                            continue
-                        content = resp.get("Content", {}) or {}
-                        yield from emit_items(wid, content.get("Items", []) or [])
 
             return iterator(), next_offset
 
@@ -2928,6 +2993,60 @@ def register_lakeflow_source(spark):
 
             return iterator(), {"offset": end_str}
 
+        def _value_row(self, wid: str, v: dict, ingest_ts: datetime) -> dict:
+            """Shape a single PI value payload (``Timestamp``/``Value``/flags) into an output row."""
+            ts = v.get("Timestamp")
+            return {
+                "tag_webid": wid,
+                "timestamp": parse_ts(ts) if ts else None,
+                "value": try_float(v.get("Value")),
+                "good": as_bool(v.get("Good"), default=True),
+                "questionable": as_bool(v.get("Questionable"), default=False),
+                "substituted": as_bool(v.get("Substituted"), default=False),
+                "annotated": as_bool(v.get("Annotated"), default=False),
+                "units": v.get("UnitsAbbreviation", ""),
+                "ingestion_timestamp": ingest_ts,
+            }
+
+        def _get_per_tag(
+            self, tag_webids: List[str], resource: str, params: Dict[str, str]
+        ) -> Iterator[Tuple[str, dict]]:
+            """Yield ``(webid, content)`` for GET /piwebapi/streams/{webid}/{resource} per tag.
+
+            Sends one POST /piwebapi/batch for the group. If the server refuses batch
+            (403/405, see ``PiWebApiClient.batch_execute_or_none``) it degrades to one
+            GET per tag so the table still loads; any other batch error raises. Tags
+            with a non-200 batch status or a 404 per-tag GET are skipped.
+            """
+            reqs = [
+                {
+                    "Method": "GET",
+                    "Resource": f"/piwebapi/streams/{wid}/{resource}",
+                    "Parameters": dict(params),
+                }
+                for wid in tag_webids
+            ]
+            responses = self._client.batch_execute_or_none(reqs)
+            if responses is None:
+                for wid in tag_webids:
+                    try:
+                        content = self._client.get_json(
+                            f"/piwebapi/streams/{wid}/{resource}", params=dict(params)
+                        )
+                    except requests.exceptions.HTTPError as e:
+                        if getattr(e.response, "status_code", None) == 404:
+                            continue
+                        raise
+                    yield wid, content or {}
+                return
+            for idx, (_rid, resp) in enumerate(responses):
+                if resp.get("Status") != 200:
+                    continue
+                wid = tag_webids[idx] if idx < len(tag_webids) else None
+                if not wid:
+                    continue
+                yield wid, resp.get("Content", {}) or {}
+
         def _read_current_value(self, table_options: Dict[str, str]) -> List[dict]:
             """Read current values."""
             tag_webids = self._resolve_tag_webids(table_options)
@@ -2936,6 +3055,7 @@ def register_lakeflow_source(spark):
                 chunks(tag_webids, tags_per_request) if tags_per_request else [tag_webids]
             )
             time_param = table_options.get("time")
+            params: Dict[str, str] = {"time": str(time_param)} if time_param else {}
 
             ingest_ts = utcnow()
             out: List[dict] = []
@@ -2943,40 +3063,8 @@ def register_lakeflow_source(spark):
             for group in tag_webid_groups:
                 if not group:
                     continue
-                group_reqs: List[dict] = []
-                for w in group:
-                    params: Dict[str, str] = {}
-                    if time_param:
-                        params["time"] = str(time_param)
-                    group_reqs.append(
-                        {
-                            "Method": "GET",
-                            "Resource": f"/piwebapi/streams/{w}/value",
-                            "Parameters": params,
-                        }
-                    )
-                responses = self._client.batch_execute(group_reqs)
-                for idx, (_rid, resp) in enumerate(responses):
-                    if resp.get("Status") != 200:
-                        continue
-                    webid = group[idx] if idx < len(group) else None
-                    if not webid:
-                        continue
-                    v = resp.get("Content", {}) or {}
-                    ts = v.get("Timestamp")
-                    out.append(
-                        {
-                            "tag_webid": webid,
-                            "timestamp": parse_ts(ts) if ts else None,
-                            "value": try_float(v.get("Value")),
-                            "good": as_bool(v.get("Good"), default=True),
-                            "questionable": as_bool(v.get("Questionable"), default=False),
-                            "substituted": as_bool(v.get("Substituted"), default=False),
-                            "annotated": as_bool(v.get("Annotated"), default=False),
-                            "units": v.get("UnitsAbbreviation", ""),
-                            "ingestion_timestamp": ingest_ts,
-                        }
-                    )
+                for wid, v in self._get_per_tag(group, "value", params):
+                    out.append(self._value_row(wid, v, ingest_ts))
 
             return out
 
@@ -2984,6 +3072,7 @@ def register_lakeflow_source(spark):
             """Read value at specified time."""
             tag_webids = self._resolve_tag_webids(table_options)
             time_param = table_options.get("time") or "*"
+            params: Dict[str, str] = {"time": str(time_param)}
             ingest_ts = utcnow()
             tags_per_request = int(table_options.get("tags_per_request", 0) or 0)
             groups = chunks(tag_webids, tags_per_request) if tags_per_request else [tag_webids]
@@ -2992,36 +3081,8 @@ def register_lakeflow_source(spark):
             for group in groups:
                 if not group:
                     continue
-                reqs: List[dict] = [
-                    {
-                        "Method": "GET",
-                        "Resource": f"/piwebapi/streams/{w}/value",
-                        "Parameters": {"time": str(time_param)},
-                    }
-                    for w in group
-                ]
-                responses = self._client.batch_execute(reqs)
-                for idx, (_rid, resp) in enumerate(responses):
-                    if resp.get("Status") != 200:
-                        continue
-                    wid = group[idx] if idx < len(group) else None
-                    if not wid:
-                        continue
-                    v = resp.get("Content", {}) or {}
-                    ts = v.get("Timestamp")
-                    out.append(
-                        {
-                            "tag_webid": wid,
-                            "timestamp": parse_ts(ts) if ts else None,
-                            "value": try_float(v.get("Value")),
-                            "good": as_bool(v.get("Good"), default=True),
-                            "questionable": as_bool(v.get("Questionable"), default=False),
-                            "substituted": as_bool(v.get("Substituted"), default=False),
-                            "annotated": as_bool(v.get("Annotated"), default=False),
-                            "units": v.get("UnitsAbbreviation", ""),
-                            "ingestion_timestamp": ingest_ts,
-                        }
-                    )
+                for wid, v in self._get_per_tag(group, "value", params):
+                    out.append(self._value_row(wid, v, ingest_ts))
             return out
 
         def _read_recorded_at_time(self, table_options: Dict[str, str]) -> List[dict]:
@@ -3257,8 +3318,26 @@ def register_lakeflow_source(spark):
             return data.get("Items", []) or []
 
         def _read_assetdatabases(self, assetserver_webid: str) -> List[dict]:
-            """Read asset databases for a given asset server."""
-            data = self._client.get_json(f"/piwebapi/assetservers/{assetserver_webid}/assetdatabases")
+            """Read asset databases for a given asset server.
+
+            An asset server the credential cannot see (401/403) is skipped with a
+            warning rather than failing the whole read, so one locked-down server
+            does not take down AF/event-frame ingestion for the rest.
+            """
+            url = f"/piwebapi/assetservers/{assetserver_webid}/assetdatabases"
+            try:
+                data = self._client.get_json(url)
+            except requests.exceptions.HTTPError as e:
+                status = getattr(e.response, "status_code", None)
+                if status in (401, 403):
+                    self._skipped_asset_servers.add(assetserver_webid)
+                    logger.warning(
+                        "Skipping asset server %s: PI Web API returned %s (access denied).",
+                        assetserver_webid,
+                        status,
+                    )
+                    return []
+                raise
             return data.get("Items", []) or []
 
         def _read_assetservers_table(self) -> List[dict]:
@@ -3759,6 +3838,7 @@ def register_lakeflow_source(spark):
             if not assetservers:
                 return iter(()), {"offset": end_str}
 
+            self._skipped_asset_servers.clear()
             all_events: List[dict] = []
 
             for srv in assetservers:
@@ -3779,14 +3859,37 @@ def register_lakeflow_source(spark):
                             "startIndex": str(start_index),
                             "maxCount": str(page_size),
                         }
-                        resp = self._client.get_json(
-                            f"/piwebapi/assetdatabases/{db_webid}/eventframes", params=params
-                        )
+                        try:
+                            resp = self._client.get_json(
+                                f"/piwebapi/assetdatabases/{db_webid}/eventframes", params=params
+                            )
+                        except requests.exceptions.HTTPError as e:
+                            # 404 ends pagination. Anything else (including 5xx)
+                            # fails the read so the framework retries this window;
+                            # pi_event_frames is append, so skipping a database here
+                            # would advance the offset past data never read.
+                            if getattr(e.response, "status_code", None) == 404:
+                                break
+                            raise
                         items = resp.get("Items", []) or []
                         all_events.extend(items)
                         if len(items) < page_size:
                             break
                         start_index += page_size
+
+            if self._skipped_asset_servers:
+                # A 401/403 is a standing permission state, so the offset still
+                # advances (holding it would stall the table indefinitely). Event
+                # frames on these servers for this window are not re-read later.
+                logger.warning(
+                    "pi_event_frames: skipped %d of %d asset servers (access denied) for "
+                    "window %s to %s. After granting access, run a full refresh to "
+                    "backfill their event frames.",
+                    len(self._skipped_asset_servers),
+                    len(assetservers),
+                    start_str,
+                    end_str,
+                )
 
             ingest_ts = utcnow()
 
@@ -4140,6 +4243,33 @@ def register_lakeflow_source(spark):
     NAMESPACE_PREFIX = "namespacePrefix"
     NAMESPACE = "namespace"
 
+    # Upper bound on read_table calls in one batch read. Generous enough for any
+    # real table; it only stops a connector that never stops returning offsets.
+    MAX_BATCH_READ_CALLS = 100_000
+
+    # Upper bound on read() calls when a micro-batch is replayed after a restart.
+    # The batch was planned from one read(), so reaching `end` again takes a few
+    # reads at most; the bound stops a replay that overshoots `end` (offsets that
+    # carry wall-clock values never match it) from pulling the whole backlog.
+    MAX_REPLAY_READS = 100
+
+    _LOGGER = logging.getLogger(__name__)
+
+    _NO_RECORD = object()
+
+
+    def _same_offset(a: dict | None, b: dict | None) -> bool:
+        """Compare offsets by their JSON form, ignoring key order.
+
+        Offsets round-trip through Spark's offset log as JSON, so two offsets are
+        the same when their serialized forms are.
+        """
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+    def _has_records(records) -> bool:
+        return next(iter(records), _NO_RECORD) is not _NO_RECORD
+
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
         """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -4165,6 +4295,39 @@ def register_lakeflow_source(spark):
         return decoded
 
 
+    def read_whole_table(
+        lakeflow_connect: LakeflowConnect,
+        table_name: str,
+        table_options: dict[str, str],
+    ) -> Iterator[dict]:
+        """Yield every record of ``table_name`` for a batch read.
+
+        A batch read must see the whole table: a snapshot apply deletes every row
+        the read does not return. By default read_table is called once from
+        ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+        across calls instead: keep calling read_table with the previous end offset,
+        keeping every call's records, until it returns ``None``, ``{}`` or its start
+        offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+        partial table. Records are yielded lazily.
+        """
+        if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
+            records, _ = lakeflow_connect.read_table(table_name, None, table_options)
+            yield from records
+            return
+        start = None
+        for _ in range(MAX_BATCH_READ_CALLS):
+            records, end = lakeflow_connect.read_table(table_name, start, table_options)
+            yield from records
+            if end is None or end == {} or (start is not None and _same_offset(end, start)):
+                return
+            start = end
+        raise RuntimeError(
+            f"read_table for table '{table_name}' returned a new offset on each of "
+            f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+            f"partial batch read. Last offset: {start!r}"
+        )
+
+
     def _decode_dict_option(option_name: str, value: str | None) -> dict:
         """Decode and validate a JSON-encoded ``dict`` Spark option."""
         if value is None:
@@ -4181,6 +4344,11 @@ def register_lakeflow_source(spark):
                 f"option '{option_name}' must be a JSON-encoded dict; got: {decoded!r}"
             )
         return decoded
+
+
+    def _is_delete_flow(options: dict[str, str]) -> bool:
+        """Whether the read asks for a table's deleted records (``cdc_with_deletes``)."""
+        return options.get(IS_DELETE_FLOW) == "true"
 
 
     # PySpark's DataSource API requires camelCase method names and inherits
@@ -4208,7 +4376,7 @@ def register_lakeflow_source(spark):
             return {}
 
         def read(self, start: dict) -> (Iterator[tuple], dict):
-            is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
+            is_delete_flow = _is_delete_flow(self.options)
             # Strip delete flow options before passing to connector
             table_options = {
                 k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
@@ -4226,12 +4394,39 @@ def register_lakeflow_source(spark):
             return rows, offset
 
         def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
-            # TODO: This does not ensure the records returned are identical across repeated calls.
-            # For append-only tables, the data source must guarantee that reading from the same
-            # start offset will always yield the same set of records.
-            # For tables ingested as incremental CDC, it is only necessary that no new changes
-            # are missed in the returned records.
-            return self.read(start)[0]
+            # Spark calls this to replay a micro-batch whose offsets were logged but
+            # not committed before a restart, and the next batch starts at `end`. A
+            # replayed read() from `start` may end before `end` (paging or batch-cap
+            # options changed), which would leave a gap, so chain reads until one
+            # returns exactly `end`. If the source can't land on `end`, read until a
+            # read makes no progress or MAX_REPLAY_READS is reached; records past
+            # `end` may then be read again by the next batch.
+            if _same_offset(start, end):
+                return
+            current = start
+            for _ in range(MAX_REPLAY_READS):
+                records, offset = self.read(current)
+                if _same_offset(offset, current):
+                    # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                    # records returned without advancing the offset are an error.
+                    if _has_records(records):
+                        raise RuntimeError(
+                            f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                            f"records without advancing past offset {current}."
+                        )
+                    reason = "the source returned no new data"
+                    break
+                yield from records
+                if _same_offset(offset, end):
+                    return
+                current = offset
+            else:
+                reason = f"{MAX_REPLAY_READS} reads were made"
+            _LOGGER.warning(
+                "Replay of table %r from %s stopped at %s without landing on the logged end "
+                "offset %s (%s); records after it may be read again by the next batch.",
+                self.options.get(TABLE_NAME), start, current, end, reason,
+            )
 
         def prepareForTriggerAvailableNow(self) -> None:
             # No need to do anything special here. Everything is handled in the __init__ method.
@@ -4318,7 +4513,15 @@ def register_lakeflow_source(spark):
                         self.table_name, self.options
                     )
                     return [InputPartition(json.dumps(p)) for p in partition_descs]
-                except Exception:
+                except Exception as e:
+                    # Fall back to the paginated read_table path, which reads the
+                    # whole table; log so a broken get_partitions is not invisible.
+                    _LOGGER.warning(
+                        "get_partitions failed for table '%s'; falling back to "
+                        "read_table pagination: %r",
+                        self.table_name,
+                        e,
+                    )
                     self._supports_partition = False
             return [InputPartition(None)]
 
@@ -4335,7 +4538,7 @@ def register_lakeflow_source(spark):
                     self.table_name, partition_desc, self.options
                 )
             else:
-                records, _ = self.lakeflow_connect.read_table(self.table_name, None, self.options)
+                records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
             return map(lambda x: parse_value(x, self.schema), records)
 
         def _read_table_metadata(self):
@@ -4480,13 +4683,23 @@ def register_lakeflow_source(spark):
             return self.lakeflow_connect.get_table_schema(table, self.options)
 
         def reader(self, schema: StructType):
+            # Deleted records are only read by the streaming delete flow. A batch
+            # read would return upserted records under a delete-flow request.
+            if _is_delete_flow(self.options):
+                raise ValueError(
+                    f"'{IS_DELETE_FLOW}=true' is only supported on streaming reads "
+                    f"(table '{self.options.get(TABLE_NAME)}')."
+                )
             return LakeflowBatchReader(self.options, schema, self.lakeflow_connect)
 
         def streamReader(self, schema: StructType):
             # Use the partitioned DataSourceStreamReader when the connector
             # implements SupportsPartitionedStream and the table opts in.
             # Otherwise, delegate to super() which raises PySparkNotImplementedError,
-            # causing Spark to fall back to simpleStreamReader().
+            # causing Spark to fall back to simpleStreamReader(). The delete flow
+            # always takes the simple reader: only it calls read_table_deletes().
+            if _is_delete_flow(self.options):
+                return super().streamReader(schema)
             if isinstance(self.lakeflow_connect, SupportsPartitionedStream):
                 table = self.options[TABLE_NAME]
                 if self.lakeflow_connect.is_partitioned(table):

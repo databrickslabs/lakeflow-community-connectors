@@ -108,12 +108,6 @@ relevant if your environment mandates IdP-federated auth.
 https://{org}.collibra.com/rest/2.0
 ```
 
-For the Databricks-internal Collibra instance the base is:
-
-```
-https://databricks.collibra.com/rest/2.0
-```
-
 All endpoint paths below are relative to this base URL. Instance API docs (live Swagger UI) are
 available at `https://{org}.collibra.com/docs/index.html`.
 
@@ -960,15 +954,15 @@ is needed.
 
 ---
 
-## Open Questions for Live Testing Against databricks.collibra.com
+## Open Questions for Live Testing
 
 1. **OAuth2 token endpoint confirmation**: The OpenAPI spec extracted from the developer portal
    lists the token URL as `/rest/oauth/v2/token`. Confirm this exact path on
-   `https://databricks.collibra.com/rest/oauth/v2/token` and verify the `kg.view-all` scope
+   `https://{org}.collibra.com/rest/oauth/v2/token` and verify the `kg.view-all` scope
    is sufficient for all required endpoints.
 
 2. **Certification attribute type public ID**: What is the `typePublicId` for the Certification
-   boolean attribute on the `databricks.collibra.com` instance? Run:
+   boolean attribute on the test instance? Run:
    ```
    GET /attributes?limit=10&typePublicIds=Certification
    GET /attributes?limit=10&typePublicIds=Certified
@@ -993,7 +987,7 @@ is needed.
    (the assets endpoint may return `nextCursor` or require ID-keyset pagination; confirm which
    approach works in practice).
 
-7. **Rate limits**: Does `databricks.collibra.com` enforce a requests-per-minute or
+7. **Rate limits**: Does the instance enforce a requests-per-minute or
    concurrent-connection limit? Test with 10 concurrent requests and monitor for 429 responses.
 
 8. **`includeInherited` default behavior**: Confirm whether `includeInherited=true` (the
@@ -1032,7 +1026,7 @@ is needed.
 
 ---
 
-## LIVE FINDINGS (databricks.collibra.com ISV instance, 2026-07-25)
+## LIVE FINDINGS (Collibra Cloud instance, 2026-07-25)
 
 Validated against the real instance with an Integration (m2m) OAuth app:
 
@@ -1047,7 +1041,7 @@ Validated against the real instance with an Integration (m2m) OAuth app:
    the emitted count.
 4. **Asset naming (decisive for Block B FQN resolution):** Table/Column names are
    hierarchy paths with `>` separators AND a leading source-system prefix, e.g.
-   `851023352977.tpch_sf001>AwsDataCatalog>tpch_sf001>dl_customer`
+   `123456789012.tpch_sf001>AwsDataCatalog>tpch_sf001>dl_customer`
    Columns carry a `(column)` suffix: `...>dl_customer>c_acctbal(column)`.
    These are NOT UC FQNs — this instance's assets are AWS Glue-sourced. Block B's
    resolver must map source-system hierarchy → UC namespace and RETURN NONE (skip)
@@ -1058,27 +1052,22 @@ Validated against the real instance with an Integration (m2m) OAuth app:
 
 ---
 
-## e2-dogfood VALIDATION (2026-07-25)
+## End-to-end validation (2026-07-25)
 
-End-to-end on e2-dogfood via the community-connector CLI (COMMUNITY m2m connection):
-- ✅ **UC minted the Collibra m2m token** (client-credentials, no-scope) and injected it — `credential_type: OAUTH_M2M`.
-- ✅ **`domains` (snapshot): full end-to-end pass** — 3,296 rows landed in `main.collibra_m2m_test.domains`, `collibra_org` stamped. Pipeline COMPLETED, no errors.
+End-to-end on a Databricks workspace via the community-connector CLI (m2m connection):
+- ✅ **Unity Catalog minted the Collibra m2m token** (client-credentials, no-scope) and injected it — `credential_type: OAUTH_M2M`.
+- ✅ **`domains` (snapshot): full end-to-end pass** — 3,296 rows landed in the target table, `collibra_org` stamped. Pipeline COMPLETED, no errors.
 - ✅ Read logic correct in isolation: direct + capped calls return the right rows fast (500 records / 0.3s); cursor advances; json-roundtrip offset works.
 
 ### Known limitation — m2m token expiry on large full-loads (FRAMEWORK-LEVEL)
 - `assets` (264,578 rows) **FAILED**: `401 {"errorCode":"expiredToken"}` mid-run.
-- Root cause: the connector reads `access_token` once in `__init__` and caches it in the session header (the standard m2m pattern — it deliberately does NOT hold the client secret to re-mint). Over a `Trigger.AvailableNow` run, that object persists across many microbatches; `max_records_per_batch` caps batch *size*, not total *runtime*, so a large first-load drains all history over many minutes and outlives the ~1h UC token → 401.
-- **This is not Collibra-specific** — the Azure DevOps m2m connector caches the token identically; large full-loads there would hit the same wall (masked so far only because prior validations used tiny tables).
-- **Needs a framework/UC answer**, not a per-connector patch: either UC re-injects a fresh token per microbatch, or the framework exposes a token-refresh hook the connector can call. Raised with the connectors team.
+- Root cause: the connector reads `access_token` once in `__init__` and caches it in the session header (the standard m2m pattern — it deliberately does NOT hold the client secret to re-mint). Over a `Trigger.AvailableNow` run, that object persists across many microbatches; `max_records_per_batch` caps batch *size*, not total *runtime*, so a large first-load drains all history over many minutes and outlives the ~1h token → 401.
+- **This is not Collibra-specific** — the Azure DevOps m2m connector caches the token identically; large full-loads there would hit the same wall.
+- A lasting fix belongs in the framework (a fresh token per microbatch, or a token-refresh hook the connector can call), not in a per-connector patch.
 - Snapshot + small/incremental tables are unaffected. `domains` (and steady-state incremental) work today.
 
-### Workaround + roadmap (confirmed with connectors team, 2026-07-26)
-- **Workaround today:** re-run the pipeline. UC re-mints the temp m2m token on a
-  new update, and the incremental `lastModifiedOn` cursor resumes where the
-  prior run left off — so a large first-load that hits the ~1h token wall is
-  completed by re-triggering, not restarted from scratch.
-- **Roadmap (framework, not this connector):** a "managed" ingestion-pipeline
-  variant for community connectors is being explored that would detect this
-  error and auto-retry; the Python-data-source path additionally needs a Python
-  Data Source API change (Spark-team discussion). Tracked on the framework side
-  — no per-connector fix intended.
+### Workaround
+- Re-run the pipeline. A new update mints a fresh m2m token, and the incremental
+  `lastModifiedOn` cursor resumes where the prior run left off — so a large
+  first-load that hits the ~1h token limit is completed by re-triggering, not
+  restarted from scratch.

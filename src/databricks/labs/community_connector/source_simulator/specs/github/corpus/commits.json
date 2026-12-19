@@ -253,7 +253,7 @@
         "email": "redacted@example.com",
         "date": "2025-12-03T09:14:24Z"
       },
-      "message": "[SC-212314] Remove transformations from stripe and hubspot that were flattening the schema (#2)\n\nAs titled.\n\nMade some minor improvements to the stripe connector as well.",
+      "message": "Remove transformations from stripe and hubspot that were flattening the schema (#2)\n\nAs titled.\n\nMade some minor improvements to the stripe connector as well.",
       "tree": {
         "sha": "72babad7610f8ae545abd2b07b175844c31677e9",
         "url": "https://api.github.com/repos/yyoli-db/lakeflow-community-connectors/git/trees/72babad7610f8ae545abd2b07b175844c31677e9"
@@ -264,7 +264,7 @@
         "verified": true,
         "reason": "valid",
         "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJpL/9wCRC1aQ7uu5UhlAAApwAQAKjPEPcirIF1T/r2YbqiOVcH\nfXvWX9e8Timzev6e/J6OH7Phi3H4QyGWYsfm0ew6eG1PAIbbgqfX6l4NmQFYPSWL\nPy+ReU2kBpzk6mn9INQNkNlMsg0BkkHolwkkwTuClx3jPfhVm7tIHCb232WCtacx\nCtNdx4u/Od39QmIUkkiVuCmUIxvIyWWMM2aQfyewKAmfUpHcl7fXbb5cLsW8UGyx\nXUnbAa6uioFxKqfzO8b2uLrL0P/aMKNCxRjw+iql+r60d/Lm0Vc1Num+h2DitPLa\nwf/ldUbRVmLwZw76O8S+iNUHe+pW6Qf+TspDy/+AwW7j/sENwfADiXMDiqkDjScE\n4Wkf2+DvkX0ZN4AO2b8eh6bN0Vx540/tLbHG2uthVSelylNO4DGca5zqyWz0bOAx\n7YsD89kchGis7IC6OHfkMhmv8RhOG96gZ6vXaN9ib6j5h0zNFrDkNRfpkt3RyQ6R\nJPr1tCuEMOeyx2ncwigUenRX+RWno7vR7TnCLahpH7FLQw0Jh5JIRNYo2Yx5sjMI\n+46/NBIEwJSNkr3wkF+0po0zmgAh+XsIq0FmVqAJIe2+4yRoRTmgIB89VuP9fEaw\nlqu/CKv0qdDF+bRYp/Mvt1p7SF31wspyoNzQzawk9v4hX7iGLKvoek4xTJbxMv5x\n/efdK5+aTxTWlTtWt5Fr\n=0j3g\n-----END PGP SIGNATURE-----\n",
-        "payload": "tree 72babad7610f8ae545abd2b07b175844c31677e9\nparent 06f6fc387508168a0e0a71e74d8f63a204d7239e\nauthor Sheldon Tauro <redacted@example.com> 1764753264 +0530\ncommitter GitHub <redacted@example.com> 1764753264 +0530\n\n[SC-212314] Remove transformations from stripe and hubspot that were flattening the schema (#2)\n\nAs titled.\n\nMade some minor improvements to the stripe connector as well.",
+        "payload": "tree 72babad7610f8ae545abd2b07b175844c31677e9\nparent 06f6fc387508168a0e0a71e74d8f63a204d7239e\nauthor Sheldon Tauro <redacted@example.com> 1764753264 +0530\ncommitter GitHub <redacted@example.com> 1764753264 +0530\n\nRemove transformations from stripe and hubspot that were flattening the schema (#2)\n\nAs titled.\n\nMade some minor improvements to the stripe connector as well.",
         "verified_at": "2025-12-03T09:14:25Z"
       }
     },

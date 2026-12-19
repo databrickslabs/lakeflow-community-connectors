@@ -3,8 +3,7 @@ description: |
   Exchange the GitHub OIDC token for a JFrog Artifactory access token and
   point pip (or uv) at the Databricks JFrog PyPI proxy. Direct egress to
   pypi.org is blocked from the protected runner group; this proxy is the
-  only supported path. See go/hardened-gha "Remote registry access for
-  Github Actions".
+  only supported path.
 
   Requires the calling workflow to grant `id-token: write` and to have run
   actions/checkout in the same job.

@@ -18,9 +18,29 @@ Tests run against live source environments (no mocks):
 - **Unit tests** — For complex connector-specific logic
 - **Write-back testing** *(recommended)* — Write data, read it back, verify incremental reads and deletes
 
-## Develop a New Connector
+## Build a Connector with Genie Code in Your Workspace
 
-Build connectors with AI-assisted workflows using [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Cursor](https://www.cursor.com/). All commands and skills are defined under `.claude/` and auto-discovered by both tools.
+You can build a connector without leaving your Databricks workspace. Genie Code in the Lakeflow Pipelines Editor (the Spark Declarative Pipelines editor) has a built-in community connectors skill. It takes a source from "I want to ingest this" to data in Unity Catalog tables.
+
+1. Click **Jobs & Pipelines** > **Create** > **ETL pipeline**. The pipeline opens in the Lakeflow Pipelines Editor.
+2. Open the **Genie Code** panel and describe the source, for example: `Build a community connector for the Pipedrive API that ingests deals and persons incrementally into main.default`. Name the tables you need, whether they load incrementally or as a snapshot, and how the API authenticates.
+3. Answer Genie Code's questions and approve its steps. Genie Code first checks that no connector for the source exists in **Add data**. Then it:
+   - probes the live API to confirm authentication, pagination and the cursor,
+   - creates a new Git folder from this repository and writes the connector and its `connector_spec.yaml` there,
+   - creates a Unity Catalog connection to hold the credentials (the credentials are never written into the code),
+   - writes an `ingest.py` and runs the pipeline to confirm that rows land in the destination tables.
+4. When Genie Code asks, set the pipeline's root folder to the new Git folder's `src/` folder (pipeline **Settings** > **Configure paths** > **Pipeline root folder**). Genie Code can't change the root folder itself.
+5. (Optional) Ask Genie Code to publish the connector. It then appears as a **Custom** tile under **Add data** > **Community and custom connectors**, so other people in the workspace can use it.
+
+![Genie Code in the Lakeflow Pipelines Editor, building a community connector for the Pipedrive API and asking how to authenticate.](docs/images/genie-code-build-connector.png)
+
+Genie Code doesn't edit an existing connector folder. Each connector it builds gets its own new Git folder.
+
+A connector that you build in the workspace runs there whether or not you contribute it. To share it with the community, open a pull request in this repository (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+## Develop a New Connector Locally
+
+Build connectors on your own machine with AI-assisted workflows using [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Cursor](https://www.cursor.com/). All commands and skills are defined under `.claude/` and auto-discovered by both tools.
 
 ```bash
 git clone https://github.com/databrickslabs/lakeflow-community-connectors.git
@@ -79,13 +99,50 @@ The skills below are the building blocks the commands above orchestrate. Invoke 
 | `/deploy-connector for {source}` | Build and deploy the connector as a pipeline |
 | `/research-write-api-of-source for {source}` | Research the source's write APIs (for write-back testing) |
 | `/write-back-testing for {source}` | Implement write-back tests against a real source |
+| `/collect-credentials for {source}` | Run the authenticate script to collect credentials via a browser form |
+| `/implement-partitioned-connector for {source}` | Single step only: add partitioned reads (`SupportsPartitionedStream` or `SupportsPartition`) to a connector; not for full connector creation |
+| `/validate-connector-auth for {source}` | Generate and run an auth verification test to confirm that collected credentials are valid |
+| `/validate-incremental-sync for {source}` | Validate that a connector's CDC or incremental sync tracks offsets and filters records correctly |
+| `/build_connector_package for {source}` | Create a `pyproject.toml` for a connector, bump its version, and build its prebuilt wheel into `wheelhouse/` |
+| `/migrate-legacy-implementation for {source}` | Migrate a legacy connector from the old `sources/` directory to the new package structure |
 
 ## Deploy and Run
 
-Each connector runs as a configurable SDP pipeline. Define a **pipeline spec** to configure tables and destinations.
+Each connector runs as an SDP pipeline.
 
-- **Databricks UI** — Click **"+New"** > **"Add or upload data"** > select the source under **"Community connectors"**. For custom connectors from your own repo, select **"+ Add Community Connector"**.
+- **Databricks UI** — Click **+New** > **Add or upload data**, then select the source under **Community and custom connectors**. The ingestion wizard installs the connector's prebuilt wheels from [`wheelhouse/`](wheelhouse) and walks you through the connection, the tables, the destination and the schedule. To add a connector that isn't in this repository yet, click **Add Custom Connector**, or publish it with the CLI (`community-connector publish`).
 - **CLI tool** — Run `/deploy-connector` in Cursor or Claude Code for guided deployment, or use the CLI directly. See [tools/community_connector](tools/community_connector/README.md).
+
+### Run a connector from a Git folder
+
+You can also run a connector straight from its source code, without the ingestion wizard. Use this path to try changes to a connector, or to run a connector that isn't published. You edit the pipeline spec yourself in `ingest.py`.
+
+1. Add this repository (or your fork) to your workspace as a Git folder. In **Workspace**, click **Create** > **Git folder**, enter the repository URL, then click **Create Git folder**.
+
+   ![The Create Git folder dialog with the lakeflow-community-connectors repository URL.](docs/images/create-git-folder.png)
+
+2. Create a Unity Catalog connection for the source. Its options are the connection parameters in the connector's `connector_spec.yaml`. If the connector takes table-specific options, also set `externalOptionsAllowList` to the spec's `external_options_allowlist`. You can create the connection on the **Connection** step of the source's tile in **Add data**, or with SQL:
+
+   ```sql
+   CREATE CONNECTION my_github_connection TYPE COMMUNITY
+   OPTIONS (
+     sourceName 'github',
+     token '<token>',
+     externalOptionsAllowList 'owner,repo,state,per_page,lookback_seconds,start_date,org,pull_number,max_records_per_batch,window_seconds'
+   );
+   ```
+
+3. In the Git folder, copy [`pipeline-spec/example_ingest.py`](pipeline-spec/example_ingest.py) to `src/ingest.py`. Set `source_name`, the `connection_name` and the tables in `pipeline_spec`. Each connector's README lists its tables and options.
+4. Click **Jobs & Pipelines** > **Create** > **ETL pipeline**. In the Lakeflow Pipelines Editor, click **Settings** > **Configure paths**:
+   - Set **Pipeline root folder** to the Git folder's `src/` folder, so that the pipeline can import `databricks.labs.community_connector`.
+   - Set **Source code paths** to `src/ingest.py` only.
+
+   If the connector imports third-party libraries, add them under **Settings** > **Environment**.
+5. Click **Run pipeline**.
+
+![The Lakeflow Pipelines Editor with the Git folder's src folder as the pipeline root and ingest.py open.](docs/images/pipeline-editor-git-folder.png)
+
+To pick up connector changes, pull the Git folder and run the pipeline again.
 
 ## Project Structure
 

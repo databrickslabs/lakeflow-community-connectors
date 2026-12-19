@@ -51,7 +51,10 @@ The connector needs two credentials:
 Optionally:
 - `data_region` (enum: `"standard"` or `"eu"`, default `"standard"`)
 - `start_date` (ISO 8601 datetime, e.g. `2024-01-01T00:00:00Z`) — controls how far back Events backfill goes
-- `request_time_range` (integer, hours, default 24) — width of each Export API window; reduce if large event volumes cause timeouts
+
+Table options for `events`:
+- `window_hours` (integer, hours, default 24) — width of each Export API window, and so the work per batch; reduce if large event volumes cause timeouts or memory pressure
+- `lookback_hours` (integer, hours, default 2) — how far behind the run start to stop, since Amplitude publishes an hour's export about 2 hours later; `0` reads up to the run start
 
 ---
 
