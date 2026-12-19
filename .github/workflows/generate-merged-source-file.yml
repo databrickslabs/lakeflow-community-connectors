@@ -13,7 +13,8 @@ on:
       - master
     paths:
       - 'src/databricks/labs/community_connector/sources/**/*.py'
-      - 'src/databricks/labs/community_connector/libs/utils.py'
+      # Every top-level libs/*.py, so a new shared lib needs no entry here.
+      - 'src/databricks/labs/community_connector/libs/*.py'
       - 'src/databricks/labs/community_connector/interface/lakeflow_connect.py'
       - 'src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py'
       - '!src/databricks/labs/community_connector/sources/**/test/**'
@@ -82,7 +83,7 @@ jobs:
           # Mirror the path filters previously enforced by
           # tj-actions/changed-files: source/library/interface/registration .py
           # files, excluding generated outputs and test directories.
-          all_changed=$(echo "$DIFF" | grep -E '^src/databricks/labs/community_connector/(sources/.+\.py|libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py)$' \
+          all_changed=$(echo "$DIFF" | grep -E '^src/databricks/labs/community_connector/(sources/.+\.py|libs/[^/]+\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py)$' \
               | grep -vE '/sources/.*/_generated_.*\.py$' \
               | grep -vE '/sources/.*/test/' || true)
 
@@ -117,7 +118,7 @@ jobs:
           # Check if shared files changed (affects all sources)
           SHARED_CHANGED="false"
           for file in $ALL_CHANGED_FILES; do
-            if [[ "$file" == "src/databricks/labs/community_connector/libs/utils.py" ]] || \
+            if [[ "$file" =~ ^src/databricks/labs/community_connector/libs/[^/]+\.py$ ]] || \
                [[ "$file" == "src/databricks/labs/community_connector/interface/lakeflow_connect.py" ]] || \
                [[ "$file" == "src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py" ]]; then
               SHARED_CHANGED="true"
