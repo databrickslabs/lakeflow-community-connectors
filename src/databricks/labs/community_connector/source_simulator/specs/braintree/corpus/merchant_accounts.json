@@ -1,0 +1,212 @@
+[
+  {
+    "id": "echo-128-pk0",
+    "status": "charlie-174",
+    "currency_iso_code": "charlie-956",
+    "default": true,
+    "business_details": {
+      "legal_name": "echo-694",
+      "dba_name": "romeo-737",
+      "address_details": {
+        "street_address": "hotel-387",
+        "extended_address": "echo-386",
+        "locality": "delta-215",
+        "region": "tango-281",
+        "postal_code": "hotel-536",
+        "country_code_alpha2": "zulu-177",
+        "country_code_alpha3": "kilo-172",
+        "country_name": "november-410"
+      }
+    },
+    "funding_details": {
+      "descriptor": "echo-330",
+      "destination": "alpha-767",
+      "email": "november-908",
+      "mobile_phone": "charlie-551"
+    },
+    "individual_details": {
+      "first_name": "golf-774",
+      "last_name": "mike-317",
+      "email": "echo-726",
+      "phone": "november-289",
+      "address_details": {
+        "street_address": "hotel-130",
+        "extended_address": "echo-763",
+        "locality": "india-335",
+        "region": "yankee-318",
+        "postal_code": "quebec-121",
+        "country_code_alpha2": "bravo-847",
+        "country_code_alpha3": "foxtrot-177",
+        "country_name": "papa-165"
+      }
+    }
+  },
+  {
+    "id": "hotel-10-pk1",
+    "status": "whiskey-804",
+    "currency_iso_code": "papa-310",
+    "default": false,
+    "business_details": {
+      "legal_name": "victor-593",
+      "dba_name": "oscar-532",
+      "address_details": {
+        "street_address": "foxtrot-245",
+        "extended_address": "tango-833",
+        "locality": "romeo-278",
+        "region": "hotel-750",
+        "postal_code": "quebec-735",
+        "country_code_alpha2": "romeo-906",
+        "country_code_alpha3": "india-877",
+        "country_name": "echo-404"
+      }
+    },
+    "funding_details": {
+      "descriptor": "yankee-997",
+      "destination": "bravo-753",
+      "email": "whiskey-529",
+      "mobile_phone": "hotel-208"
+    },
+    "individual_details": {
+      "first_name": "romeo-486",
+      "last_name": "romeo-895",
+      "email": "sierra-914",
+      "phone": "whiskey-898",
+      "address_details": {
+        "street_address": "golf-156",
+        "extended_address": "hotel-848",
+        "locality": "india-245",
+        "region": "oscar-620",
+        "postal_code": "india-717",
+        "country_code_alpha2": "alpha-672",
+        "country_code_alpha3": "charlie-851",
+        "country_name": "romeo-902"
+      }
+    }
+  },
+  {
+    "id": "tango-86-pk2",
+    "status": "quebec-611",
+    "currency_iso_code": "november-106",
+    "default": true,
+    "business_details": {
+      "legal_name": "whiskey-182",
+      "dba_name": "charlie-855",
+      "address_details": {
+        "street_address": "quebec-408",
+        "extended_address": "india-546",
+        "locality": "charlie-397",
+        "region": "delta-455",
+        "postal_code": "romeo-733",
+        "country_code_alpha2": "yankee-682",
+        "country_code_alpha3": "golf-504",
+        "country_name": "hotel-399"
+      }
+    },
+    "funding_details": {
+      "descriptor": "uniform-647",
+      "destination": "alpha-683",
+      "email": "quebec-849",
+      "mobile_phone": "zulu-292"
+    },
+    "individual_details": {
+      "first_name": "uniform-104",
+      "last_name": "november-560",
+      "email": "papa-729",
+      "phone": "bravo-845",
+      "address_details": {
+        "street_address": "romeo-762",
+        "extended_address": "lima-480",
+        "locality": "juliet-696",
+        "region": "delta-187",
+        "postal_code": "foxtrot-943",
+        "country_code_alpha2": "bravo-549",
+        "country_code_alpha3": "india-805",
+        "country_name": "charlie-650"
+      }
+    }
+  },
+  {
+    "id": "zulu-488-pk3",
+    "status": "bravo-295",
+    "currency_iso_code": "alpha-215",
+    "default": false,
+    "business_details": {
+      "legal_name": "november-490",
+      "dba_name": "golf-594",
+      "address_details": {
+        "street_address": "sierra-524",
+        "extended_address": "victor-152",
+        "locality": "november-401",
+        "region": "golf-791",
+        "postal_code": "papa-461",
+        "country_code_alpha2": "juliet-169",
+        "country_code_alpha3": "whiskey-829",
+        "country_name": "november-918"
+      }
+    },
+    "funding_details": {
+      "descriptor": "hotel-202",
+      "destination": "november-305",
+      "email": "mike-728",
+      "mobile_phone": "quebec-585"
+    },
+    "individual_details": {
+      "first_name": "yankee-416",
+      "last_name": "delta-368",
+      "email": "sierra-997",
+      "phone": "uniform-330",
+      "address_details": {
+        "street_address": "kilo-806",
+        "extended_address": "zulu-968",
+        "locality": "mike-210",
+        "region": "tango-325",
+        "postal_code": "charlie-964",
+        "country_code_alpha2": "echo-519",
+        "country_code_alpha3": "romeo-448",
+        "country_name": "sierra-918"
+      }
+    }
+  },
+  {
+    "id": "november-pk4",
+    "status": "xray-498",
+    "currency_iso_code": "foxtrot-558",
+    "default": false,
+    "business_details": {
+      "legal_name": "foxtrot-475",
+      "dba_name": "lima-490",
+      "address_details": {
+        "street_address": "oscar-802",
+        "extended_address": "zulu-766",
+        "locality": "xray-489",
+        "region": "quebec-822",
+        "postal_code": "lima-556",
+        "country_code_alpha2": "mike-795",
+        "country_code_alpha3": "bravo-453",
+        "country_name": "echo-790"
+      }
+    },
+    "funding_details": {
+      "descriptor": "victor-452",
+      "destination": "kilo-237",
+      "email": "sierra-426",
+      "mobile_phone": "oscar-354"
+    },
+    "individual_details": {
+      "first_name": "oscar-941",
+      "last_name": "charlie-364",
+      "email": "india-629",
+      "phone": "kilo-115",
+      "address_details": {
+        "street_address": "november-239",
+        "extended_address": "juliet-457",
+        "locality": "victor-817",
+        "region": "charlie-954",
+        "postal_code": "alpha-783",
+        "country_code_alpha2": "echo-676",
+        "country_code_alpha3": "sierra-360",
+        "country_name": "victor-589"
+      }
+    }
+  }
+]

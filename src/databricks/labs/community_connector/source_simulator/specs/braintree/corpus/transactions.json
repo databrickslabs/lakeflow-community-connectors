@@ -1,0 +1,581 @@
+[
+  {
+    "id": "xray-573-pk0",
+    "legacyId": "juliet-946",
+    "createdAt": "2024-01-01T00:00:00Z",
+    "status": "lima-274",
+    "amount": {
+      "value": "alpha-561",
+      "currencyCode": "india-713"
+    },
+    "orderId": "whiskey-617",
+    "purchaseOrderNumber": "sierra-846",
+    "merchantId": "papa-494",
+    "merchantAccountId": "whiskey-323",
+    "merchantName": "tango-759",
+    "channel": "november-163",
+    "source": "juliet-317",
+    "customFields": [
+      {
+        "name": "delta-343",
+        "value": "yankee-539"
+      }
+    ],
+    "paymentMethodSnapshot": {
+      "__typename": "hotel-427",
+      "creditCard": {
+        "brandCode": "yankee-981",
+        "last4": "uniform-274",
+        "bin": "lima-514",
+        "expirationMonth": "november-267",
+        "expirationYear": "echo-767",
+        "cardholderName": "india-534"
+      },
+      "networkTransactionId": "oscar-182",
+      "accountType": "quebec-725",
+      "authorizationId": "xray-958",
+      "captureId": "foxtrot-655",
+      "paymentId": "xray-639",
+      "payerStatus": "kilo-788",
+      "description": "oscar-978",
+      "achType": "yankee-214",
+      "requestedAchType": "zulu-988",
+      "origin": "oscar-488",
+      "type": "romeo-397",
+      "displayName": "quebec-862"
+    },
+    "paymentMethod": {
+      "id": "foxtrot-525",
+      "legacyId": "zulu-786"
+    },
+    "processorAuthorizationResponse": {
+      "legacyCode": "echo-454",
+      "message": "lima-496",
+      "cvvResponse": "india-554",
+      "avsPostalCodeResponse": "november-187",
+      "avsStreetAddressResponse": "papa-466",
+      "authorizationId": "golf-221"
+    },
+    "processorSettlementResponse": {
+      "legacyCode": "golf-260",
+      "message": "mike-570",
+      "achReturnCode": "tango-189",
+      "achRejectReason": "tango-738"
+    },
+    "riskData": {
+      "id": "whiskey-129",
+      "decision": "charlie-163",
+      "decisionReasons": [
+        "yankee-886"
+      ],
+      "deviceDataCaptured": true,
+      "fraudServiceProvider": "lima-521",
+      "liabilityShift": "romeo-726",
+      "score": "zulu-254"
+    },
+    "descriptor": {
+      "name": "bravo-811",
+      "phone": "delta-576",
+      "url": "kilo-604"
+    },
+    "statusHistory": [
+      {
+        "status": "victor-555",
+        "timestamp": "2024-01-24T06:56:50Z",
+        "amount": {
+          "value": "xray-950",
+          "currencyCode": "lima-700"
+        },
+        "source": "oscar-375"
+      },
+      {
+        "status": "xray-207",
+        "timestamp": "2024-01-19T21:16:14Z",
+        "amount": {
+          "value": "victor-133",
+          "currencyCode": "romeo-189"
+        },
+        "source": "papa-199"
+      }
+    ],
+    "customer": {
+      "id": "xray-746"
+    },
+    "discountAmount": "romeo-427",
+    "surchargeAmount": "xray-264",
+    "refunds": [],
+    "disputes": [
+      {
+        "id": "zulu-654"
+      },
+      {
+        "id": "alpha-253"
+      }
+    ],
+    "retried": true,
+    "paymentInitiatedAt": "2024-01-27T03:22:34Z",
+    "processingMode": "echo-416",
+    "partiallyAuthorized": true
+  },
+  {
+    "id": "mike-613-pk1",
+    "legacyId": "bravo-286",
+    "createdAt": "2024-01-01T01:00:00Z",
+    "status": "uniform-890",
+    "amount": {
+      "value": "mike-244",
+      "currencyCode": "bravo-454"
+    },
+    "orderId": "kilo-762",
+    "purchaseOrderNumber": "whiskey-702",
+    "merchantId": "golf-572",
+    "merchantAccountId": "charlie-123",
+    "merchantName": "india-252",
+    "channel": "uniform-267",
+    "source": "zulu-697",
+    "customFields": [
+      {
+        "name": "whiskey-431",
+        "value": "papa-207"
+      },
+      {
+        "name": "november-379",
+        "value": "yankee-806"
+      }
+    ],
+    "paymentMethodSnapshot": {
+      "__typename": "yankee-757",
+      "creditCard": {
+        "brandCode": "yankee-229",
+        "last4": "charlie-153",
+        "bin": "victor-345",
+        "expirationMonth": "india-949",
+        "expirationYear": "kilo-487",
+        "cardholderName": "lima-678"
+      },
+      "networkTransactionId": "delta-885",
+      "accountType": "kilo-198",
+      "authorizationId": "alpha-926",
+      "captureId": "alpha-760",
+      "paymentId": "quebec-984",
+      "payerStatus": "zulu-594",
+      "description": "india-252",
+      "achType": "xray-895",
+      "requestedAchType": "alpha-293",
+      "origin": "lima-109",
+      "type": "zulu-685",
+      "displayName": "xray-120"
+    },
+    "paymentMethod": {
+      "id": "hotel-483",
+      "legacyId": "victor-892"
+    },
+    "processorAuthorizationResponse": {
+      "legacyCode": "lima-729",
+      "message": "mike-574",
+      "cvvResponse": "yankee-414",
+      "avsPostalCodeResponse": "juliet-467",
+      "avsStreetAddressResponse": "kilo-309",
+      "authorizationId": "papa-854"
+    },
+    "processorSettlementResponse": {
+      "legacyCode": "alpha-424",
+      "message": "alpha-327",
+      "achReturnCode": "quebec-605",
+      "achRejectReason": "foxtrot-506"
+    },
+    "riskData": {
+      "id": "sierra-578",
+      "decision": "lima-918",
+      "decisionReasons": [],
+      "deviceDataCaptured": true,
+      "fraudServiceProvider": "lima-480",
+      "liabilityShift": "golf-666",
+      "score": "bravo-886"
+    },
+    "descriptor": {
+      "name": "romeo-386",
+      "phone": "uniform-812",
+      "url": "hotel-796"
+    },
+    "statusHistory": [
+      {
+        "status": "sierra-585",
+        "timestamp": "2024-01-15T17:46:37Z",
+        "amount": {
+          "value": "golf-279",
+          "currencyCode": "xray-506"
+        },
+        "source": "xray-962"
+      },
+      {
+        "status": "uniform-555",
+        "timestamp": "2024-01-10T17:16:05Z",
+        "amount": {
+          "value": "echo-759",
+          "currencyCode": "mike-888"
+        },
+        "source": "alpha-285"
+      }
+    ],
+    "customer": {
+      "id": "charlie-461"
+    },
+    "discountAmount": "quebec-308",
+    "surchargeAmount": "tango-913",
+    "refunds": [],
+    "disputes": [],
+    "retried": true,
+    "paymentInitiatedAt": "2024-01-24T21:36:33Z",
+    "processingMode": "charlie-448",
+    "partiallyAuthorized": false
+  },
+  {
+    "id": "sierra-6-pk2",
+    "legacyId": "yankee-596",
+    "createdAt": "2024-01-01T02:00:00Z",
+    "status": "hotel-340",
+    "amount": {
+      "value": "delta-432",
+      "currencyCode": "bravo-470"
+    },
+    "orderId": "kilo-230",
+    "purchaseOrderNumber": "xray-192",
+    "merchantId": "sierra-402",
+    "merchantAccountId": "zulu-972",
+    "merchantName": "foxtrot-621",
+    "channel": "romeo-755",
+    "source": "quebec-293",
+    "customFields": [],
+    "paymentMethodSnapshot": {
+      "__typename": "romeo-599",
+      "creditCard": {
+        "brandCode": "xray-259",
+        "last4": "november-418",
+        "bin": "lima-376",
+        "expirationMonth": "sierra-239",
+        "expirationYear": "delta-182",
+        "cardholderName": "golf-511"
+      },
+      "networkTransactionId": "charlie-151",
+      "accountType": "hotel-468",
+      "authorizationId": "zulu-935",
+      "captureId": "india-866",
+      "paymentId": "tango-102",
+      "payerStatus": "uniform-714",
+      "description": "papa-302",
+      "achType": "whiskey-157",
+      "requestedAchType": "whiskey-511",
+      "origin": "india-339",
+      "type": "mike-987",
+      "displayName": "mike-995"
+    },
+    "paymentMethod": {
+      "id": "bravo-605",
+      "legacyId": "lima-111"
+    },
+    "processorAuthorizationResponse": {
+      "legacyCode": "juliet-990",
+      "message": "xray-850",
+      "cvvResponse": "golf-344",
+      "avsPostalCodeResponse": "november-309",
+      "avsStreetAddressResponse": "romeo-788",
+      "authorizationId": "xray-342"
+    },
+    "processorSettlementResponse": {
+      "legacyCode": "juliet-869",
+      "message": "romeo-516",
+      "achReturnCode": "whiskey-644",
+      "achRejectReason": "romeo-424"
+    },
+    "riskData": {
+      "id": "mike-751",
+      "decision": "victor-682",
+      "decisionReasons": [
+        "zulu-143"
+      ],
+      "deviceDataCaptured": true,
+      "fraudServiceProvider": "uniform-588",
+      "liabilityShift": "uniform-279",
+      "score": "delta-588"
+    },
+    "descriptor": {
+      "name": "november-157",
+      "phone": "quebec-998",
+      "url": "oscar-679"
+    },
+    "statusHistory": [
+      {
+        "status": "india-979",
+        "timestamp": "2024-01-22T03:46:00Z",
+        "amount": {
+          "value": "hotel-231",
+          "currencyCode": "papa-286"
+        },
+        "source": "foxtrot-138"
+      }
+    ],
+    "customer": {
+      "id": "quebec-429"
+    },
+    "discountAmount": "golf-380",
+    "surchargeAmount": "victor-612",
+    "refunds": [
+      {
+        "id": "papa-781"
+      }
+    ],
+    "disputes": [
+      {
+        "id": "bravo-931"
+      }
+    ],
+    "retried": false,
+    "paymentInitiatedAt": "2024-01-06T02:34:08Z",
+    "processingMode": "delta-983",
+    "partiallyAuthorized": false
+  },
+  {
+    "id": "golf-644-pk3",
+    "legacyId": "charlie-908",
+    "createdAt": "2024-01-01T03:00:00Z",
+    "status": "xray-838",
+    "amount": {
+      "value": "quebec-289",
+      "currencyCode": "kilo-122"
+    },
+    "orderId": "india-192",
+    "purchaseOrderNumber": "victor-130",
+    "merchantId": "uniform-595",
+    "merchantAccountId": "charlie-232",
+    "merchantName": "quebec-472",
+    "channel": "echo-937",
+    "source": "romeo-491",
+    "customFields": [
+      {
+        "name": "golf-850",
+        "value": "kilo-431"
+      },
+      {
+        "name": "kilo-463",
+        "value": "lima-795"
+      }
+    ],
+    "paymentMethodSnapshot": {
+      "__typename": "charlie-344",
+      "creditCard": {
+        "brandCode": "golf-839",
+        "last4": "foxtrot-217",
+        "bin": "alpha-540",
+        "expirationMonth": "november-347",
+        "expirationYear": "tango-129",
+        "cardholderName": "yankee-528"
+      },
+      "networkTransactionId": "kilo-287",
+      "accountType": "quebec-851",
+      "authorizationId": "whiskey-491",
+      "captureId": "echo-394",
+      "paymentId": "bravo-889",
+      "payerStatus": "sierra-318",
+      "description": "mike-371",
+      "achType": "bravo-535",
+      "requestedAchType": "charlie-250",
+      "origin": "juliet-723",
+      "type": "kilo-755",
+      "displayName": "zulu-712"
+    },
+    "paymentMethod": {
+      "id": "bravo-277",
+      "legacyId": "november-739"
+    },
+    "processorAuthorizationResponse": {
+      "legacyCode": "juliet-571",
+      "message": "juliet-915",
+      "cvvResponse": "delta-724",
+      "avsPostalCodeResponse": "hotel-460",
+      "avsStreetAddressResponse": "victor-879",
+      "authorizationId": "india-784"
+    },
+    "processorSettlementResponse": {
+      "legacyCode": "kilo-560",
+      "message": "hotel-287",
+      "achReturnCode": "yankee-882",
+      "achRejectReason": "whiskey-762"
+    },
+    "riskData": {
+      "id": "alpha-602",
+      "decision": "juliet-930",
+      "decisionReasons": [
+        "romeo-658",
+        "mike-757"
+      ],
+      "deviceDataCaptured": false,
+      "fraudServiceProvider": "oscar-613",
+      "liabilityShift": "mike-991",
+      "score": "oscar-403"
+    },
+    "descriptor": {
+      "name": "golf-548",
+      "phone": "lima-887",
+      "url": "whiskey-533"
+    },
+    "statusHistory": [
+      {
+        "status": "hotel-210",
+        "timestamp": "2024-01-07T09:13:05Z",
+        "amount": {
+          "value": "kilo-693",
+          "currencyCode": "papa-681"
+        },
+        "source": "whiskey-646"
+      },
+      {
+        "status": "whiskey-766",
+        "timestamp": "2024-01-30T13:59:13Z",
+        "amount": {
+          "value": "quebec-855",
+          "currencyCode": "zulu-683"
+        },
+        "source": "delta-161"
+      }
+    ],
+    "customer": {
+      "id": "kilo-154"
+    },
+    "discountAmount": "xray-881",
+    "surchargeAmount": "kilo-616",
+    "refunds": [
+      {
+        "id": "alpha-772"
+      },
+      {
+        "id": "zulu-966"
+      }
+    ],
+    "disputes": [],
+    "retried": true,
+    "paymentInitiatedAt": "2024-01-19T03:30:34Z",
+    "processingMode": "xray-341",
+    "partiallyAuthorized": false
+  },
+  {
+    "id": "kilo-505-pk4",
+    "legacyId": "sierra-891",
+    "createdAt": "2024-01-01T04:00:00Z",
+    "status": "yankee-917",
+    "amount": {
+      "value": "tango-812",
+      "currencyCode": "lima-770"
+    },
+    "orderId": "mike-925",
+    "purchaseOrderNumber": "xray-780",
+    "merchantId": "india-546",
+    "merchantAccountId": "whiskey-681",
+    "merchantName": "bravo-619",
+    "channel": "zulu-751",
+    "source": "alpha-100",
+    "customFields": [
+      {
+        "name": "yankee-654",
+        "value": "juliet-995"
+      },
+      {
+        "name": "charlie-727",
+        "value": "papa-849"
+      }
+    ],
+    "paymentMethodSnapshot": {
+      "__typename": "foxtrot-148",
+      "creditCard": {
+        "brandCode": "uniform-888",
+        "last4": "bravo-977",
+        "bin": "xray-892",
+        "expirationMonth": "bravo-551",
+        "expirationYear": "juliet-787",
+        "cardholderName": "victor-365"
+      },
+      "networkTransactionId": "echo-353",
+      "accountType": "india-408",
+      "authorizationId": "charlie-711",
+      "captureId": "sierra-757",
+      "paymentId": "yankee-832",
+      "payerStatus": "papa-186",
+      "description": "uniform-629",
+      "achType": "tango-230",
+      "requestedAchType": "kilo-899",
+      "origin": "quebec-711",
+      "type": "lima-958",
+      "displayName": "lima-443"
+    },
+    "paymentMethod": {
+      "id": "lima-335",
+      "legacyId": "zulu-711"
+    },
+    "processorAuthorizationResponse": {
+      "legacyCode": "lima-327",
+      "message": "golf-238",
+      "cvvResponse": "victor-521",
+      "avsPostalCodeResponse": "victor-295",
+      "avsStreetAddressResponse": "juliet-723",
+      "authorizationId": "tango-671"
+    },
+    "processorSettlementResponse": {
+      "legacyCode": "golf-355",
+      "message": "xray-416",
+      "achReturnCode": "romeo-447",
+      "achRejectReason": "yankee-964"
+    },
+    "riskData": {
+      "id": "hotel-221",
+      "decision": "delta-223",
+      "decisionReasons": [
+        "whiskey-594",
+        "charlie-155"
+      ],
+      "deviceDataCaptured": false,
+      "fraudServiceProvider": "kilo-441",
+      "liabilityShift": "papa-783",
+      "score": "yankee-724"
+    },
+    "descriptor": {
+      "name": "oscar-918",
+      "phone": "oscar-557",
+      "url": "bravo-985"
+    },
+    "statusHistory": [
+      {
+        "status": "yankee-923",
+        "timestamp": "2024-01-11T01:38:45Z",
+        "amount": {
+          "value": "mike-561",
+          "currencyCode": "zulu-467"
+        },
+        "source": "uniform-281"
+      },
+      {
+        "status": "hotel-705",
+        "timestamp": "2024-01-28T13:41:33Z",
+        "amount": {
+          "value": "bravo-627",
+          "currencyCode": "xray-550"
+        },
+        "source": "echo-384"
+      }
+    ],
+    "customer": {
+      "id": "zulu-499"
+    },
+    "discountAmount": "tango-258",
+    "surchargeAmount": "india-753",
+    "refunds": [
+      {
+        "id": "xray-520"
+      }
+    ],
+    "disputes": [],
+    "retried": true,
+    "paymentInitiatedAt": "2024-01-12T06:40:02Z",
+    "processingMode": "charlie-174",
+    "partiallyAuthorized": false
+  }
+]
