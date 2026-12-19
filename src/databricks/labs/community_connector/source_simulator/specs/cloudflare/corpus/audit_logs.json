@@ -1,0 +1,132 @@
+[
+  {
+    "id": "alpha-47-pk0",
+    "account_id": "uniform-698",
+    "when": "2024-01-01T00:00:00Z",
+    "action": {
+      "type": "juliet-257",
+      "result": false
+    },
+    "actor": {
+      "id": "tango-272",
+      "email": "papa-917",
+      "ip": "zulu-957",
+      "type": "echo-662"
+    },
+    "interface": "bravo-910",
+    "metadata": "foxtrot-725",
+    "newValue": "lima-793",
+    "oldValue": "yankee-259",
+    "owner": {
+      "id": "golf-334"
+    },
+    "resource": {
+      "id": "hotel-896",
+      "type": "oscar-315"
+    }
+  },
+  {
+    "id": "sierra-8-pk1",
+    "account_id": "oscar-923",
+    "when": "2024-01-01T01:00:00Z",
+    "action": {
+      "type": "romeo-195",
+      "result": false
+    },
+    "actor": {
+      "id": "juliet-472",
+      "email": "november-364",
+      "ip": "november-325",
+      "type": "kilo-844"
+    },
+    "interface": "lima-478",
+    "metadata": "xray-128",
+    "newValue": "alpha-582",
+    "oldValue": "november-820",
+    "owner": {
+      "id": "whiskey-238"
+    },
+    "resource": {
+      "id": "uniform-661",
+      "type": "charlie-612"
+    }
+  },
+  {
+    "id": "bravo-33-pk2",
+    "account_id": "november-503",
+    "when": "2024-01-01T02:00:00Z",
+    "action": {
+      "type": "charlie-234",
+      "result": false
+    },
+    "actor": {
+      "id": "xray-614",
+      "email": "lima-549",
+      "ip": "xray-641",
+      "type": "golf-404"
+    },
+    "interface": "yankee-324",
+    "metadata": "quebec-128",
+    "newValue": "juliet-646",
+    "oldValue": "foxtrot-436",
+    "owner": {
+      "id": "charlie-741"
+    },
+    "resource": {
+      "id": "alpha-337",
+      "type": "victor-925"
+    }
+  },
+  {
+    "id": "foxtrot--pk3",
+    "account_id": "quebec-138",
+    "when": "2024-01-01T03:00:00Z",
+    "action": {
+      "type": "juliet-448",
+      "result": false
+    },
+    "actor": {
+      "id": "sierra-207",
+      "email": "uniform-846",
+      "ip": "bravo-594",
+      "type": "oscar-822"
+    },
+    "interface": "echo-242",
+    "metadata": "november-638",
+    "newValue": "sierra-929",
+    "oldValue": "juliet-459",
+    "owner": {
+      "id": "lima-843"
+    },
+    "resource": {
+      "id": "lima-397",
+      "type": "delta-228"
+    }
+  },
+  {
+    "id": "papa-231-pk4",
+    "account_id": "oscar-919",
+    "when": "2024-01-01T04:00:00Z",
+    "action": {
+      "type": "victor-748",
+      "result": false
+    },
+    "actor": {
+      "id": "bravo-819",
+      "email": "sierra-438",
+      "ip": "foxtrot-799",
+      "type": "delta-814"
+    },
+    "interface": "oscar-175",
+    "metadata": "romeo-786",
+    "newValue": "lima-639",
+    "oldValue": "zulu-799",
+    "owner": {
+      "id": "golf-408"
+    },
+    "resource": {
+      "id": "lima-797",
+      "type": "hotel-309"
+    }
+  }
+]
