@@ -19,16 +19,13 @@ names).
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from requests.models import PreparedRequest, Response
 
-from databricks.labs.community_connector.source_simulator.cassette import (
-    ResponseRecord,
-)
-from databricks.labs.community_connector.source_simulator.interceptor import (
-    response_from_record,
+from databricks.labs.community_connector.source_simulator.specs.power_bi_semantic_model.handlers._common import (  # noqa: E501  pylint: disable=line-too-long
+    json_response,
+    parse_json_body,
 )
 
 # Column names mirror the two forms DAX actually emits: `Table[Column]` for
@@ -76,12 +73,12 @@ _ROWS: list[dict[str, Any]] = [
 
 def execute_queries(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
     """Return a fixed DAX result set in the executeQueries envelope."""
-    body = _parse_json_body(prep.body)
+    body = parse_json_body(prep.body)
     queries = body.get("queries") or []
     if not queries or not str((queries[0] or {}).get("query") or "").strip():
         # The real API rejects an empty query batch; mirroring that keeps a
         # connector bug from looking like an empty-but-valid result.
-        return _json_response(
+        return json_response(
             prep,
             400,
             {
@@ -92,37 +89,8 @@ def execute_queries(prep: PreparedRequest, spec: Any, corpus: Any) -> Response: 
             },
         )
 
-    return _json_response(
+    return json_response(
         prep,
         200,
         {"results": [{"tables": [{"rows": [dict(row) for row in _ROWS]}]}]},
     )
-
-
-def _parse_json_body(body: Any) -> dict[str, Any]:
-    if body is None:
-        return {}
-    if isinstance(body, (bytes, bytearray)):
-        try:
-            text = body.decode("utf-8")
-        except UnicodeDecodeError:
-            return {}
-    else:
-        text = str(body)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _json_response(prep: PreparedRequest, status: int, payload: dict[str, Any]) -> Response:
-    rec = ResponseRecord(
-        status_code=status,
-        headers={"Content-Type": "application/json"},
-        body_text=json.dumps(payload, ensure_ascii=False),
-        body_b64=None,
-        encoding="utf-8",
-        url=prep.url,
-    )
-    return response_from_record(rec, prep)

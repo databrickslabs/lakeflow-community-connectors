@@ -57,12 +57,14 @@ Provide the following **connection-level** options when configuring the connecto
 This connector requires `externalOptionsAllowList`. The full, definitive list of supported table-specific options is:
 
 ```
-workspace_ids,dataset_ids,workspace_filter,use_admin_api,page_size,max_pages,scan_batch_size,scan_poll_seconds,scan_timeout_seconds,workspaces_per_partition,datasets_per_partition,top,max_records_per_batch,dax_query,workspace_id,dataset_id,dax_columns,include_nulls,impersonated_user_name
+workspace_ids,dataset_ids,workspace_filter,use_admin_api,page_size,max_pages,scan_batch_size,scan_poll_seconds,scan_timeout_seconds,workspaces_per_partition,datasets_per_partition,top,refresh_lookback_hours,max_records_per_batch,dax_query,workspace_id,dataset_id,dax_columns,include_nulls,impersonated_user_name
 ```
 
 > **Note**: Options such as `workspace_ids` and `dataset_ids` are **not** connection parameters. They are supplied per table under `table_configuration` in the pipeline spec, and their names must appear in `externalOptionsAllowList` for the connection to allow them through.
 
 The connector performs the token exchange itself — `client_credentials` grant for `service_principal` (`tenant_id`/`client_id`/`client_secret`), `password` grant for `user` (`tenant_id`/`client_id`/`username`/`password`) — there is no interactive browser sign-in and you never paste an access token. `client_secret` wins if both a secret and a username/password are supplied.
+
+> **`user` does not work with MFA.** The ROPC grant cannot answer an interactive challenge, so it fails for any account that must complete MFA — whether MFA is enforced per user, by a Conditional Access policy that applies to the account, or by Security Defaults — and for federated (on-premises ADFS) or guest accounts. It only works for a cloud-only account that is excluded from every MFA requirement, which many tenants do not allow. Use `service_principal` wherever you can.
 
 The `user` method does **not** need the tenant-admin "Allow service principals to use Power BI APIs" steps in [Tenant Setup](#tenant-setup-required-admin-actions) — those apply only to `service_principal`. Instead, the Power BI user must already have the workspace access (and, for `dataset_refresh_history`, the Member/Admin role) that section describes granting to the service principal.
 
@@ -107,10 +109,12 @@ The connector defaults to the tenant-wide `/admin` endpoints (`use_admin_api = t
 
 | Table | Behavior on `401`/`403` from `/admin` |
 |---|---|
-| `workspaces` | Falls back automatically to `GET /groups` — returns only workspaces the service principal is a member of. |
-| `datasets` | Falls back automatically to per-workspace `GET /groups/{groupId}/datasets`. Note the non-admin endpoint returns a **reduced field set** (essentially `id` and `name`) unless the caller has write access on the dataset, and does not return `workspaceId` — the connector fills it in from the calling context. |
+| `workspaces` | Falls back automatically to `GET /groups` — returns only workspaces the service principal is a member of. A warning with the URL and status is logged. |
+| `datasets` | Falls back automatically to per-workspace `GET /groups/{groupId}/datasets`, with a logged warning. Note the non-admin endpoint returns a **reduced field set** (essentially `id` and `name`) unless the caller has write access on the dataset, and does not return `workspaceId` — the connector fills it in from the calling context. |
 | `dataset_tables`, `dataset_columns`, `dataset_measures` | **No fallback.** The Scanner API is Admin-only; the read fails with an error. These three tables hard-require Admin API access. |
-| `dataset_refresh_history` | Always uses the non-admin endpoint; requires workspace membership regardless of `use_admin_api`. |
+| `dataset_refresh_history` | Always uses the non-admin endpoints, whatever `use_admin_api` says: the (workspace, dataset) pairs come from `GET /groups` and `GET /groups/{groupId}/datasets`, so only workspaces the caller is a member of are read. A dataset or workspace that answers `401`/`403` is skipped with a warning; the read fails only when every dataset in a batch is denied. |
+
+A `401` is first retried once with a new token, so an expired token never triggers a fallback. Because `workspaces` and `datasets` are snapshot tables, a fallback that returns fewer workspaces **removes the other workspaces' rows from the target table** on that run — watch the pipeline logs for the fallback warning.
 
 ### Create a Unity Catalog Connection
 
@@ -119,7 +123,7 @@ A Unity Catalog connection for this connector can be created in two ways via the
 1. Follow the **Lakeflow Community Connector** UI flow from the **Add Data** page.
 2. Select any existing Lakeflow Community Connector connection for this source, or create a new one, supplying `tenant_id`, `client_id`, and `client_secret`.
 3. Set `externalOptionsAllowList` to:
-   `workspace_ids,dataset_ids,workspace_filter,use_admin_api,page_size,max_pages,scan_batch_size,scan_poll_seconds,scan_timeout_seconds,workspaces_per_partition,datasets_per_partition,top,max_records_per_batch,dax_query,workspace_id,dataset_id,dax_columns,include_nulls,impersonated_user_name`
+   `workspace_ids,dataset_ids,workspace_filter,use_admin_api,page_size,max_pages,scan_batch_size,scan_poll_seconds,scan_timeout_seconds,workspaces_per_partition,datasets_per_partition,top,refresh_lookback_hours,max_records_per_batch,dax_query,workspace_id,dataset_id,dax_columns,include_nulls,impersonated_user_name`
 
 The connection can also be created using the standard Unity Catalog API.
 
@@ -144,10 +148,10 @@ The connector exposes a **static list** of seven tables. Table names are lowerca
 | `dataset_tables` | Tables defined inside each semantic model | `snapshot` | `["dataset_id", "name"]` | n/a |
 | `dataset_columns` | Columns defined inside each semantic model table | `snapshot` | `["dataset_id", "table_name", "name"]` | n/a |
 | `dataset_measures` | DAX measures defined inside each semantic model table | `snapshot` | `["dataset_id", "table_name", "name"]` | n/a |
-| `dataset_refresh_history` | Refresh runs (scheduled, on-demand, and API-triggered) per semantic model | `append` | `["dataset_id", "requestId"]` | `startTime` |
+| `dataset_refresh_history` | Refresh runs (scheduled, on-demand, and API-triggered) per semantic model | `cdc` | `["dataset_id", "requestId"]` | `ingestion_timestamp` |
 | `dax_query_result` | Rows returned by **your own** DAX query against **one** semantic model. Empty unless configured. | `snapshot` | `["dataset_id", "query_hash", "row_index"]` | n/a |
 
-**Why five of six are snapshots.** None of the Power BI list endpoints expose a `lastModifiedDateTime` or delta-link mechanism, and the Scanner API always returns a full metadata tree. There is no way to ask "what changed since X", so each run re-lists everything. `dataset_refresh_history` is the exception: each refresh run is an immutable, timestamped, uniquely identified (`requestId`) event, so runs accumulate and can be appended.
+**Why five of six are snapshots.** None of the Power BI list endpoints expose a `lastModifiedDateTime` or delta-link mechanism, and the Scanner API always returns a full metadata tree. There is no way to ask "what changed since X", so each run re-lists everything. `dataset_refresh_history` is the exception: each refresh run is uniquely identified (`requestId`) and timestamped (`startTime`), so it is read incrementally. It is `cdc` rather than `append` because a run in progress (`status = Unknown`) changes later; each run reads again the refreshes that started within `refresh_lookback_hours` before the cursor and merges them on `(dataset_id, requestId)`, ordered by `ingestion_timestamp`.
 
 **Delete detection.** No object supports `cdc_with_deletes`. Deleted workspaces and models are only detectable by diffing successive snapshots downstream. (The Admin `groups` endpoint does support `$filter=state eq 'Deleted'` to surface soft-deleted workspaces — pass it via the `workspace_filter` table option on `workspaces` if you need this — but it is not wired up as a distinct ingestion mode.)
 
@@ -176,7 +180,8 @@ Full schemas are defined in `power_bi_semantic_model_schemas.py`. Columns worth 
 - **`dataset_columns.dataType`** — this is the *semantic model's own* type label from the Tabular engine (`Int64`, `String`, `Double`, `Decimal`, `DateTime`, `Boolean`, …), passed through verbatim as a string. It is **not** a Spark type, and the connector deliberately does not map it to one: these tables describe metadata *about* a model, not rows conforming to that model's schema.
 - **`dataset_measures.expression`** — the raw DAX text of the measure. Populated only when the tenant's metadata-scanning settings (step 3 above) are enabled; otherwise `null`.
 - **`dataset_tables.source`** — array of `{expression}` structs holding the raw Power Query (M) text. Same tenant-setting dependency. Entries without an expression are dropped rather than emitted as empty structs.
-- **`dataset_refresh_history.status`** — `Unknown` (still running), `Completed`, `Failed`, or `Disabled`. See the caveat about in-progress rows under [Limitations](#limitations).
+- **`dataset_refresh_history.status`** — `Unknown` (still running), `Completed`, `Failed`, or `Disabled`. A run read while `Unknown` is updated to its final status on a later run, as long as it finishes within `refresh_lookback_hours`.
+- **`dataset_refresh_history.ingestion_timestamp`** — the upper bound of the read that produced the row (the connector's start time for that run). Later reads of the same refresh carry a later value, so it orders the merge.
 - **`dataset_refresh_history.refreshAttempts`** — array of structs describing Power BI's automatic retry attempts within a single refresh request. Its `executionMetrics` field is a free-form blob that the connector JSON-encodes into a string.
 - **`dataset_refresh_history.serviceExceptionJson`** — JSON-encoded error code/details, populated when `status = Failed`.
 
@@ -199,7 +204,7 @@ These are set inside the `table_configuration` map alongside any source-specific
 
 | Option | Required | Description |
 |---|---|---|
-| `scd_type` | No | `SCD_TYPE_1` (default) or `SCD_TYPE_2`. Applies to the five snapshot tables only; `dataset_refresh_history` is APPEND_ONLY and does not support this option. |
+| `scd_type` | No | `SCD_TYPE_1` (default), `SCD_TYPE_2` or `APPEND_ONLY`. `APPEND_ONLY` on `dataset_refresh_history` keeps one row per read of a refresh instead of merging, so an in-progress run appears once as `Unknown` and again with its final status. |
 | `primary_keys` | No | List of columns to override the connector's default primary keys |
 | `sequence_by` | No | Column used to order records for SCD Type 2 change tracking |
 | `cluster_by` | No | List of columns to cluster the destination Delta table by (Liquid Clustering). Consumed by the pipeline; not forwarded to the source. |
@@ -212,7 +217,7 @@ All are optional. Every option name used here must also appear in the connection
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `workspace_ids` | comma-separated string | *(all)* | Allow-list of workspace IDs. Scopes every fan-out — list, scan, and refresh-history reads. **Strongly recommended for large tenants**, both to control cost and to stay inside the Admin API rate limits. |
+| `workspace_ids` | comma-separated string | *(all)* | Allow-list of workspace IDs. Scopes every fan-out — list, scan, and refresh-history reads — and skips the workspace enumeration entirely. **Strongly recommended for large tenants**: each table runs in its own connector instance, so without it every table enumerates the tenant on every run, which adds up against the Admin API's 50 requests/hour. |
 | `dataset_ids` | comma-separated string | *(all)* | Allow-list of dataset (semantic model) IDs. |
 | `use_admin_api` | boolean | connection value | Per-table override of the connection-level setting. |
 
@@ -227,7 +232,7 @@ All are optional. Every option name used here must also appear in the connection
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `page_size` | integer | `1000` | `$top` used when paging Admin list endpoints. Clamped to a maximum of `5000` (the service cap). |
-| `max_pages` | integer | `50` | Safety cap on the number of pages fetched, guarding against a server that ignores `$skip`. |
+| `max_pages` | integer | `50` | Cap on the number of pages fetched. If the last allowed page is still full the read **fails** rather than return a partial list (which would delete rows from the snapshot); raise `max_pages` or `page_size`, or set `workspace_ids`. |
 | `workspaces_per_partition` | integer | `10` | Workspaces per partition when reading `datasets` via the non-admin path (`use_admin_api = false`). No effect in Admin mode, which is a single partition. |
 
 **Scanner tables — `dataset_tables`, `dataset_columns`, `dataset_measures`:**
@@ -235,16 +240,17 @@ All are optional. Every option name used here must also appear in the connection
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `scan_batch_size` | integer | `100` | Workspace IDs per metadata scan. Clamped to a maximum of `100` (the API's hard limit per `getInfo` call). Each batch becomes one partition. |
-| `scan_poll_seconds` | integer | `3` | Initial interval between `scanStatus` polls. The connector backs off exponentially up to 30s. |
+| `scan_poll_seconds` | integer | `3` | Initial interval between `scanStatus` polls, minimum `1`. The connector backs off exponentially up to 30s. |
 | `scan_timeout_seconds` | integer | `600` | How long to wait for a single scan to reach `Succeeded` before failing. Raise it for very large workspace batches. |
 
 **`dataset_refresh_history` only:**
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `top` | integer | `60` | `$top` on the refreshes endpoint — how many most-recent refresh entries to request per dataset. |
+| `top` | integer | `60` | `$top` on the refreshes endpoint — how many most-recent refresh entries to request per dataset (maximum `1000`). The endpoint has no `$skip`, so when the oldest entry returned is still newer than the cursor the connector asks again with `$top=1000`; if that still leaves a gap, it logs a warning naming the dataset. |
+| `refresh_lookback_hours` | integer | `24` | Refreshes that started up to this many hours before the cursor are read again, so runs that were in progress get their final status. `0` disables the lookback. |
 | `datasets_per_partition` | integer | `20` | `(workspace, dataset)` pairs per partition. |
-| `max_records_per_batch` | integer | `1000` | Caps a single non-partitioned `read_table` micro-batch. Batches are bounded by whole datasets, never by truncating one dataset's response — truncating would duplicate rows on an append-only table. |
+| `max_records_per_batch` | integer | `1000` | Caps a single micro-batch of the non-partitioned `read_table` path only. The pipeline reads every table of this connector through partitions, where this option has no effect; use `datasets_per_partition` to size partitions instead. |
 
 **`dax_query_result` only:**
 
@@ -275,7 +281,7 @@ Minimal `table_configuration`:
 
 **Column typing.** A DAX result's column set comes from your query, so the connector cannot type it ahead of time. Two modes:
 
-- **Declared (recommended).** Supply `dax_columns` and each column becomes a real, typed Spark column. `dax` is the key exactly as the API returns it (`Sales[Region]`, `[Total Amount]`); `name` is the Spark column to land it in — they are separate because DAX names carry brackets that make poor Delta identifiers. `type` is one of `string` (default), `long`, `double`, `boolean`, `timestamp`, `date`.
+- **Declared (recommended).** Supply `dax_columns` and each column becomes a real, typed Spark column. `dax` is the key exactly as the API returns it (`Sales[Region]`, `[Total Amount]`); `name` is the Spark column to land it in — they are separate because DAX names carry brackets that make poor Delta identifiers. `type` is one of `string` (default), `long`, `double`, `boolean`, `timestamp`, `date`. Decimal and currency values arrive as JSON numbers, so declare them `double` (or keep the exact text from `row_json`).
 
   ```json
   "dax_columns": "[{\"dax\": \"Sales[Region]\", \"name\": \"region\", \"type\": \"string\"}, {\"dax\": \"[Total Amount]\", \"name\": \"total_amount\", \"type\": \"double\"}]"
@@ -388,14 +394,14 @@ Scoped example — restrict to two workspaces and tune the fan-out:
 ```
 
 - `connection_name` must point to the UC connection holding your `tenant_id` / `client_id` / `client_secret`.
-- `source_table` must be one of the six supported names.
-- Ingesting `dataset_tables`, `dataset_columns`, and `dataset_measures` together triggers a **separate scan per table**. If you need all three, consider whether scanning three times per run fits inside the Scanner API's 500 requests/hour budget — for most tenants it comfortably does.
+- `source_table` must be one of the seven supported names.
+- Ingesting `dataset_tables`, `dataset_columns`, and `dataset_measures` together triggers a **separate scan per table**: each table runs in its own connector instance, so one sync sends three times the `getInfo` and `scanResult` calls. Each of those allows 500 requests/hour (and 16 concurrent `getInfo` calls), so a tenant with more than about 15,000 workspaces (150 scans of 100 workspaces, times three) will hit `429`s on every sync. On large tenants set `workspace_ids` on these three tables, or ingest only the ones you need.
 
 ### Step 3: Run and Schedule the Pipeline
 
 Run the pipeline using your standard Lakeflow / Databricks orchestration (e.g. a scheduled job or workflow).
 
-The five snapshot tables fully re-read on every run. `dataset_refresh_history` appends only refresh runs whose `startTime` is newer than the stored cursor; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model).
+The five snapshot tables fully re-read on every run. `dataset_refresh_history` reads refresh runs whose `startTime` is newer than the stored cursor minus `refresh_lookback_hours`, and merges them on `(dataset_id, requestId)`; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model). The endpoint returns at most `top` entries and cannot be paged, so run the pipeline often enough that no model refreshes more than `top` times between runs.
 
 #### Best Practices
 
@@ -413,7 +419,7 @@ The five snapshot tables fully re-read on every run. `dataset_refresh_history` a
   | `GET /admin/workspaces/scanResult/{id}` | 500/hour; result available for only 24 hours |
   | `GET /groups/{id}/datasets/{id}/refreshes` | Subject to general per-user throttling |
 
-  The connector honors `Retry-After` on `429` and backs off exponentially on `5xx`, retrying up to 5 times. It also caches workspace and dataset enumerations for the lifetime of a run so the same list is not re-fetched per table.
+  The connector honors `Retry-After` on `429` and backs off exponentially on `5xx`, retrying up to 5 times (the token request too). Workspace and dataset enumerations are cached only within one table's connector instance, so each table enumerates the tenant again — another reason to set `workspace_ids`.
 - **Raise `scan_timeout_seconds` for large batches.** A scan of 100 busy workspaces can take several minutes; the 600s default is generous for typical batches but not unbounded.
 - **Rotate the client secret before it expires.** Entra client secrets have a fixed lifetime; an expired secret fails every table at the token step.
 
@@ -440,9 +446,13 @@ The service principal is not enabled for the Power BI APIs, or not for the `/adm
 
 Note that `workspaces` and `datasets` fall back automatically to membership-scoped endpoints on `401`/`403`, so a partial failure where those two tables return a suspiciously small number of rows while the scanner tables error outright points at exactly this problem.
 
-**`dataset_refresh_history` fails with `403` while other tables succeed**
+**`dataset_refresh_history` logs "Skipping refresh history for dataset …", or fails with "denied for all … datasets"**
 
-Refresh history always uses the workspace-scoped endpoint. Add the service principal as a **Member** or **Admin** of the affected workspaces — Admin API access does not cover this endpoint. Read-only (Viewer) access is not sufficient for the full response.
+Refresh history always uses the workspace-scoped endpoint, and the caller needs write permission on the dataset. Add the service principal as a **Member** or **Admin** of the affected workspaces — Admin API access does not cover this endpoint, and Viewer is not enough. Denied datasets are skipped; the read fails only when every dataset in a batch is denied.
+
+**`Refresh history for dataset … may be incomplete`**
+
+The model refreshed more often between two runs than the endpoint returns entries for, so some runs were never read. Run the pipeline more often.
 
 **`datasets` rows only have `id` and `name` populated**
 
@@ -458,7 +468,7 @@ The Power BI service reported a scan failure. Retry; if it persists, reduce `sca
 
 **Refresh rows stuck at `status = "Unknown"`**
 
-Expected, and not fixable by re-running. See [Limitations](#limitations).
+The run lasted longer than `refresh_lookback_hours`, or the pipeline did not run again within that window. Raise `refresh_lookback_hours`.
 
 **`429 Too Many Requests` in logs**
 
@@ -474,7 +484,7 @@ The connector retries these automatically. Persistent throttling means the sched
 
 **No `reports`, `dashboards`, or `dataflows` tables.** These are separate Power BI artifact types with their own Admin endpoints (`GET /admin/reports`, `GET /admin/dashboards`, `GET /admin/dataflows`) and materially different schemas — they are not part of a semantic model. Deferred to keep this connector focused. Also deferred for the same reason: `datasources` / gateway bindings, `activity_events` (the audit log, which uses a completely different time-windowed, continuation-token API with its own 200/hour limit), `dataset_users` / `workspace_users` access-control lists, and `datamarts`.
 
-**Refresh-history terminal status is not backfilled.** A refresh run can be read once with `status: "Unknown"` (in progress) and only reach `Completed` or `Failed` later, against the same `requestId`. Because `dataset_refresh_history` is append-only and filtered on `startTime`, a run already ingested as `Unknown` will not be re-read, so its terminal status is never captured for that row. Mitigations: schedule the pipeline less frequently than the typical refresh duration so runs have finished before they are first read, or deduplicate downstream on `(dataset_id, requestId)` keeping the latest non-`Unknown` row.
+**Refresh history is bounded by what Power BI returns.** The refreshes endpoint returns the most recent entries only (`$top`, no paging), so a model that refreshes more often than that between two runs loses the older runs; the connector logs a warning when it sees this. A run that is still `Unknown` after `refresh_lookback_hours` keeps that status until a full refresh of the table.
 
 **No incremental reads for metadata.** Five of six tables re-read fully on each run. This is an API constraint, not a connector choice — Power BI exposes no `lastModifiedDateTime`, delta link, or change feed on any of these endpoints.
 

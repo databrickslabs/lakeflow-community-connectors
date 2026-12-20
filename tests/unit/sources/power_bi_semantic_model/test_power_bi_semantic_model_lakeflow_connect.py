@@ -29,9 +29,11 @@ behaviours that are specific to this connector and easy to regress:
   * the scanner workflow has **no** non-admin fallback (unlike
     ``workspaces`` / ``datasets``, which fall back to the membership-scoped
     endpoints on 401/403);
-  * ``dataset_refresh_history`` is append-only and bounded client-side by
-    ``(since, until]`` on ``startTime`` — terminal-status transitions on an
-    already-emitted refresh are never backfilled, by design;
+  * ``dataset_refresh_history`` is ``cdc`` keyed on ``(dataset_id,
+    requestId)``, bounded client-side by ``(since - lookback, until]`` on
+    ``startTime`` so in-progress refreshes are read again until final;
+  * the HTTP client retries 429/5xx, re-authenticates once on 401, and
+    raises the admin-specific denial only for ``/admin/`` paths;
   * snapshot tables re-emit only once per connector instance, guarded by
     ``_snapshot_emitted`` instance state rather than by the offset (which is
     always ``{}`` for a snapshot);
@@ -43,6 +45,7 @@ behaviours that are specific to this connector and easy to regress:
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -78,6 +81,7 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     WORKSPACES,
 )
 from databricks.labs.community_connector.sources.power_bi_semantic_model.power_bi_semantic_model_utils import (  # noqa: E501
+    PowerBiAccessDenied,
     PowerBiAdminAccessDenied,
     PowerBiApiError,
     PowerBiClient,
@@ -137,10 +141,13 @@ _DAX_TYPED_OPTIONS = dict(_DAX_MAP_OPTIONS, dax_columns=json.dumps(_DAX_COLUMN_S
 _TABLE_OPTIONS: dict[str, dict] = {DAX_QUERY_RESULT: dict(_DAX_TYPED_OPTIONS)}
 
 
-_POWER_BI_UTILS_POST = (
+_UTILS_MODULE = (
     "databricks.labs.community_connector.sources.power_bi_semantic_model."
-    "power_bi_semantic_model_utils.requests.post"
+    "power_bi_semantic_model_utils"
 )
+_POWER_BI_UTILS_POST = f"{_UTILS_MODULE}.requests.post"
+_POWER_BI_UTILS_REQUEST = f"{_UTILS_MODULE}.requests.request"
+_POWER_BI_UTILS_SLEEP = f"{_UTILS_MODULE}.time.sleep"
 
 
 def _token_response(access_token="tok-1", expires_in=3600):
@@ -191,7 +198,7 @@ class TestPowerBiClientAuth:
         assert "client_secret" not in kwargs["data"]
 
     def test_client_secret_takes_precedence_over_username_password(self):
-        with patch(_POWER_BI_UTILS_POST, return_value=_token_response()):
+        with patch(_POWER_BI_UTILS_POST, return_value=_token_response()) as post:
             client = PowerBiClient(
                 "tenant-1",
                 "client-1",
@@ -201,7 +208,10 @@ class TestPowerBiClientAuth:
             )
             client.get_access_token()
 
-        assert client._access_token == "tok-1"
+        _, kwargs = post.call_args
+        assert kwargs["data"]["grant_type"] == "client_credentials"
+        assert "password" not in kwargs["data"]
+        assert "username" not in kwargs["data"]
 
     def test_missing_credentials_raises(self):
         client = PowerBiClient("tenant-1", "client-1")
@@ -220,6 +230,103 @@ class TestPowerBiClientAuth:
             client.get_access_token()
 
         assert post.call_count == 1
+
+    def test_token_request_retries_on_503(self):
+        busy = _http_response(503, headers={"Retry-After": "4"})
+        with (
+            patch(_POWER_BI_UTILS_POST, side_effect=[busy, _token_response()]) as post,
+            patch(_POWER_BI_UTILS_SLEEP) as sleep,
+        ):
+            client = PowerBiClient("tenant-1", "client-1", client_secret="secret-1")
+            assert client.get_access_token() == "tok-1"
+
+        assert post.call_count == 2
+        sleep.assert_called_once_with(4)
+
+
+def _http_response(status, body=None, headers=None):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.headers = headers or {}
+    resp.text = json.dumps(body or {})
+    resp.content = resp.text.encode()
+    resp.json.return_value = body or {}
+    return resp
+
+
+class TestPowerBiClientRequest:
+    """Retry, re-authentication and denial handling in ``PowerBiClient._request``."""
+
+    _ADMIN_URL = "https://api.powerbi.com/v1.0/myorg/admin/groups"
+    _MEMBER_URL = "https://api.powerbi.com/v1.0/myorg/groups"
+
+    @staticmethod
+    def _client():
+        return PowerBiClient("tenant-1", "client-1", client_secret="secret-1")
+
+    def _run(self, url, responses):
+        """Call ``get`` with ``requests.request`` returning ``responses`` in order."""
+        with (
+            patch(_POWER_BI_UTILS_POST, return_value=_token_response()) as token_post,
+            patch(_POWER_BI_UTILS_REQUEST, side_effect=responses) as request,
+            patch(_POWER_BI_UTILS_SLEEP) as sleep,
+        ):
+            client = self._client()
+            try:
+                result = client.get(url)
+                error = None
+            except Exception as exc:  # pylint: disable=broad-except
+                result, error = None, exc
+        return result, error, request, sleep, token_post
+
+    def test_403_on_admin_path_raises_admin_denial(self):
+        _, error, request, _, _ = self._run(self._ADMIN_URL, [_http_response(403)])
+        assert isinstance(error, PowerBiAdminAccessDenied)
+        assert error.status_code == 403
+        assert request.call_count == 1
+
+    def test_403_on_member_path_raises_plain_denial(self):
+        _, error, _, _, _ = self._run(self._MEMBER_URL, [_http_response(403)])
+        assert isinstance(error, PowerBiAccessDenied)
+        assert not isinstance(error, PowerBiAdminAccessDenied)
+        assert isinstance(error, PowerBiApiError)
+
+    def test_401_reauthenticates_once_then_succeeds(self):
+        result, error, request, _, token_post = self._run(
+            self._ADMIN_URL, [_http_response(401), _http_response(200, {"value": [1]})]
+        )
+        assert error is None
+        assert result == {"value": [1]}
+        assert request.call_count == 2
+        assert token_post.call_count == 2, "a 401 must mint a fresh token"
+
+    def test_repeated_401_is_a_denial(self):
+        _, error, request, _, _ = self._run(
+            self._ADMIN_URL, [_http_response(401), _http_response(401)]
+        )
+        assert isinstance(error, PowerBiAdminAccessDenied)
+        assert error.status_code == 401
+        assert request.call_count == 2
+
+    def test_429_honours_retry_after(self):
+        result, error, request, sleep, _ = self._run(
+            self._MEMBER_URL,
+            [_http_response(429, headers={"Retry-After": "7"}), _http_response(200, {"ok": 1})],
+        )
+        assert error is None
+        assert result == {"ok": 1}
+        assert request.call_count == 2
+        sleep.assert_called_once_with(7)
+
+    def test_five_500s_raise_api_error(self):
+        _, error, request, sleep, _ = self._run(
+            self._MEMBER_URL, [_http_response(500) for _ in range(5)]
+        )
+        assert isinstance(error, PowerBiApiError)
+        assert not isinstance(error, PowerBiAccessDenied)
+        assert "after 5 attempts" in str(error)
+        assert request.call_count == 5
+        assert sleep.call_count == 4
 
 
 class TestPowerBiSemanticModelConnector(LakeflowConnectTests, SupportsPartitionedStreamTests):
@@ -334,7 +441,7 @@ def test_scanner_has_no_admin_fallback(connector, monkeypatch):
 
     def denied(url, *args, **kwargs):
         if "workspaces/getInfo" in url:
-            raise PowerBiAdminAccessDenied("simulated admin denial")
+            raise PowerBiAdminAccessDenied("simulated admin denial", status_code=403)
         return original_post(url, *args, **kwargs)
 
     monkeypatch.setattr(connector._client, "post", denied)  # pylint: disable=protected-access
@@ -346,48 +453,106 @@ def test_scanner_has_no_admin_fallback(connector, monkeypatch):
             list(connector.read_partition(table, partitions[0], {}))
 
 
-def test_workspaces_falls_back_when_admin_denied(connector, monkeypatch):
-    """The contrast case: workspaces *does* degrade to ``GET /groups``."""
+def test_workspaces_falls_back_when_admin_denied(connector, monkeypatch, caplog):
+    """The contrast case: workspaces *does* degrade to ``GET /groups``, loudly."""
     original_get = connector._client.get  # pylint: disable=protected-access
     seen: list[str] = []
 
     def denied(url, *args, **kwargs):
         seen.append(url)
         if "/admin/groups" in url:
-            raise PowerBiAdminAccessDenied("simulated admin denial")
+            raise PowerBiAdminAccessDenied("simulated admin denial", status_code=403)
         return original_get(url, *args, **kwargs)
 
     monkeypatch.setattr(connector._client, "get", denied)  # pylint: disable=protected-access
 
-    records, _ = _read_all(connector, WORKSPACES)
+    with caplog.at_level(logging.WARNING):
+        records, _ = _read_all(connector, WORKSPACES)
     assert records, "workspaces should fall back to the non-admin endpoint"
     assert any(u.endswith("/myorg/groups") or "/myorg/groups?" in u for u in seen)
+    assert any("/admin/groups" in m and "403" in m for m in caplog.messages)
 
 
-def test_datasets_falls_back_when_admin_denied(connector, monkeypatch):
+def test_datasets_falls_back_when_admin_denied(connector, monkeypatch, caplog):
     original_get = connector._client.get  # pylint: disable=protected-access
 
     def denied(url, *args, **kwargs):
         if "/admin/datasets" in url:
-            raise PowerBiAdminAccessDenied("simulated admin denial")
-        return original_get(url, *args, **kwargs)
+            raise PowerBiAdminAccessDenied("simulated admin denial", status_code=401)
+        body = original_get(url, *args, **kwargs)
+        if url.endswith("/datasets"):
+            # The per-workspace endpoint does not echo the workspace back.
+            body = {
+                "value": [
+                    {k: v for k, v in r.items() if k != "workspaceId"}
+                    for r in body.get("value") or []
+                ]
+            }
+        return body
 
     monkeypatch.setattr(connector._client, "get", denied)  # pylint: disable=protected-access
 
-    records, _ = _read_all(connector, DATASETS)
+    with caplog.at_level(logging.WARNING):
+        records, _ = _read_all(connector, DATASETS)
     assert records, "datasets should fall back to the per-workspace endpoint"
-    # The per-workspace endpoint doesn't echo the workspace back; the
-    # connector has to stamp it on.
+    # The connector has to stamp the workspace on.
     assert all(r.get("workspaceId") for r in records)
+    assert any("/admin/datasets" in m and "401" in m for m in caplog.messages)
 
 
-# -- refresh history (append) ----------------------------------------------
+def test_datasets_without_admin_api_split_and_dedupe(connector, monkeypatch):
+    """``use_admin_api=false``: one partition per workspace chunk, ``id`` unique."""
+    opts = {"use_admin_api": "false", "workspaces_per_partition": "3"}
+    workspace_ids = connector._list_workspace_ids(opts)  # pylint: disable=protected-access
+    partitions = connector.get_partitions(DATASETS, opts)
+    assert len(partitions) == -(-len(workspace_ids) // 3)
+    assert all(p["kind"] == "workspace_datasets" for p in partitions)
+    assert all(len(p["workspace_ids"]) <= 3 for p in partitions)
+
+    # Every workspace lists the same datasets here, so dedupe must collapse them.
+    rows = list(connector.read_partition(DATASETS, partitions[0], opts))
+    ids = [r["id"] for r in rows]
+    assert ids and len(ids) == len(set(ids))
 
 
-def test_refresh_history_is_append_with_start_time_cursor(connector):
+def test_paginate_list_raises_when_max_pages_is_hit(connector):
+    with pytest.raises(PowerBiApiError, match="max_pages"):
+        _read_all(connector, WORKSPACES, {"page_size": "1", "max_pages": "2"})
+
+
+# -- refresh history (cdc) ------------------------------------------------
+
+
+def _refresh(request_id, start, status="Completed"):
+    return {
+        "requestId": request_id,
+        "startTime": start,
+        "status": status,
+        "refreshType": "Scheduled",
+    }
+
+
+def _stub_refreshes(connector_, monkeypatch, by_top):
+    """Serve refreshes from ``by_top(top)``; record each ``$top`` requested."""
+    original_get = connector_._client.get  # pylint: disable=protected-access
+    tops: list[int] = []
+
+    def fake(url, params=None, **kwargs):
+        if url.endswith("/refreshes"):
+            top = int((params or {})["$top"])
+            tops.append(top)
+            return {"value": by_top(top)}
+        return original_get(url, params=params, **kwargs)
+
+    monkeypatch.setattr(connector_._client, "get", fake)  # pylint: disable=protected-access
+    return tops
+
+
+def test_refresh_history_is_cdc_merged_on_request_id(connector):
     meta = connector.read_table_metadata(DATASET_REFRESH_HISTORY, {})
-    assert meta["ingestion_type"] == "append"
-    assert meta["cursor_field"] == "startTime"
+    assert meta["ingestion_type"] == "cdc"
+    assert meta["primary_keys"] == ["dataset_id", "requestId"]
+    assert meta["cursor_field"] == "ingestion_timestamp"
 
 
 def test_refresh_history_first_read_excludes_future_records(connector):
@@ -401,6 +566,7 @@ def test_refresh_history_first_read_excludes_future_records(connector):
     assert records
     until = parse_iso(offset["cursor"])
     assert all(parse_iso(r["startTime"]) <= until for r in records)
+    assert all(r["ingestion_timestamp"] == offset["cursor"] for r in records)
     # The spec synthesises 3 future rows per dataset; if the cap regressed
     # they would show up here, so prove they exist and were dropped.
     raw = connector._client.get(  # pylint: disable=protected-access
@@ -419,30 +585,149 @@ def test_refresh_history_second_read_is_empty(connector):
     assert second_offset == first_offset
 
 
-def test_refresh_history_never_backfills_terminal_status(connector):
-    """Append-only: an already-emitted refresh is never re-read.
+def test_refresh_history_filters_strictly_after_the_cursor(connector):
+    """With no lookback the boundary row is excluded and the next one kept.
 
-    The cursor bound is strict (``startTime > since``), so a refresh whose
-    status later flips from ``Unknown`` to ``Completed`` keeps whatever status
-    it had when it was first emitted. That is intentional — re-emitting it
-    would duplicate the row on an append-only table.
+    Goes through ``get_partitions`` / ``read_partition`` with a real
+    ``start_offset``, so the ``startTime > since`` filter actually runs.
     """
-    records, offset = _read_all(connector, DATASET_REFRESH_HISTORY)
-    assert records
-    emitted = {(r["dataset_id"], r["requestId"]) for r in records}
+    pair = connector._list_dataset_pairs({})[0]  # pylint: disable=protected-access
+    raw = connector._client.get(  # pylint: disable=protected-access
+        f"{connector._base_url}/groups/{pair[0]}/datasets/{pair[1]}/refreshes",  # pylint: disable=protected-access
+        params={"$top": "60"},
+    )
+    until = parse_iso(connector._init_time)  # pylint: disable=protected-access
+    starts = sorted(
+        {r["startTime"] for r in raw["value"] if parse_iso(r["startTime"]) <= until},
+        key=parse_iso,
+    )
+    assert len(starts) >= 2, "corpus needs two past refreshes for this test"
+    boundary, after = starts[0], starts[1]
 
-    # Same window, replayed from the returned cursor: nothing comes back,
-    # even though every one of those rows is still served by the API.
-    iterator, _ = connector.read_table(DATASET_REFRESH_HISTORY, offset, {})
-    assert not [r for r in iterator if (r["dataset_id"], r["requestId"]) in emitted]
+    opts = {"refresh_lookback_hours": "0"}
+    records = []
+    for partition in connector.get_partitions(
+        DATASET_REFRESH_HISTORY, opts, start_offset={"cursor": boundary}
+    ):
+        records.extend(connector.read_partition(DATASET_REFRESH_HISTORY, partition, opts))
+
+    started = [parse_iso(r["startTime"]) for r in records]
+    assert all(s > parse_iso(boundary) for s in started)
+    assert parse_iso(boundary) not in started
+    assert parse_iso(after) in started
+
+
+def test_refresh_history_lookback_rereads_in_progress_runs(connector, monkeypatch):
+    """A run first read as ``Unknown`` is read again and lands its final status."""
+    state = {"status": "Unknown"}
+    _stub_refreshes(
+        connector,
+        monkeypatch,
+        lambda top: [_refresh("run-1", "2026-12-01T10:00:00Z", state["status"])],
+    )
+    opts = {"workspace_ids": "ws-1"}
+    monkeypatch.setattr(connector, "_list_dataset_pairs", lambda _opts: [["ws-1", "ds-1"]])
+
+    connector._init_time = "2026-12-01T10:30:00.000Z"  # pylint: disable=protected-access
+    first, offset = connector.read_table(DATASET_REFRESH_HISTORY, {}, opts)
+    first = list(first)
+    assert [r["status"] for r in first] == ["Unknown"]
+
+    # Next trigger, one hour later: the run finished.
+    state["status"] = "Completed"
+    connector._init_time = "2026-12-01T11:30:00.000Z"  # pylint: disable=protected-access
+    second, _ = connector.read_table(DATASET_REFRESH_HISTORY, offset, opts)
+    second = list(second)
+    assert [(r["requestId"], r["status"]) for r in second] == [("run-1", "Completed")]
+    # The later read must sort after the first one in the merge.
+    assert parse_iso(second[0]["ingestion_timestamp"]) > parse_iso(first[0]["ingestion_timestamp"])
+
+
+def test_refresh_history_gap_widens_top_then_warns(connector, monkeypatch, caplog):
+    """No ``$skip`` exists, so a gap is retried once with the maximum ``$top``."""
+
+    def by_top(top):
+        # Every entry is newer than the cursor, whatever $top asks for.
+        return [_refresh(f"run-{i}", f"2026-12-10T{i % 24:02d}:00:00Z") for i in range(top)]
+
+    tops = _stub_refreshes(connector, monkeypatch, by_top)
+    with caplog.at_level(logging.WARNING):
+        rows = connector._fetch_refreshes(  # pylint: disable=protected-access
+            "ws-1", "ds-1", "2026-12-01T00:00:00.000Z", "2026-12-11T00:00:00.000Z", {}
+        )
+    assert tops == [60, 1000]
+    assert len(rows) == 1000
+    assert any("ds-1" in m and "incomplete" in m for m in caplog.messages)
+
+
+def test_refresh_history_gap_closed_by_wider_top_does_not_warn(connector, monkeypatch, caplog):
+    def by_top(top):
+        newest = [_refresh(f"new-{i}", "2026-12-10T00:00:00Z") for i in range(60)]
+        return newest if top == 60 else newest + [_refresh("old", "2026-11-30T00:00:00Z")]
+
+    tops = _stub_refreshes(connector, monkeypatch, by_top)
+    with caplog.at_level(logging.WARNING):
+        connector._fetch_refreshes(  # pylint: disable=protected-access
+            "ws-1", "ds-1", "2026-12-01T00:00:00.000Z", "2026-12-11T00:00:00.000Z", {}
+        )
+    assert tops == [60, 1000]
+    assert not [m for m in caplog.messages if "incomplete" in m]
+
+
+def test_refresh_history_pairs_come_from_member_endpoints(connector, monkeypatch):
+    """Refreshes need membership, so pairs never come from ``/admin/datasets``."""
+    original_get = connector._client.get  # pylint: disable=protected-access
+    seen: list[str] = []
+
+    def spy(url, *args, **kwargs):
+        seen.append(url)
+        return original_get(url, *args, **kwargs)
+
+    monkeypatch.setattr(connector._client, "get", spy)  # pylint: disable=protected-access
+    pairs = connector._list_dataset_pairs({})  # pylint: disable=protected-access
+    assert pairs
+    assert not [u for u in seen if "/admin/" in u]
+
+
+def test_refresh_history_skips_denied_datasets(connector, monkeypatch, caplog):
+    """One unreadable dataset is skipped with a warning; the rest still land."""
+    pairs = [["ws-ok", "ds-ok"], ["ws-denied", "ds-denied"]]
+    monkeypatch.setattr(connector, "_list_dataset_pairs", lambda _opts: pairs)
+
+    def fake(url, params=None, **kwargs):  # pylint: disable=unused-argument
+        if "ws-denied" in url:
+            raise PowerBiAccessDenied("simulated", status_code=403)
+        return {"value": [_refresh("run-1", "2020-01-01T00:00:00Z")]}
+
+    monkeypatch.setattr(connector._client, "get", fake)  # pylint: disable=protected-access
+    with caplog.at_level(logging.WARNING):
+        records, _ = _read_all(connector, DATASET_REFRESH_HISTORY)
+    assert [r["dataset_id"] for r in records] == ["ds-ok"]
+    assert any("ds-denied" in m for m in caplog.messages)
+
+
+def test_refresh_history_raises_when_every_dataset_is_denied(connector, monkeypatch):
+    monkeypatch.setattr(connector, "_list_dataset_pairs", lambda _opts: [["ws-1", "ds-1"]])
+
+    def fake(url, params=None, **kwargs):  # pylint: disable=unused-argument
+        raise PowerBiAccessDenied("simulated", status_code=403)
+
+    monkeypatch.setattr(connector._client, "get", fake)  # pylint: disable=protected-access
+    partitions = connector.get_partitions(DATASET_REFRESH_HISTORY, {})
+    with pytest.raises(PowerBiAccessDenied, match="workspace_ids"):
+        list(connector.read_partition(DATASET_REFRESH_HISTORY, partitions[0], {}))
 
 
 def test_refresh_history_resumes_mid_fanout(connector):
-    """``max_records_per_batch`` splits the fan-out without truncating a dataset.
+    """``max_records_per_batch`` splits the fan-out without losing a dataset.
 
     A partial batch carries the *original* window forward plus a
-    ``dataset_index``; only the final batch advances the cursor.
+    ``dataset_index``; only the final batch advances the cursor. The rows
+    must match one uncapped read exactly.
     """
+    uncapped, _ = _read_all(connector, DATASET_REFRESH_HISTORY, {})
+    expected = sorted((r["dataset_id"], r["requestId"]) for r in uncapped)
+
     opts = {"max_records_per_batch": "1"}
     seen: list[tuple] = []
     offset: dict = {}
@@ -455,9 +740,68 @@ def test_refresh_history_resumes_mid_fanout(connector):
     else:
         pytest.fail("mid-fan-out resume did not converge in 50 iterations")
 
-    assert seen, "resumable read produced no records"
-    assert len(seen) == len(set(seen)), "mid-fan-out resume duplicated records"
+    assert sorted(seen) == expected, "capped reads must equal one uncapped read"
     assert offset["dataset_index"] == 0
+
+
+@pytest.mark.parametrize("table", SUPPORTED_TABLES)
+def test_read_table_converges(simulator, table):  # pylint: disable=unused-argument
+    """``read_table`` reaches a stable offset when fed its own output.
+
+    Every table is partitioned, so the shared ``test_read_terminates`` skips
+    them all; this pins the single-driver fallback directly.
+    """
+    fresh = PowerBiSemanticModelLakeflowConnect(dict(_REPLAY_CONFIG))
+    opts = _TABLE_OPTIONS.get(table, {})
+    offset: dict = {}
+    for _ in range(20):
+        iterator, next_offset = fresh.read_table(table, offset, opts)
+        list(iterator)
+        if next_offset == offset:
+            return
+        offset = next_offset
+    pytest.fail(f"[{table}] read_table did not converge in 20 calls")
+
+
+# -- scanner status branches -------------------------------------------------
+
+
+def _stub_scan_status(connector_, monkeypatch, status):
+    original_get = connector_._client.get  # pylint: disable=protected-access
+
+    def fake(url, *args, **kwargs):
+        if "/scanStatus/" in url:
+            return {"id": "scan-1", "status": status}
+        return original_get(url, *args, **kwargs)
+
+    monkeypatch.setattr(connector_._client, "get", fake)  # pylint: disable=protected-access
+
+
+def test_scan_failed_status_raises(connector, monkeypatch):
+    _stub_scan_status(connector, monkeypatch, "Failed")
+    with pytest.raises(PowerBiApiError, match="failed"):
+        connector._await_scan("scan-1", {})  # pylint: disable=protected-access
+
+
+def test_scan_timeout_raises_and_polls_at_least_one_second(connector, monkeypatch):
+    _stub_scan_status(connector, monkeypatch, "Running")
+    clock = iter(range(0, 10_000, 1))
+    monkeypatch.setattr(
+        "databricks.labs.community_connector.sources.power_bi_semantic_model."
+        "power_bi_semantic_model.time.monotonic",
+        lambda: next(clock),
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "databricks.labs.community_connector.sources.power_bi_semantic_model."
+        "power_bi_semantic_model.time.sleep",
+        sleeps.append,
+    )
+    with pytest.raises(PowerBiApiError, match="did not complete"):
+        connector._await_scan(  # pylint: disable=protected-access
+            "scan-1", {"scan_poll_seconds": "0", "scan_timeout_seconds": "5"}
+        )
+    assert sleeps and min(sleeps) >= 1, "scan_poll_seconds=0 must not busy-poll"
 
 
 # -- dax_query_result (executeQueries) --------------------------------------
@@ -727,7 +1071,10 @@ def test_dax_misconfigured_model_raises(connector, options, expected):
     [
         ("not json at all", "not valid JSON"),
         ('{"dax": "Sales[Region]"}', "must be a JSON array"),
-        ("[42]", "must be an object or a string"),
+        ("[42]", "must be an object"),
+        ('["Sales[Region]"]', "must be an object"),
+        ('[{"dax_name": "Sales[Region]"}]', "missing the required 'dax' key"),
+        ('[{"dax": "Sales[Amount]", "name": "amount", "type": "decimal"}]', "unsupported type"),
         ('[{"name": "region"}]', "missing the required 'dax' key"),
         # Reserved: would collide with a connector-contributed column.
         ('[{"dax": "Sales[Region]", "name": "row_json"}]', "reserved column name"),
@@ -757,17 +1104,6 @@ def test_dax_bad_columns_option_raises(connector, dax_columns, expected):
     with pytest.raises(ValueError) as read_error:
         _read_all(connector, DAX_QUERY_RESULT, options)
     assert expected in str(read_error.value)
-
-
-def test_dax_bare_string_column_is_shorthand(connector):
-    """``"Sales[Region]"`` == ``{"dax": ..., "name": ..., "type": "string"}``."""
-    options = dict(_DAX_MAP_OPTIONS, dax_columns='["Sales[Region]"]')
-    schema = connector.get_table_schema(DAX_QUERY_RESULT, options)
-    field = schema["Sales[Region]"]
-    assert isinstance(field.dataType, StringType)
-
-    records, _ = _read_all(connector, DAX_QUERY_RESULT, options)
-    assert records[0]["Sales[Region]"] == "North"
 
 
 def test_dax_declared_column_the_query_never_returns_is_null(connector):

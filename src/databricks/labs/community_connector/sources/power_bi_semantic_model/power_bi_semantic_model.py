@@ -19,11 +19,10 @@ Reads semantic-model *metadata* out of the Power BI REST API:
 ``dax_query_result`` is **opt-in and user-defined**: the pipeline supplies a DAX
 query (``dax_query``) and the model to run it against (``workspace_id`` +
 ``dataset_id``), and the connector emits that query's rows.  One configured
-query is one table's worth of data — the connector never fans DAX out across
-datasets, both because a DAX query is only meaningful against the model it was
-written for and because the endpoint's budget is 120 requests/minute for the
-entire tenant.  With no ``dax_query`` configured the table simply yields
-nothing, so a pipeline that has not opted in is unaffected.
+query is one table's worth of data — a DAX query is only meaningful against
+the model it was written for, so it is never fanned out across datasets.
+With no ``dax_query`` configured the table simply yields nothing, so a
+pipeline that has not opted in is unaffected.
 
 Auth is Entra ID, either as a service principal (OAuth2 client-credentials)
 or as a "master user" (Entra ID ROPC), both with
@@ -40,7 +39,9 @@ windows.  ``latest_offset`` is pinned to the instance's init time, which is
 what makes ``Trigger.AvailableNow`` converge after a single micro-batch.
 """
 
+import logging
 import time
+from datetime import timedelta
 from typing import Any, Iterator, Sequence
 
 from pyspark.sql.types import StructType
@@ -52,6 +53,7 @@ from databricks.labs.community_connector.interface import (
 from databricks.labs.community_connector.sources.power_bi_semantic_model.power_bi_semantic_model_schemas import (  # noqa: E501  pylint: disable=line-too-long
     DATASET_COLUMNS,
     DATASET_MEASURES,
+    DATASET_REFRESH_HISTORY,
     DATASET_TABLES,
     DATASETS,
     DAX_MAX_ROWS,
@@ -59,15 +61,19 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     DAX_QUERY_RESULT,
     DEFAULT_DATASETS_PER_PARTITION,
     DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_RECORDS_PER_BATCH,
     DEFAULT_PAGE_SIZE,
+    DEFAULT_REFRESH_LOOKBACK_HOURS,
     DEFAULT_REFRESH_TOP,
     DEFAULT_SCAN_BATCH_SIZE,
     DEFAULT_SCAN_MAX_POLL_SECONDS,
     DEFAULT_SCAN_POLL_SECONDS,
     DEFAULT_SCAN_TIMEOUT_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
+    DEFAULT_WORKSPACES_PER_PARTITION,
     EPOCH_ISO,
     MAX_ADMIN_PAGE_SIZE,
+    MAX_REFRESH_TOP,
     MAX_SCAN_WORKSPACES,
     POWER_BI_API_BASE,
     SCANNER_TABLES,
@@ -80,6 +86,7 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     build_dax_query_result_schema,
 )
 from databricks.labs.community_connector.sources.power_bi_semantic_model.power_bi_semantic_model_utils import (  # noqa: E501  pylint: disable=line-too-long
+    PowerBiAccessDenied,
     PowerBiAdminAccessDenied,
     PowerBiApiError,
     PowerBiClient,
@@ -95,6 +102,8 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     stringify,
     utc_now_iso,
 )
+
+logger = logging.getLogger(__name__)
 
 # Partition descriptor kinds.
 _KIND_WORKSPACES = "workspaces"
@@ -145,11 +154,18 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
                                 (default 1000, max 5000).
         max_pages               Safety cap on Admin list paging (default 50).
         scan_batch_size         Workspace IDs per metadata scan (default/max 100).
+        workspaces_per_partition
+                                Workspaces per ``datasets`` partition when the
+                                membership-scoped endpoints are used (default 10).
         datasets_per_partition  Datasets per refresh-history partition (default 20).
         top                     ``$top`` on the refreshes endpoint (default 60).
+        refresh_lookback_hours  Re-read refreshes that started this many hours
+                                before the cursor, to pick up final status
+                                (default 24).
         max_records_per_batch   Caps a single non-partitioned ``read_table``
                                 micro-batch for ``dataset_refresh_history``.
-        scan_poll_seconds       Initial scanner poll interval (default 3).
+                                Has no effect on partitioned reads.
+        scan_poll_seconds       Initial scanner poll interval (default 3, min 1).
         scan_timeout_seconds    Scanner poll timeout (default 600).
 
     Options specific to ``dax_query_result``:
@@ -198,9 +214,11 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         # trigger builds a fresh instance with a newer cap.
         self._init_time = utc_now_iso()
 
-        # Driver-side caches — the workspace/dataset enumerations feed
-        # get_partitions and would otherwise burn through the Admin API's
-        # 50-requests-per-hour budget.
+        # Per-instance caches for the workspace/dataset enumerations that feed
+        # get_partitions. The framework builds one connector instance per
+        # table, so these save repeat calls within a table, not across tables:
+        # each table enumerates the tenant once per sync. Set workspace_ids on
+        # large tenants to skip the enumeration entirely.
         self._workspace_ids_cache: list[str] | None = None
         self._dataset_pairs_cache: list[list[str]] | None = None
 
@@ -284,7 +302,12 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         if table_name == DATASETS:
             if self._use_admin(table_options):
                 return [{"kind": _KIND_ADMIN_DATASETS}]
-            batch = parse_int_option(table_options, "workspaces_per_partition", 10, minimum=1)
+            batch = parse_int_option(
+                table_options,
+                "workspaces_per_partition",
+                DEFAULT_WORKSPACES_PER_PARTITION,
+                minimum=1,
+            )
             return [
                 {"kind": _KIND_WORKSPACE_DATASETS, "workspace_ids": chunk}
                 for chunk in chunked(self._list_workspace_ids(table_options), batch)
@@ -303,8 +326,12 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
                 for chunk in chunked(self._list_workspace_ids(table_options), batch)
             ]
 
+        if table_name != DATASET_REFRESH_HISTORY:
+            raise ValueError(f"No partitioning defined for table {table_name!r}")
+
         # dataset_refresh_history — fan out over (workspace, dataset) pairs and
         # carry the (since, until] bounds so each executor filters identically.
+        # ``since`` already includes the lookback window.
         batch = parse_int_option(
             table_options,
             "datasets_per_partition",
@@ -315,7 +342,7 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             {
                 "kind": _KIND_REFRESHES,
                 "pairs": chunk,
-                "since": start_cursor,
+                "since": self._refresh_window_start(start_cursor, table_options),
                 "until": end_cursor,
             }
             for chunk in chunked(self._list_dataset_pairs(table_options), batch)
@@ -337,16 +364,9 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         elif kind == _KIND_ADMIN_DATASETS:
             yield from self._fetch_datasets_admin(table_options)
         elif kind == _KIND_WORKSPACE_DATASETS:
-            # Dedupe within the partition: a dataset visible from two
-            # workspaces would otherwise break the ``id`` primary key.
-            seen: set[str] = set()
-            for workspace_id in partition.get("workspace_ids") or []:
-                for row in self._fetch_datasets_for_workspace(workspace_id, table_options):
-                    dataset_id = row.get("id")
-                    if dataset_id in seen:
-                        continue
-                    seen.add(dataset_id)
-                    yield row
+            yield from self._datasets_for_workspaces(
+                partition.get("workspace_ids") or [], table_options
+            )
         elif kind == _KIND_SCAN:
             yield from self._scan_and_flatten(
                 table_name, partition.get("workspace_ids") or [], table_options
@@ -354,13 +374,12 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         elif kind == _KIND_DAX_QUERY:
             yield from self._fetch_dax_rows(table_options)
         elif kind == _KIND_REFRESHES:
-            since = partition.get("since")
-            until = partition.get("until") or self._init_time
-            for pair in partition.get("pairs") or []:
-                workspace_id, dataset_id = pair[0], pair[1]
-                yield from self._fetch_refreshes(
-                    workspace_id, dataset_id, since, until, table_options
-                )
+            yield from self._fetch_refreshes_for_pairs(
+                partition.get("pairs") or [],
+                partition.get("since"),
+                partition.get("until") or self._init_time,
+                table_options,
+            )
         else:
             raise ValueError(f"Unknown partition kind {kind!r} for table {table_name!r}")
 
@@ -385,18 +404,19 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             self._snapshot_emitted.add(table_name)
             return iter(records), {}
 
-        return self._read_refresh_history(start_offset, table_options)
+        if table_name == DATASET_REFRESH_HISTORY:
+            return self._read_refresh_history(start_offset, table_options)
+        raise ValueError(f"No read path defined for table {table_name!r}")
 
     def _read_refresh_history(
         self, start_offset: dict | None, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Append-only read of refresh history, resumable mid fan-out.
+        """Read refresh history on the driver, resumable mid fan-out.
 
-        The API has no ``since`` filter, so the (since, until] bound is applied
-        client-side on ``startTime``.  Batches are bounded by *datasets*, never
-        by truncating a dataset's response — truncation would duplicate rows on
-        an append-only table, since the next call would re-read the same
-        ``$top`` window.
+        The API has no ``since`` filter, so the (since - lookback, until] bound
+        is applied client-side on ``startTime``.  Batches are bounded by
+        *datasets*, never by truncating a dataset's response, so a dataset is
+        never half-read.
         """
         start_offset = start_offset or {}
         since = start_offset.get("cursor")
@@ -410,16 +430,29 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             return iter([]), start_offset
 
         pairs = self._list_dataset_pairs(table_options)
-        max_records = parse_int_option(table_options, "max_records_per_batch", 1000, minimum=1)
+        max_records = parse_int_option(
+            table_options,
+            "max_records_per_batch",
+            DEFAULT_MAX_RECORDS_PER_BATCH,
+            minimum=1,
+        )
+        window_start = self._refresh_window_start(since, table_options)
 
         records: list[dict] = []
         cursor_index = min(index, len(pairs))
+        first_index = cursor_index
+        denied = 0
         while cursor_index < len(pairs) and len(records) < max_records:
             workspace_id, dataset_id = pairs[cursor_index]
-            records.extend(
-                self._fetch_refreshes(workspace_id, dataset_id, since, until, table_options)
+            rows = self._fetch_refreshes_or_skip(
+                workspace_id, dataset_id, window_start, until, table_options
             )
+            if rows is None:
+                denied += 1
+            else:
+                records.extend(rows)
             cursor_index += 1
+        self._raise_if_all_denied(denied, cursor_index - first_index)
 
         if cursor_index >= len(pairs):
             end_offset = {"cursor": until, "dataset_index": 0}
@@ -447,11 +480,13 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             workspace_filter = table_options.get("workspace_filter")
             if workspace_filter:
                 params["$filter"] = workspace_filter
+            url = f"{self._base_url}/admin/groups"
             try:
-                rows = self._paginate_list(f"{self._base_url}/admin/groups", table_options, params)
-            except PowerBiAdminAccessDenied:
+                rows = self._paginate_list(url, table_options, params)
+            except PowerBiAdminAccessDenied as exc:
                 # Service principal not enabled for the Admin APIs — fall back
                 # to the workspaces it has been added to as a member.
+                self._warn_admin_fallback(url, exc, "/groups")
                 rows = None
 
         if rows is None:
@@ -486,19 +521,42 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
     # ------------------------------------------------------------------
 
     def _fetch_datasets_admin(self, table_options: dict[str, str]) -> list[dict]:
+        url = f"{self._base_url}/admin/datasets"
         try:
-            rows = self._paginate_list(f"{self._base_url}/admin/datasets", table_options)
-        except PowerBiAdminAccessDenied:
-            rows = []
-            seen: set[str] = set()
-            for workspace_id in self._list_workspace_ids(table_options):
-                for row in self._fetch_datasets_for_workspace(workspace_id, table_options):
-                    dataset_id = row.get("id")
-                    if dataset_id in seen:
-                        continue
-                    seen.add(dataset_id)
-                    rows.append(row)
+            rows = self._paginate_list(url, table_options)
+        except PowerBiAdminAccessDenied as exc:
+            self._warn_admin_fallback(url, exc, "/groups/{id}/datasets")
+            return self._datasets_for_workspaces(
+                self._list_workspace_ids(table_options), table_options
+            )
         return self._filter_datasets(rows, table_options)
+
+    def _datasets_for_workspaces(
+        self, workspace_ids: list[str], table_options: dict[str, str]
+    ) -> list[dict]:
+        """Read datasets workspace by workspace, keeping the first row per ``id``."""
+        rows: list[dict] = []
+        seen: set[str] = set()
+        for workspace_id in workspace_ids:
+            for row in self._fetch_datasets_for_workspace(workspace_id, table_options):
+                dataset_id = row.get("id")
+                if dataset_id in seen:
+                    continue
+                seen.add(dataset_id)
+                rows.append(row)
+        return rows
+
+    @staticmethod
+    def _warn_admin_fallback(url: str, exc: PowerBiAccessDenied, fallback: str) -> None:
+        logger.warning(
+            "Power BI Admin API call %s was denied with status %s; falling back to "
+            "the membership-scoped %s endpoint. Only workspaces the caller is a "
+            "member of will be read, so snapshot rows for other workspaces will be "
+            "removed from the target table.",
+            url,
+            exc.status_code,
+            fallback,
+        )
 
     def _fetch_datasets_for_workspace(
         self, workspace_id: str, table_options: dict[str, str]
@@ -530,28 +588,52 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         return out
 
     def _list_dataset_pairs(self, table_options: dict[str, str]) -> list[list[str]]:
-        """Enumerate ``[workspace_id, dataset_id]`` pairs once per instance."""
+        """Enumerate ``[workspace_id, dataset_id]`` pairs once per instance.
+
+        Always built from the membership-scoped endpoints, whatever
+        ``use_admin_api`` says: the refreshes endpoint needs workspace
+        membership, so a dataset listed by ``/admin/datasets`` in a workspace
+        the caller is not a member of could never be read. Workspaces that
+        deny the dataset listing are skipped with a warning.
+        """
         if self._dataset_pairs_cache is not None:
             return list(self._dataset_pairs_cache)
 
-        if self._use_admin(table_options):
-            rows = self._fetch_datasets_admin(table_options)
-        else:
-            rows = []
-            for workspace_id in self._list_workspace_ids(table_options):
-                rows.extend(self._fetch_datasets_for_workspace(workspace_id, table_options))
+        workspace_ids = parse_csv_option(table_options, "workspace_ids") or [
+            row["id"]
+            for row in self._paginate_list(f"{self._base_url}/groups", table_options)
+            if row.get("id")
+        ]
 
         pairs: list[list[str]] = []
-        seen: set[tuple[str, str]] = set()
-        for row in rows:
-            workspace_id, dataset_id = row.get("workspaceId"), row.get("id")
-            if not workspace_id or not dataset_id:
+        seen: set[str] = set()
+        denied: list[str] = []
+        for workspace_id in workspace_ids:
+            try:
+                rows = self._fetch_datasets_for_workspace(workspace_id, table_options)
+            except PowerBiAccessDenied as exc:
+                logger.warning(
+                    "Skipping workspace %s for dataset_refresh_history: listing its "
+                    "datasets was denied with status %s.",
+                    workspace_id,
+                    exc.status_code,
+                )
+                denied.append(workspace_id)
                 continue
-            key = (workspace_id, dataset_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            pairs.append([workspace_id, dataset_id])
+            for row in rows:
+                dataset_id = row.get("id")
+                if not dataset_id or dataset_id in seen:
+                    continue
+                seen.add(dataset_id)
+                pairs.append([workspace_id, dataset_id])
+
+        if workspace_ids and len(denied) == len(workspace_ids):
+            raise PowerBiAccessDenied(
+                f"Every workspace was denied when listing datasets for "
+                f"dataset_refresh_history ({len(denied)} workspaces). Add the "
+                f"service principal as a Member or Admin of the workspaces, or "
+                f"set 'workspace_ids' to the ones it can read."
+            )
 
         self._dataset_pairs_cache = pairs
         return list(pairs)
@@ -582,8 +664,6 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         trigger = self._client.post(
             f"{self._base_url}/admin/workspaces/getInfo",
             params={
-                "lineage": "True",
-                "datasourceDetails": "True",
                 # Both flags additionally require the tenant's metadata-scanning
                 # settings to be enabled, otherwise the scan succeeds but the
                 # schema arrays come back empty.
@@ -601,7 +681,7 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
 
     def _await_scan(self, scan_id: str, table_options: dict[str, str]) -> None:
         poll_seconds = parse_int_option(
-            table_options, "scan_poll_seconds", DEFAULT_SCAN_POLL_SECONDS, minimum=0
+            table_options, "scan_poll_seconds", DEFAULT_SCAN_POLL_SECONDS, minimum=1
         )
         timeout_seconds = parse_int_option(
             table_options,
@@ -626,9 +706,8 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
                     f"Metadata scan {scan_id} did not complete within "
                     f"{timeout_seconds}s (last status: {status or 'unknown'})"
                 )
-            if delay:
-                time.sleep(delay)
-                delay = min(delay * 2, DEFAULT_SCAN_MAX_POLL_SECONDS)
+            time.sleep(delay)
+            delay = min(delay * 2, DEFAULT_SCAN_MAX_POLL_SECONDS)
 
     def _flatten_scan_result(self, table_name: str, scan_result: dict) -> Iterator[dict]:
         """Turn the nested scan tree into flat rows for one of the three tables."""
@@ -718,6 +797,69 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
     # refresh history
     # ------------------------------------------------------------------
 
+    def _refresh_window_start(self, since: str | None, table_options: dict[str, str]) -> str | None:
+        """Move the cursor back by the lookback window (``None`` stays ``None``)."""
+        since_dt = parse_iso(since)
+        if since_dt is None:
+            return since
+        hours = parse_int_option(
+            table_options,
+            "refresh_lookback_hours",
+            DEFAULT_REFRESH_LOOKBACK_HOURS,
+            minimum=0,
+        )
+        start = since_dt - timedelta(hours=hours)
+        return start.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _fetch_refreshes_for_pairs(
+        self,
+        pairs: list,
+        since: str | None,
+        until: str | None,
+        table_options: dict[str, str],
+    ) -> Iterator[dict]:
+        """Read refreshes for each pair, skipping datasets that deny access."""
+        denied = 0
+        for pair in pairs:
+            rows = self._fetch_refreshes_or_skip(pair[0], pair[1], since, until, table_options)
+            if rows is None:
+                denied += 1
+                continue
+            yield from rows
+        self._raise_if_all_denied(denied, len(pairs))
+
+    def _fetch_refreshes_or_skip(
+        self,
+        workspace_id: str,
+        dataset_id: str,
+        since: str | None,
+        until: str | None,
+        table_options: dict[str, str],
+    ) -> list[dict] | None:
+        """``_fetch_refreshes``, or ``None`` (with a warning) when access is denied."""
+        try:
+            return self._fetch_refreshes(workspace_id, dataset_id, since, until, table_options)
+        except PowerBiAccessDenied as exc:
+            logger.warning(
+                "Skipping refresh history for dataset %s in workspace %s: denied "
+                "with status %s. The caller needs Member or Admin access on the "
+                "workspace.",
+                dataset_id,
+                workspace_id,
+                exc.status_code,
+            )
+            return None
+
+    @staticmethod
+    def _raise_if_all_denied(denied: int, attempted: int) -> None:
+        """One unreadable dataset is skipped; a batch where all were denied fails."""
+        if attempted and denied == attempted:
+            raise PowerBiAccessDenied(
+                f"Refresh history was denied for all {denied} datasets in this "
+                f"batch. Add the service principal as a Member or Admin of the "
+                f"workspaces, or set 'workspace_ids' to the ones it can read."
+            )
+
     def _fetch_refreshes(
         self,
         workspace_id: str,
@@ -726,21 +868,47 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         until: str | None,
         table_options: dict[str, str],
     ) -> list[dict]:
-        top = parse_int_option(table_options, "top", DEFAULT_REFRESH_TOP, minimum=1)
-        body = self._client.get(
-            f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/refreshes",
-            params={"$top": str(top)},
-        )
+        """Fetch one dataset's refreshes and keep those in ``(since, until]``.
 
+        The endpoint takes ``$top`` only — no ``$skip`` — so it cannot be
+        paged. When the oldest entry returned is still after ``since``, the
+        request is repeated once with ``$top`` raised to ``MAX_REFRESH_TOP``.
+        If the gap remains, Power BI no longer holds those entries and a
+        warning names the dataset.
+        """
+        top = parse_int_option(
+            table_options, "top", DEFAULT_REFRESH_TOP, minimum=1, maximum=MAX_REFRESH_TOP
+        )
+        url = f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/refreshes"
         since_dt = parse_iso(since)
         until_dt = parse_iso(until)
 
+        values = self._client.get(url, params={"$top": str(top)}).get("value") or []
+        gap = self._refresh_gap(values, since_dt)
+        if gap and len(values) >= top and top < MAX_REFRESH_TOP:
+            top = MAX_REFRESH_TOP
+            values = self._client.get(url, params={"$top": str(top)}).get("value") or []
+            gap = self._refresh_gap(values, since_dt)
+        if gap:
+            logger.warning(
+                "Refresh history for dataset %s in workspace %s may be incomplete: "
+                "the oldest of the %d entries returned started at %s, after the "
+                "stored cursor %s, and $top=%d returned no older ones. Refreshes in "
+                "between are no longer available from Power BI. Run the pipeline "
+                "more often to avoid this.",
+                dataset_id,
+                workspace_id,
+                len(values),
+                gap,
+                since,
+                top,
+            )
+
         rows = []
-        for raw in body.get("value") or []:
+        for raw in values:
             started = parse_iso(raw.get("startTime"))
             if started is None:
-                # No usable cursor: emit it only on an unbounded first read so
-                # an append-only table can never see it twice.
+                # No usable cursor: emit it only on an unbounded first read.
                 if since_dt is not None:
                     continue
             else:
@@ -753,8 +921,20 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             row["workspace_id"] = workspace_id
             row["dataset_id"] = dataset_id
             row["refreshAttempts"] = self._shape_refresh_attempts(raw.get("refreshAttempts"))
+            row["ingestion_timestamp"] = until
             rows.append(row)
         return rows
+
+    @staticmethod
+    def _refresh_gap(values: list[dict], since_dt: Any) -> str | None:
+        """Return the oldest ``startTime`` if it is after ``since``, else ``None``."""
+        if since_dt is None or not values:
+            return None
+        starts = [s for s in (parse_iso(v.get("startTime")) for v in values) if s is not None]
+        if not starts:
+            return None
+        oldest = min(starts)
+        return oldest.isoformat() if oldest > since_dt else None
 
     @staticmethod
     def _shape_refresh_attempts(attempts: Any) -> list[dict] | None:
@@ -783,11 +963,11 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
     def _fetch_dax_rows(self, table_options: dict[str, str]) -> Iterator[dict]:
         """Execute the configured DAX query and emit its rows.
 
-        Exactly one POST.  The endpoint is not pageable, accepts no range
-        filter, and costs against a 120-requests-per-minute *tenant-wide*
-        budget, so it is deliberately called once per micro-batch and never
-        fanned out; the shared Retry-After/backoff handling in the client covers
-        the 429 case.
+        Exactly one POST, never fanned out. The endpoint is not pageable,
+        takes no range filter, and is limited to 120 requests per minute per
+        user across the whole tenant; the client's Retry-After handling covers
+        429s, and pipelines with many DAX tables must budget against that
+        limit themselves.
         """
         query = str(table_options.get("dax_query") or "").strip()
         if not query:
@@ -813,21 +993,7 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             body["impersonatedUserName"] = impersonated
 
         url = f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/executeQueries"
-        try:
-            response = self._client.post(url, json_body=body)
-        except PowerBiAdminAccessDenied as exc:
-            # Not an admin endpoint, so the client's admin-fallback exception is
-            # the wrong signal here — there is nothing to fall back to. Re-raise
-            # with the causes that actually apply to executeQueries.
-            raise PowerBiApiError(
-                f"executeQueries was rejected for dataset {dataset_id} in "
-                f"workspace {workspace_id}. Check that the 'Dataset Execute "
-                f"Queries REST API' tenant setting is enabled, that the service "
-                f"principal has at least read access to the model, and note that "
-                f"the endpoint is unsupported for Azure Analysis Services-hosted "
-                f"models and for RLS/SSO-enabled models under service-principal "
-                f"auth. Underlying error: {exc}"
-            ) from exc
+        response = self._client.post(url, json_body=body)
 
         rows = self._extract_dax_rows(response)
         truncated = self._looks_truncated(rows)
@@ -938,8 +1104,9 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         """Page an OData list endpoint via ``$top``/``$skip``.
 
         The Admin list endpoints make ``$top`` mandatory and cap it at 5000;
-        paging stops as soon as a page comes back short, with ``max_pages`` as
-        a backstop against a server that ignores ``$skip``.
+        paging stops as soon as a page comes back short. Reaching ``max_pages``
+        with a full last page raises rather than return a partial list, which
+        would drop rows from a snapshot table.
         """
         page_size = parse_int_option(
             table_options,
@@ -960,9 +1127,13 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             page = body.get("value") or []
             rows.extend(page)
             if len(page) < page_size:
-                break
+                return rows
             skip += page_size
-        return rows
+        raise PowerBiApiError(
+            f"{url} returned more than {max_pages} pages of {page_size} rows. "
+            f"Raise the 'max_pages' or 'page_size' table option, or set "
+            f"'workspace_ids' to read fewer workspaces."
+        )
 
     def _use_admin(self, table_options: dict[str, str]) -> bool:
         return parse_bool_option(table_options, "use_admin_api", self._use_admin_api)

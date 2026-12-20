@@ -6,6 +6,7 @@
 # Connection Parameters
 # These are provided when creating the Unity Catalog connection.
 # ============================================================================
+display_name: Power BI Semantic Model
 connection:
   # ---------------------------------------------------------------------------
   # Authentication Methods
@@ -51,8 +52,11 @@ connection:
         pattern) via Entra ID's Resource Owner Password Credentials (ROPC)
         grant. The user needs a Power BI Pro/PPU license and access to the
         workspaces being queried. Microsoft treats ROPC as legacy, and it
-        does not support interactive challenges — the account must not have
-        MFA enabled.
+        does not support interactive challenges: it fails for any account
+        that requires MFA or is covered by a Conditional Access policy that
+        asks for one (including Security Defaults), and for federated or
+        guest accounts. Use service_principal unless you have a cloud-only
+        account excluded from MFA.
       parameters:
         - name: tenant_id
           type: string
@@ -130,6 +134,7 @@ external_options_allowlist: >
   datasets_per_partition,
   workspaces_per_partition,
   top,
+  refresh_lookback_hours,
   max_records_per_batch,
   scan_poll_seconds,
   scan_timeout_seconds,

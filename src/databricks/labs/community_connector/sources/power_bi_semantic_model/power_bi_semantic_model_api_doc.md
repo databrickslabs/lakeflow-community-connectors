@@ -79,11 +79,20 @@
   | `GET /v1.0/myorg/groups/{groupId}/datasets/{datasetId}/refreshes` | `Dataset.Read.All` or `Dataset.ReadWrite.All` | Non-admin; caller needs **Write** on the dataset for full response |
   | `POST /v1.0/myorg/groups/{groupId}/datasets/{datasetId}/executeQueries` | `Dataset.Read.All` or `Dataset.ReadWrite.All` | Non-admin; requires the "Dataset Execute Queries REST API" tenant setting enabled |
 
+- **Second supported method — `user` (master user, ROPC)**: the connector also
+  accepts `tenant_id`, `client_id`, `username` and `password` and exchanges them at
+  the same token endpoint with the Resource Owner Password Credentials grant
+  (`grant_type=password`, same `scope`). The user needs a Power BI Pro/PPU license
+  and access to the workspaces it reads. ROPC cannot answer an interactive challenge,
+  so it **fails for any account that must complete MFA** (per-user MFA, a
+  Conditional Access policy that applies to the account, or Security Defaults) and
+  for federated or guest accounts; Microsoft treats it as legacy. `client_secret`
+  takes precedence when both are given.
 - **Other supported methods (not used by this connector)**: Delegated (user) OAuth
   Authorization Code / device-code flow, and legacy ADAL user auth. The connector
-  will **not** run interactive/user-facing OAuth flows; it stores `tenant_id`,
-  `client_id`, and `client_secret` in configuration and exchanges them for an access
-  token at runtime via the client-credentials flow above.
+  will **not** run interactive (browser or device-code) OAuth flows; it exchanges
+  the stored credentials for an access token at runtime with one of the two grants
+  above.
 
 Example authenticated request (list workspaces via the admin API):
 
@@ -457,6 +466,10 @@ maps each REST resource to one Spark table as follows:
 
 **Key behavior**:
 - Returns most-recent-first; `$top` defaults to the last 60 entries if omitted.
+  `$top` is the only query parameter — there is no `$skip` or continuation token, so
+  entries older than the `$top` most recent cannot be requested. The connector
+  retries once with `$top=1000` when the oldest returned entry is still newer than
+  its cursor, then logs a warning naming the dataset if the gap remains.
 - OneDrive-triggered refreshes are excluded from the response.
 - Caller needs **write** access on the dataset (service principal as workspace
   Member or Admin satisfies this).
@@ -464,9 +477,10 @@ maps each REST resource to one Spark table as follows:
   update-in-place once a refresh entry is created and its terminal `status` is set
   (a row may transiently show `status: "Unknown"` while in progress, then later
   reappear — near the head of the list — as `Completed`/`Failed`/`Disabled`; the
-  connector should treat `requestId` as the identity and re-fetch recent history each
-  run to catch these status transitions, since strict append-only replication would
-  miss the terminal-status update for runs that were "Unknown" on a prior read).
+  connector treats `(dataset_id, requestId)` as the identity and re-fetches a
+  lookback window each run to catch these status transitions, since strict
+  append-only replication would miss the terminal-status update for runs that were
+  "Unknown" on a prior read).
 
 **High-level schema (connector view)**:
 
@@ -481,6 +495,7 @@ maps each REST resource to one Spark table as follows:
 | `endTime` | string (ISO 8601 datetime) or null | Refresh end (UTC); empty while in progress. |
 | `serviceExceptionJson` | string or null | JSON-encoded error code/details if `status = Failed`. |
 | `refreshAttempts` | array of struct or null | `{attemptId, startTime, endTime, type: Data\|Query, serviceExceptionJson, executionMetrics}` — Power BI's automatic retry attempts within one refresh request. |
+| `ingestion_timestamp` | timestamp (connector-derived) | Upper bound of the read that produced the row; orders the `cdc` merge so a later read of the same refresh wins. |
 
 **Example response** (completed refresh):
 
@@ -533,11 +548,11 @@ per-object above. Summary:
 | `dataset_columns` | `snapshot` | Same as above — full re-scan. |
 | `dataset_measures` | `snapshot` | Same as above — full re-scan. |
 | `dataset_relationships` | `snapshot` | Same as above — full re-scan. |
-| `dataset_refresh_history` | `append` | Each refresh run is an immutable, timestamped, uniquely-identified (`requestId`) event; new runs accumulate over time. Note: a small lookback window (e.g. re-fetch last N entries via `$top`) is recommended to capture terminal-status updates for runs that were `Unknown` (in-progress) on a previous read — see Known Quirks. |
+| `dataset_refresh_history` | `cdc` | Each refresh run is uniquely identified (`requestId`) and timestamped (`startTime`), but a run read while `Unknown` (in progress) changes later. The connector re-reads refreshes that started within `refresh_lookback_hours` (default 24) before the cursor and merges on `(dataset_id, requestId)`, sequenced by the connector-added `ingestion_timestamp` — see Known Quirks. |
 
-No object in this connector currently supports `cdc` or `cdc_with_deletes`: none of
-the list endpoints expose a `lastModifiedDateTime`/delta-link mechanism the way
-Microsoft Graph does. Deleted workspaces/datasets are only detectable via
+No object supports `cdc_with_deletes`, and only `dataset_refresh_history` is `cdc`:
+none of the list endpoints expose a `lastModifiedDateTime`/delta-link mechanism the
+way Microsoft Graph does. Deleted workspaces/datasets are only detectable via
 snapshot-diffing on the consumer side (the Admin `groups` endpoint does support
 `$filter=state eq 'Deleted'` to explicitly surface soft-deleted workspaces if needed
 for delete-detection, but this is not wired up as a distinct ingestion mode here).
@@ -627,6 +642,19 @@ deliberately *not* fanned out over discovered datasets/tables:
   config: a `dax_columns` option declares typed columns, and without it the row's
   columns land in a `map<string,string>` alongside the raw `row_json`.
 
+**Columns the connector adds to every `dax_query_result` row** (not part of the API
+response):
+
+| Column | Type | Meaning |
+|---|---|---|
+| `workspace_id` | string | Workspace the query ran against. |
+| `dataset_id` | string | Semantic model the query ran against. |
+| `query_hash` | string | First 16 hex chars of the SHA-256 of the whitespace-normalised `dax_query`; part of the primary key. |
+| `row_index` | long | Position of the row in the response; part of the primary key. |
+| `row_json` | string | The row object exactly as returned, JSON-encoded. |
+| `truncated` | boolean | `true` when the response reached 100,000 rows or 1,000,000 values, i.e. it was very likely truncated. |
+| `ingestion_timestamp` | timestamp | When the connector read the response. |
+
 ## **Field Type Mapping**
 
 | Power BI / REST API Type | Spark / Standard Type | Notes |
@@ -677,7 +705,8 @@ deliberately *not* fanned out over discovered datasets/tables:
   read once with `status: "Unknown"` (still running) and only later, on a
   subsequent poll, show its terminal `Completed`/`Failed` status against the same
   `requestId` — pure append-only replication without periodic re-fetch of the most
-  recent window would miss this transition.
+  recent window would miss this transition. The connector handles it with a
+  lookback window and a `cdc` merge (see Ingestion Type).
 - **"Semantic model" vs. "dataset" naming**: Microsoft has been rebranding "dataset"
   to "semantic model" in product UI and newer docs, but the REST API, its object
   names (`Dataset`, `datasets`), and URL paths (`/datasets`) still use the legacy

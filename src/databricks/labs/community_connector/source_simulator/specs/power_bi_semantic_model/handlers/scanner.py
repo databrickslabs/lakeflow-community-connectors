@@ -23,18 +23,15 @@ records happened to carry in those columns.
 from __future__ import annotations
 
 import itertools
-import json
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
 from requests.models import PreparedRequest, Response
 
-from databricks.labs.community_connector.source_simulator.cassette import (
-    ResponseRecord,
-)
-from databricks.labs.community_connector.source_simulator.interceptor import (
-    response_from_record,
+from databricks.labs.community_connector.source_simulator.specs.power_bi_semantic_model.handlers._common import (  # noqa: E501  pylint: disable=line-too-long
+    json_response,
+    parse_json_body,
 )
 
 # scan id -> requested workspace ids. The simulator runs in-process, and each
@@ -56,7 +53,7 @@ def oauth_token(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # n
     before its first Power BI call, so this has to return a 200-shaped
     envelope or every read fails with UnknownEndpoint.
     """
-    return _json_response(
+    return json_response(
         prep,
         200,
         {
@@ -75,13 +72,13 @@ def oauth_token(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # n
 
 def post_workspace_info(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
     """Accept a scan request and hand back a scan ID (real API returns 202)."""
-    body = _parse_json_body(prep.body)
+    body = parse_json_body(prep.body)
     workspace_ids = [str(w) for w in (body.get("workspaces") or []) if w]
 
     scan_id = f"sim-scan-{next(_SCAN_IDS):04d}"
     _SCANS[scan_id] = workspace_ids
 
-    return _json_response(
+    return json_response(
         prep,
         202,
         {
@@ -95,7 +92,7 @@ def post_workspace_info(prep: PreparedRequest, spec: Any, corpus: Any) -> Respon
 def get_scan_status(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # noqa: ARG001
     """Report the scan as already finished so tests don't sit in a poll loop."""
     scan_id = _last_path_segment(prep.url)
-    return _json_response(
+    return json_response(
         prep,
         200,
         {
@@ -111,7 +108,7 @@ def get_scan_result(prep: PreparedRequest, spec: Any, corpus: Any) -> Response: 
     scan_id = _last_path_segment(prep.url)
     requested = _SCANS.get(scan_id) or []
 
-    return _json_response(
+    return json_response(
         prep,
         200,
         {
@@ -246,23 +243,6 @@ def _records(corpus: Any, name: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _parse_json_body(body: Any) -> dict[str, Any]:
-    if body is None:
-        return {}
-    if isinstance(body, (bytes, bytearray)):
-        try:
-            text = body.decode("utf-8")
-        except UnicodeDecodeError:
-            return {}
-    else:
-        text = str(body)
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _last_path_segment(url: str | None) -> str:
     path = urlsplit(url or "").path
     return path.rstrip("/").rsplit("/", 1)[-1] or "sim-scan-0001"
@@ -270,16 +250,3 @@ def _last_path_segment(url: str | None) -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _json_response(prep: PreparedRequest, status: int, payload: dict[str, Any]) -> Response:
-    body = json.dumps(payload, ensure_ascii=False)
-    rec = ResponseRecord(
-        status_code=status,
-        headers={"Content-Type": "application/json"},
-        body_text=body,
-        body_b64=None,
-        encoding="utf-8",
-        url=prep.url,
-    )
-    return response_from_record(rec, prep)

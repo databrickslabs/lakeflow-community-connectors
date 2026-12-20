@@ -8,6 +8,7 @@ connector to executors for partitioned reads.
 
 import hashlib
 import json
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 import requests
 
 from databricks.labs.community_connector.sources.power_bi_semantic_model.power_bi_semantic_model_schemas import (  # noqa: E501  pylint: disable=line-too-long
-    ADMIN_DENIED_STATUS_CODES,
+    ACCESS_DENIED_STATUS_CODES,
     DAX_COLUMN_TYPES,
     DAX_RESERVED_COLUMN_NAMES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -26,18 +27,31 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     RETRIABLE_STATUS_CODES,
 )
 
+logger = logging.getLogger(__name__)
 
-class PowerBiAdminAccessDenied(RuntimeError):
+
+class PowerBiApiError(RuntimeError):
+    """Raised for any non-retriable API failure."""
+
+
+class PowerBiAccessDenied(PowerBiApiError):
+    """Raised when a call is rejected with 401/403 after a token refresh.
+
+    ``status_code`` carries the HTTP status so callers can log it.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class PowerBiAdminAccessDenied(PowerBiAccessDenied):
     """Raised when an ``/admin/*`` call is rejected with 401/403.
 
     Signals that the service principal has not been enabled for the Power BI
     Admin APIs, which is the connector's cue to fall back to the
     membership-scoped (non-admin) endpoints.
     """
-
-
-class PowerBiApiError(RuntimeError):
-    """Raised for any non-retriable, non-admin-denial API failure."""
 
 
 class PowerBiClient:
@@ -120,11 +134,7 @@ class PowerBiClient:
                 "scope": POWER_BI_SCOPE,
             }
 
-        try:
-            resp = requests.post(token_url, data=payload, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise PowerBiApiError(f"Entra ID token request failed: {exc}") from exc
-
+        resp = self._post_token(token_url, payload)
         if resp.status_code != 200:
             tenant_preview = (
                 f"{self.tenant_id[:8]}..." if len(self.tenant_id or "") > 8 else "unset"
@@ -144,6 +154,26 @@ class PowerBiClient:
         )
         return self._access_token
 
+    def _post_token(self, token_url: str, payload: dict) -> Any:
+        """POST to the Entra ID token endpoint, retrying 429/5xx and network errors."""
+        backoff = INITIAL_BACKOFF_SECONDS
+        for attempt in range(MAX_RETRIES):
+            last = attempt == MAX_RETRIES - 1
+            try:
+                resp = requests.post(token_url, data=payload, timeout=self.timeout)
+            except requests.RequestException as exc:
+                if last:
+                    raise PowerBiApiError(f"Entra ID token request failed: {exc}") from exc
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+            if resp.status_code in RETRIABLE_STATUS_CODES and not last:
+                time.sleep(_retry_delay(resp, backoff))
+                backoff *= 2
+                continue
+            return resp
+        raise PowerBiApiError("Entra ID token request failed")  # pragma: no cover
+
     # -- requests --------------------------------------------------------
 
     def get(self, url: str, params: dict | None = None) -> dict:
@@ -159,11 +189,19 @@ class PowerBiClient:
         params: dict | None = None,
         json_body: dict | None = None,
     ) -> dict:
-        """Issue a request, honouring ``Retry-After`` and backing off on 5xx."""
-        backoff = INITIAL_BACKOFF_SECONDS
-        last_error = ""
+        """Issue a request, honouring ``Retry-After`` and backing off on 5xx.
 
-        for attempt in range(MAX_RETRIES):
+        Up to ``MAX_RETRIES`` attempts for network errors, 429 and 5xx. A 401
+        gets one extra attempt with a freshly minted token, which does not
+        count against that budget.
+        """
+        backoff = INITIAL_BACKOFF_SECONDS
+        attempt = 0
+        reauthenticated = False
+
+        while True:
+            attempt += 1
+            final = attempt >= MAX_RETRIES
             headers = {
                 "Authorization": f"Bearer {self.get_access_token()}",
                 "Content-Type": "application/json",
@@ -178,8 +216,7 @@ class PowerBiClient:
                     timeout=self.timeout,
                 )
             except requests.RequestException as exc:
-                last_error = str(exc)
-                if attempt == MAX_RETRIES - 1:
+                if final:
                     raise PowerBiApiError(
                         f"{method} {url} failed after {MAX_RETRIES} attempts: {exc}"
                     ) from exc
@@ -190,35 +227,46 @@ class PowerBiClient:
             if 200 <= resp.status_code < 300:
                 return _decode_json(resp)
 
-            if resp.status_code in ADMIN_DENIED_STATUS_CODES:
-                # Drop the cached token: a 401 may simply mean it expired.
-                if resp.status_code == 401:
-                    self._access_token = None
-                    self._token_expiry = None
-                raise PowerBiAdminAccessDenied(
-                    f"{method} {url} was rejected with {resp.status_code}. "
-                    f"Verify that 'Allow service principals to use Power BI APIs' "
-                    f"is enabled for this app and, for /admin endpoints, that the "
-                    f"Admin API tenant settings are on. Response: {resp.text[:300]}"
-                )
-
-            if resp.status_code in RETRIABLE_STATUS_CODES and attempt < MAX_RETRIES - 1:
-                # Power BI returns Retry-After (seconds) on 429.
-                retry_after = resp.headers.get("Retry-After")
-                try:
-                    delay = int(retry_after) if retry_after else backoff
-                except (TypeError, ValueError):
-                    delay = backoff
-                time.sleep(min(delay, 300))
-                backoff *= 2
-                last_error = f"status {resp.status_code}: {resp.text[:300]}"
+            if resp.status_code == 401 and not reauthenticated:
+                # A 401 usually means the cached token expired or was revoked:
+                # mint a new one and try once more before calling it a denial.
+                self._access_token = None
+                self._token_expiry = None
+                reauthenticated = True
+                attempt -= 1
                 continue
 
+            if resp.status_code in ACCESS_DENIED_STATUS_CODES:
+                denied_cls = PowerBiAdminAccessDenied if "/admin/" in url else PowerBiAccessDenied
+                raise denied_cls(
+                    f"{method} {url} was rejected with {resp.status_code}. "
+                    f"Verify that 'Allow service principals to use Power BI APIs' "
+                    f"is enabled for this app and that it can access this resource; "
+                    f"for /admin endpoints, that the Admin API tenant settings are "
+                    f"on. Response: {resp.text[:300]}",
+                    status_code=resp.status_code,
+                )
+
+            if resp.status_code in RETRIABLE_STATUS_CODES and not final:
+                time.sleep(_retry_delay(resp, backoff))
+                backoff *= 2
+                continue
+
+            retried = resp.status_code in RETRIABLE_STATUS_CODES
+            suffix = f" after {MAX_RETRIES} attempts" if retried else ""
             raise PowerBiApiError(
-                f"{method} {url} failed with status {resp.status_code}: {resp.text[:500]}"
+                f"{method} {url} failed{suffix} with status {resp.status_code}: {resp.text[:500]}"
             )
 
-        raise PowerBiApiError(f"{method} {url} failed after {MAX_RETRIES} attempts: {last_error}")
+
+def _retry_delay(resp: Any, backoff: float) -> float:
+    """Seconds to wait before retrying: ``Retry-After`` if present, else ``backoff``."""
+    retry_after = resp.headers.get("Retry-After")
+    try:
+        delay = int(retry_after) if retry_after else backoff
+    except (TypeError, ValueError):
+        delay = backoff
+    return min(delay, 300)
 
 
 def _decode_json(resp: Any) -> dict:
@@ -314,9 +362,8 @@ def json_encode(value: Any) -> str | None:
 def parse_dax_columns_option(table_options: dict) -> list[dict]:
     """Parse and validate the ``dax_columns`` table option.
 
-    The option is a JSON array (google_analytics_aggregated passes its
-    ``dimensions``/``metrics`` the same way) of entries describing the columns
-    the configured DAX query returns::
+    The option is a JSON array of entries describing the columns the
+    configured DAX query returns::
 
         [{"dax": "Sales[Region]",  "name": "region",       "type": "string"},
          {"dax": "[Total Amount]", "name": "total_amount", "type": "double"}]
@@ -331,20 +378,17 @@ def parse_dax_columns_option(table_options: dict) -> list[dict]:
     would otherwise surface as a silently all-null column.
     """
     raw = table_options.get("dax_columns")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+    if raw is None or not str(raw).strip():
         return []
 
-    if isinstance(raw, (list, tuple)):
-        entries: Any = list(raw)
-    else:
-        try:
-            entries = json.loads(str(raw))
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Table option 'dax_columns' is not valid JSON: {exc}. Expected a "
-                'JSON array like [{"dax": "Sales[Region]", "name": "region", '
-                '"type": "string"}].'
-            ) from exc
+    try:
+        entries = json.loads(str(raw))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Table option 'dax_columns' is not valid JSON: {exc}. Expected a "
+            'JSON array like [{"dax": "Sales[Region]", "name": "region", '
+            '"type": "string"}].'
+        ) from exc
 
     if not isinstance(entries, list):
         raise ValueError(
@@ -355,17 +399,12 @@ def parse_dax_columns_option(table_options: dict) -> list[dict]:
     specs: list[dict] = []
     seen: set[str] = set()
     for index, entry in enumerate(entries):
-        # A bare string is accepted as shorthand for a string-typed column
-        # whose Spark name matches its DAX name.
-        if isinstance(entry, str):
-            entry = {"dax": entry}
         if not isinstance(entry, dict):
             raise ValueError(
-                f"Entry {index} of 'dax_columns' must be an object or a string, "
-                f"got {type(entry).__name__}."
+                f"Entry {index} of 'dax_columns' must be an object, got {type(entry).__name__}."
             )
 
-        dax_name = str(entry.get("dax") or entry.get("dax_name") or "").strip()
+        dax_name = str(entry.get("dax") or "").strip()
         if not dax_name:
             raise ValueError(
                 f"Entry {index} of 'dax_columns' is missing the required 'dax' "

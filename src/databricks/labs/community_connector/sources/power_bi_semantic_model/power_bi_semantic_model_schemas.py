@@ -51,17 +51,19 @@ DEFAULT_SCAN_TIMEOUT_SECONDS = 600
 
 # Refresh history fan-out.
 DEFAULT_REFRESH_TOP = 60
+# The refreshes endpoint takes ``$top`` only (no ``$skip``). When the oldest
+# entry returned is still newer than the stored cursor, the request is retried
+# with a larger ``$top`` up to this ceiling before the gap is reported.
+MAX_REFRESH_TOP = 1000
+# Refreshes that started within this many hours before the stored cursor are
+# read again, so a run first seen as ``Unknown`` (in progress) is updated to
+# its final status. Rows are merged on (dataset_id, requestId).
+DEFAULT_REFRESH_LOOKBACK_HOURS = 24
 DEFAULT_DATASETS_PER_PARTITION = 20
-
-# POST /groups/{groupId}/datasets/{datasetId}/executeQueries.
-#
-# Rate limit: 120 query requests per minute per user, tenant-wide — not per
-# dataset, and an order of magnitude tighter than anything else this connector
-# calls. One configured DAX query costs exactly one request per micro-batch
-# (the endpoint is not pageable and the connector never fans it out), so the
-# shared 429/Retry-After backoff in power_bi_semantic_model_utils is sufficient;
-# no extra client-side pacing is warranted. Anyone stacking many DAX tables
-# into one pipeline has to budget against this number themselves.
+DEFAULT_WORKSPACES_PER_PARTITION = 10
+# Only used by the single-driver ``read_table`` path; partitioned reads are
+# bounded by ``datasets_per_partition`` instead.
+DEFAULT_MAX_RECORDS_PER_BATCH = 1000
 
 # Documented hard caps on a single executeQueries response (100k rows / 1M
 # values / 15 MB body). The API *truncates* silently at these boundaries and
@@ -76,10 +78,10 @@ DEFAULT_TIMEOUT_SECONDS = 60
 MAX_RETRIES = 5
 INITIAL_BACKOFF_SECONDS = 2
 RETRIABLE_STATUS_CODES = (429, 500, 502, 503, 504)
-# 401/403 on an ``/admin/*`` call means the service principal has not been
-# enabled for the Power BI Admin APIs — that is the trigger for the
-# membership-scoped fallback, not a hard failure.
-ADMIN_DENIED_STATUS_CODES = (401, 403)
+# 401/403 (after one token refresh) is an access denial. On an ``/admin/*``
+# call it means the service principal has not been enabled for the Power BI
+# Admin APIs, which triggers the membership-scoped fallback.
+ACCESS_DENIED_STATUS_CODES = (401, 403)
 
 EPOCH_ISO = "1970-01-01T00:00:00.000Z"
 
@@ -105,8 +107,9 @@ SUPPORTED_TABLES = [
     DAX_QUERY_RESULT,
 ]
 
-# Tables derived from a single Admin metadata scan (getInfo -> scanStatus ->
-# scanResult).  They share one scan per partition.
+# Tables derived from the Admin metadata scanner (getInfo -> scanStatus ->
+# scanResult). The framework builds one connector instance per table, so each
+# of these runs its own scan of the same workspaces on every sync.
 SCANNER_TABLES = (DATASET_TABLES, DATASET_COLUMNS, DATASET_MEASURES)
 
 SNAPSHOT_TABLES = (
@@ -264,6 +267,9 @@ DATASET_REFRESH_HISTORY_SCHEMA = StructType(
             ),
             True,
         ),
+        # Upper bound of the micro-batch that read this row. Later reads of
+        # the same refresh carry a later value, so it orders the merge.
+        StructField("ingestion_timestamp", TimestampType(), False),
     ]
 )
 
@@ -273,24 +279,14 @@ DATASET_REFRESH_HISTORY_SCHEMA = StructType(
 #
 # A DAX ``EVALUATE`` result is a table whose column set is defined by the query
 # the *user* configures, so unlike the six metadata tables it cannot be typed
-# ahead of time.  ``get_table_schema`` is handed ``table_options``, and the repo
-# already resolves schemas from config that way — google_analytics_aggregated
-# builds a StructType out of the user's ``dimensions``/``metrics``, and
-# google_sheets_docs returns a header-derived schema when configured and a
-# static fallback when not.  This table follows that same two-mode shape:
+# ahead of time. ``get_table_schema`` resolves it from ``table_options``:
 #
-# * ``dax_columns`` supplied  -> one properly typed Spark column per declared
-#   DAX column.  Preferred: a real StructType beats a stringly-typed map.
+# * ``dax_columns`` supplied  -> one typed Spark column per declared DAX column.
 # * ``dax_columns`` omitted   -> the fallback below, where the query's own
-#   columns live in a ``columns`` map keyed by their DAX names
-#   (``Sales[Amount]``, ``[Total Units]``, ...), as osipi's ``af_table_rows``
-#   does for user-defined AF tables.
+#   columns live in a ``columns`` map keyed by their DAX names.
 #
-# The connector deliberately does *not* execute the query at schema time to
-# infer columns (the google_sheets_docs "peek at row 1" trick).  There is no way
-# to row-limit an arbitrary user ``EVALUATE`` statement, so schema inference
-# would mean running the full query on every planning call, against a budget of
-# 120 requests/minute for the whole tenant.
+# The query is never executed at schema time: an arbitrary ``EVALUATE`` cannot
+# be row-limited, so inference would run the full query on every planning call.
 
 # Columns the connector always contributes, regardless of the DAX query.  Also
 # the reserved-name set: a declared DAX column may not collide with these.
@@ -323,19 +319,14 @@ DAX_RESERVED_COLUMN_NAMES = frozenset(
     field.name for field in DAX_IDENTITY_FIELDS + DAX_TRAILER_FIELDS
 ) | {"columns"}
 
-# Type names accepted in a ``dax_columns`` entry.  Deliberately small: DAX's own
-# result types are just text / whole number / decimal / boolean / date-time.
+# Type names accepted in a ``dax_columns`` entry (the ones README documents).
+# DAX decimal/currency values arrive as JSON numbers; declare them ``double``.
 DAX_COLUMN_TYPES = {
     "string": StringType(),
     "long": LongType(),
-    "int": LongType(),
-    "integer": LongType(),
     "double": DoubleType(),
-    "decimal": DoubleType(),
     "boolean": BooleanType(),
-    "bool": BooleanType(),
     "timestamp": TimestampType(),
-    "datetime": TimestampType(),
     "date": DateType(),
 }
 
@@ -410,9 +401,12 @@ TABLE_METADATA = {
         "ingestion_type": "snapshot",
     },
     DATASET_REFRESH_HISTORY: {
+        # cdc rather than append: a refresh first read as ``Unknown`` (in
+        # progress) is read again within the lookback window and its row is
+        # updated to the final status.
         "primary_keys": ["dataset_id", "requestId"],
-        "cursor_field": "startTime",
-        "ingestion_type": "append",
+        "cursor_field": "ingestion_timestamp",
+        "ingestion_type": "cdc",
     },
     DAX_QUERY_RESULT: {
         # A DAX result has no server-side identity — no row IDs, no modified
