@@ -5,7 +5,7 @@ Newest releases first. Versions match `version` in `sources/osipi/pyproject.toml
 ## 0.1.3 — 2026-12-17 - PATCH
 
 ### Changes
-- `pi_timeseries` no longer fails with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE` when a tag has a recorded value exactly on the run's end time. The reader now skips an empty or inverted time window, as the interpolated reader already does.
+- `pi_timeseries` no longer fails with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE` when a tag has a recorded value exactly on the run's end time. The reader now skips an empty or inverted time window without sending any request to PI, as the interpolated reader already does.
 
 ### Compatibility
 - Affects `pi_timeseries` only. The rows it writes are unchanged; runs that failed and were retried now complete the first time.

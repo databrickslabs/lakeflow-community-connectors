@@ -339,6 +339,22 @@ def test_recorded_empty_window_without_offset_returns_end_as_offset(monkeypatch,
     assert offset == {"offset": edge}
 
 
+def test_recorded_caught_up_without_tag_webids_does_not_list_points(monkeypatch):
+    """No tag_webids option: the caught-up batch must not even list points from PI."""
+    connector = OsipiLakeflowConnect(OPTIONS)  # no _resolve_tag_webids stub on purpose
+    monkeypatch.setattr(connector._client, "get_json", _should_not_call)
+    monkeypatch.setattr(connector._client, "batch_execute", _should_not_call)
+
+    start = "2026-01-01T00:00:00Z"
+    connector._init_time = parse_ts(start)
+    start_offset = {"offset": start}
+
+    records, offset = connector._read_timeseries(start_offset, {})
+
+    assert list(records) == []
+    assert offset == start_offset
+
+
 def test_recorded_value_on_run_start_second_does_not_trip_spark_offset_check(monkeypatch):
     """End to end through LakeflowStreamReader and PySpark's simple-reader wrapper.
 
