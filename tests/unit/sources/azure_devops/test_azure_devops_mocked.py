@@ -327,6 +327,20 @@ def test_workitems_ids_with_a_project_id_keeps_the_items(conn):
     assert offset["watermarks"] == {project_id: "2024-01-03T10:00:00Z"}
 
 
+def test_workitems_ids_from_an_unlisted_project_are_reported(conn, caplog):
+    """An item whose System.TeamProject isn't in the project list is kept under
+    no project; until #360, that's logged rather than dropped silently."""
+    conn.project = None
+    conn._session.get.return_value = _response(json_body={"count": 1, "value": [
+        {"id": 7, "rev": 1, "fields": {"System.TeamProject": "Elsewhere",
+                                       "System.ChangedDate": "2024-01-01T10:00:00Z"}}]})
+    with patch.object(conn, "_resolve_projects", return_value=["projA"]), \
+            caplog.at_level("WARNING"):
+        records, _ = conn._read_workitems({}, {"ids": "7"})
+    assert list(records) == []
+    assert "1 listed id(s) weren't returned under any of the 1 projects read (e.g. 7)" in caplog.text
+
+
 def test_workitems_ids_across_projects_dedupe_items_without_a_team_project(conn):
     """Items without ``System.TeamProject`` pass the project filter, so only
     the id check keeps each one from landing once per project."""
