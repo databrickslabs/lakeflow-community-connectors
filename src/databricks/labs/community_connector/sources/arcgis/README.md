@@ -25,7 +25,7 @@ ArcGIS Online and ArcGIS Enterprise.
 | `service_url` | string | Yes | Feature Service root URL. Must use `https` when `token` is set. Redirects are not followed, so use the final address | `https://services.arcgis.com/<org>/arcgis/rest/services/<name>/FeatureServer` |
 | `token` | string (secret) | No | API key or access token. Sent in the `X-Esri-Authorization` header, never in the URL. Omit for public services | `<ARCGIS_API_KEY>` |
 | `timeout` | string | No | HTTP timeout per request, in seconds. Default `30` | `60` |
-| `max_retries` | string | No | Retries for HTTP 429/500/502/503/504 and connection errors, with exponential backoff that honours `Retry-After`. Default `5` | `5` |
+| `max_retries` | string | No | Retries per request for HTTP 429/500/502/503/504, connection errors, and ArcGIS error bodies with those codes, with exponential backoff that honours `Retry-After`. All kinds count against this one limit. Default `5` | `5` |
 | `externalOptionsAllowList` | string | Yes | Table options the pipeline may pass through | `where,out_fields,return_geometry,geometry_format,out_sr,page_size,max_records_per_batch,start_date,start_objectid,lookback_ms` |
 
 `service_url` and `token` are read only from the connection. Table configuration cannot
@@ -69,7 +69,9 @@ Tables are discovered from the service root:
 | `table_<id>_<name>` | Non-spatial table | `cdc` with editor tracking in UTC, else `append` | `objectIdField` | edit date field (`cdc`) or `OBJECTID` (`append`) |
 
 `<name>` is the layer name lower-cased, with runs of non-alphanumeric characters replaced by
-`_`: layer 0 `Park Assets` becomes `layer_0_park_assets`. Group layers are skipped. Columns come
+`_`. In the simulator's sample service, layer 0 `Park Assets` becomes `layer_0_park_assets`,
+layer 1 `Trails` becomes `layer_1_trails` and table 2 `Inspections` becomes `table_2_inspections`.
+Group layers are skipped. Columns come
 from each layer's `fields`, plus a `geometry` column for layers with geometry. A table is
 found by its id, so a pipeline keeps working after the layer is renamed in ArcGIS: `layer_0`,
 `layer_0_park_assets` and `layer_0_<old name>` all read layer 0.
@@ -109,11 +111,11 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
 | `return_geometry` | `true` | Include the `geometry` column |
 | `geometry_format` | `geojson` | `geojson` or `esri` |
 | `out_sr` | native | Output spatial reference WKID, e.g. `4326` for WGS84 lon/lat |
-| `page_size` | layer's `maxRecordCount` | Rows per request; capped at the layer's `maxRecordCount` (1000 if the layer does not declare one) |
-| `max_records_per_batch` | `5000` | Rows per micro-batch. A batch ends at the first page boundary past this |
+| `page_size` | layer's `maxRecordCount` | Rows per request. Capped at the layer's `maxRecordCount`. When the layer does not declare one, the default is 1000 and a larger `page_size` is sent as is |
+| `max_records_per_batch` | `5000` | Rows per micro-batch. Each request asks only for the rows the batch still has room for |
 | `start_date` | none | `cdc` only: first run reads edits at or after this time. Epoch milliseconds or ISO-8601 (`2024-01-01`, UTC if no offset). Anything else is an error |
 | `start_objectid` | `0` | `append` only: first run reads rows with a higher `OBJECTID` |
-| `lookback_ms` | `0` | `cdc` only: each run first re-reads this many milliseconds before the checkpoint, in batches of `max_records_per_batch`. Use for services that keep client edit times (offline sync with preserved timestamps) |
+| `lookback_ms` | `0` | `cdc` only: each run first re-reads this many milliseconds before the checkpoint, in batches of `max_records_per_batch`. With `0`, an edit that a service stamps with a time before the checkpoint (offline sync that keeps client edit times) is not read until a full refresh. Set it to cover the longest offline period on such services |
 
 ### Incremental behaviour
 
@@ -193,9 +195,10 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 
 #### Troubleshooting
 
-- **`the token is invalid or expired (498)`**: generate a new token or API key and update the
-  connection's `token`.
-- **`the service requires a token (499)`**: the service is secured; set `token` on the connection.
+- **`the token is invalid or expired`** (ArcGIS code 498): generate a new token or API key and
+  update the connection's `token`.
+- **`the service requires a token`** (ArcGIS code 499): the service is secured; set `token` on the
+  connection.
 - **HTTP 429 or 5xx after retries**: the service is throttling or unavailable. Schedule less
   often or raise `max_retries`.
 - **`was last read as append and is now cdc`** (or the reverse): editor tracking was turned on or
@@ -214,6 +217,8 @@ then add the others. Large geometries make rows heavy, so lower `max_records_per
 - Deletes are not captured (see Supported Objects).
 - Date fields are read as UTC. A layer with a non-UTC `dateFieldsTimeReference` is read as
   `append`, because its local edit times cannot be compared with a run's start time.
+- A layer whose edit date field is `esriFieldTypeTimestampOffset` is read as `append`. Only
+  `esriFieldTypeDate` edit dates are used as a `cdc` cursor.
 - `cdc` needs edit dates reported to the second or finer; a layer that reports more coarsely fails
   with a clear error.
 - On `append` tables in Enterprise geodatabases, a row committed late with a lower `OBJECTID`

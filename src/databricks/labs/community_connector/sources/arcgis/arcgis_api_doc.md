@@ -57,7 +57,8 @@ Group layers are skipped because they hold no features of their own.
 | `table_<id>_<name>` | Non-spatial table records | `GET /<service>/FeatureServer/<id>/query` | `cdc` if the table has editor tracking and UTC dates, else `append` |
 
 `<name>` is the layer name lower-cased, with runs of non-alphanumeric characters
-replaced by `_` (for example `Park Assets` becomes `layer_0_park_assets`).
+replaced by `_`. The simulator's sample service has `layer_0_park_assets` (`Park Assets`),
+`layer_1_trails` (`Trails`) and `table_2_inspections` (`Inspections`).
 
 **Out of scope for this version**: feature attachments
 (`/<id>/<feature_id>/attachments`) and related-table relationships.
@@ -349,7 +350,7 @@ Beyond Feature Service, other ArcGIS REST APIs that may be useful for data inges
 
 - **Pagination limits**: `maxRecordCount` varies by server configuration (typically 1000-2000)
 - **Date format**: Dates are returned as epoch milliseconds, not ISO strings; where clauses need `TIMESTAMP '...'` literals
-- **Time zones**: date fields are UTC unless the layer sets `dateFieldsTimeReference`; the connector assumes UTC
+- **Time zones**: date fields are UTC unless the layer sets `dateFieldsTimeReference`. A layer with a non-UTC `dateFieldsTimeReference` is read as `append`
 - **Geometry formats**: Can be Esri JSON or GeoJSON depending on `f` parameter
 - **Null geometry**: Some features may have null geometry (valid for tables or incomplete data)
 - **Editor tracking**: `last_edited_date` only available if editor tracking is enabled on the layer

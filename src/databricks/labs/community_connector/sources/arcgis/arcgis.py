@@ -292,6 +292,11 @@ class _Layer:
     geometry_column: Optional[str]
 
 
+def _adapter_retries(response: requests.Response) -> int:
+    """How many times the session's adapter already retried this request."""
+    return len(getattr(getattr(response.raw, "retries", None), "history", None) or ())
+
+
 class _CappedRetry(Retry):
     """urllib3 1.26, still allowed by ``requests>=2.31``, does not cap ``Retry-After``,
     so ``Retry-After: 3600`` could hold one request for hours."""
@@ -301,10 +306,15 @@ class _CappedRetry(Retry):
         return None if wait is None else min(wait, _RETRY_WAIT_CAP_S)
 
     def sleep(self, response=None):
-        status = getattr(response, "status", None)
+        wait = self.get_retry_after(response) if response is not None else None
+        if wait is None:
+            wait = self.get_backoff_time()
+        last = self.history[-1] if self.history else None
         logger.warning(
-            "ArcGIS request failed%s; retrying (%s retries left)",
-            f" with HTTP {status}" if status else "",
+            "ArcGIS request to %s failed (%s); retrying in %s s (%s retries left)",
+            last.url.split("?")[0] if last and last.url else "the service",
+            f"HTTP {last.status}" if last and last.status else (last.error if last else "error"),
+            wait,
             self.total,
         )
         super().sleep(response)
@@ -364,6 +374,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         # Upper bounds fixed for the life of this instance (one trigger).
         self._init_time = int(datetime.now(timezone.utc).timestamp() * 1000)
         self._drained_checkpoint = self._init_time - _SAFETY_LAG_MS
+        self._drained_position = _Position("edits", None, self._drained_checkpoint)
         self._oid_ceilings: dict[int, Optional[int]] = {}
         self._lookback_applied: set[str] = set()
 
@@ -464,15 +475,15 @@ class ArcgisLakeflowConnect(LakeflowConnect):
     ) -> tuple[Iterator[dict], dict]:
         """Keyset read over (edit date, OBJECTID), capped at the instance start time.
 
-        The offset is exact: ``{"phase": "edits", "cursor": <ms>, "oid": <id or null>}``
-        (see ``_Position``). Dates are only compared with ``>=`` / ``<``, never
-        ``=``: ArcGIS stores edit dates more precisely than its JSON reports
-        them, so equality on a reported value can match nothing. Each run
-        reads edits before its own start time and a drained read ends at
-        exactly that time, so consecutive runs cover time with no gap. A
-        first run without ``start_date`` also reads rows whose edit date is
-        null (data loaded before editor tracking was enabled) in an initial
-        ``"nulls"`` phase.
+        The offset is exact: ``{"mode": "cdc", "phase": "edits", "cursor": <ms>,
+        "oid": <id or null>}`` (see ``_Position``). Dates are only compared with
+        ``>=`` / ``<``, never ``=``: ArcGIS stores edit dates more precisely than
+        its JSON reports them, so equality on a reported value can match nothing.
+        Each run queries edits before its own start time, and a drained read
+        checkpoints ``_SAFETY_LAG_MS`` before that start, so the next run reads
+        the last minute again. A first run without ``start_date`` also reads rows
+        whose edit date is null (data loaded before editor tracking was enabled)
+        in an initial ``"nulls"`` phase.
 
         ``lookback_ms`` (off by default) re-reads a window before the
         checkpoint once per connector instance, on its first call for the
@@ -489,13 +500,9 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         )
         if lookback:
             read_from = _Position("edits", None, start.edit_ms - settings.lookback_ms)
-        elif start.edit_ms is not None and (
-            start.edit_ms >= self._init_time
-            or (start.oid is None and start.edit_ms >= self._drained_checkpoint)
-        ):
-            # Caught up for this run. A scan position at or past the drained
-            # checkpoint was reached by draining; reading again would only find
-            # the safety window, which the next run reads.
+        elif start == self._drained_position:
+            # Only a drained read returns this position, so every other one
+            # reads on, and a run always ends at the drained checkpoint.
             return iter([]), start_offset
         self._lookback_applied.add(table_name)
 
@@ -562,8 +569,6 @@ class ArcgisLakeflowConnect(LakeflowConnect):
           higher OBJECTID, ordered by OBJECTID alone. Rows that share a
           reported time can differ below it, so only OBJECTID gives a stable
           order there.
-
-        A drained scan ends at the run's start time.
         """
         edit, oid = layer.edit_field, layer.oid_field
         cap = f"{edit} < {_sql_timestamp(self._init_time)}"
@@ -574,7 +579,10 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                     f" AND {edit} < {_sql_timestamp(pos.edit_ms + _BUCKET_MS)}"
                     f" AND {oid} > {pos.oid} AND {cap}"
                 )
-                features, more = self._query_page(layer, settings, where, f"{oid} ASC")
+                features, more = self._query_page(
+                    layer, settings, where, f"{oid} ASC",
+                    settings.max_records_per_batch - len(records),
+                )
                 for feature in features:
                     attributes = self._attributes(feature)
                     if attributes[oid] <= pos.oid:
@@ -586,9 +594,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                     pos = _Position("edits", attributes[oid], pos.edit_ms)
                     records.append(self._to_record(layer, settings, feature, attributes))
                 if not more:
-                    pos = _Position(
-                        "edits", None, min(pos.edit_ms + _BUCKET_MS, self._init_time)
-                    )
+                    pos = _Position("edits", None, pos.edit_ms + _BUCKET_MS)
                 continue
 
             lower = (
@@ -598,10 +604,10 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             )
             features, more = self._query_page(
                 layer, settings, f"({settings.where}) AND {lower} AND {cap}",
-                f"{edit} ASC, {oid} ASC",
+                f"{edit} ASC, {oid} ASC", settings.max_records_per_batch - len(records),
             )
             if not features:
-                return _Position("edits", None, self._drained_checkpoint)
+                return self._drained_position
             # A cut-off page re-reads its last reported time as a bucket, so a
             # backfill costs about two requests per page.
             rows = [(feature, self._attributes(feature)) for feature in features]
@@ -615,7 +621,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                 if not more or attributes[edit] < last_ms:
                     records.append(self._to_record(layer, settings, feature, attributes))
             if not more:
-                return _Position("edits", None, self._drained_checkpoint)
+                return self._drained_position
             pos = _Position("edits", -1, last_ms)
         return pos
 
@@ -646,7 +652,10 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             if len(records) >= settings.max_records_per_batch and pos.key() != start.key():
                 return records, pos, False
             page_start = pos
-            features, more = self._query_page(layer, settings, where_for(pos), order_by)
+            features, more = self._query_page(
+                layer, settings, where_for(pos), order_by,
+                settings.max_records_per_batch - len(records),
+            )
             for feature in features:
                 attributes = self._attributes(feature)
                 pos = advance(pos, attributes)
@@ -664,13 +673,15 @@ class ArcgisLakeflowConnect(LakeflowConnect):
     # HTTP
     # ------------------------------------------------------------------
 
-    def _query_page(
-        self, layer: _Layer, settings: TableSettings, where: str, order_by: str
+    def _query_page(  # pylint: disable=too-many-arguments
+        self, layer: _Layer, settings: TableSettings, where: str, order_by: str, rows_left: int
     ) -> tuple[list[dict], bool]:
         """Run one ``/query`` call. Returns ``(features, more_available)``."""
         page_size = settings.page_size or layer.page_size_cap or DEFAULT_PAGE_SIZE
         if layer.page_size_cap:
             page_size = min(page_size, layer.page_size_cap)
+        if rows_left > 0:
+            page_size = min(page_size, rows_left)
         params = {
             "where": where,
             "outFields": self._out_fields(layer, settings),
@@ -698,18 +709,20 @@ class ArcgisLakeflowConnect(LakeflowConnect):
 
         HTTP 429 and 5xx are retried by the session's adapter. ArcGIS also reports
         server errors such as a query timeout as HTTP 200 with ``{"error": {"code": 504}}``,
-        which the adapter cannot see, so those codes are retried here with the same
-        ``max_retries`` limit. Redirects are not followed: the token header would go
+        which the adapter cannot see, so those codes are retried here. Both kinds of
+        retry spend one ``max_retries`` budget per call. Redirects are not followed: the token header would go
         with them to whatever host the ``Location`` names.
         """
         query = {"f": "json", **(params or {})}
-        for attempt in range(self._max_retries + 1):
+        retries_left, attempt = self._max_retries, 0
+        while True:
             try:
                 response = self._session.get(
                     url, params=query, timeout=self._timeout, allow_redirects=False
                 )
             except requests.RequestException as exc:
                 raise RuntimeError(f"ArcGIS request to {url} failed: {exc}") from exc
+            retries_left -= _adapter_retries(response)
             if response.is_redirect:
                 raise RuntimeError(
                     f"ArcGIS request to {url} was redirected (HTTP {response.status_code}) to "
@@ -729,11 +742,12 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             if not error:
                 return body
             code = error.get("code")
-            if code in RETRY_STATUS_CODES and attempt < self._max_retries:
+            if code in RETRY_STATUS_CODES and retries_left > 0:
                 wait = min(2**attempt, _RETRY_WAIT_CAP_S)
+                retries_left, attempt = retries_left - 1, attempt + 1
                 logger.warning(
-                    "ArcGIS returned error %s from %s; retrying in %s s (attempt %s of %s)",
-                    code, url, wait, attempt + 1, self._max_retries,
+                    "ArcGIS request to %s failed (error %s); retrying in %s s (%s retries left)",
+                    url, code, wait, retries_left,
                 )
                 time.sleep(wait)
                 continue
@@ -747,7 +761,6 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                 f"ArcGIS error from {url}: {code} {error.get('message')}"
                 + (f" ({details})" if details else "")
             )
-        raise AssertionError("unreachable: the last attempt returns or raises")
 
     # ------------------------------------------------------------------
     # Metadata

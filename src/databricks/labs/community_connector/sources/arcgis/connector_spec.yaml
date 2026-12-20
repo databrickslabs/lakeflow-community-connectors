@@ -28,8 +28,10 @@ connection:
       type: string
       required: false
       description: >
-        Retries for HTTP 429, 500, 502, 503 and 504 and for connection errors,
-        with exponential backoff that honours ``Retry-After``. Default 5.
+        Retries per request for HTTP 429, 500, 502, 503 and 504, connection
+        errors, and ArcGIS error bodies with those codes, with exponential
+        backoff that honours ``Retry-After``. All count against this one
+        limit. Default 5.
 
 # Per-table options the pipeline may pass through.
 external_options_allowlist: "where,out_fields,return_geometry,geometry_format,out_sr,page_size,max_records_per_batch,start_date,start_objectid,lookback_ms"

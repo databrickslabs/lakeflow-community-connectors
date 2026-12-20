@@ -19,7 +19,10 @@ import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from types import SimpleNamespace
+
 import pytest
+import requests
 import responses
 
 from databricks.labs.community_connector.source_simulator.specs.arcgis.handlers.feature_service import (  # noqa: E501
@@ -34,9 +37,9 @@ SERVICE_URL = "https://services.example.com/arcgis/rest/services/Parks/FeatureSe
 BULK_EDIT_MS = 1736899200123  # shared by Park Assets rows 3-14 in the corpus
 
 
-def _drain(connector, table, options, max_calls=50):
+def _drain(connector, table, options, max_calls=50, start=None):
     """Call read_table until the offset stops changing. Returns (rows, offsets)."""
-    offset, rows, offsets = {}, [], []
+    offset, rows, offsets = start or {}, [], []
     for _ in range(max_calls):
         records, new_offset = connector.read_table(table, offset, options)
         rows.extend(records)
@@ -104,9 +107,11 @@ class TestArcgisConnector(LakeflowConnectTests):
         assert sorted(oids) == list(range(1, 25))
         assert len(oids) == len(set(oids))
         # The first two batches both end inside the bulk edit: same cursor,
-        # growing OBJECTID tiebreaker. The old cursor stopped moving here.
-        assert offsets[0] == {"mode": "cdc", "phase": "edits", "cursor": BULK_EDIT_MS, "oid": 6}
-        assert offsets[1] == {"mode": "cdc", "phase": "edits", "cursor": BULK_EDIT_MS, "oid": 10}
+        # growing OBJECTID tiebreaker. The first batch holds the two null-date
+        # rows and two bulk-edit rows, as pages ask only for the rows the batch
+        # has room for.
+        assert offsets[0] == {"mode": "cdc", "phase": "edits", "cursor": BULK_EDIT_MS, "oid": 4}
+        assert offsets[1] == {"mode": "cdc", "phase": "edits", "cursor": BULK_EDIT_MS, "oid": 8}
 
     def test_cdc_sub_millisecond_dates_read_every_row(self):
         """Inspections emulates ArcGIS Online: rows 4-7 share a reported
@@ -199,7 +204,8 @@ def _page_queries(calls):
 
 def _fake_service(rows, info, *, server_info=None, on_query=None):
     """Register a one-layer service. ``server_info`` is what the server pages by
-    when it differs from what the layer metadata advertises."""
+    when it differs from what the layer metadata advertises. ``on_query(body,
+    params)`` returns the body the server sends instead."""
     calls = []
     responses.add(
         responses.GET,
@@ -213,7 +219,7 @@ def _fake_service(rows, info, *, server_info=None, on_query=None):
         params = {k: v[-1] for k, v in parse_qs(urlsplit(request.url).query).items()}
         body = run_query(rows, server_info or info, params)
         if on_query:
-            body = on_query(body)
+            body = on_query(body, params)
         return 200, {}, json.dumps(body)
 
     responses.add_callback(responses.GET, re.compile(re.escape(f"{HOST_URL}/0/query")), query)
@@ -288,7 +294,7 @@ def test_reviewer_case_server_limit_below_request_geojson(edit_tracking):
     GeoJSON reports exceededTransferLimit only under ``properties``."""
     info = _layer_info(maxrec=None, edit_tracking=edit_tracking)
 
-    def only_properties_flag(body):
+    def only_properties_flag(body, _params):
         body.pop("exceededTransferLimit", None)
         return body
 
@@ -392,13 +398,16 @@ def test_lookback_rereads_window_once_per_instance():
 
 
 @responses.activate
-def test_checkpoint_past_run_start_skips_the_query():
-    calls = _fake_service(_rows(3, edit_ms=1700000000000), _layer_info())
+def test_checkpoint_past_run_start_moves_back_to_the_drained_checkpoint():
+    _fake_service(_rows(3, edit_ms=1700000000000), _layer_info())
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
     ahead = {"mode": "cdc", "phase": "edits", "cursor": connector._init_time + 1, "oid": 7}
     records, offset = connector.read_table("layer_0_assets", ahead, {})
-    assert list(records) == [] and offset == ahead
-    assert calls == []
+    assert list(records) == []
+    assert offset == {"mode": "cdc", "phase": "edits",
+                      "cursor": connector._drained_checkpoint, "oid": None}
+    records, again = connector.read_table("layer_0_assets", offset, {})
+    assert list(records) == [] and again == offset
 
 
 @responses.activate
@@ -477,7 +486,7 @@ def test_error_body_retries_stop_at_max_retries(monkeypatch):
 @responses.activate
 def test_query_error_body_raises_instead_of_reading_as_empty():
     _fake_service(_rows(3, edit_ms=1700000000000), _layer_info(),
-                  on_query=lambda body: {"error": {"code": 400, "message": "Unable to complete operation."}})
+                  on_query=lambda body, _params: {"error": {"code": 400, "message": "Unable to complete operation."}})
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
     with pytest.raises(RuntimeError, match="400 Unable to complete operation"):
         connector.read_table("layer_0_assets", {}, {})
@@ -662,8 +671,9 @@ def test_full_lookback_batch_ending_at_the_checkpoint_keeps_reading():
     )
     _fake_service(rows, _layer_info(maxrec=5))
     connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
-    offset = {"mode": "cdc", "phase": "edits", "cursor": checkpoint, "oid": None}
-    options = {"lookback_ms": "60000", "max_records_per_batch": "4"}
+    # The lookback batch fills (rows 1-4, then 5 and 6) exactly at this offset.
+    offset = {"mode": "cdc", "phase": "edits", "cursor": checkpoint, "oid": 6}
+    options = {"lookback_ms": "60000", "max_records_per_batch": "6"}
     seen = []
     for _ in range(10):
         records, new = connector.read_table("layer_0_assets", offset, options)
@@ -671,7 +681,7 @@ def test_full_lookback_batch_ending_at_the_checkpoint_keeps_reading():
         if new == offset:
             break
         offset = new
-    assert {5, 6, 7, 8, 9} <= set(seen)
+    assert {7, 8, 9} <= set(seen)
 
 
 @responses.activate
@@ -681,13 +691,78 @@ def test_checkpoint_never_passes_the_run_start():
     _fake_service(_rows(3, edit_ms=just_before_start), _layer_info(maxrec=2))
     _, offset = connector.read_table("layer_0_assets", {}, {"max_records_per_batch": "3"})
     assert offset["cursor"] <= connector._init_time
+    _, offsets = _drain(connector, "layer_0_assets", {"max_records_per_batch": "3"})
+    assert offsets[-1] == {"mode": "cdc", "phase": "edits",
+                           "cursor": connector._drained_checkpoint, "oid": None}
+
+
+@responses.activate
+def test_checkpoint_inside_the_last_minute_reads_to_the_run_start():
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    start = connector._init_time - 50_000
+    rows = [
+        {"attributes": {"OBJECTID": i, "Name": "late", "EditDate": start + i * 5_000},
+         "geometry": None}
+        for i in range(1, 8)
+    ]
+    _fake_service(rows, _layer_info())
+    offset = {"mode": "cdc", "phase": "edits", "cursor": start, "oid": None}
+    got, offsets = _drain(connector, "layer_0_assets", {"max_records_per_batch": "2"}, start=offset)
+    assert sorted(r["OBJECTID"] for r in got) == list(range(1, 8))
+    assert offsets[-1] == {"mode": "cdc", "phase": "edits",
+                           "cursor": connector._drained_checkpoint, "oid": None}
+
+
+def _ignoring_where(rows, info, order_by):
+    """A server that drops ``where`` on queries ordered by ``order_by``."""
+    def on_query(body, params):
+        if params.get("orderByFields") == order_by:
+            return run_query(rows, info, {**params, "where": "1=1"})
+        return body
+    return on_query
+
+
+@responses.activate
+def test_append_read_stops_when_the_service_ignores_where():
+    rows, info = _rows(5), _layer_info(edit_tracking=False)
+    _fake_service(rows, info, on_query=_ignoring_where(rows, info, "OBJECTID ASC"))
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    options = {"max_records_per_batch": "2"}
+    _, offset = connector.read_table("layer_0_assets", {}, options)
+    with pytest.raises(RuntimeError, match="do not advance the keyset"):
+        connector.read_table("layer_0_assets", offset, options)
+
+
+@responses.activate
+def test_cdc_bucket_read_stops_when_the_service_ignores_where():
+    rows, info = _rows(5, edit_ms=1700000000000), _layer_info(maxrec=2)
+    _fake_service(rows, info, on_query=_ignoring_where(rows, info, "OBJECTID ASC"))
+    with pytest.raises(RuntimeError, match="returned OBJECTID 1 after 2"):
+        ArcgisLakeflowConnect({"service_url": HOST_URL}).read_table(
+            "layer_0_assets", {}, {"start_date": "1700000000000"}
+        )
+
+
+@responses.activate
+def test_cdc_dates_reported_coarser_than_a_second_raise():
+    """The layer stores 30 s more than it reports, so a scan from a later time
+    returns rows that appear to be before it."""
+    info = {**_layer_info(), "_simulator_sub_ms_dates": True}
+    rows = _rows(3, edit_ms=1700000000000)
+    for row in rows:
+        row["_sub_ms"] = 30_000
+    _fake_service(rows, info)
+    with pytest.raises(RuntimeError, match="more coarsely than 1000 ms"):
+        ArcgisLakeflowConnect({"service_url": HOST_URL}).read_table(
+            "layer_0_assets", {}, {"start_date": str(1700000000000 + 10_000)}
+        )
 
 
 @responses.activate
 def test_append_read_stops_although_rows_keep_arriving():
     rows = _rows(5)
 
-    def insert_a_row(body):
+    def insert_a_row(body, _params):
         rows.append({"attributes": {"OBJECTID": 100 + len(rows), "Name": "new"}, "geometry": None})
         return body
 
@@ -703,6 +778,40 @@ def test_retry_after_is_capped_at_a_minute():
     for header, expected in (("3600", 60), ("5", 5)):
         response = HTTPResponse(body=b"", headers={"Retry-After": header}, status=429)
         assert retry.get_retry_after(response) == expected
+
+
+def test_adapter_and_error_body_retries_share_one_budget(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    connector = ArcgisLakeflowConnect({"service_url": HOST_URL, "max_retries": "3"})
+    gets = []
+
+    def busy(*_args, **_kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"error": {"code": 503, "message": "busy"}}'
+        # The first request already used one adapter retry.
+        response.raw = SimpleNamespace(retries=SimpleNamespace(history=("503",) if not gets else ()))
+        gets.append(response)
+        return response
+
+    monkeypatch.setattr(connector._session, "get", busy)
+    with pytest.raises(RuntimeError, match="503 busy"):
+        connector.list_tables()
+    assert len(gets) == 3
+
+
+def test_transport_retry_warning_names_the_url_and_wait(monkeypatch, caplog):
+    from urllib3.response import HTTPResponse
+    monkeypatch.setattr("urllib3.util.retry.time.sleep", lambda s: None)
+    retry = ArcgisLakeflowConnect({"service_url": HOST_URL})._session.get_adapter(HOST_URL).max_retries
+    response = HTTPResponse(body=b"", headers={"Retry-After": "7"}, status=503)
+    retry = retry.increment(method="GET", url="/arcgis/rest/services/x/FeatureServer/0/query?where=1%3D1",
+                            response=response)
+    with caplog.at_level("WARNING", logger="databricks.labs.community_connector.sources.arcgis.arcgis"):
+        retry.sleep(response)
+    message = caplog.records[-1].getMessage()
+    assert "/FeatureServer/0/query failed (HTTP 503); retrying in 7 s" in message
+    assert "where=" not in message
 
 
 @responses.activate
