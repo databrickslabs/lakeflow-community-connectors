@@ -75,7 +75,7 @@ _LOG = logging.getLogger(__name__)
 # survives being copied into a workspace or merged into a single file, where
 # package metadata isn't available. Must equal `version` in pyproject.toml; a
 # unit test enforces that. Answers "which version is my pipeline running?"
-CONNECTOR_VERSION = "1.0.1"
+CONNECTOR_VERSION = "1.0.2"
 
 DEFAULT_MAX_RECORDS_PER_BATCH = 5000
 

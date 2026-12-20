@@ -115,6 +115,24 @@ class RestampingTruncated(Restamping):
     drop_last = True
 
 
+class DerivedKey(_Fake):
+    """The key is derived, so it isn't in the raw corpus: completeness can only
+    compare distinct counts."""
+
+    primary_keys = ["derived"]
+    keep = 3
+
+    def read_table(self, table, start, options):
+        if start:
+            return iter([]), dict(start)
+        rows = ROWS[: self.keep]
+        return iter({**r, "derived": f"d{r['id']}"} for r in rows), {"n": len(rows)}
+
+
+class DerivedKeyTruncated(DerivedKey):
+    keep = 2
+
+
 class _Harness(LakeflowConnectTests):
     """Not collected (no Test prefix); configured per test."""
 
@@ -181,6 +199,68 @@ def test_offset_advance_reuses_the_termination_drain(harness):
     assert connector.calls == calls
 
 
+def test_cached_termination_result_still_fails_a_non_advancing_connector(harness):
+    # The offset check reads the result test_read_terminates cached for this
+    # class; that cached result must carry the failure, not a pass.
+    class CountingNotAdvancing(NotAdvancing):
+        def read_table(self, table, start, options):
+            self.calls += 1
+            return super().read_table(table, start, options)
+
+    connector = CountingNotAdvancing()
+    first = harness(connector)
+    first.test_read_terminates()
+    assert connector.calls > 0
+    calls = connector.calls
+    second = type(first)()
+    second.connector, second.table_configs = connector, {}
+    _fails(second.test_read_offset_advances_with_records, "did not advance")
+    assert connector.calls == calls  # answered from the cache
+
+
+class MutatesStartInPlace(_Fake):
+    """Advances by editing the start offset it was given and returning it.
+    Spark serializes the start after read() returns, so it sees no advance."""
+
+    def read_table(self, table, start, options):
+        n = start.get("n", 0)
+        if n >= len(ROWS):
+            return iter([]), start
+        start["n"] = n + 2
+        return iter(ROWS[n:n + 2]), start
+
+
+def test_in_place_edit_of_the_start_offset_is_caught(harness):
+    _fails(harness(MutatesStartInPlace()).test_read_offset_advances_with_records,
+           "did not advance")
+
+
+def test_exempt_table_that_passes_live_is_not_reported(harness, monkeypatch):
+    # A small live account may not have data at the exempted boundary.
+    monkeypatch.setattr(test_suite, "_resolve_env_mode_for_simulator", lambda _src: test_suite.MODE_LIVE)
+    harness(Good(), offset_advance_exempt_tables=frozenset({"items"})).test_read_offset_advances_with_records()
+
+
+def test_drain_error_result_is_cached_for_the_offset_check(harness):
+    """A drain that hits its cap still records what it saw, so the offset
+    check doesn't read the table again (a live run would repeat every call)."""
+    class Counting(NeverConverges):
+        calls = 0
+
+        def read_table(self, table, start, options):
+            Counting.calls += 1
+            return super().read_table(table, start, options)
+
+    connector = Counting()
+    first = harness(connector)
+    _fails(first.test_read_terminates, "did not converge")
+    calls = Counting.calls
+    second = type(first)()
+    second.connector, second.table_configs = connector, {}
+    second.test_read_offset_advances_with_records()
+    assert Counting.calls == calls
+
+
 def test_exemption_covers_a_known_violation(harness):
     harness(NotAdvancing(), offset_advance_exempt_tables=frozenset({"items"})).test_read_offset_advances_with_records()
 
@@ -231,6 +311,40 @@ def test_snapshot_is_read_once_from_none(harness):
     _fails(harness(SnapshotFirstPageOnly()).test_read_drains_full_corpus, r"returned 2 of the 3 distinct keys")
 
 
+def test_exempt_table_with_no_records_warns_instead_of_now_passing(harness):
+    # A table with no rows can't show either way, so its entry isn't flagged.
+    h = harness(Empty(), offset_advance_exempt_tables=frozenset({"items"}))
+    with pytest.warns(UserWarning, match="read no records for it, so there was nothing to check"):
+        h.test_read_offset_advances_with_records()
+
+
+def test_exempt_empty_drain_warns_instead_of_now_passing(harness):
+    h = harness(Empty(), completeness_exempt_tables=frozenset({"items"}))
+    with pytest.warns(UserWarning, match="nothing to check"):
+        h.test_read_drains_full_corpus()
+
+
+class PagedSnapshotOptIn(_Fake):
+    """A snapshot that pages across calls and opts in to offset-following, as
+    production reads it with read_whole_table."""
+
+    ingestion_type = "snapshot"
+
+    def batch_read_follows_offsets(self, table, options):
+        return True
+
+    def read_table(self, table, start, options):
+        if start is None:
+            return iter(ROWS[:2]), {"page": 1}
+        if start == {"page": 1}:
+            return iter(ROWS[2:]), {"page": 2}
+        return iter([]), dict(start)
+
+
+def test_opted_in_paged_snapshot_is_drained_like_production(harness):
+    harness(PagedSnapshotOptIn()).test_read_drains_full_corpus()
+
+
 def test_empty_drain_is_not_checked_but_warns(harness):
     with pytest.warns(UserWarning, match="completeness not checked"):
         harness(Empty()).test_read_drains_full_corpus()
@@ -252,7 +366,7 @@ def test_nonempty_listing_still_catches_truncation(harness):
 
 def test_nonempty_listing_for_an_unknown_table_is_reported(harness):
     h = harness(Good(), nonempty_drain_tables=frozenset({"ghost"}))
-    _fails(h.test_read_drains_full_corpus, r"nonempty_drain_tables names tables .* \['ghost'\]")
+    _fails(h.test_read_drains_full_corpus, r"nonempty_drain_tables lists tables .* \['ghost'\]")
 
 
 # ------------------------------------------------------------- termination
@@ -270,6 +384,14 @@ def test_drain_cap_is_an_error_not_a_partial_pass(harness):
 def _corpus_with_parent(tmp_path):
     rows = [{**r, "parent": "corpus"} for r in ROWS]
     (tmp_path / "items.json").write_text(json.dumps(rows))
+
+
+def test_derived_key_falls_back_to_counts_and_catches_truncation(harness):
+    _fails(harness(DerivedKeyTruncated()).test_read_drains_full_corpus, "counts were compared")
+
+
+def test_derived_key_full_drain_passes_the_count_check(harness):
+    harness(DerivedKey()).test_read_drains_full_corpus()
 
 
 def test_restamped_key_fails_without_an_override(harness, tmp_path):
@@ -344,6 +466,17 @@ def test_delete_path_is_drained_in_simulate_mode(harness):
     connector = WithDeletes()
     harness(connector).test_read_offset_advances_with_records()
     assert connector.delete_calls > 0
+
+
+class DeletesNotAdvancing(WithDeletes):
+    def read_table_deletes(self, table, start, options):
+        self.delete_calls += 1
+        return iter([{"id": "gone"}]), dict(start or {})
+
+
+def test_delete_path_that_does_not_advance_fails(harness):
+    _fails(harness(DeletesNotAdvancing()).test_read_offset_advances_with_records,
+           r"read_table_deletes[\s\S]*did not advance")
 
 
 def test_delete_path_makes_no_live_calls(harness, monkeypatch):

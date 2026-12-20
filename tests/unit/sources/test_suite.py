@@ -76,6 +76,16 @@ class _DrainError(Exception):
 # the value is the violation message, or None when every batch advanced.
 _OFFSET_ADVANCE_FROM_TERMINATION: Dict[tuple, Optional[str]] = {}
 
+def _did_not_advance(records, start_json: str, end_json: str) -> bool:
+    """The offset-advance rule shared by the termination and offset checks: a
+    call that returned records must not return its start offset."""
+    return bool(records) and end_json == start_json
+
+
+# Returned by a check's per-table validator when the read produced no records,
+# so there was nothing to check (neither a pass nor a failure).
+_NOTHING_CHECKED = "<no records to check>"
+
 
 class LakeflowConnectTests:
     """Base test class for LakeflowConnect connectors.
@@ -717,7 +727,67 @@ class LakeflowConnectTests:
         if errors:
             pytest.fail("\n\n".join(errors))
 
-    def _validate_termination(self, table: str) -> Optional[str]:
+    def test_snapshot_batch_read_is_complete(self):
+        """A batch read of a snapshot table returns the whole table.
+
+        A snapshot apply deletes every row the batch read does not return.
+        By default the batch read calls ``read_table`` once from ``None``, so a
+        snapshot table whose next call (from the returned offset) yields rows
+        the first call did not is losing them: it must return
+        ``batch_read_follows_offsets(...) == True``. Re-reading the same rows
+        from the offset is fine. A table that opts in is read the way the
+        framework reads it and must not return a primary key twice.
+        """
+        from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+            read_whole_table,
+        )
+
+        tables = [
+            t for t in self._non_partitioned_tables() if self._ingestion_type(t) == "snapshot"
+        ]
+        if not tables:
+            pytest.skip("No non-partitioned snapshot tables")
+        errors = []
+        for table in tables:
+            opts = self._opts(table)
+            pks = self.connector.read_table_metadata(table, opts).get("primary_keys") or []
+
+            def key(record, pks=pks):
+                if pks:
+                    return tuple(json.dumps(record.get(pk), sort_keys=True, default=str) for pk in pks)
+                return json.dumps(record, sort_keys=True, default=str)
+
+            try:
+                if self.connector.batch_read_follows_offsets(table, opts):
+                    keys = [key(r) for r in read_whole_table(self.connector, table, opts)]
+                    if len(keys) != len(set(keys)):
+                        errors.append(
+                            f"[{table}] Batch read that follows offsets returned a primary key "
+                            "more than once.\n"
+                            "  Fix: return each row on exactly one page."
+                        )
+                    continue
+                first, offset = self.connector.read_table(table, None, opts)
+                first_keys = {key(r) for r in first}
+                if offset is None or offset == {}:
+                    continue
+                more, _ = self.connector.read_table(table, offset, opts)
+                missed = {key(r) for r in more} - first_keys
+                if missed:
+                    errors.append(
+                        f"[{table}] read_table(None) returned offset {offset!r}, and the next "
+                        f"call returned {len(missed)} row(s) the first call did not. A batch "
+                        "read calls read_table once, so those rows would be deleted by the "
+                        "snapshot apply.\n"
+                        "  Fix: return True from batch_read_follows_offsets() for this table, "
+                        "or return the whole table from read_table(None)."
+                    )
+            except Exception as e:
+                errors.append(f"[{table}] Snapshot batch-read check error: {e}")
+        if errors:
+            pytest.fail("\n\n".join(errors))
+
+    def _validate_termination(self, table: str) -> Optional[str]:  # pylint: disable=too-many-return-statements,too-many-branches
         """Loop read_table feeding the offset back until two consecutive
         calls return the same offset. Returns error string or None.
 
@@ -726,8 +796,8 @@ class LakeflowConnectTests:
         are otherwise opaque to the framework — this helper does not
         impose any ordering on them.
         """
-        prev_json: Optional[str] = None
         advance_err: Optional[str] = None
+        any_records = False
         try:
             for i, start_json, records, offset, end_json in self._drain_read_offsets(table):
                 if i == 0 and offset is None:
@@ -742,15 +812,22 @@ class LakeflowConnectTests:
                     return None  # Snapshot — nothing else to test.
                 # Record the offset-advance result from these same calls so
                 # test_read_offset_advances_with_records can reuse it.
-                if advance_err is None and records and end_json == start_json:
+                any_records = any_records or bool(records)
+                if advance_err is None and _did_not_advance(records, start_json, end_json):
                     advance_err = self._offset_not_advanced(table, "read_table", i, end_json)
-                if prev_json is not None and end_json == prev_json:
-                    _OFFSET_ADVANCE_FROM_TERMINATION[(type(self), table)] = advance_err
-                    return None  # Converged.
-                prev_json = end_json
         except _DrainError as e:
+            # Cache what these calls showed too, so the offset-advance check
+            # doesn't re-read the table (a live run would repeat every call).
+            _OFFSET_ADVANCE_FROM_TERMINATION[(type(self), table)] = (
+                advance_err or (None if any_records else _NOTHING_CHECKED)
+            )
             return str(e)
-        return None  # Unreachable: the drain raises when it hits the cap.
+        # The drain returns only once the offsets converge (it raises at its
+        # cap), so this is the converged result.
+        _OFFSET_ADVANCE_FROM_TERMINATION[(type(self), table)] = (
+            advance_err or (None if any_records else _NOTHING_CHECKED)
+        )
+        return None
 
     def _drain_read_offsets(
         self, table: str, read_fn: Optional[Callable] = None, consume_all: bool = False
@@ -774,11 +851,15 @@ class LakeflowConnectTests:
         """
         read_fn = read_fn or self.connector.read_table
         name = getattr(read_fn, "__name__", "read_table")
-        offset: Any = {}
-        start_json = json.dumps(offset, sort_keys=True)
+        next_start_json = json.dumps({}, sort_keys=True)
         prev_end: Optional[str] = None
         for i in range(self.read_termination_max_iterations):
-            result = read_fn(table, offset, self._opts(table))
+            # Spark passes a fresh copy of the saved offset, serializes the
+            # start after read() returns and the end before it reads the
+            # iterator, so an in-place edit of either is seen as Spark sees it.
+            start = json.loads(next_start_json)
+            result = read_fn(table, start, self._opts(table))
+            start_json = json.dumps(start, sort_keys=True)
             if not isinstance(result, tuple) or len(result) != 2:
                 raise _DrainError(
                     f"[{table}] {name} call {i + 1} returned "
@@ -786,7 +867,6 @@ class LakeflowConnectTests:
                     f"  Fix: {name}() must return (iterator, offset_dict)."
                 )
             iterator, offset = result
-            records = self._consume(iterator, consume_all=consume_all)
             if offset is not None and not isinstance(offset, dict):
                 raise _DrainError(
                     f"[{table}] Offset must be dict or None, got {type(offset).__name__}."
@@ -798,19 +878,21 @@ class LakeflowConnectTests:
                     f"[{table}] Offset not JSON-serializable: {e}\n"
                     "  Fix: Use only strings/numbers/booleans/None in the offset dict."
                 ) from e
+            records = self._consume(iterator, consume_all=consume_all)
             yield i, start_json, records, offset, end_json
             if prev_end is not None and end_json == prev_end:
                 return
             prev_end = end_json
-            start_json = end_json
+            next_start_json = end_json
         raise _DrainError(
             f"[{table}] {name} did not converge in "
             f"{self.read_termination_max_iterations} iterations "
             f"(last offset: {prev_end}).\n"
             f"  Fix: {name}() must eventually return the same offset it was "
-            "given; Trigger.AvailableNow termination depends on this. If the "
-            "table legitimately needs more calls, raise "
-            "read_termination_max_iterations on the test class."
+            "given; Trigger.AvailableNow termination depends on this. The usual "
+            "cause is a missing init-time cap (skip records modified after the "
+            "connector started). Only if the table legitimately needs more "
+            "calls, raise read_termination_max_iterations on the test class."
         )
 
     def _run_with_exemptions(
@@ -844,7 +926,21 @@ class LakeflowConnectTests:
                     f"  Fix: the connector raised while being read for {check}. "
                     f"A crash is never covered by {attr}."
                 )
+            if err is _NOTHING_CHECKED:
+                if table in exempt:
+                    warnings.warn(
+                        f"[{table}] is listed in {attr}, but {check} read no records "
+                        "for it, so there was nothing to check.",
+                        stacklevel=2,
+                    )
+                continue
             if table in exempt and not crashed:
+                if not err and (
+                    _resolve_env_mode_for_simulator(self.simulator_source) != MODE_SIMULATE
+                ):
+                    # Exempted bugs often show only when the source has data at
+                    # the boundary; a small live account can't prove a fix.
+                    continue
                 if not err:
                     errors.append(
                         f"[{table}] is listed in {attr} but now passes {check}.\n"
@@ -901,21 +997,25 @@ class LakeflowConnectTests:
             err = _OFFSET_ADVANCE_FROM_TERMINATION[key]
         else:
             err = self._first_offset_not_advanced(table, self.connector.read_table)
-        if err:
+        if err and err is not _NOTHING_CHECKED:
             return err
         if (
             self._ingestion_type(table) == "cdc_with_deletes"
             and hasattr(self.connector, "read_table_deletes")
             and _resolve_env_mode_for_simulator(self.simulator_source) == MODE_SIMULATE
         ):
-            return self._first_offset_not_advanced(table, self.connector.read_table_deletes)
-        return None
+            deletes = self._first_offset_not_advanced(table, self.connector.read_table_deletes)
+            if deletes is not _NOTHING_CHECKED:
+                return deletes
+        return err
 
     def _first_offset_not_advanced(self, table: str, read_fn: Callable) -> Optional[str]:
+        any_records = False
         for i, start_json, records, _offset, end_json in self._drain_read_offsets(table, read_fn):
-            if records and end_json == start_json:
+            any_records = any_records or bool(records)
+            if _did_not_advance(records, start_json, end_json):
                 return self._offset_not_advanced(table, read_fn.__name__, i, end_json)
-        return None
+        return None if any_records else _NOTHING_CHECKED
 
     @staticmethod
     def _offset_not_advanced(table: str, name: str, i: int, end_json: str) -> str:
@@ -952,8 +1052,10 @@ class LakeflowConnectTests:
         fields that aren't in the raw corpus (so keys can't be compared) does
         it fall back to comparing distinct counts.
 
-        Snapshot tables are read once from a ``None`` offset, as production
-        reads them; incremental tables are drained from ``{}``.
+        Snapshot tables are read as production reads them: once from a ``None``
+        offset, or across pages with ``read_whole_table`` when
+        ``batch_read_follows_offsets`` is true. Incremental tables are drained
+        from ``{}``.
 
         Simulate mode only, and only for tables whose corpus file is named
         after the table. An empty drain isn't checked (the default read
@@ -981,7 +1083,7 @@ class LakeflowConnectTests:
             unknown = sorted(set(getattr(self, attr)) - set(tables))
             if unknown:
                 errors.append(
-                    f"{attr} names tables the completeness check doesn't "
+                    f"{attr} lists tables that the completeness check doesn't "
                     f"run on: {unknown}.\n  Fix: correct or remove those entries."
                 )
         if errors:
@@ -1043,7 +1145,18 @@ class LakeflowConnectTests:
                 )
 
         seen = set()
-        if meta.get("ingestion_type") == "snapshot":
+        follows = getattr(self.connector, "batch_read_follows_offsets", None)
+        if meta.get("ingestion_type") == "snapshot" and follows and follows(table, self._opts(table)):
+            # An opted-in snapshot table is read the way production reads it,
+            # across pages, so a multi-page table isn't reported as truncated.
+            from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+                read_whole_table,
+            )
+
+            seen.update(
+                _key(_as_dict(r)) for r in read_whole_table(self.connector, table, self._opts(table))
+            )
+        elif meta.get("ingestion_type") == "snapshot":
             # Production reads a snapshot table once, from a None offset.
             result = self.connector.read_table(table, None, self._opts(table))
             if not isinstance(result, tuple) or len(result) != 2:
@@ -1073,7 +1186,7 @@ class LakeflowConnectTests:
                 "for this table.",
                 stacklevel=2,
             )
-            return None
+            return _NOTHING_CHECKED
 
         keyable = bool(pks) and all(
             isinstance(r, dict) and all(k in r for k in pks) for r in corpus
@@ -1086,8 +1199,9 @@ class LakeflowConnectTests:
                 f"(corpus e.g. {sorted(expected)[:2]}, drained e.g. {sorted(seen)[:2]}).\n"
                 "  Fix: the connector is returning different records than the corpus "
                 "holds. If it rewrites a key field by design (e.g. stamps the parent "
-                "ID it iterated), the corpus keys can't be compared: add the table to "
-                "completeness_exempt_tables with that reason."
+                "ID it iterated), list the key fields it passes through unchanged in "
+                "completeness_key_fields, which still catches truncation; only if none "
+                "do, add the table to completeness_exempt_tables with that reason."
             )
         if expected:
             missing = expected - seen

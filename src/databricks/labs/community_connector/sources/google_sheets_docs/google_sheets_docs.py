@@ -259,6 +259,13 @@ class GoogleSheetsDocsLakeflowConnect(LakeflowConnect):
                 meta["primary_keys"] = [headers[0]]
         return meta
 
+    def batch_read_follows_offsets(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
+        """Drive listings return one page per call, so batch reads follow pageToken."""
+        opts = self._resolve_table_options(table_name, table_options)
+        return self._resolve_effective_table(table_name, opts) in ("spreadsheets", "documents")
+
     def read_table(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
