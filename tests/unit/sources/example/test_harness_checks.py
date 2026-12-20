@@ -218,6 +218,49 @@ def test_cached_termination_result_still_fails_a_non_advancing_connector(harness
     assert connector.calls == calls  # answered from the cache
 
 
+class MutatesStartInPlace(_Fake):
+    """Advances by editing the start offset it was given and returning it.
+    Spark serializes the start after read() returns, so it sees no advance."""
+
+    def read_table(self, table, start, options):
+        n = start.get("n", 0)
+        if n >= len(ROWS):
+            return iter([]), start
+        start["n"] = n + 2
+        return iter(ROWS[n:n + 2]), start
+
+
+def test_in_place_edit_of_the_start_offset_is_caught(harness):
+    _fails(harness(MutatesStartInPlace()).test_read_offset_advances_with_records,
+           "did not advance")
+
+
+def test_exempt_table_that_passes_live_is_not_reported(harness, monkeypatch):
+    # A small live account may not have data at the exempted boundary.
+    monkeypatch.setattr(test_suite, "_resolve_env_mode_for_simulator", lambda _src: test_suite.MODE_LIVE)
+    harness(Good(), offset_advance_exempt_tables=frozenset({"items"})).test_read_offset_advances_with_records()
+
+
+def test_drain_error_result_is_cached_for_the_offset_check(harness):
+    """A drain that hits its cap still records what it saw, so the offset
+    check doesn't read the table again (a live run would repeat every call)."""
+    class Counting(NeverConverges):
+        calls = 0
+
+        def read_table(self, table, start, options):
+            Counting.calls += 1
+            return super().read_table(table, start, options)
+
+    connector = Counting()
+    first = harness(connector)
+    _fails(first.test_read_terminates, "did not converge")
+    calls = Counting.calls
+    second = type(first)()
+    second.connector, second.table_configs = connector, {}
+    second.test_read_offset_advances_with_records()
+    assert Counting.calls == calls
+
+
 def test_exemption_covers_a_known_violation(harness):
     harness(NotAdvancing(), offset_advance_exempt_tables=frozenset({"items"})).test_read_offset_advances_with_records()
 
@@ -323,7 +366,7 @@ def test_nonempty_listing_still_catches_truncation(harness):
 
 def test_nonempty_listing_for_an_unknown_table_is_reported(harness):
     h = harness(Good(), nonempty_drain_tables=frozenset({"ghost"}))
-    _fails(h.test_read_drains_full_corpus, r"nonempty_drain_tables names tables .* \['ghost'\]")
+    _fails(h.test_read_drains_full_corpus, r"nonempty_drain_tables lists tables .* \['ghost'\]")
 
 
 # ------------------------------------------------------------- termination

@@ -2253,6 +2253,17 @@ def register_lakeflow_source(spark):
                     watermarks[project] = max_changed
                     watermarks_advanced = True
 
+            if id_list and match_project:
+                missing = [i for i in id_list if i not in seen_ids]
+                if missing:
+                    # Kept under no project: their System.TeamProject isn't in the
+                    # project list (e.g. past its first page). Fixed by #360 item 9.
+                    _LOG.warning(
+                        "workitems: %d listed id(s) weren't returned under any of the %d "
+                        "projects read (e.g. %s); their project may be missing from the "
+                        "project list. Set the `project` option to read them.",
+                        len(missing), len(projects), ", ".join(missing[:5]),
+                    )
             if not watermarks_advanced and not selection_changed:
                 # No change: an empty batch with the same offset converges.
                 return iter([]), start_offset

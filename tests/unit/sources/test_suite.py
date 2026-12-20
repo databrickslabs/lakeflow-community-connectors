@@ -816,6 +816,11 @@ class LakeflowConnectTests:
                 if advance_err is None and _did_not_advance(records, start_json, end_json):
                     advance_err = self._offset_not_advanced(table, "read_table", i, end_json)
         except _DrainError as e:
+            # Cache what these calls showed too, so the offset-advance check
+            # doesn't re-read the table (a live run would repeat every call).
+            _OFFSET_ADVANCE_FROM_TERMINATION[(type(self), table)] = (
+                advance_err or (None if any_records else _NOTHING_CHECKED)
+            )
             return str(e)
         # The drain returns only once the offsets converge (it raises at its
         # cap), so this is the converged result.
@@ -846,11 +851,15 @@ class LakeflowConnectTests:
         """
         read_fn = read_fn or self.connector.read_table
         name = getattr(read_fn, "__name__", "read_table")
-        offset: Any = {}
-        start_json = json.dumps(offset, sort_keys=True)
+        next_start_json = json.dumps({}, sort_keys=True)
         prev_end: Optional[str] = None
         for i in range(self.read_termination_max_iterations):
-            result = read_fn(table, offset, self._opts(table))
+            # Spark passes a fresh copy of the saved offset, serializes the
+            # start after read() returns and the end before it reads the
+            # iterator, so an in-place edit of either is seen as Spark sees it.
+            start = json.loads(next_start_json)
+            result = read_fn(table, start, self._opts(table))
+            start_json = json.dumps(start, sort_keys=True)
             if not isinstance(result, tuple) or len(result) != 2:
                 raise _DrainError(
                     f"[{table}] {name} call {i + 1} returned "
@@ -858,7 +867,6 @@ class LakeflowConnectTests:
                     f"  Fix: {name}() must return (iterator, offset_dict)."
                 )
             iterator, offset = result
-            records = self._consume(iterator, consume_all=consume_all)
             if offset is not None and not isinstance(offset, dict):
                 raise _DrainError(
                     f"[{table}] Offset must be dict or None, got {type(offset).__name__}."
@@ -870,19 +878,21 @@ class LakeflowConnectTests:
                     f"[{table}] Offset not JSON-serializable: {e}\n"
                     "  Fix: Use only strings/numbers/booleans/None in the offset dict."
                 ) from e
+            records = self._consume(iterator, consume_all=consume_all)
             yield i, start_json, records, offset, end_json
             if prev_end is not None and end_json == prev_end:
                 return
             prev_end = end_json
-            start_json = end_json
+            next_start_json = end_json
         raise _DrainError(
             f"[{table}] {name} did not converge in "
             f"{self.read_termination_max_iterations} iterations "
             f"(last offset: {prev_end}).\n"
             f"  Fix: {name}() must eventually return the same offset it was "
-            "given; Trigger.AvailableNow termination depends on this. If the "
-            "table legitimately needs more calls, raise "
-            "read_termination_max_iterations on the test class."
+            "given; Trigger.AvailableNow termination depends on this. The usual "
+            "cause is a missing init-time cap (skip records modified after the "
+            "connector started). Only if the table legitimately needs more "
+            "calls, raise read_termination_max_iterations on the test class."
         )
 
     def _run_with_exemptions(
@@ -925,6 +935,12 @@ class LakeflowConnectTests:
                     )
                 continue
             if table in exempt and not crashed:
+                if not err and (
+                    _resolve_env_mode_for_simulator(self.simulator_source) != MODE_SIMULATE
+                ):
+                    # Exempted bugs often show only when the source has data at
+                    # the boundary; a small live account can't prove a fix.
+                    continue
                 if not err:
                     errors.append(
                         f"[{table}] is listed in {attr} but now passes {check}.\n"
@@ -1067,7 +1083,7 @@ class LakeflowConnectTests:
             unknown = sorted(set(getattr(self, attr)) - set(tables))
             if unknown:
                 errors.append(
-                    f"{attr} names tables the completeness check doesn't "
+                    f"{attr} lists tables that the completeness check doesn't "
                     f"run on: {unknown}.\n  Fix: correct or remove those entries."
                 )
         if errors:
