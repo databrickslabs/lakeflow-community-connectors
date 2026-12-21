@@ -55,7 +55,7 @@ def redact_url(url: str) -> str:
     return _KEY_SEGMENT.sub(rf"\g<1>{_REDACTED}", url) if url else url
 
 
-def _scrub(text: str, url: str) -> str:
+def scrub_key(text: str, url: str) -> str:
     """Remove the API key embedded in ``url`` from ``text``."""
     match = _KEY_SEGMENT.search(url or "")
     if not match or not text:
@@ -156,19 +156,19 @@ def api_call(
         session, method, url, label=label, params=params, json_body=json_body, headers=headers
     )
     if resp.status_code in AUTH_ERROR_STATUS_CODES:
-        body = _scrub(resp.text[:500], url)
+        body = scrub_key(resp.text[:500], url)
         raise RuntimeError(
             f"Alchemy rejected the credentials for {label} ({resp.status_code}). "
             "Check the 'api_key' connection option, and that the app has this "
             f"API and network enabled. Response: {body}"
         )
     if resp.status_code >= 400:
-        body = _scrub(resp.text[:500], url)
+        body = scrub_key(resp.text[:500], url)
         raise RuntimeError(f"Alchemy API error for {label}: {resp.status_code} {body}")
     try:
         return resp.json()
     except ValueError as exc:
-        body = _scrub(resp.text[:200], url)
+        body = scrub_key(resp.text[:200], url)
         raise RuntimeError(f"Alchemy API returned non-JSON for {label}: {body!r}") from exc
 
 

@@ -270,6 +270,8 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/assets/tokens/by-address
 | `data.tokens[].error` | string\|null | Error for this token entry, if any |
 | `data.pageKey` | string\|null | Pagination cursor; `null` when no more pages |
 
+**Partial results:** for very large wallets the Portfolio endpoints can return HTTP 200 with a top-level `error` next to `data`, describing per-network failures (seen live on exchange hot wallets; the shape is not documented). The connector raises on a non-null `error`, naming the table, because a snapshot read of an incomplete page would delete the missing rows.
+
 **Pagination:** `pageKey`-based cursor pagination. Pass the returned `pageKey` as the `pageKey` body parameter in the next request. Repeat until `pageKey` is null.
 
 **Primary key:** `(address, network, tokenAddress)` — note `tokenAddress` is `null` for native tokens, so use a composite that treats null as a sentinel (e.g., `"NATIVE"`).

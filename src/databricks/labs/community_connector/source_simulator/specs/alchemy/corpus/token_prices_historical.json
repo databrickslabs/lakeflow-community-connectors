@@ -5,7 +5,7 @@
     "address": "whiskey--pk0",
     "currency": "quebec-363",
     "value": "bravo-642",
-    "timestamp": "2024-01--pk0",
+    "timestamp": "2024-01-01T00:00:00Z",
     "marketCap": "hotel-565",
     "totalVolume": "bravo-829"
   },
@@ -15,7 +15,7 @@
     "address": "mike-783-pk1",
     "currency": "india-826",
     "value": "bravo-155",
-    "timestamp": "2024-01--pk1",
+    "timestamp": "2024-01-02T00:00:00Z",
     "marketCap": "foxtrot-842",
     "totalVolume": "whiskey-573"
   },
@@ -25,7 +25,7 @@
     "address": "uniform--pk2",
     "currency": "sierra-291",
     "value": "hotel-662",
-    "timestamp": "2024-01--pk2",
+    "timestamp": "2024-01-03T00:00:00Z",
     "marketCap": "victor-577",
     "totalVolume": "hotel-433"
   },
@@ -35,7 +35,7 @@
     "address": "yankee-9-pk3",
     "currency": "hotel-892",
     "value": "xray-999",
-    "timestamp": "2024-01--pk3",
+    "timestamp": "2024-01-04T00:00:00Z",
     "marketCap": "sierra-317",
     "totalVolume": "hotel-846"
   },
@@ -45,7 +45,7 @@
     "address": "hotel-64-pk4",
     "currency": "whiskey-633",
     "value": "echo-710",
-    "timestamp": "2024-01--pk4",
+    "timestamp": "2024-01-05T00:00:00Z",
     "marketCap": "charlie-136",
     "totalVolume": "lima-612"
   }

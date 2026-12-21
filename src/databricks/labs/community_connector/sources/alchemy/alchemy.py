@@ -57,6 +57,7 @@ from databricks.labs.community_connector.sources.alchemy.alchemy_utils import (
     parse_int_option,
     parse_networks,
     require_option,
+    scrub_key,
 )
 
 
@@ -78,6 +79,13 @@ _HISTORICAL_INTERVAL_DAYS = {"5m": 7, "1h": 30, "1d": 365}
 _HISTORICAL_POINTS_PER_DAY = {"5m": 288, "1h": 24, "1d": 1}
 _DEFAULT_INTERVAL = "1d"
 NFTS_DEFAULT_PAGE_SIZE = 100
+# getNFTsForOwner serves at most 100 NFTs per page.
+NFTS_MAX_PAGE_SIZE = 100
+
+# Tables a batch read pages across ``read_table`` calls for.
+INCREMENTAL_TABLES = frozenset(
+    name for name, meta in TABLE_METADATA.items() if meta["ingestion_type"] != "snapshot"
+)
 
 
 def _interval(table_options: dict[str, str]) -> str:
@@ -134,6 +142,56 @@ def _historical_windows_per_batch(table_options: dict[str, str], days_per_window
     points_per_day = _HISTORICAL_POINTS_PER_DAY[_interval(table_options)]
     points_per_window = max(1, days_per_window * points_per_day)
     return max(1, _historical_max_records(table_options) // points_per_window)
+
+
+def _historical_selector(table_options: dict[str, str]) -> tuple[str | None, str | None]:
+    """The ``(symbol, contract_address)`` pair; exactly one must be set.
+
+    With both set the request would go by symbol while rows were
+    labelled with the contract address, so the pair is rejected.
+    """
+    symbol = table_options.get("symbol")
+    address = table_options.get("contract_address")
+    if symbol and address:
+        raise ValueError(
+            "token_prices_historical takes either 'symbol' or 'contract_address' "
+            "in table_options, not both"
+        )
+    if not symbol and not address:
+        raise ValueError(
+            "token_prices_historical requires either 'symbol' or "
+            "'contract_address' in table_options"
+        )
+    return symbol, address
+
+
+def _require_start_before_end_time(table_options: dict[str, str]) -> None:
+    """Raise when ``start_time`` is not before ``end_time`` (both given).
+
+    Such a range has nothing to read, so a run would quietly save no
+    offset and the table would stay empty.
+    """
+    start = _parse_iso(table_options.get("start_time"))
+    end = _parse_iso(table_options.get("end_time"))
+    if start is not None and end is not None and start >= end:
+        raise ValueError(
+            "token_prices_historical start_time must be before end_time, got "
+            f"{table_options.get('start_time')!r} / {table_options.get('end_time')!r}"
+        )
+
+
+def _nfts_page_size(table_options: dict[str, str]) -> int:
+    """``page_size`` for ``nfts_by_wallet``, capped at the API's 100."""
+    size = parse_int_option(table_options, "page_size", NFTS_DEFAULT_PAGE_SIZE)
+    if size > NFTS_MAX_PAGE_SIZE:
+        _LOG.warning(
+            "nfts_by_wallet page_size=%d is more than the API maximum of %d; using %d",
+            size,
+            NFTS_MAX_PAGE_SIZE,
+            NFTS_MAX_PAGE_SIZE,
+        )
+        return NFTS_MAX_PAGE_SIZE
+    return size
 
 
 def _require_time_range(start: str | None, end: str | None) -> None:
@@ -291,6 +349,15 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     # SupportsPartitionedStream
     # ================================================================== #
 
+    def batch_read_follows_offsets(self, table_name: str, table_options: dict[str, str]) -> bool:
+        """A batch read of an incremental table pages across ``read_table`` calls.
+
+        Each call stops at ``max_records_per_batch``, so one call from
+        ``None`` would return only the first batch.  Snapshot tables
+        return the whole table in one call.
+        """
+        return table_name in INCREMENTAL_TABLES
+
     def is_partitioned(self, table_name: str) -> bool:
         """Only ``token_prices_historical`` benefits from partitioning.
 
@@ -322,6 +389,8 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             # raise, as ``get_partitions`` does, so a wrong call surfaces.
             raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
+        _historical_selector(table_options)
+        _require_start_before_end_time(table_options)
         end = _earlier_of(self._resolve_end_time(table_options), self._init_ts)
         cursor = (start_offset or {}).get("cursor")
         start = cursor or self._resolve_start_time(table_options)
@@ -336,9 +405,14 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         days = _historical_partition_days(table_options)
         windows = _split_time_range_into_partitions(start, end, days, include_start=True)
         max_windows = _historical_windows_per_batch(table_options, days)
-        if len(windows) > max_windows:
-            return {"cursor": windows[max_windows - 1]["end"]}
-        return {"cursor": end}
+        offset = {"cursor": windows[max_windows - 1]["end"] if len(windows) > max_windows else end}
+        if not cursor:
+            # A first batch saves where it starts.  With no ``start_time``
+            # the start depends on the init time, so a batch replayed by a
+            # later instance would otherwise plan a later start and skip
+            # the points in between.
+            offset["start"] = start
+        return offset
 
     def get_partitions(
         self,
@@ -376,7 +450,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             # its point was already emitted.
             include_start = not start
             if not start:
-                start = self._resolve_start_time(table_options)
+                start = (end_offset or {}).get("start") or self._resolve_start_time(table_options)
             end = (end_offset or {}).get("cursor", self._init_ts)
 
         # An unparseable bound would give no partitions while the offset
@@ -676,7 +750,8 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """
         table = "token_prices_historical"
         end_offset = self.latest_offset(table, table_options, start_offset)
-        # An offset holds only ``cursor``, so comparing it is enough.
+        # A first batch's offset also holds ``start``; the cursor alone
+        # says whether anything new was planned.
         if end_offset.get("cursor") == (start_offset or {}).get("cursor"):
             return iter([]), start_offset
         rows = [
@@ -708,9 +783,17 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             table_options, start_time=start_time, end_time=end_time
         ):
             stamp = _parse_iso(rec.get("timestamp"))
-            if stamp is not None and stamp > init_dt:
+            if stamp is None:
+                # ``timestamp`` is the cursor and part of the key; a point
+                # without one cannot be capped, deduplicated or keyed.
+                raise RuntimeError(
+                    "Alchemy returned a token_prices_historical point without a "
+                    f"parseable timestamp ({rec.get('timestamp')!r}) between "
+                    f"{start_time} and {end_time}."
+                )
+            if stamp > init_dt:
                 continue
-            if not start_inclusive and stamp is not None and stamp <= start_dt:
+            if not start_inclusive and stamp <= start_dt:
                 continue
             rows.append(rec)
         return rows
@@ -729,21 +812,15 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             "interval": _interval(table_options),
             "withMarketData": _with_market_data(table_options),
         }
-        symbol = table_options.get("symbol")
-        address = table_options.get("contract_address")
+        symbol, address = _historical_selector(table_options)
         if symbol:
             body["symbol"] = symbol
-        elif address:
+        else:
             # ``network`` is connection-level — Databricks strips
             # table-level overrides — so the selector pair is the
             # connection-level network plus a per-call contract_address.
             body["network"] = self._default_network
             body["address"] = address
-        else:
-            raise ValueError(
-                "token_prices_historical requires either 'symbol' or "
-                "'contract_address' in table_options"
-            )
 
         url = self._prices_url("token_prices_historical")
         page = api_call(
@@ -817,7 +894,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             params: dict[str, Any] = {
                 "owner": wallet,
                 "withMetadata": "true",
-                "pageSize": parse_int_option(table_options, "page_size", NFTS_DEFAULT_PAGE_SIZE),
+                "pageSize": _nfts_page_size(table_options),
             }
             if page_key:
                 params["pageKey"] = page_key
@@ -966,6 +1043,14 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 json_body=request_body,
             )
             data = _required(page, "data", label) or {}
+            if page.get("error"):
+                # A partial result: some of the wallet's data is missing.
+                # A snapshot read of it would delete the missing rows.
+                raise RuntimeError(
+                    f"Alchemy returned a partial result for {label}: "
+                    f"{scrub_key(str(page['error']), url)}. The read stops instead "
+                    "of replacing the table with incomplete data; retry later."
+                )
             yield data
             next_key = data.get("pageKey")
             if not next_key:

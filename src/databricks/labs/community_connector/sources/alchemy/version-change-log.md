@@ -13,7 +13,7 @@ Newest releases first. Versions match `version` in `sources/alchemy/pyproject.to
 - **Renamed before release:** earlier drafts of this PR had a `wallet_transactions` table, built on Alchemy's Transaction History endpoint (`transactions/history/by-address`). It is replaced by `wallet_transfers`, built on Transfers By Wallet (`transfers/by-address`), because the old endpoint returned HTTP 500 for every wallet and network on 2026-12-09. `wallet_transactions` was never released, so no pipeline needs to change.
 
 ### Compatibility
-- Requires framework `lakeflow-community-connectors>=0.1.0,<1.0`.
+- Requires framework `lakeflow-community-connectors>=0.2.0,<1.0` (batch reads of `wallet_transfers` and `token_prices_historical` follow the offsets through `batch_read_follows_offsets`, added in 0.2.0).
 
 ### Upgrade instructions
 - None.

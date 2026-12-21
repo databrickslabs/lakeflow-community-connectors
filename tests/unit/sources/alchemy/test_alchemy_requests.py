@@ -204,7 +204,7 @@ def test_historical_backfill_with_end_time_keeps_end_time_as_cursor(monkeypatch)
     later, _ = _drain(_make_connector(), TABLE, later_options, start_offset=offset)
 
     # Assert: the cursor stopped at end_time, and nothing after it was skipped.
-    assert offset == {"cursor": "2026-05-10T00:00:00+00:00"}
+    assert offset["cursor"] == "2026-05-10T00:00:00+00:00"
     stamps = [r["timestamp"] for r in first + later]
     assert len(stamps) == len(set(stamps)) == 20
     assert stamps[-1] == INIT_TS
@@ -265,7 +265,7 @@ def test_historical_default_cap_bounds_a_multi_year_streaming_batch(monkeypatch)
     end = _make_connector().latest_offset(TABLE, options, {})
 
     # Assert
-    assert end == {"cursor": "2024-01-29T00:00:00+00:00"}
+    assert end == {"cursor": "2024-01-29T00:00:00+00:00", "start": options["start_time"]}
 
 
 @pytest.mark.parametrize("bad", ["2024/01/01", "yesterday"])
@@ -503,7 +503,7 @@ def test_historical_streaming_backfill_with_end_time_then_continues(monkeypatch)
     ]
 
     # Assert
-    assert first_offsets[-1] == {"cursor": "2026-05-10T00:00:00+00:00"}
+    assert first_offsets[-1]["cursor"] == "2026-05-10T00:00:00+00:00"
     stamps = [r["timestamp"] for r in first_rows + later_rows]
     assert len(stamps) == len(set(stamps)) == 20
 
@@ -614,7 +614,7 @@ def test_read_table_uses_partition_days_for_its_windows(monkeypatch):
     _, offset = _make_connector().read_table(TABLE, {}, options)
 
     # Assert: three 1-day windows in the first batch.
-    assert offset == {"cursor": "2026-05-04T00:00:00+00:00"}
+    assert offset == {"cursor": "2026-05-04T00:00:00+00:00", "start": options["start_time"]}
 
 
 @pytest.mark.parametrize(
