@@ -232,7 +232,10 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         move. Those records overlap the previous batch, so the batch is returned
         empty and the offset is kept.
 
-        A read that starts with no offset is never emptied.
+        Limits: the check compares offsets, not records. A new record carrying
+        exactly the checkpoint cursor is also dropped, and is emitted again only
+        once a later record moves the cursor. A read that starts with no offset
+        is never emptied, so it can still end at an unchanged offset.
         """
         stalled = bool(start_offset) and next_offset == start_offset
         return (iter([]) if stalled else iter(records)), next_offset

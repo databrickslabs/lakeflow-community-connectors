@@ -1,3 +1,6 @@
+import pytest
+
+from databricks.labs.community_connector.sources.microsoft_teams import microsoft_teams as teams_module
 from databricks.labs.community_connector.sources.microsoft_teams.microsoft_teams import MicrosoftTeamsLakeflowConnect
 from tests.unit.sources.test_suite import LakeflowConnectTests
 
@@ -51,3 +54,46 @@ class TestResolveCdcBatch:
         records, final_offset = connector._resolve_cdc_batch(["m1"], start, next_offset)
         assert list(records) == []
         assert final_offset == start
+
+
+class TestLegacyReadersStalledReread:
+    """The real legacy readers, with the Graph fetches mocked, around a stalled re-read."""
+
+    CURSOR = "2026-07-24T07:59:48.941Z"
+    LATER = "2026-07-24T08:30:00.000Z"
+
+    def _read(self, monkeypatch, reader, start_offset, records, max_modified):
+        connector = MicrosoftTeamsLakeflowConnect.__new__(MicrosoftTeamsLakeflowConnect)
+        connector._init_time = "2099-01-01T00:00:00Z"
+        connector._client = object()
+        monkeypatch.setattr(teams_module, "resolve_team_channel_pairs", lambda *a, **k: [("t", "c")])
+        monkeypatch.setattr(teams_module, "_resolve_message_triples", lambda *a, **k: [("t", "c", "m")])
+
+        def fetch(*args, **kwargs):
+            return list(records), max_modified
+
+        monkeypatch.setattr(connector, "_fetch_channel_messages", fetch)
+        monkeypatch.setattr(connector, "_fetch_replies_for_message", fetch)
+        read = getattr(connector, reader)
+        batch, offset = read(start_offset, {})
+        return list(batch), offset
+
+    @pytest.mark.parametrize("reader", ["_read_messages_legacy", "_read_message_replies_legacy"])
+    def test_reread_that_cannot_advance_returns_no_records(self, monkeypatch, reader):
+        start = {"cursor": self.CURSOR}
+        batch, offset = self._read(monkeypatch, reader, start, [{"id": "m1"}], self.CURSOR)
+        assert batch == []
+        assert offset == start
+
+    @pytest.mark.parametrize("reader", ["_read_messages_legacy", "_read_message_replies_legacy"])
+    def test_read_with_a_newer_record_keeps_its_records_and_advances(self, monkeypatch, reader):
+        start = {"cursor": self.CURSOR}
+        records = [{"id": "m1"}, {"id": "m2"}]
+        batch, offset = self._read(monkeypatch, reader, start, records, self.LATER)
+        assert batch == records
+        assert offset != start
+
+    @pytest.mark.parametrize("reader", ["_read_messages_legacy", "_read_message_replies_legacy"])
+    def test_first_read_without_an_offset_keeps_its_records(self, monkeypatch, reader):
+        batch, _ = self._read(monkeypatch, reader, {}, [{"id": "m1"}], self.CURSOR)
+        assert batch == [{"id": "m1"}]
