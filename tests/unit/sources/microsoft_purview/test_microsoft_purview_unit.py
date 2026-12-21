@@ -1227,6 +1227,22 @@ class TestDataQualityTables:
         assert rec["fqn"] == _FQN
         assert len(conn._session.to("dataAssets/")) == 1
 
+    def test_a_product_without_a_domain_takes_the_queried_domain(self):
+        # prod-2 has no domain field: its scope uses the domain it was listed under.
+        def products(url, params):
+            rows = {_SUB: [{"id": _PROD, "domain": _SUB}], _DOM: [{"id": "prod-2"}]}
+            rows = rows[params["domainId"]]
+            return _Resp(json_body={"value": rows, "count": len(rows)})
+
+        conn = _dq(_routes(**{"dataProducts$": products}))
+        rows = {r["dataProductId"]: r["businessDomainId"] for r in _read(conn, "dq_rules")}
+        assert rows == {_PROD: _SUB, "prod-2": _DOM}
+        quality = f"{DEFAULT_ENDPOINT}/datagovernance/quality/business-domains"
+        assert sorted(u for u, _ in conn._session.to("/rules$")) == [
+            f"{quality}/{_DOM}/data-products/prod-2/data-assets/{_CAT}/rules",
+            f"{quality}/{_SUB}/data-products/{_PROD}/data-assets/{_CAT}/rules",
+        ]
+
     def test_an_asset_linked_by_two_products_is_looked_up_once(self):
         def products(url, params):
             rows = [{"id": p, "domain": _SUB} for p in ("prod-1", "prod-2")]
