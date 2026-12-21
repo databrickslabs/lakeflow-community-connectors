@@ -5,8 +5,9 @@ NFT API v3.  See ``alchemy_api_doc.md`` for endpoint references and
 per-table edge cases.
 
 Design rules followed by every schema below:
-- ``LongType`` everywhere an integer might exceed 32 bits (block
-  numbers, balances expressed as strings, log indices).
+- ``LongType`` for every integer (block numbers, token ``decimals``,
+  media ``size``), since some exceed 32 bits; balances stay strings
+  (see below).
 - ``StructType`` for shape-stable nested objects (token metadata,
   contract metadata, image, etc.) rather than ``MapType``.
 - ``raw.metadata`` on NFT records is the one genuinely open shape:

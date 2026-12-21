@@ -180,8 +180,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                             days (default and maximum: the interval's
                             maximum window).
         token_type        — for nft_metadata (e.g. ERC721, ERC1155).
-        collection_slug   — for nft_floor_prices, instead of
-                            contract_address.
+        collection_slug   — for nft_floor_prices, an optional OpenSea
+                            slug sent with contract_address to
+                            refine the lookup.
         max_records_per_batch
                            — admission control, honoured per microbatch
                              (wallet_transfers and token_prices_historical
@@ -309,9 +310,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``start_time`` is spread over several micro-batches.
         """
         if table_name != "token_prices_historical":
-            # Defensive; the framework should not call this for tables
-            # whose ``is_partitioned`` returns False.
-            return {"cursor": self._init_ts}
+            # The framework calls this only for partitioned tables;
+            # raise, as ``get_partitions`` does, so a wrong call surfaces.
+            raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
 
         end = _earlier_of(self._resolve_end_time(table_options), self._init_ts)
         cursor = (start_offset or {}).get("cursor")
@@ -452,8 +453,14 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 rec["address"] = rec.get("address") or wallet
                 contract = normalise_contract(rec.get("contract"))
                 rec["contract"] = contract
-                if isinstance(contract, dict) and contract.get("address"):
-                    rec["contract_address"] = contract["address"]
+                if not isinstance(contract, dict) or not contract.get("address"):
+                    # ``contract_address`` is part of the primary key, and a
+                    # wallet-level read has no request contract to fall back to.
+                    raise RuntimeError(
+                        "nft_collections_by_wallet: Alchemy returned a collection "
+                        f"without a contract address for wallet {wallet}"
+                    )
+                rec["contract_address"] = contract["address"]
                 records.append(rec)
         return iter(records), {}
 
@@ -747,7 +754,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 "marketCap": point.get("marketCap"),
                 "totalVolume": point.get("totalVolume"),
             }
-            for point in page.get("data", []) or []
+            for point in _required(page, "data", "token_prices_historical") or []
         ]
 
     # ================================================================== #

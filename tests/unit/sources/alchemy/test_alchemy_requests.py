@@ -624,6 +624,11 @@ def test_read_table_uses_partition_days_for_its_windows(monkeypatch):
         ("token_prices_by_address", {"addresses": "eth-mainnet:0xabc"}, {}),
         ("tokens_by_wallet", {"wallet_address": WALLET}, {}),
         ("nfts_by_wallet", {"wallet_address": WALLET}, {"totalCount": 0}),
+        (
+            "token_prices_historical",
+            {"symbol": "ETH", "start_time": "2026-05-01T00:00:00+00:00"},
+            {"symbol": "ETH", "currency": "usd"},
+        ),
     ],
 )
 def test_a_200_without_its_data_key_raises_naming_the_table(monkeypatch, table, options, body):
@@ -655,3 +660,92 @@ def test_skipped_transfers_are_logged_with_wallet_and_network_even_on_error(monk
     # Assert
     assert "Skipped 1 wallet_transfers" in caplog.text
     assert WALLET in caplog.text and "eth-mainnet" in caplog.text
+
+
+
+# --------------------------------------------------------------------------- #
+# nft_collections_by_wallet key, NFT request params, transfer direction,
+# latest_offset on other tables
+# --------------------------------------------------------------------------- #
+
+
+def test_a_collection_without_a_contract_address_raises(monkeypatch):
+    # Arrange: ``contract_address`` is part of the key, and a wallet read
+    # has no request contract to fall back to.
+    page = {"data": {"contracts": [{"contract": {"name": "No address"}}], "pageKey": None}}
+    monkeypatch.setattr(alchemy_module, "api_call", lambda *_a, **_k: page)
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="without a contract address"):
+        list(
+            _make_connector().read_table(
+                "nft_collections_by_wallet", {}, {"wallet_address": WALLET}
+            )[0]
+        )
+
+
+@pytest.mark.parametrize(
+    ("table", "options", "param", "value"),
+    [
+        (
+            "nft_metadata",
+            {"contract_address": "0xC", "token_id": "7", "token_type": "ERC1155"},
+            "tokenType",
+            "ERC1155",
+        ),
+        (
+            "nft_floor_prices",
+            {"contract_address": "0xC", "collection_slug": "boredapeyachtclub"},
+            "collectionSlug",
+            "boredapeyachtclub",
+        ),
+    ],
+)
+def test_nft_options_reach_the_request(monkeypatch, table, options, param, value):
+    # Arrange
+    sent: list[dict] = []
+
+    def fake(_session, _method, _url, _label, *, params=None, headers=None, json_body=None):
+        del headers, json_body
+        sent.append(dict(params or {}))
+        return {"tokenId": "7", "openSea": {}, "looksRare": {}}
+
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    list(_make_connector().read_table(table, {}, options)[0])
+
+    # Assert
+    assert sent[0][param] == value
+
+
+@pytest.mark.parametrize("direction", ["from", "to"])
+def test_a_non_default_transfer_direction_is_sent(monkeypatch, direction):
+    # Arrange
+    fake = FakeTransfersApi([])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    _make_connector().read_table(
+        "wallet_transfers", {}, {"wallet_address": WALLET, "direction": direction}
+    )
+
+    # Assert
+    assert fake.calls[0]["direction"] == direction
+
+
+def test_an_invalid_transfer_direction_raises(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi([]))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="direction"):
+        _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET, "direction": "sideways"}
+        )
+
+
+def test_latest_offset_rejects_a_table_that_is_not_partitioned():
+    # Act / Assert: the same answer as get_partitions.
+    with pytest.raises(NotImplementedError, match="tokens_by_wallet"):
+        _make_connector().latest_offset("tokens_by_wallet", {}, {})
