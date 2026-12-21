@@ -36,6 +36,7 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     DEFAULT_ENDPOINT,
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
+    MAX_RETRIES,
     TABLE_METADATA,
 )
 from databricks.labs.community_connector.sources.microsoft_purview.microsoft_purview_utils import (  # noqa: E501
@@ -1553,17 +1554,47 @@ class TestDataQualityTables:
             in str(err.value)
         )
 
-    def test_other_errors_raise(self, monkeypatch):
-        monkeypatch.setattr(mp_utils.time, "sleep", lambda _s: None)
+    _RULES_URL = (
+        f"{DEFAULT_ENDPOINT}/datagovernance/quality/business-domains/{_SUB}"
+        f"/data-products/{_PROD}/data-assets/{_CAT}/rules"
+    )
+
+    def test_a_400_raises_the_generic_error_with_the_url(self):
         routes = _routes(
             **{
                 "data-products/[^/]+/data-assets/[^/]+/rules$": lambda u, p: _Resp(
-                    status=403, text="denied"
+                    status=400, text="bad request"
                 )
             }
         )
-        with pytest.raises(RuntimeError, match="dq_rules: 403"):
-            _read(_dq(routes), "dq_rules")
+        conn = _dq(routes)
+        with pytest.raises(RuntimeError) as err:
+            _read(conn, "dq_rules")
+        assert str(err.value) == (
+            f"Microsoft Purview API error for dq_rules: 400 from {self._RULES_URL}. bad request"
+        )
+        # A 400 isn't retried.
+        assert len(conn._session.to("/rules$")) == 1
+
+    def test_a_503_that_persists_raises_after_max_retries(self, monkeypatch):
+        slept = []
+        monkeypatch.setattr(mp_utils.time, "sleep", slept.append)
+        routes = _routes(
+            **{
+                "data-products/[^/]+/data-assets/[^/]+/rules$": lambda u, p: _Resp(
+                    status=503, text="unavailable"
+                )
+            }
+        )
+        conn = _dq(routes)
+        with pytest.raises(RuntimeError) as err:
+            _read(conn, "dq_rules")
+        assert str(err.value) == (
+            f"Microsoft Purview API error for dq_rules: 503 from {self._RULES_URL}. unavailable"
+        )
+        assert len(conn._session.to("/rules$")) == MAX_RETRIES
+        # No wait after the last attempt.
+        assert len(slept) == MAX_RETRIES - 1
 
     def test_a_scope_listed_twice_is_read_once(self):
         conn = _dq(_routes(**{"relationships$": _ok({"value": [{"entityId": _CAT}] * 2})}))
