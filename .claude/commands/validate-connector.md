@@ -47,17 +47,18 @@ Prompt:
 - The write-back decision: `write-back tests: run (developer confirmed)` or `write-back tests: skip` (with the `-k` expression above); omit it if the connector has no write-back tests
 
 The agent will:
-1. Run pytest in `CONNECTOR_TEST_MODE=live` against the live source. Use `live`, not `record`: `record` is a deprecated alias that still calls the live API, but the test harness only writes the drift report (`cassettes/*.validation.json`) when the mode is exactly `live`, so a `record` run leaves a stale report. Write-back tests run only if the developer confirmed (see above). Before you commit the validation and coverage reports, check that no `sample_url` (validation report) and no `endpoints[].url` (coverage report) contains a key or a token: the validation report stores full request URLs and the coverage report stores request paths.
+1. Run pytest in `CONNECTOR_TEST_MODE=live` against the live source. Use `live`, not `record`: `record` is a deprecated alias that still calls the live API, but the test harness only writes the drift report (`cassettes/*.validation.json`) when the mode is exactly `live`, so a `record` run leaves a stale report. Write-back tests run only if the developer confirmed (see above). Before you commit the validation and coverage reports, search both report files for the key value and any token. The reports store request URLs in several fields (`sample_url`, `endpoints[].url`, and error messages in `issues[]`), so a key sent in the query string or path can appear in any of them.
 2. Inspect the live validator's drift report and fix the simulator spec/corpus first; only fix the connector when an actual API call fails.
 3. Re-seed the corpus from the cassette via `tools.cassette_to_corpus`.
 4. Re-run in default simulate mode to confirm everything still works offline.
 
-After the subagent returns, run a final synchronous live-mode pass yourself to confirm. Apply the same write-back decision: unless the developer confirmed write-back tests, add `-k "not write_to_source and not after_write and not delete_and_read"`.
+After the subagent returns, run a final synchronous live-mode pass yourself to confirm, with the same write-back decision. The command below skips the write tests; drop the `-k` only if the developer confirmed write-back tests.
 
 ```bash
 CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH={TESTS}/configs/dev_config.json \
-  pytest {TESTS}/ -v --tb=short
+  pytest {TESTS}/ -v --tb=short \
+  -k "not write_to_source and not after_write and not delete_and_read"
 ```
 
 This pass rewrites both reports, so check them for keys again (as in step 1 above) before committing.

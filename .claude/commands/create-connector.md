@@ -60,10 +60,20 @@ Subagent: `connector-tester` → produces:
   (seeded from a live-mode run if credentials are available, else
   synthesized from connector schemas via `corpus_from_schema`).
 
-Prompt: source name, implementation path, and the credentials path
+Before launching it with credentials, check whether the test class
+mixes in `LakeflowConnectWriteBackTests` (or will, if write-back
+utilities exist). If it does, a live run also runs the write-back tests,
+which create, update and delete records in the live account. Ask the
+user with `AskUserQuestion` whether to run them; the subagent runs in the
+foreground and cannot ask. If they decline or don't answer, live runs
+use `-k "not write_to_source and not after_write and not delete_and_read"`, which leaves out only the three tests that write.
+
+Prompt: source name, implementation path, the credentials path
 (the local JSON file the user picked when running
 ``collect-credentials``) so the subagent can run live mode if
-applicable.
+applicable, and the write-back decision (`write-back tests: run (user
+confirmed)` or `write-back tests: skip`; omit it if there are no
+write-back tests).
 
 After subagent: run `pytest {TESTS}/ -v --tb=short` yourself using a
 **synchronous** Bash call with `timeout=60000` (60s). No env vars —

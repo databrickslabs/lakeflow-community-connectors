@@ -19,8 +19,8 @@ spec still matches reality.
 
 Follow the instructions and methodology from the **test-and-fix-connector
 skill** that has been loaded into your context. The skill covers test
-class setup, simulator-spec maintenance, corpus bootstrap, record-mode
-runs, and the diagnostic / fix-iteration protocol.
+class setup, simulator-spec maintenance, corpus bootstrap, live runs (`mode=record`),
+and the diagnostic / fix-iteration protocol.
 
 You operate in one of two modes — your invocation prompt will tell you
 which.
@@ -47,7 +47,7 @@ Workflow:
    wrong. Use the test output and the API doc to judge which.
 5. Iterate until all tests pass.
 
-Do NOT attempt record-mode operations or call any tool that needs
+Do NOT attempt live runs or call any tool that needs
 credentials. Do NOT block on or wait for credentials.
 
 ### `mode=record` (Phase 2, with live credentials)
@@ -67,25 +67,29 @@ Workflow:
    `-k "not write_to_source and not after_write and not delete_and_read"`
    (this leaves out only the three tests that write; it keeps
    `test_read_table_deletes`). Run them only if the prompt says the
-   developer confirmed.
+   developer confirmed; then drop the `-k`.
    ```bash
+   # Default: write-back tests skipped. Drop the -k only if the prompt
+   # says the developer confirmed write-back tests.
    CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
-     pytest tests/unit/sources/{source}/ -v
+     pytest tests/unit/sources/{source}/ -v \
+     -k "not write_to_source and not after_write and not delete_and_read"
    ```
 2. Inspect `<cassette>.validation.json` and `<cassette>.coverage.json`.
-   Before they are committed, check that no `sample_url` (validation
-   report) and no `endpoints[].url` (coverage report) contains a key or
-   a token: the validation report stores full request URLs and the
-   coverage report stores request paths, so a key in the query string
-   or the path would leak.
+   Before they are committed, search both report files for the key
+   value and any token. The reports store request URLs in several
+   fields (`sample_url`, `endpoints[].url`, and error messages in
+   `issues[]`), so a key sent in the query string or path can appear
+   in any of them.
 3. **Treat live-validator drift as the primary signal**: when the
    validator reports wrapper / pagination / filter mismatches, fix the
    simulator `endpoints.yaml` (and optionally re-seed the corpus from
    the cassette via `tools.cassette_to_corpus`). Only fix the connector
    if a request actually fails, not merely diffs.
-4. Re-run the live run after each spec edit. The cassette refreshes as
-   new requests are exercised.
+4. Re-run the live run after each spec edit, with the same write-back
+   decision (keep the `-k` unless the developer confirmed). The cassette
+   refreshes as new requests are exercised.
 5. Iterate until validator drift is gone, coverage is complete, and all
    tests pass.
 

@@ -131,13 +131,14 @@ Verify these exist:
 
 ### R2. Run Live-Mode Tests
 
-Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. Ask the developer to confirm before such a run, or add `-k "not write_to_source and not after_write and not delete_and_read"` to leave out only the three tests that write (`not write and not delete` would also drop the read-only `test_read_table_deletes`). When `/validate-connector` launched you, it has already asked and passes the decision in the prompt; follow it.
+Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. The caller (`/validate-connector` or `/create-connector`) asks the developer and passes the decision in your prompt; follow it. If no decision was passed, skip the write tests with the `-k` below, which leaves out only the three tests that write (`not write and not delete` would also drop the read-only `test_read_table_deletes`). Drop the `-k` only when the prompt says the developer confirmed.
 
 ```bash
 source .venv/bin/activate
 CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
-  pytest tests/unit/sources/{source_name}/ -v
+  pytest tests/unit/sources/{source_name}/ -v \
+  -k "not write_to_source and not after_write and not delete_and_read"
 ```
 
 This:
@@ -147,7 +148,7 @@ This:
 3. Runs the **live validator**: every response is diffed against what the spec + corpus would produce; per-endpoint drift is reported next to the cassette as `<cassette>.validation.json`.
 4. Records a coverage report at `<cassette>.coverage.json` — endpoints listed in spec but never hit, or hit but absent from spec, surface as gaps.
 
-Both reports are committed; the raw cassette is not. Before committing them, check that no `sample_url` in `<cassette>.validation.json` and no `endpoints[].url` in `<cassette>.coverage.json` contains a key or a token. The validation report stores full request URLs and the coverage report stores request paths, so a connector that sends its key in the query string (`sample_url`) or the path (both) would leak it.
+Both reports are committed; the raw cassette is not. Before committing them, search both report files for the key value and any token. The reports store request URLs in several fields (`sample_url`, `endpoints[].url`, and error messages in `issues[]`), so a key sent in the query string or path can appear in any of them.
 
 ### R3. Re-seed the Corpus from the Cassette
 
