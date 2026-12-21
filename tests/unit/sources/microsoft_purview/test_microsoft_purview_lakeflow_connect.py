@@ -20,6 +20,8 @@ class TestMicrosoftPurviewConnector(LakeflowConnectTests):
         # the full read cycle then exercises multi-page paging (the endpoint
         # returns no nextLink; a single-page read once hid a truncation bug).
         "page_size": "2",
+        # The dq_* tables are opt-in; turn them on so the suite reads them too.
+        "include_data_quality": "true",
     }
     # Every table's default read drains its corpus (the truncation bug in
     # #305 was a partial drain), so an empty drain is a failure, not a skip.
