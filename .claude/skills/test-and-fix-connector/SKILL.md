@@ -114,7 +114,9 @@ Iterate until all tests pass. Then exit.
 
 ---
 
-## RECORD MODE
+## LIVE MODE (`mode=record`)
+
+`mode=record` is the phase name. Always set `CONNECTOR_TEST_MODE=live` for it, because `record` skips the drift report.
 
 You're in this mode when the invocation says `mode=record`. Skip this whole section if you're in simulate mode.
 
@@ -127,11 +129,13 @@ Verify these exist:
 - A test file `tests/unit/sources/{source_name}/test_{source_name}_lakeflow_connect.py`
 - Live credentials reachable via `CONNECTOR_TEST_CONFIG_JSON` or `CONNECTOR_TEST_CONFIG_PATH` (or a `dev_config.json` written by `authenticate-source`)
 
-### R2. Run Record-Mode Tests
+### R2. Run Live-Mode Tests
+
+Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. Ask the developer to confirm before such a run (or add `-k "not write and not delete"` to leave them out).
 
 ```bash
 source .venv/bin/activate
-CONNECTOR_TEST_MODE=record \
+CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
   pytest tests/unit/sources/{source_name}/ -v
 ```
@@ -142,6 +146,8 @@ This:
 2. Writes a cassette of every request/response pair to `tests/unit/sources/{source_name}/cassettes/`.
 3. Runs the **live validator**: every response is diffed against what the spec + corpus would produce; per-endpoint drift is reported next to the cassette as `<cassette>.validation.json`.
 4. Records a coverage report at `<cassette>.coverage.json` — endpoints listed in spec but never hit, or hit but absent from spec, surface as gaps.
+
+Both reports are committed; the raw cassette is not. Before committing them, check that no `sample_url` contains a key or a token: the validator stores full request URLs, so a connector that sends its key in the query string or path would leak it.
 
 ### R3. Re-seed the Corpus from the Cassette
 
@@ -163,7 +169,7 @@ The validation report names every endpoint where the spec disagrees with reality
 - **Filter param mismatch** — adjust `params.<name>.{role, op, field}`.
 - **URL mismatch** — coverage shows requests with no matching spec entry; add the missing endpoint.
 
-Re-run record mode after each spec edit. The cassette + corpus refresh as new requests get exercised.
+Re-run in live mode (`CONNECTOR_TEST_MODE=live`) after each spec edit. The cassette + corpus refresh as new requests get exercised.
 
 ### R5. Table Options (`dev_table_config.json`)
 
