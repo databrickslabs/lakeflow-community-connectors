@@ -928,3 +928,50 @@ def test_an_empty_cursor_walk_table_settles_on_its_first_read(monkeypatch):
     # Assert: no new offset, so the read ends without a second request.
     assert not list(records)
     assert offset == {}
+
+
+# --------------------------------------------------------------------------- #
+# Short reads raise; a window includes its start
+# --------------------------------------------------------------------------- #
+
+
+def _paginate(monkeypatch, pages: list) -> list:
+    monkeypatch.setattr(kutils, "api_get", lambda *_a, **_k: pages.pop(0))
+    return list(kutils.paginate_get(requests.Session(), URL, {}, "metrics"))
+
+
+@pytest.mark.parametrize("body", [{}, {"data": None}, {"errors": [{"detail": "x"}]}])
+def test_a_page_without_a_data_list_raises(monkeypatch, body):
+    # Act / Assert: never read as an empty page that would clear a snapshot.
+    with pytest.raises(RuntimeError, match="no data list for metrics"):
+        _paginate(monkeypatch, [body])
+
+
+def test_a_next_link_without_a_cursor_raises(monkeypatch):
+    # Arrange
+    pages = [{"data": [{"id": "a"}], "links": {"next": "https://a.klaviyo.com/api/metrics/?x=1"}}]
+
+    # Act / Assert: the later pages would otherwise be skipped silently.
+    with pytest.raises(RuntimeError, match="next link without a page\\[cursor\\]"):
+        _paginate(monkeypatch, pages)
+
+
+def test_an_empty_last_page_still_ends_normally(monkeypatch):
+    # Act
+    rows = _paginate(monkeypatch, [{"data": [], "links": {"next": None}}])
+
+    # Assert
+    assert rows == []
+
+
+def test_an_event_exactly_at_a_window_start_is_read(monkeypatch):
+    # Arrange
+    recs = [_record("at_start", "datetime", "2026-05-02T00:00:00+00:00")]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "datetime"))
+    window = {"start": "2026-05-02T00:00:00Z", "end": "2026-05-03T00:00:00Z"}
+
+    # Act
+    rows = list(_connector().read_partition("events", window, {}))
+
+    # Assert: windows are [start, end).
+    assert [r["id"] for r in rows] == ["at_start"]

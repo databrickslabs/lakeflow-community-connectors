@@ -528,11 +528,6 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
         )
 
-    def _finish(self, rows: list[dict], start_offset: dict, end_offset: dict):
-        if not rows and end_offset == start_offset:
-            return iter([]), start_offset
-        return iter(rows), end_offset
-
     # ================================================================== #
     # Generic CDC reader (profiles, lists, flows, segments, templates)
     # ================================================================== #
@@ -558,7 +553,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 flatten_record(raw), VARIANT_COLUMNS.get(table_name, ())
             ),
         )
-        return self._finish(rows, start_offset, end_offset)
+        return iter(rows), end_offset
 
     # ================================================================== #
     # Events

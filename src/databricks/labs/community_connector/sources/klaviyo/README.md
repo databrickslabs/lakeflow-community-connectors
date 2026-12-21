@@ -229,7 +229,9 @@ curl -H "Authorization: Klaviyo-API-Key pk_…" \
 
 ## Limitations
 
-- **Invalid options fail fast** — a non-integer or out-of-range `max_records_per_batch`, `page_size`, `window_seconds` or `lookback_seconds` (for example `10k`, `0`, or a negative lookback) raises an error naming the option instead of falling back to a default.
+- **Invalid options fail fast** — a non-integer or out-of-range `max_records_per_batch`, `page_size`, `window_seconds` or `lookback_seconds` (for example `10k`, `0`, or a negative lookback), or a `start_timestamp` that is not an ISO 8601 time, raises an error naming the option instead of falling back to a default.
+- **A short read fails instead of passing** — a `200` response without a `data` list, or with a `links.next` that has no `page[cursor]`, raises an error rather than being read as an empty or last page (an empty read would replace the `metrics` snapshot with no rows).
+- **The `events` lookback repeats rows** — once a read has caught up, every run starts `lookback_seconds` (default one hour) before the saved cursor, so with frequent triggers most `events` rows read are repeats that merge on `id` (see `lookback_seconds` under Table options).
 
 - **Deletes are not captured.** Klaviyo's list endpoints return only existing records, so a profile, list, campaign or other record deleted in Klaviyo stays in the target table. To remove deleted records, run a full refresh of the table now and then (for example, weekly); the full refresh replaces the table with the records that still exist.
 - **`campaigns` offset is a time, not a per-channel cursor.** Both read paths save `{"cursor": <time>}`: every channel was read up to that time, in 30-day `updated_at` windows.

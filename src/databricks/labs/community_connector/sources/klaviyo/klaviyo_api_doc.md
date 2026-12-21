@@ -927,7 +927,7 @@ filter=greater-than(updated,2024-01-15T00:00:00Z)
 sort=updated
 ```
 
-**Note:** Like `lists`, the `updated` operator is `greater-than` only (no `greater-or-equal`). Apply 1-second lookback.
+**Note:** Like `lists`, the `updated` operator is `greater-than` only (no `greater-or-equal`). The connector asks for one second below the cursor and skips ids already emitted at the cursor timestamp; there is no lookback.
 
 #### Response Shape
 
@@ -1097,13 +1097,14 @@ Mapping from Klaviyo API types to standard types for schema inference:
 | Klaviyo API Type | Standard Type | Notes |
 |------------------|--------------|-------|
 | `string` | `string` | |
-| `string` (ISO 8601 datetime) | `timestamp` | Fields named `created`, `updated`, `datetime`, `*_at` |
-| `integer` | `integer` | e.g., `timestamp` field on events (Unix seconds) |
-| `number` | `double` | Numeric values in event properties |
-| `boolean` | `boolean` | e.g., `archived`, `is_active` |
+| `string` (ISO 8601 datetime) | `string` | Fields named `created`, `updated`, `datetime`, `*_at`; kept as ISO 8601 text and compared as datetimes by the connector |
+| `integer` | `long` | e.g., `timestamp` on events (Unix seconds), `throttle_percentage` |
+| `number` | `double` | Numeric values in fixed structs |
+| `boolean` | `boolean` | e.g., `archived`, `is_local` |
 | `enum (string)` | `string` | Status fields, channel, trigger_type |
-| `object` | `string` (JSON) | Nested objects: `event_properties`, `properties`, `definition`, `location` |
-| `array of strings` | `string` (JSON array) or `array<string>` | e.g., `audiences.included` |
+| `object` (fixed shape) | `struct` | e.g., `location`, `audiences`, `send_strategy`, `tracking_options` |
+| `object` (free-form) | `variant` | `event_properties`, `properties` (profiles), `definition` (segments); sent as a JSON string and converted by the framework |
+| `array of strings` | `array<string>` | e.g., `audiences.included` |
 | `null` | nullable variant of base type | Most fields are nullable |
 
 **Special behaviors:**

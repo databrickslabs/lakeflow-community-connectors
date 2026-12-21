@@ -1417,19 +1417,32 @@ def register_lakeflow_source(spark):
         The first request uses ``initial_params``.  Each follow-up request
         keeps the same params + adds ``page[cursor]`` from the previous
         response.  Stops when ``links.next`` is null.
+
+        A short read never passes silently: a 200 body without a ``data``
+        list (or object) raises, since an empty read would replace a snapshot
+        table (``metrics``) with no rows, and so does a ``links.next`` that
+        carries no ``page[cursor]``, since the later pages would be skipped.
         """
         params = dict(initial_params)
         while True:
             body = api_get(session, url, params, label, pacer=pacer)
-            data = body.get("data")
+            data = body.get("data") if isinstance(body, dict) else None
             if isinstance(data, list):
                 yield from data
             elif isinstance(data, dict):
                 # Single-resource response — not expected for collection
                 # endpoints, but be defensive.
                 yield data
+            else:
+                raise RuntimeError(f"Klaviyo returned no data list for {label}")
             cursor = extract_next_cursor(body)
             if not cursor:
+                links = body.get("links")
+                if isinstance(links, dict) and links.get("next"):
+                    raise RuntimeError(
+                        f"Klaviyo sent a next link without a page[cursor] for {label}; "
+                        "stopping instead of skipping the later pages"
+                    )
                 return
             params["page[cursor]"] = cursor
 
@@ -1960,11 +1973,6 @@ def register_lakeflow_source(spark):
                 table_options, "max_records_per_batch", DEFAULT_MAX_RECORDS_PER_BATCH
             )
 
-        def _finish(self, rows: list[dict], start_offset: dict, end_offset: dict):
-            if not rows and end_offset == start_offset:
-                return iter([]), start_offset
-            return iter(rows), end_offset
-
         # ================================================================== #
         # Generic CDC reader (profiles, lists, flows, segments, templates)
         # ================================================================== #
@@ -1990,7 +1998,7 @@ def register_lakeflow_source(spark):
                     flatten_record(raw), VARIANT_COLUMNS.get(table_name, ())
                 ),
             )
-            return self._finish(rows, start_offset, end_offset)
+            return iter(rows), end_offset
 
         # ================================================================== #
         # Events
