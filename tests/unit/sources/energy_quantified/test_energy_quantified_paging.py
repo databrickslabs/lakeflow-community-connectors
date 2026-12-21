@@ -232,7 +232,9 @@ def test_instances_limit_one_terminates_without_duplicates(monkeypatch):
     # Assert
     keys = _instance_keys(rows)
     assert len(keys) == len(set(keys)) == 7 * 2
-    assert len(fake.calls) < 20, "page walk did not make progress"
+    # Each issue time costs a page, a re-request and one probe at the API
+    # maximum (with limit=1 every issue time fills a page); still bounded.
+    assert len(fake.calls) < 30, "page walk did not make progress"
 
 
 def test_instances_same_issued_different_tags_across_pages_are_all_read(monkeypatch):
@@ -280,7 +282,8 @@ def test_instances_walk_stops_when_server_ignores_upper_bound(monkeypatch):
 
     # Assert
     assert len(rows) == 2 * 2
-    assert len(calls) <= 5
+    # One more than before: the probe of the stuck issue time.
+    assert len(calls) <= 6
 
 
 def test_instances_compares_issued_as_datetimes_not_text(monkeypatch):

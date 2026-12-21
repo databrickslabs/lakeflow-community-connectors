@@ -162,6 +162,28 @@ def _at_or_after(value: str | None, cap: datetime | None) -> bool:
     return parsed is not None and cap is not None and parsed >= cap
 
 
+def _raise_if_issue_time_is_full(issued: datetime, page: list) -> None:
+    """Raise when ``issued`` fills a whole ``MAX_INSTANCES_LIMIT`` page.
+
+    The API returns at most that many instances per request, so with a
+    full page at one issue time more tags may exist that can never be
+    reached.  Moving on to older issue times would lose them silently.
+    """
+    count = sum(
+        1
+        for ts_obj in page
+        if _parse_issued((ts_obj.get("instance") or {}).get("issued")) == issued
+    )
+    if count < MAX_INSTANCES_LIMIT:
+        return
+    raise RuntimeError(
+        f"{count} or more instances share issue time {issued}, the most one Energy "
+        "Quantified request returns, so any others cannot be read; the instances sync "
+        "stops instead of skipping them. Narrow the tags read with the 'tags' or "
+        "'exclude_tags' table option."
+    )
+
+
 def _curve_offsets(offset: dict | None) -> dict[str, dict]:
     """The per-curve entries of an offset (``{"curves": {curve: {...}}}``)."""
     return dict((offset or {}).get("curves") or {})
@@ -865,49 +887,77 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         seen: set[tuple[datetime, str]] = set()
         cut_at: datetime | None = None
         newest: dict[str, datetime] = {}
-        while True:
+
+        def fetch(request: dict[str, Any]) -> list:
             body = api_get(
-                self._session,
-                url,
-                "instances",
-                rate_limiter=self._rate_limiter,
-                params={**params, "issued-at-latest": upper},
+                self._session, url, "instances", rate_limiter=self._rate_limiter, params=request
             )
             if not isinstance(body, list):
                 raise RuntimeError(
                     "Energy Quantified instances returned an unexpected response shape "
                     f"({type(body).__name__}); expected a JSON array"
                 )
-            page = body
-            oldest: datetime | None = None
-            new_in_page = 0
-            for ts_obj in page:
-                instance = ts_obj.get("instance") or {}
-                issued_dt = _parse_issued(instance.get("issued"))
-                if issued_dt is None:
-                    _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
-                    continue
-                if cut_at is not None and issued_dt < cut_at:
-                    return _InstancesWalk(records, cut_at, newest)
-                oldest = issued_dt if oldest is None else min(oldest, issued_dt)
-                tag = instance.get("tag") or ""
-                key = (issued_dt, tag)
-                if key in seen:
-                    continue
-                # Count every unseen instance as progress, even one that
-                # is at or below its tag's mark and so is not kept.
-                seen.add(key)
-                new_in_page += 1
-                if not marks.get(tag, since_dt) < issued_dt <= top_dt:
-                    continue
+            return body
+
+        def take(ts_obj: dict) -> tuple[datetime | None, bool, bool]:
+            """Keep one instance; return ``(issued, is_new, stop_here)``."""
+            nonlocal cut_at, newest
+            instance = ts_obj.get("instance") or {}
+            issued_dt = _parse_issued(instance.get("issued"))
+            if issued_dt is None:
+                _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
+                return None, False, False
+            if cut_at is not None and issued_dt < cut_at:
+                return issued_dt, False, True
+            tag = instance.get("tag") or ""
+            key = (issued_dt, tag)
+            if key in seen:
+                return issued_dt, False, False
+            # Count every unseen instance as progress, even one that is
+            # at or below its tag's mark and so is not kept.
+            seen.add(key)
+            if marks.get(tag, since_dt) < issued_dt <= top_dt:
                 newest = _merge_marks(newest, {tag: issued_dt})
                 records.extend(explode_instance_response(curve_name, ts_obj))
                 if cut_at is None and max_records is not None and len(records) >= max_records:
                     cut_at = issued_dt
+            return issued_dt, True, False
+
+        while True:
+            page = fetch({**params, "issued-at-latest": upper})
+            oldest: datetime | None = None
+            new_in_page = 0
+            for ts_obj in page:
+                issued_dt, is_new, stop_here = take(ts_obj)
+                if stop_here:
+                    return _InstancesWalk(records, cut_at, newest)
+                if issued_dt is not None:
+                    oldest = issued_dt if oldest is None else min(oldest, issued_dt)
+                new_in_page += is_new
             if len(page) < params["limit"] or oldest is None or oldest <= since_dt:
                 return _InstancesWalk(records, None, newest)
-            next_upper = self._next_instances_upper(oldest, new_in_page)
-            if not new_in_page and next_upper >= _parse_issued(upper):
+            if new_in_page:
+                # Re-request ``oldest``: other tags issued then may have
+                # fallen past the page edge; ``seen`` drops the repeats.
+                upper = to_eq_datetime(oldest)
+                continue
+            # Nothing new: every instance on the page shares ``oldest`` and
+            # was already read.  Read that one issue time at the API maximum
+            # to pick up tags past the page edge, then step one second back.
+            probe = page if params["limit"] >= MAX_INSTANCES_LIMIT else fetch(
+                {
+                    **params,
+                    "limit": MAX_INSTANCES_LIMIT,
+                    "issued-at-earliest": to_eq_datetime(oldest),
+                    "issued-at-latest": to_eq_datetime(oldest),
+                }
+            )
+            for ts_obj in probe:
+                if take(ts_obj)[2]:
+                    return _InstancesWalk(records, cut_at, newest)
+            _raise_if_issue_time_is_full(oldest, probe)
+            next_upper = oldest - _ISSUED_STEP
+            if next_upper >= _parse_issued(upper):
                 # The bound did not move: the server is ignoring
                 # ``issued-at-latest``.  Stop rather than loop forever.
                 _LOG.warning(
@@ -916,24 +966,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 )
                 return _InstancesWalk(records, None, newest)
             upper = to_eq_datetime(next_upper)
-
-    @staticmethod
-    def _next_instances_upper(oldest: datetime, new_in_page: int) -> datetime:
-        """Return the next inclusive ``issued-at-latest`` bound.
-
-        Re-requesting ``oldest`` keeps other tags issued at that same
-        time that fell past the page edge; ``seen`` drops the repeats.
-        A page with nothing new holds only already-seen instances, so
-        step one second back to guarantee progress.
-        """
-        if new_in_page:
-            return oldest
-        _LOG.warning(
-            "At least 'limit' instances share issue time %s; any past the page edge are skipped. "
-            "Raise the 'limit' table option (max 25) to read them all.",
-            oldest,
-        )
-        return oldest - _ISSUED_STEP
 
     # ================================================================== #
     # Range-query readers (timeseries / ohlc / srmc / periods)

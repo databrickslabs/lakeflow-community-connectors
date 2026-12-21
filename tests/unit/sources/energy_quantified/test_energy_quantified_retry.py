@@ -36,8 +36,8 @@ class FakeSession:
         self._outcomes = outcomes
         self.calls = 0
 
-    def get(self, _url, params=None, timeout=None):
-        del params, timeout
+    def get(self, _url, params=None, timeout=None, allow_redirects=True):
+        del params, timeout, allow_redirects
         outcome = self._outcomes[min(self.calls, len(self._outcomes) - 1)]
         self.calls += 1
         if isinstance(outcome, Exception):

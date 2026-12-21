@@ -16,7 +16,9 @@ Encapsulates:
 
 import json
 import logging
+import math
 import random
+import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -120,6 +122,10 @@ def _sleep_with_retry_after(
         wait = float(retry_after) if retry_after else backoff
     except (TypeError, ValueError):
         wait = backoff
+    if not math.isfinite(wait) or wait < 0:
+        # ``nan``, ``inf`` or a negative value would make ``time.sleep``
+        # raise (or never return); use the backoff instead.
+        wait = backoff
     # Jitter to avoid the thundering-herd problem.
     wait += random.uniform(0, 1)
     # Hard cap so a misbehaving Retry-After header can't stall the run.
@@ -168,7 +174,10 @@ def request_with_retry(
         is_last_attempt = attempt == MAX_RETRIES - 1
         rate_limiter.wait()
         try:
-            resp = session.get(url, params=params, timeout=_TIMEOUT)
+            # No redirects: ``requests`` copies custom headers (the
+            # ``X-API-Key``) onto a redirect, even to another host, and the
+            # API does not redirect, so a 3xx is reported as an error.
+            resp = session.get(url, params=params, timeout=_TIMEOUT, allow_redirects=False)
         except (
             requests.ConnectionError,
             requests.Timeout,
@@ -227,7 +236,7 @@ def api_get(
             "this API key at the same time, or raise 'partition_days' so each read makes "
             f"fewer requests. Response: {resp.text[:500]}"
         )
-    if resp.status_code >= 400:
+    if resp.status_code >= 300:
         raise RuntimeError(
             f"Energy Quantified API error for {label}: {resp.status_code} {resp.text[:500]}"
         )
@@ -387,13 +396,23 @@ def parse_iso_date_or_datetime(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def is_date_only(value: str) -> bool:
-    """Return whether ``value`` is a plain ``YYYY-MM-DD`` date."""
+    """Return whether ``value`` is a plain ``YYYY-MM-DD`` date.
+
+    Matched by pattern first: on Python 3.11+ ``date.fromisoformat`` also
+    accepts ISO week dates such as ``2026-W10-1`` (also 10 characters).
+    """
+    text = value.strip()
+    if not _DATE_ONLY.fullmatch(text):
+        return False
     try:
-        date.fromisoformat(value.strip())
+        date.fromisoformat(text)
     except ValueError:
         return False
-    return len(value.strip()) == 10
+    return True
 
 
 def to_iso_date(value: datetime) -> str:

@@ -22,6 +22,7 @@ from typing import (
     Sequence,
 )
 import json
+import re
 import time
 
 from pyspark.sql import Row
@@ -1140,17 +1141,38 @@ def register_lakeflow_source(spark):
         return {field: curve[field] for field in EMBEDDED_CURVE_FIELDS}
 
 
+    def _data_list(body: Any, label: str) -> list:
+        """The ``data`` list of a range response; raise on any other shape.
+
+        A body that is not a JSON object, or has no ``data`` list, would
+        otherwise read as zero rows while the cursor moves past the window
+        (``ohlc`` / ``srmc`` never re-read it), so the sync stops instead.
+        An empty list is a real empty window and is returned as is.
+        """
+        if not isinstance(body, dict):
+            raise RuntimeError(
+                f"Energy Quantified {label} response is not a JSON object "
+                f"({type(body).__name__}); not reading it as an empty window"
+            )
+        data = body.get("data")
+        if not isinstance(data, list):
+            raise RuntimeError(
+                f"Energy Quantified {label} response has no 'data' list; "
+                "not reading it as an empty window"
+            )
+        return data
+
+
     def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         """Flatten ``/timeseries/{curve}/`` response into one row per data point."""
-        if not isinstance(body, dict):
-            return []
+        data = _data_list(body, "timeseries")
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
         curve = body.get("curve") or {}
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
-        for item in body.get("data", []) or []:
+        for item in data:
             if not isinstance(item, dict):
                 continue
             rows.append(
@@ -1204,15 +1226,14 @@ def register_lakeflow_source(spark):
 
     def explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         """Flatten ``/periods/{curve}/`` response into one row per period."""
-        if not isinstance(body, dict):
-            return []
+        data = _data_list(body, "periods")
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
         curve = body.get("curve") or {}
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
-        for item in body.get("data", []) or []:
+        for item in data:
             if not isinstance(item, dict):
                 continue
             rows.append(
@@ -1237,17 +1258,22 @@ def register_lakeflow_source(spark):
         Hoists every ``product.*`` field to top-level so the framework
         can use them in the composite primary key.
         """
-        if not isinstance(body, dict):
-            return []
+        data = _data_list(body, "ohlc")
         unit = body.get("unit")
         denominator = body.get("denominator")
         curve = body.get("curve") or {}
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
-        for item in body.get("data", []) or []:
+        for item in data:
             if not isinstance(item, dict):
                 continue
             product = item.get("product") or {}
+            if not product.get("delivery"):
+                # ``delivery`` is part of the key, and the framework drops a
+                # row whose key has a null, so stop rather than lose it.
+                raise RuntimeError(
+                    f"Energy Quantified ohlc returned a product without 'delivery' for {curve_name}"
+                )
             rows.append(
                 {
                     "curve_name": curve.get("name") or curve_name,
@@ -1290,12 +1316,12 @@ def register_lakeflow_source(spark):
         so each row carries its full composite PK.
         """
         if not isinstance(body, dict):
-            return []
+            _data_list(body, "srmc")  # raises: not a JSON object
         inner = body.get("timeseries") if isinstance(body.get("timeseries"), dict) else {}
         # Some simulator corpora pre-flatten the response — fall back to
         # the outer envelope for ``data`` / ``resolution`` when the nested
         # ``timeseries`` block is absent.
-        data_items = (inner.get("data") if inner else None) or body.get("data") or []
+        data_items = _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc")
         resolution = (inner.get("resolution") if inner else None) or body.get("resolution") or {}
         unit = (inner.get("unit") if inner else None) or body.get("unit")
         denominator = (inner.get("denominator") if inner else None) or body.get("denominator")
@@ -1465,6 +1491,10 @@ def register_lakeflow_source(spark):
             wait = float(retry_after) if retry_after else backoff
         except (TypeError, ValueError):
             wait = backoff
+        if not math.isfinite(wait) or wait < 0:
+            # ``nan``, ``inf`` or a negative value would make ``time.sleep``
+            # raise (or never return); use the backoff instead.
+            wait = backoff
         # Jitter to avoid the thundering-herd problem.
         wait += random.uniform(0, 1)
         # Hard cap so a misbehaving Retry-After header can't stall the run.
@@ -1513,7 +1543,10 @@ def register_lakeflow_source(spark):
             is_last_attempt = attempt == MAX_RETRIES - 1
             rate_limiter.wait()
             try:
-                resp = session.get(url, params=params, timeout=_TIMEOUT)
+                # No redirects: ``requests`` copies custom headers (the
+                # ``X-API-Key``) onto a redirect, even to another host, and the
+                # API does not redirect, so a 3xx is reported as an error.
+                resp = session.get(url, params=params, timeout=_TIMEOUT, allow_redirects=False)
             except (
                 requests.ConnectionError,
                 requests.Timeout,
@@ -1572,7 +1605,7 @@ def register_lakeflow_source(spark):
                 "this API key at the same time, or raise 'partition_days' so each read makes "
                 f"fewer requests. Response: {resp.text[:500]}"
             )
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             raise RuntimeError(
                 f"Energy Quantified API error for {label}: {resp.status_code} {resp.text[:500]}"
             )
@@ -1732,13 +1765,23 @@ def register_lakeflow_source(spark):
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+    _DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
     def is_date_only(value: str) -> bool:
-        """Return whether ``value`` is a plain ``YYYY-MM-DD`` date."""
+        """Return whether ``value`` is a plain ``YYYY-MM-DD`` date.
+
+        Matched by pattern first: on Python 3.11+ ``date.fromisoformat`` also
+        accepts ISO week dates such as ``2026-W10-1`` (also 10 characters).
+        """
+        text = value.strip()
+        if not _DATE_ONLY.fullmatch(text):
+            return False
         try:
-            date.fromisoformat(value.strip())
+            date.fromisoformat(text)
         except ValueError:
             return False
-        return len(value.strip()) == 10
+        return True
 
 
     def to_iso_date(value: datetime) -> str:
@@ -1843,6 +1886,28 @@ def register_lakeflow_source(spark):
         """
         parsed = parse_iso_date_or_datetime(value)
         return parsed is not None and cap is not None and parsed >= cap
+
+
+    def _raise_if_issue_time_is_full(issued: datetime, page: list) -> None:
+        """Raise when ``issued`` fills a whole ``MAX_INSTANCES_LIMIT`` page.
+
+        The API returns at most that many instances per request, so with a
+        full page at one issue time more tags may exist that can never be
+        reached.  Moving on to older issue times would lose them silently.
+        """
+        count = sum(
+            1
+            for ts_obj in page
+            if _parse_issued((ts_obj.get("instance") or {}).get("issued")) == issued
+        )
+        if count < MAX_INSTANCES_LIMIT:
+            return
+        raise RuntimeError(
+            f"{count} or more instances share issue time {issued}, the most one Energy "
+            "Quantified request returns, so any others cannot be read; the instances sync "
+            "stops instead of skipping them. Narrow the tags read with the 'tags' or "
+            "'exclude_tags' table option."
+        )
 
 
     def _curve_offsets(offset: dict | None) -> dict[str, dict]:
@@ -2548,49 +2613,77 @@ def register_lakeflow_source(spark):
             seen: set[tuple[datetime, str]] = set()
             cut_at: datetime | None = None
             newest: dict[str, datetime] = {}
-            while True:
+
+            def fetch(request: dict[str, Any]) -> list:
                 body = api_get(
-                    self._session,
-                    url,
-                    "instances",
-                    rate_limiter=self._rate_limiter,
-                    params={**params, "issued-at-latest": upper},
+                    self._session, url, "instances", rate_limiter=self._rate_limiter, params=request
                 )
                 if not isinstance(body, list):
                     raise RuntimeError(
                         "Energy Quantified instances returned an unexpected response shape "
                         f"({type(body).__name__}); expected a JSON array"
                     )
-                page = body
-                oldest: datetime | None = None
-                new_in_page = 0
-                for ts_obj in page:
-                    instance = ts_obj.get("instance") or {}
-                    issued_dt = _parse_issued(instance.get("issued"))
-                    if issued_dt is None:
-                        _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
-                        continue
-                    if cut_at is not None and issued_dt < cut_at:
-                        return _InstancesWalk(records, cut_at, newest)
-                    oldest = issued_dt if oldest is None else min(oldest, issued_dt)
-                    tag = instance.get("tag") or ""
-                    key = (issued_dt, tag)
-                    if key in seen:
-                        continue
-                    # Count every unseen instance as progress, even one that
-                    # is at or below its tag's mark and so is not kept.
-                    seen.add(key)
-                    new_in_page += 1
-                    if not marks.get(tag, since_dt) < issued_dt <= top_dt:
-                        continue
+                return body
+
+            def take(ts_obj: dict) -> tuple[datetime | None, bool, bool]:
+                """Keep one instance; return ``(issued, is_new, stop_here)``."""
+                nonlocal cut_at, newest
+                instance = ts_obj.get("instance") or {}
+                issued_dt = _parse_issued(instance.get("issued"))
+                if issued_dt is None:
+                    _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
+                    return None, False, False
+                if cut_at is not None and issued_dt < cut_at:
+                    return issued_dt, False, True
+                tag = instance.get("tag") or ""
+                key = (issued_dt, tag)
+                if key in seen:
+                    return issued_dt, False, False
+                # Count every unseen instance as progress, even one that is
+                # at or below its tag's mark and so is not kept.
+                seen.add(key)
+                if marks.get(tag, since_dt) < issued_dt <= top_dt:
                     newest = _merge_marks(newest, {tag: issued_dt})
                     records.extend(explode_instance_response(curve_name, ts_obj))
                     if cut_at is None and max_records is not None and len(records) >= max_records:
                         cut_at = issued_dt
+                return issued_dt, True, False
+
+            while True:
+                page = fetch({**params, "issued-at-latest": upper})
+                oldest: datetime | None = None
+                new_in_page = 0
+                for ts_obj in page:
+                    issued_dt, is_new, stop_here = take(ts_obj)
+                    if stop_here:
+                        return _InstancesWalk(records, cut_at, newest)
+                    if issued_dt is not None:
+                        oldest = issued_dt if oldest is None else min(oldest, issued_dt)
+                    new_in_page += is_new
                 if len(page) < params["limit"] or oldest is None or oldest <= since_dt:
                     return _InstancesWalk(records, None, newest)
-                next_upper = self._next_instances_upper(oldest, new_in_page)
-                if not new_in_page and next_upper >= _parse_issued(upper):
+                if new_in_page:
+                    # Re-request ``oldest``: other tags issued then may have
+                    # fallen past the page edge; ``seen`` drops the repeats.
+                    upper = to_eq_datetime(oldest)
+                    continue
+                # Nothing new: every instance on the page shares ``oldest`` and
+                # was already read.  Read that one issue time at the API maximum
+                # to pick up tags past the page edge, then step one second back.
+                probe = page if params["limit"] >= MAX_INSTANCES_LIMIT else fetch(
+                    {
+                        **params,
+                        "limit": MAX_INSTANCES_LIMIT,
+                        "issued-at-earliest": to_eq_datetime(oldest),
+                        "issued-at-latest": to_eq_datetime(oldest),
+                    }
+                )
+                for ts_obj in probe:
+                    if take(ts_obj)[2]:
+                        return _InstancesWalk(records, cut_at, newest)
+                _raise_if_issue_time_is_full(oldest, probe)
+                next_upper = oldest - _ISSUED_STEP
+                if next_upper >= _parse_issued(upper):
                     # The bound did not move: the server is ignoring
                     # ``issued-at-latest``.  Stop rather than loop forever.
                     _LOG.warning(
@@ -2599,24 +2692,6 @@ def register_lakeflow_source(spark):
                     )
                     return _InstancesWalk(records, None, newest)
                 upper = to_eq_datetime(next_upper)
-
-        @staticmethod
-        def _next_instances_upper(oldest: datetime, new_in_page: int) -> datetime:
-            """Return the next inclusive ``issued-at-latest`` bound.
-
-            Re-requesting ``oldest`` keeps other tags issued at that same
-            time that fell past the page edge; ``seen`` drops the repeats.
-            A page with nothing new holds only already-seen instances, so
-            step one second back to guarantee progress.
-            """
-            if new_in_page:
-                return oldest
-            _LOG.warning(
-                "At least 'limit' instances share issue time %s; any past the page edge are skipped. "
-                "Raise the 'limit' table option (max 25) to read them all.",
-                oldest,
-            )
-            return oldest - _ISSUED_STEP
 
         # ================================================================== #
         # Range-query readers (timeseries / ohlc / srmc / periods)

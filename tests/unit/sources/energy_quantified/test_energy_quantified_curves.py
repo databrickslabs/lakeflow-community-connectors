@@ -519,3 +519,127 @@ def test_a_long_retry_after_is_honoured_up_to_five_minutes(monkeypatch):
     # Assert: 120 s (plus jitter) is waited; an absurd value is cut to 300 s.
     assert 120 <= slept[0] <= 121
     assert slept[1] == 300
+
+
+# --------------------------------------------------------------------------- #
+# Range responses of the wrong shape; a full issue time of instances
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("table_name", ["timeseries", "periods", "ohlc", "srmc"])
+@pytest.mark.parametrize("body", [[], "oops", {"message": "x"}, {"data": None}])
+def test_a_range_response_of_the_wrong_shape_raises(monkeypatch, table_name, body):
+    # Arrange: never read as an empty window that moves the cursor on.
+    monkeypatch.setattr(eq_module, "api_get", lambda *_a, **_k: body)
+    options = {"curve_name": CURVE, "period": "month", "front": "1", "start_date": "2026-05-10"}
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=table_name):
+        _make_connector().read_table(table_name, {}, options)
+
+
+def test_an_empty_range_window_is_still_read_as_empty(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(eq_module, "api_get", lambda *_a, **_k: {"data": []})
+
+    # Act
+    rows, offset = _drain(_make_connector(), "ohlc", {"curve_name": CURVE, "start_date": "2026-05-15"})
+
+    # Assert
+    assert not rows and _entry(offset)["cursor"] == INIT_DATE
+
+
+def test_more_tags_than_one_request_returns_at_one_issue_time_raises(monkeypatch):
+    # Arrange: 25 tags (the API maximum) at one issue time.
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
+        MAX_INSTANCES_LIMIT,
+    )
+
+    published = [
+        _instance("2026-05-17 00:00:00+00:00", tag=f"t{i}") for i in range(MAX_INSTANCES_LIMIT)
+    ]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
+
+    # Act / Assert: the walk stops instead of skipping tags it cannot reach.
+    with pytest.raises(RuntimeError, match="share issue time"):
+        _drain(_make_connector(), "instances", options)
+
+
+def test_tags_past_the_page_edge_are_read_by_the_probe(monkeypatch):
+    # Arrange: three tags at one issue time, two per page.
+    published = [_instance("2026-05-17 00:00:00+00:00", tag=t) for t in ("a", "b", "c")]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
+
+    # Act
+    rows, _ = _drain(_make_connector(), "instances", options)
+
+    # Assert: every tag is read once.
+    assert sorted({r["tag"] for r in rows}) == ["a", "b", "c"]
+
+
+# --------------------------------------------------------------------------- #
+# Redirects, Retry-After values, week dates, ohlc rows without delivery
+# --------------------------------------------------------------------------- #
+
+
+def test_a_redirect_is_not_followed_and_raises(monkeypatch):
+    # Arrange: the key must not go to another host.
+    seen: dict = {}
+    moved = requests.Response()
+    moved.status_code = 302
+    moved.headers["Location"] = "https://elsewhere.example/"
+
+    def fake_get(_url, **kwargs):
+        seen.update(kwargs)
+        return moved
+
+    session = requests.Session()
+    monkeypatch.setattr(session, "get", fake_get)
+
+    class Limiter:
+        def wait(self):
+            return None
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="302"):
+        eq_utils.api_get(session, "https://app.energyquantified.com/api/x/", "curves", rate_limiter=Limiter())
+    assert seen["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("header", ["nan", "inf", "-5"])
+def test_a_bad_retry_after_falls_back_to_the_backoff(monkeypatch, header):
+    # Arrange
+    throttled = requests.Response()
+    throttled.status_code = 429
+    throttled.headers["Retry-After"] = header
+    slept: list[float] = []
+    monkeypatch.setattr(eq_utils.time, "sleep", slept.append)
+
+    # Act
+    eq_utils._sleep_with_retry_after(  # pylint: disable=protected-access
+        throttled, 1, 2.0, "HTTP 429", "https://example.invalid/"
+    )
+
+    # Assert: the 2 s backoff plus jitter, never nan or negative.
+    assert 2.0 <= slept[0] <= 3.0
+
+
+@pytest.mark.parametrize(("value", "ok"), [("2026-03-02", True), ("2026-W10-1", False), ("2026-3-2", False)])
+def test_only_yyyy_mm_dd_counts_as_a_date(value, ok):
+    # Act / Assert
+    assert eq_utils.is_date_only(value) is ok
+
+
+def test_an_ohlc_product_without_delivery_raises():
+    # Arrange
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
+        explode_ohlc_response,
+    )
+
+    body = {"data": [{"product": {"traded_at": "2026-05-01", "period": "month", "front": 1}}]}
+
+    # Act / Assert: a null key column would make the framework drop the row.
+    with pytest.raises(RuntimeError, match="delivery"):
+        explode_ohlc_response(CURVE, body)

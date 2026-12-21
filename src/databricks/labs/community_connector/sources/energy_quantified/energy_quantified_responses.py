@@ -93,17 +93,38 @@ def embedded_curve(raw: dict[str, Any]) -> dict[str, Any]:
     return {field: curve[field] for field in EMBEDDED_CURVE_FIELDS}
 
 
+def _data_list(body: Any, label: str) -> list:
+    """The ``data`` list of a range response; raise on any other shape.
+
+    A body that is not a JSON object, or has no ``data`` list, would
+    otherwise read as zero rows while the cursor moves past the window
+    (``ohlc`` / ``srmc`` never re-read it), so the sync stops instead.
+    An empty list is a real empty window and is returned as is.
+    """
+    if not isinstance(body, dict):
+        raise RuntimeError(
+            f"Energy Quantified {label} response is not a JSON object "
+            f"({type(body).__name__}); not reading it as an empty window"
+        )
+    data = body.get("data")
+    if not isinstance(data, list):
+        raise RuntimeError(
+            f"Energy Quantified {label} response has no 'data' list; "
+            "not reading it as an empty window"
+        )
+    return data
+
+
 def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Flatten ``/timeseries/{curve}/`` response into one row per data point."""
-    if not isinstance(body, dict):
-        return []
+    data = _data_list(body, "timeseries")
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
     curve = body.get("curve") or {}
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
+    for item in data:
         if not isinstance(item, dict):
             continue
         rows.append(
@@ -157,15 +178,14 @@ def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dic
 
 def explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Flatten ``/periods/{curve}/`` response into one row per period."""
-    if not isinstance(body, dict):
-        return []
+    data = _data_list(body, "periods")
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
     curve = body.get("curve") or {}
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
+    for item in data:
         if not isinstance(item, dict):
             continue
         rows.append(
@@ -190,17 +210,22 @@ def explode_ohlc_response(curve_name: str, body: dict[str, Any]) -> list[dict[st
     Hoists every ``product.*`` field to top-level so the framework
     can use them in the composite primary key.
     """
-    if not isinstance(body, dict):
-        return []
+    data = _data_list(body, "ohlc")
     unit = body.get("unit")
     denominator = body.get("denominator")
     curve = body.get("curve") or {}
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
+    for item in data:
         if not isinstance(item, dict):
             continue
         product = item.get("product") or {}
+        if not product.get("delivery"):
+            # ``delivery`` is part of the key, and the framework drops a
+            # row whose key has a null, so stop rather than lose it.
+            raise RuntimeError(
+                f"Energy Quantified ohlc returned a product without 'delivery' for {curve_name}"
+            )
         rows.append(
             {
                 "curve_name": curve.get("name") or curve_name,
@@ -243,12 +268,12 @@ def explode_srmc_response(
     so each row carries its full composite PK.
     """
     if not isinstance(body, dict):
-        return []
+        _data_list(body, "srmc")  # raises: not a JSON object
     inner = body.get("timeseries") if isinstance(body.get("timeseries"), dict) else {}
     # Some simulator corpora pre-flatten the response — fall back to
     # the outer envelope for ``data`` / ``resolution`` when the nested
     # ``timeseries`` block is absent.
-    data_items = (inner.get("data") if inner else None) or body.get("data") or []
+    data_items = _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc")
     resolution = (inner.get("resolution") if inner else None) or body.get("resolution") or {}
     unit = (inner.get("unit") if inner else None) or body.get("unit")
     denominator = (inner.get("denominator") if inner else None) or body.get("denominator")

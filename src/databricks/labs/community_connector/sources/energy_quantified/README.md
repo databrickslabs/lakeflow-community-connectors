@@ -127,7 +127,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 | `tags` | Filter by instance tag (e.g. `ec` for ECMWF). |
 | `exclude_tags` | Exclude specific tags. |
 | `frequency` | Aggregation frequency override. |
-| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). Keep it at least as large as the number of tags issued at the same time: the API cannot page within one issue time, so instances past the page edge at a shared issue time are skipped (the connector logs a warning when this can happen). |
+| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). When a page fills up at one issue time, the connector re-reads that issue time at the maximum of 25, so tags past the page edge are still read. If 25 or more instances share one issue time, any beyond 25 cannot be reached, so the sync stops with an error naming the issue time; narrow the tags with `tags` / `exclude_tags`. |
 
 ### Contract specifiers (`ohlc`, `srmc`)
 
