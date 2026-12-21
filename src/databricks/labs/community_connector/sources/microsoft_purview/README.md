@@ -25,9 +25,10 @@ Provide the following **connection-level** options when configuring the connecto
 
 | Name | Type | Required | Description | Example |
 |------|------|----------|-------------|---------|
-| `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. | `72f988bf-...` |
+| `tenant_id` | string | yes | Azure Entra (AAD) tenant ID (GUID). Used to build the token endpoint (server-side, by the UC connection) and to stamp each row for multi-tenant disambiguation. The connector also accepts `account` in place of `tenant_id`. | `72f988bf-...` |
 | `endpoint` | string | no | Unified Catalog data-plane base URL. Defaults to the shared endpoint `https://api.purview-service.microsoft.com`. Override only for sovereign / non-public clouds. | `https://api.purview-service.microsoft.com` |
-| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. | `100` |
+| `page_size` | int | no | `top` page size for the skip/top-paginated endpoints (`data_products`, `terms`). Clamped to `1`–`1000`. Defaults to `100`. A table can also set it in its `table_options`, because the pipeline passes a table's options to the connector; `page_size` is in the allowlist in `connector_spec.yaml`. | `100` |
+| `include_data_quality` | string | no | `"true"` (any case) enables the `dq_*` tables, which read the Purview Data Quality API (public preview). Any other value, `1` and `yes` included, leaves them off. Connection option only. Off by default: the `dq_*` tables are then not listed, and reading one fails with an error naming this option. | `true` |
 
 Every emitted row carries a non-null `purview_tenant_id` column so tables from multiple Purview tenants can be disambiguated downstream.
 
@@ -66,11 +67,14 @@ The connection can be created through the Lakeflow Community Connector UI ("Add 
 
 ## Supported Objects
 
-The Microsoft Purview connector exposes a **static list** of **3 tables**:
+The Microsoft Purview connector exposes **6 tables**. The three data quality tables are opt-in, because the Data Quality API is in preview: they are listed only when the connection sets `include_data_quality` to `true`.
 
 - `business_domains` — governance domains: the top-level organizational structure of the Unified Catalog (functional units, lines of business, data domains, etc.).
 - `data_products` — curated, published collections of data assets with owners, business use, terms of use, documentation, and endorsement status.
 - `terms` — business glossary terms with definitions, acronyms, owners, and hierarchy.
+- `dq_assets` — the data assets of each data product, and the domain's data quality assets outside any data product, with their fully qualified name (`fqn`) when known. A product's asset can have no rules or results.
+- `dq_rules` — the data quality rules on each asset: type, status and settings.
+- `dq_rule_results` — the latest data quality run of each asset, one row per rule: total, passed, failed, empty and miscast rows, and the scores.
 
 ### Object summary, primary keys, and ingestion mode
 
@@ -81,13 +85,17 @@ The connector defines the ingestion mode, primary key, and incremental cursor fo
 | `business_domains` | Governance domain taxonomy | `snapshot` | `id` | n/a |
 | `data_products` | Published data products | `cdc` | `id` | `systemData.lastModifiedAt` (ISO-8601) |
 | `terms` | Business glossary terms | `cdc` | `id` | `systemData.lastModifiedAt` (ISO-8601) |
+| `dq_assets` | Data product assets and standalone DQ assets | `snapshot` | `businessDomainId`, `dataProductId`, `assetId` | n/a |
+| `dq_rules` | Data quality rules | `snapshot` | `businessDomainId`, `dataProductId`, `assetId`, `id` | n/a |
+| `dq_rule_results` | Latest run, per rule | `snapshot` | `businessDomainId`, `dataProductId`, `assetId`, `id` | n/a |
 
-All primary keys are server-assigned UUIDs stored as strings. The two `cdc` tables share the same incremental cursor field, `systemData.lastModifiedAt` (a nested, ISO-8601 UTC date-time string — which sorts lexicographically). `business_domains` is fetched as a full snapshot each run because the domain taxonomy changes infrequently.
+The `business_domains`, `data_products` and `terms` keys are server-assigned UUIDs stored as strings. The `dq_*` keys are the API's IDs, stored as strings, and `dataProductId` is all zeros for an asset outside any data product. The two `cdc` tables share the same incremental cursor field, `systemData.lastModifiedAt` (a nested, ISO-8601 UTC date-time string — which sorts lexicographically). `business_domains` is fetched as a full snapshot each run because the domain taxonomy changes infrequently.
 
 ### How the metadata assembles across tables
 
 - **Data products belong to a domain**: `data_products.domain` is the GUID of a `business_domains.id`. Join to group products by governance domain.
 - **Terms belong to a domain and form a hierarchy**: `terms.domain` → `business_domains.id`; `terms.parentId` → another `terms.id` (parent term). `terms.isLeaf` indicates a leaf term.
+- **Data quality hangs off domains and data products**: the `dq_*` tables join on `(businessDomainId, dataProductId, assetId)`; `dataProductId` is all zeros for an asset outside any data product. See [Data quality](#data-quality).
 - **Contacts are Entra user object IDs**: `contacts.owner[].id` / `contacts.expert[].id` / `contacts.databaseAdmin[].id` are Azure Entra (AAD) user object IDs (UUIDs), not emails. Resolve them to display names via the Microsoft Graph API (`/v1.0/users/{id}`) downstream — this is left to the hydration layer.
 
 ### Required and optional table options
@@ -97,20 +105,23 @@ All tables work with no options. Optional table-specific options narrow the extr
 | Table | Required Options | Optional Options | Notes |
 |-------|------------------|------------------|-------|
 | `business_domains` | None | `write_only` | `write_only=true` maps to the endpoint's `writeOnly` filter (domains the principal can write). |
-| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). |
-| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. |
+| `data_products` | None | `domain_id`, `order_by` | `domain_id` scopes to a single governance domain (server-side `domainId` filter). It takes one ID: a comma fails the read, with an error that points to `root_domain_ids` on the `dq_*` tables. `order_by` accepts `name`, `status` or `assetCount`, with `asc` or `desc`; any other value fails the read with Purview's 400. |
+| `terms` | None | `domain_id`, `parent_id`, `keyword`, `order_by` | `domain_id` / `parent_id` scope to a domain or parent term; `keyword` is a server-side search filter. `domain_id` takes one ID: a comma fails the read, with an error that points to `root_domain_ids` on the `dq_*` tables. `order_by` accepts only `name`, with `asc` or `desc`; any other value fails the read with Purview's 400. |
+| `dq_assets`, `dq_rules`, `dq_rule_results` | None | `root_domain_ids` | `root_domain_ids` takes one domain ID or several, comma-separated (`<id1>,<id2>`). Each is read with every subdomain below it, in the order given, and each domain once. An unknown ID fails the read. `domain_id` fails the read on these tables, before any request, with an error naming `root_domain_ids`: on `data_products` and `terms` it means one exact domain, and here a domain and its subdomains. |
 
-To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size`. (`max_records_per_batch` is intentionally **not** in the allowlist — it is not honored yet on the cdc tables; see the incremental-sync notes below.)
+To use any of these table options, include them in the connection's `externalOptionsAllowList` so they are passed through. The allowlist declared in `connector_spec.yaml` covers: `domain_id, parent_id, keyword, order_by, write_only, page_size, root_domain_ids`. `page_size` is a connection option that a table can also set (see [Required Connection Parameters](#required-connection-parameters)). (`max_records_per_batch` is intentionally **not** in the allowlist — the cdc tables don't honor it; see the incremental-sync notes below.)
 
 ### Schema highlights
 
 All schemas preserve the nested JSON structure from the Purview API rather than flattening it. Nested objects (`systemData`, `contacts`, `thumbnail`, `additionalProperties`) are kept as structs, and repeated objects (`contacts.owner`, `termsOfUse`, `documentation`, `domains`, `managedAttributes`, `resources`) are kept as arrays of structs.
 
-- **`systemData`** (all tables): `{createdAt, createdBy, lastModifiedAt, lastModifiedBy, expiredAt, expiredBy, provisioningState}`. The `*At` fields are ISO-8601 UTC date-time strings; the `*By` fields are Entra user object IDs. `lastModifiedAt` is the incremental cursor for the `cdc` tables.
+- **`systemData`** (`business_domains`, `data_products`, `terms`; not the `dq_*` tables): `{createdAt, createdBy, lastModifiedAt, lastModifiedBy, expiredAt, expiredBy, provisioningState}`. The `*At` fields are ISO-8601 UTC date-time strings; the `*By` fields are Entra user object IDs. `lastModifiedAt` is the incremental cursor for the `cdc` tables.
 - **`contacts`** (`data_products`, `terms`): `{owner[], expert[], databaseAdmin[]}`, each an array of `{id, description}`. `id` is an Entra user object ID.
 - **`business_domains`**: identity (`id`, `name`, `description`), hierarchy (`parentId`), lifecycle (`status`, `type`), plus `isRestricted`, `thumbnail`, `domains[]` (platform-domain mappings to physical collections), and `managedAttributes[]`.
 - **`data_products`**: identity (`id`, `name`, `domain`, `type`), business context (`description`, `businessUse`, `audience[]`, `updateFrequency`), governance (`status`, `endorsed`, `sensitivityLabel`, `dataQualityScore`, `activeSubscriberCount`), `contacts`, `termsOfUse[]`, `documentation[]`, `managedAttributes[]`, and `additionalProperties.assetCount`.
 - **`terms`**: identity (`id`, `name`, `description`, `domain`), hierarchy (`parentId`, `isLeaf`), lifecycle (`status`), plus `acronyms[]`, `contacts`, `resources[]`, and `managedAttributes[]`.
+- **`dq_rules`**: `id`, `name`, `description`, `type` (API names such as `NotNull`, `Unique`, `Duplicate`, `Regex`, `ReferenceCheck`, `CustomSQL`), `status`, and `typeProperties` kept whole as a JSON string. Its common keys are also columns: `column`, `columns[]` (column names), `condition` and `pattern`. Other `typeProperties` keys, such as a `ReferenceCheck`'s reference asset, stay in the JSON. The settings the portal stores beside `typeProperties` are columns too, as JSON strings: `filters` (which rows the rule checks) and `threshold`: the `lower` and `upper` bounds that decide pass or fail, a boolean `status`, and an `alert` object with its own `status`, `condition` and `receivers`. `rule_json` is the whole rule as the API returned it, so any other field, such as `isClonedRule` or `dimension`, is still available. Each JSON column is null when the API leaves the field out or sends `null`, and holds the field's JSON text otherwise, `{}` included.
+- **`dq_rule_results`**: `id`, `name`, `totalRows`, `passedRows`, `failedRows`, `emptyRows`, `miscastRows`, the rule's `score`, the asset's `assetScore`, and `jobId`, the scan run that produced them. Scores are between 0 and 1; `-1` means never run. The table holds the latest run only: to keep history, store it downstream with SCD type 2 or snapshot CDC, using `jobId` to tell runs apart.
 
 ## Data Type Mapping
 
@@ -118,7 +129,7 @@ Purview JSON fields are mapped to Spark types as follows:
 
 | Purview field type | Example fields | Connector Spark type | Notes |
 |--------------------|----------------|----------------------|-------|
-| UUID (string) | `id`, `domain`, `parentId`, contact `id`, `systemData.*By` | `StringType` | Never cast UUIDs to binary/long. |
+| UUID (string) | `id` of `business_domains`, `data_products` and `terms`; `domain`, `parentId`, contact `id`, `systemData.*By` | `StringType` | Never cast UUIDs to binary/long. |
 | ISO-8601 date-time (string) | `systemData.createdAt`, `systemData.lastModifiedAt`, `systemData.expiredAt` | `StringType` | UTC ISO-8601; lexicographically ordered, which is what the incremental cursor relies on. |
 | string / enum | `name`, `description`, `status`, `type`, `updateFrequency` | `StringType` | |
 | boolean | `endorsed`, `isRestricted`, `isLeaf`, `managedAttributes[].isRequired` | `BooleanType` | |
@@ -187,7 +198,24 @@ Because the Purview Unified Catalog list endpoints have **no server-side modifie
 - At startup the connector records an upper-bound timestamp (`_init_ts`) and skips any record modified after it. This caps a single `Trigger.AvailableNow` microbatch so it terminates; records modified after startup are picked up on the next trigger with a fresh bound.
 - When no new records are emitted, the offset is returned unchanged so the framework sees `end_offset == start_offset` and converges.
 
-Because records are not guaranteed to arrive in cursor order (`orderBy` on the nested `systemData/lastModifiedAt` path is not yet verified against a live tenant), the connector drains the full collection per run rather than truncating by count. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
+Records don't arrive in cursor order, and Purview can't sort them by it: live on 2026-12-17, `orderBy=systemData/lastModifiedAt` (and `lastModifiedAt`) answered 400 `Invalid sorter field` on both endpoints, which sort only by `name`, `status` and `assetCount` (data products) or `name` (terms). So the connector drains the full collection per run rather than truncating by count, and `max_records_per_batch` can't be honored as a server-side cap. CDC upsert on the primary key (`id`) tolerates the re-reads. See [Limitations](#limitations).
+
+## Data quality
+
+The `dq_*` tables read the Purview Data Quality API (`api-version=2026-01-12-preview`) per business domain, its subdomains included, through two paths:
+
+- **Data products.** The domain's data products, each product's data assets (`GET /datagovernance/catalog/dataProducts/{p}/relationships?entityType=DATAASSET`), then `GET /datagovernance/quality/business-domains/{d}/data-products/{p}/data-assets/{a}/rules` and `.../snapshots` with the catalog data asset ID. Rules made in the Purview portal are stored here. `dq_assets` takes each asset's `fqn` from `GET /datagovernance/catalog/dataAssets/{a}`. If that call returns 404, because the data product is still linked to a data asset deleted from the catalog, the row is kept with a null `fqn`.
+- **Assets outside any data product** ("for asset DQ"). `GET /datagovernance/quality/business-domains/{d}/assets?dataProductId=00000000-0000-0000-0000-000000000000`, then `.../data-assets/{a}/rules` and `.../snapshots`. The live API answers `{"continuationToken": ..., "response": [...]}`, not the documented `{value, nextLink}`; the connector pages by sending the token back.
+
+The live runs didn't reach the domain-path rules and snapshots calls, because the test tenant had no data quality assets outside a data product. Those two calls are tested in the simulator only.
+
+Rows are deduplicated on the primary key. Live, an asset with no rules answers `200 []` on the rules call, so a rules call that answers 404 fails the read. On the other calls, a 404 is read as "not found" only when its body carries an `error.code` ending in `NotFoundError`: `DataQualityNotFoundError` for an asset with no run yet (no `dq_rule_results` rows) and `DataCatalogNotFoundError` for a deleted catalog asset (a null `fqn`). Any other 404 fails the read and names the URL, because a wrong route answers 404 with an empty body and reading it as empty would delete a snapshot's rows. Any other error also fails the read. Each `dq_*` read logs one INFO line, when its last row has been read, with the `root_domain_ids` it used (`all` without one) and its counts: domains, data products, assets, 404s and rows, for example `Microsoft Purview dq_rules: root_domain_ids=all domains=3 data_products=2 assets=7 not_found=0 rows=8`. All three tables are full snapshots: the latest-run call has no timestamp, so `dq_rule_results` holds only the latest run, and a run that both starts and is replaced between two pipeline updates is not kept.
+
+**Permissions.** Besides reading the catalog, the principal needs a data quality role on each governance domain it reads. Microsoft documents two read-only ones, assigned on the domain's **Roles** tab: **Data Quality Metadata Reader** (rule definitions and rule-level scores, no error records) and **Data Quality Reader** (all data quality insights and rule definitions). Each also needs **Governance Domain Reader** and either **Global Catalog Reader** or **Local Catalog Reader** ([roles and permissions](https://learn.microsoft.com/en-us/purview/data-governance-roles-permissions)). In the live test, a user with only Data Catalog Reader read the catalog but got `403 DataQualityEntityAccessForbidden` on the data quality calls for domains where it had no data quality role; with **Data Quality Steward** and **Data Product Owner** on the domain, it read everything. The two reader roles were not tried live.
+
+**Call volume.** Each `dq_*` table walks domains, data products and assets on its own, so reading all three tables makes that walk three times. The pipeline reads each table through its own connector instance, so the connector can't reuse one table's walk for the next. One table's read makes these GET calls, one at a time: the `businessdomains` list; per domain, the `dataProducts` list and the list of assets outside data products; per data product, its relationships list; then one call per asset (`rules` for `dq_rules`, `snapshots` for `dq_rule_results`, and for `dq_assets` one `dataAssets` call per distinct catalog asset linked by a data product). Each list is one call per page. With D domains, P data products and A assets, that is roughly 1 + 2D + P + A calls per table. On a large tenant, set `root_domain_ids` to the domains to read (each with its subdomains), or put the `dq_*` tables in a pipeline that runs less often than the catalog tables.
+
+**Subdomains.** Data products made in a subdomain are listed only under that subdomain (the `domainId` filter on data products is exact). The DQ tables follow `parentId` down from each domain, so `root_domain_ids` set to a parent reaches them. On the `data_products` table, `domain_id` stays exact.
 
 ## Why not partitioned reads?
 
@@ -203,20 +231,22 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 - The injected bearer token expired or the UC connection could not mint one (bad `client_id` / `client_secret`, wrong `tenant_id`).
 - The service principal is not assigned a Purview Unified Catalog data-plane reader role.
 - A `403` typically means the token is valid but the principal lacks the governance-domain read permission.
+- A `403 DataQualityEntityAccessForbidden` on a `dq_*` table means the principal has no data quality role on one of the domains it reads (see [Data quality](#data-quality)). The read fails rather than skipping that domain.
 
 **Fix:**
 - Confirm the service principal is assigned a Data Catalog Reader (or equivalent) role in the Purview governance portal at the appropriate scope.
+- For the `dq_*` tables, assign a data quality reader role on each domain, or set `root_domain_ids` to the domains where the principal has one, as a comma-separated list.
 - Verify `tenant_id` and that the token is minted with scope `https://purview.azure.net/.default`.
 
 ### Empty results / no data
 
 **Causes:**
-- A `domain_id` / `parent_id` / `keyword` filter that matches nothing.
+- On `data_products` and `terms`, a `domain_id` / `parent_id` / `keyword` filter that matches nothing. On the `dq_*` tables, an unknown ID in `root_domain_ids` fails the read instead.
 - The Unified Catalog contains no published data products or terms yet (they exist only after being authored in the portal).
 
 **Fix:**
 - Remove table option filters to confirm data exists, then narrow.
-- Query `business_domains` first to discover valid `domain_id` values.
+- Query `business_domains` first to discover valid `domain_id` and `root_domain_ids` values.
 
 ### Rate limiting (429 / 5xx)
 
@@ -229,20 +259,21 @@ This connector uses the standard single-driver `LakeflowConnect` path, **not** `
 - **Read-only** — the connector never writes back to Purview.
 - **Public-preview API** — targets `api-version=2026-03-20-preview`. The Unified Catalog Data Governance API is in public preview; fields and the `api-version` string may change before GA.
 - **No server-side modified-since filter** — the list endpoints have no `updateTime`/`since` parameter, so incremental sync filters `systemData.lastModifiedAt` client-side and scans the full collection each run.
-- **No count-based batching yet (`max_records_per_batch` not honored on cdc tables)** — because `orderBy` on the nested cursor path (`systemData/lastModifiedAt`) is unverified against a live tenant, records are treated as unordered and the full collection is drained per run (bounded by the init-time cap). Once ordered reads are confirmed live, a soft, tie-group-aware count cap can be enabled. See the connector docstring.
+- **No count-based batching (`max_records_per_batch` not honored on cdc tables)** — Purview can't sort `dataProducts` or `terms` by `lastModifiedAt` (live on 2026-12-17, `orderBy` on it answered 400 `Invalid sorter field`), so records are unordered and the full collection is drained per run (bounded by the init-time cap). `max_records_per_batch` can't be honored as a server-side cap. See the connector docstring.
 - **No delete feed** — these list endpoints do not expose a deletion feed. Soft-deleted entities may surface via `systemData.provisioningState = SoftDeleted` / `expiredAt`, but the connector does not emit tombstones; the `cdc` tables use `cdc` (not `cdc_with_deletes`). Use the framework's full-refresh option to drop stale rows.
 - **No partitioned reads** — a single sequential driver-side reader (see [Why not partitioned reads?](#why-not-partitioned-reads)).
-- **Three tables only in v1** — the older Atlas Data Map surface (entities/assets, classifications, entity-level term assignments) is **not** covered by this connector. OKRs and critical data elements in the Unified Catalog are deferred.
+- **Data quality is preview and opt-in** — the `dq_*` tables need `include_data_quality`. On 2026-12-11 the connector read a live test tenant with a user token: domains, subdomains, data products, data assets, and 8 rules of 8 types, all on the data product path. The domain asset list answered in its live `{continuationToken, response}` shape, with no assets outside a data product. Paging by token, and the domain-path rules and snapshots, are tested in the simulator only. `dq_rule_results` has not been read live, because data quality scans could not run in that tenant; it is checked against the documented response shape only.
+- **Six tables** — the older Atlas Data Map surface (entities/assets, classifications, entity-level term assignments) is **not** covered by this connector. OKRs and critical data elements in the Unified Catalog are deferred.
 - **Contact IDs are unresolved Entra GUIDs** — `contacts.*[].id` are Entra user object IDs; resolving them to names/emails requires a separate Microsoft Graph call, left to the hydration layer.
 
 ### Live-only unknowns pending validation (needs-live-testing)
 
 A few behaviors must be confirmed against a live Purview tenant (flagged in code):
 
-- **`orderBy` on the cursor path** — whether `orderBy=systemData/lastModifiedAt asc` (or an equivalent expression) is accepted, which would let the cdc readers batch safely by count instead of draining the whole collection.
 - **`nextLink` semantics** — confirm the `nextLink` URL is absolute and self-contained (embeds `api-version` + `$skipToken`/`skip`) across all three endpoints, as assumed by `next_link_paginate`.
 - **Soft-delete surfacing** — whether soft-deleted products/terms appear with `provisioningState = SoftDeleted` and whether `lastModifiedAt` advances on deletion (needed before enabling `cdc_with_deletes`).
 - **Rate-limit behavior** — actual `429` / `Retry-After` behavior on a small tenant during large first-loads.
+- **Data quality** — `dq_rule_results` against a real scan run; the data quality calls with a service principal token (the live read used a user token); the two data quality reader roles.
 
 ## References
 
@@ -251,13 +282,13 @@ A few behaviors must be confirmed against a live Purview tenant (flagged in code
 - [Purview Unified Catalog REST API — Data Products / List](https://learn.microsoft.com/en-us/rest/api/purview/purview-unified-catalog/data-products/list?view=rest-purview-purview-unified-catalog-2026-03-20-preview)
 - [Purview Unified Catalog REST API — Terms / List](https://learn.microsoft.com/en-us/rest/api/purview/purview-unified-catalog/terms/list?view=rest-purview-purview-unified-catalog-2026-03-20-preview)
 - [Purview data-plane REST API authentication](https://learn.microsoft.com/en-us/purview/data-gov-api-rest-data-plane)
+- [Purview Data Quality REST API (2026-01-12-preview)](https://learn.microsoft.com/en-us/rest/api/purview/purviewdataquality/get-rules/get-rules?view=rest-purview-purviewdataquality-2026-01-12-preview)
 - [Lakeflow Community Connectors Documentation](https://docs.databricks.com/en/lakehouse-connect/)
 
 ## Connector Information
 
 - **Source**: Microsoft Purview Unified Catalog, Data Governance data-plane API (`https://api.purview-service.microsoft.com`, `api-version=2026-03-20-preview`, public preview)
-- **Supported Objects**: 3 tables (business_domains, data_products, terms)
+- **Supported Objects**: 3 tables by default (business_domains, data_products, terms), plus 3 opt-in data quality tables with `include_data_quality` (dq_assets, dq_rules, dq_rule_results)
 - **Authentication**: Azure Entra (AAD) OAuth 2.0 client-credentials (m2m), bearer token injected by the Unity Catalog connection; personal `token` fallback
 - **Supported Ingestion Types**: cdc, snapshot
 - **Delete handling**: no delete feed (snapshot staleness on CDC tables)
-</content>

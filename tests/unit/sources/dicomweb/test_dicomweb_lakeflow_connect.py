@@ -31,6 +31,10 @@ class TestDICOMwebConnector(LakeflowConnectTests, SupportsPartitionedStreamTests
     connector_class = DICOMwebLakeflowConnect
     simulator_source = "dicomweb"
     sample_records = 10
+    # diagnostics is a capability probe: its rows are keyed by the endpoint
+    # paths probed, not by records from corpus/diagnostics.json, so the corpus
+    # keys can't be compared. Tracked in #307.
+    completeness_exempt_tables = frozenset({"diagnostics"})
     # The simulator endpoints.yaml spec uses a two-segment ``{root_p1}/
     # {root_p2}`` placeholder prefix so a single spec matches both this
     # simulate-mode base URL AND live cassettes recorded against real
