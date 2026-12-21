@@ -473,11 +473,24 @@ EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 EVENTS_DEFAULT_WINDOW_SECONDS = 86400
 EVENTS_MAX_WINDOWS_PER_BATCH = 500
 
+# A batch read of ``events`` (no offsets) plans every window from the
+# first start to the init time at once.  Above this many windows the read
+# raises (naming ``window_seconds`` / ``start_timestamp``) instead of
+# planning millions of partitions on the driver.  10,000 one-day windows
+# is over 27 years.
+EVENTS_MAX_BATCH_WINDOWS = 10_000
+
 # ``campaigns`` reads (both paths): ``updated_at`` window size, and the
 # most windows one microbatch covers.  ``read_table`` also stops after
 # the window that reaches ``max_records_per_batch``.
 CAMPAIGNS_WINDOW_SECONDS = 30 * 86400
 CAMPAIGNS_MAX_WINDOWS_PER_BATCH = 12
+
+# ``campaigns`` is a CDC table (merged on ``id``).  After a read reaches
+# the init time, the next one re-reads this many seconds before the
+# cursor, so an update stamped just before the init time but visible to
+# the API only after its window was read is still picked up.
+CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS = 300
 
 # Channel values the connector fans-out over for ``campaigns``.  The
 # Klaviyo API requires a ``messages.channel`` filter on every campaigns

@@ -240,7 +240,7 @@ def test_campaigns_read_table_uses_the_streaming_offset_and_partitions(monkeypat
     assert sorted((r["channel"], r["id"]) for r in rows) == sorted(
         (ch, f"c{i}") for ch in ("email", "sms", "mobile_push") for i in range(3)
     )
-    assert offset == stream_end == {"cursor": INIT_TS}
+    assert offset == stream_end == {"cursor": INIT_TS, "drained": True}
 
 
 # --------------------------------------------------------------------------- #

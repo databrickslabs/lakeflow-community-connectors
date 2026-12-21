@@ -564,10 +564,10 @@ def test_campaigns_read_table_stops_after_the_window_that_reaches_the_batch_limi
     # once, on its own channel; the drained offset is the init time.
     assert [r["id"] for r in batches[0]] == ["jan"]
     _, first_offset = _connector().read_table("campaigns", {}, options)
-    assert first_offset == {"cursor": "2026-01-31T00:00:00Z"}
+    assert first_offset == {"cursor": "2026-01-31T00:00:00Z", "drained": False}
     pairs = sorted((r["channel"], r["id"]) for b in batches for r in b)
     assert pairs == [("email", "jan"), ("mobile_push", "apr"), ("sms", "feb")]
-    assert offset == {"cursor": INIT_TS}
+    assert offset == {"cursor": INIT_TS, "drained": True}
 
 
 def test_campaigns_streaming_batch_spans_at_most_the_window_limit(monkeypatch):
@@ -589,7 +589,7 @@ def test_campaigns_streaming_batch_spans_at_most_the_window_limit(monkeypatch):
     # Assert: 12 windows x 3 channels, ending at the batch end; the next
     # batch carries on from there.
     assert len(parts) == CAMPAIGNS_MAX_WINDOWS_PER_BATCH * len(CAMPAIGN_CHANNELS)
-    assert parts[0]["since"] == "2024-01-01T00:00:00+00:00"
+    assert parts[0]["since"] == "2024-01-01T00:00:00Z"
     assert parts[-1]["until"] == end["cursor"] == "2024-12-26T00:00:00Z"
     assert resumed["cursor"] > end["cursor"]
 
@@ -603,7 +603,7 @@ def test_campaigns_with_no_rows_go_straight_to_the_init_time(monkeypatch):
 
     # Assert
     assert not list(records)
-    assert offset == {"cursor": INIT_TS}
+    assert offset == {"cursor": INIT_TS, "drained": True}
 
 
 @pytest.mark.parametrize(
@@ -754,7 +754,7 @@ def test_campaigns_first_read_starts_at_the_oldest_stamp_across_channels(monkeyp
 
     # Assert: the first window starts at the ``sms`` stamp, and the
     # ``email`` partitions never see the ``sms`` campaign.
-    assert parts[0]["since"] == "2026-01-01T00:00:00+00:00"
+    assert parts[0]["since"] == "2026-01-01T00:00:00Z"
     assert [r["id"] for r in email_rows] == ["mail"]
     assert any("equals(messages.channel,'mobile_push')" in c["filter"] for c in fake.calls)
 
@@ -983,10 +983,39 @@ def test_an_event_exactly_at_a_window_start_is_read(monkeypatch):
 
 
 @pytest.mark.parametrize("revision", ["2026-10-15", "2026-10-15.pre", "2027-01-15"])
-def test_an_omnichannel_revision_is_rejected_at_start(revision):
-    # Act / Assert: a clear error now, not an opaque 400 on campaigns later.
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.read_table("campaigns", {}, {}),
+        lambda c: c.latest_offset("campaigns", {}, {}),
+        lambda c: c.get_partitions("campaigns", {}, {}, {"cursor": INIT_TS}),
+        lambda c: c.read_partition(
+            "campaigns", {"channel": "email", "since": INIT_TS, "until": INIT_TS}, {}
+        ),
+    ],
+)
+def test_an_omnichannel_revision_is_rejected_on_every_campaigns_path(monkeypatch, revision, call):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated_at"))
+    connector = kmod.KlaviyoLakeflowConnect({"api_key": "pk_test", "api_revision": revision})
+
+    # Act / Assert: a clear error, not an opaque 400 from the channel filter.
     with pytest.raises(ValueError, match="omnichannel"):
-        kmod.KlaviyoLakeflowConnect({"api_key": "pk_test", "api_revision": revision})
+        call(connector)
+
+
+def test_an_omnichannel_revision_still_reads_the_other_tables(monkeypatch):
+    # Arrange
+    recs = [_record("p1", "updated", _stamp(1))]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+    connector = kmod.KlaviyoLakeflowConnect({"api_key": "pk_test", "api_revision": "2026-10-15"})
+    connector._init_ts = INIT_TS  # pylint: disable=protected-access
+
+    # Act
+    records, _ = connector.read_table("profiles", {}, {})
+
+    # Assert
+    assert [r["id"] for r in records] == ["p1"]
 
 
 def test_the_first_events_window_starts_on_a_whole_second(monkeypatch):
@@ -1000,4 +1029,90 @@ def test_the_first_events_window_starts_on_a_whole_second(monkeypatch):
     # Assert: the same form as every other boundary, and the event is still read.
     assert parts[0]["start"] == "2026-05-01T10:11:12Z"
     rows = list(_connector().read_partition("events", parts[0], {}))
+    assert [r["id"] for r in rows] == ["first"]
+
+
+# --------------------------------------------------------------------------- #
+# Fresh review: campaigns lookback, batch window cap, campaigns first start
+# --------------------------------------------------------------------------- #
+
+
+def test_campaigns_rereads_the_lookback_after_reaching_the_init_time(monkeypatch):
+    # Arrange: a campaign stamped 60 s before the saved (drained) cursor,
+    # that the API only showed after that read.
+    late = _campaign("late", "2026-05-19T23:59:00+00:00", "email")
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([late], "updated_at"))
+    connector = _connector()
+    connector._init_ts = "2026-05-21T00:00:00Z"  # pylint: disable=protected-access
+    saved = {"cursor": INIT_TS, "drained": True}
+
+    # Act
+    records, offset = connector.read_table("campaigns", saved, {})
+    parts = connector.get_partitions("campaigns", {}, saved, offset)
+
+    # Assert: both paths start 300 s before the cursor and read it again.
+    assert [r["id"] for r in records] == ["late"]
+    assert parts[0]["since"] == "2026-05-19T23:55:00Z"
+    assert offset == {"cursor": "2026-05-21T00:00:00Z", "drained": True}
+
+
+def test_campaigns_lookback_can_be_turned_off_and_offsets_converge(monkeypatch):
+    # Arrange
+    late = _campaign("late", "2026-05-19T23:59:00+00:00", "email")
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([late], "updated_at"))
+    saved = {"cursor": INIT_TS, "drained": True}
+
+    # Act: same instance (init time == cursor), then a newer one with lookback 0.
+    same = _connector().latest_offset("campaigns", {}, saved)
+    newer = _connector()
+    newer._init_ts = "2026-05-21T00:00:00Z"  # pylint: disable=protected-access
+    records, _ = newer.read_table("campaigns", saved, {"lookback_seconds": "0"})
+
+    # Assert: no progress at the init time; no re-read with lookback 0.
+    assert same == saved
+    assert not list(records)
+
+
+def test_campaigns_lookback_of_a_whole_window_is_rejected():
+    # Act / Assert
+    with pytest.raises(ValueError, match="lookback_seconds"):
+        _connector().latest_offset("campaigns", {"lookback_seconds": str(30 * 86400)}, {})
+
+
+def test_a_batch_events_read_with_too_many_windows_raises(monkeypatch):
+    # Arrange: one-minute windows over five years.
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    options = {"window_seconds": "60", "start_timestamp": "2021-05-20T00:00:00Z"}
+
+    # Act / Assert: raised before any windows are built.
+    with pytest.raises(ValueError, match="window_seconds"):
+        _connector().get_partitions("events", options)
+
+
+def test_a_streaming_events_batch_is_not_affected_by_the_batch_window_cap(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    options = {"window_seconds": "60", "start_timestamp": "2021-05-20T00:00:00Z"}
+    connector = _connector()
+
+    # Act
+    end = connector.latest_offset("events", options, {})
+    parts = connector.get_partitions("events", options, {}, end)
+
+    # Assert: streaming stays bounded by the 500-window limit.
+    assert len(parts) == EVENTS_MAX_WINDOWS_PER_BATCH
+
+
+def test_the_first_campaigns_window_starts_on_a_whole_second(monkeypatch):
+    # Arrange
+    oldest = _campaign("first", "2026-05-01T10:11:12.345+00:00", "email")
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([oldest], "updated_at"))
+    connector = _connector()
+
+    # Act
+    parts = connector.get_partitions("campaigns", {}, {}, {"cursor": INIT_TS})
+    rows = [r for p in parts for r in connector.read_partition("campaigns", p, {})]
+
+    # Assert
+    assert parts[0]["since"] == "2026-05-01T10:11:12Z"
     assert [r["id"] for r in rows] == ["first"]

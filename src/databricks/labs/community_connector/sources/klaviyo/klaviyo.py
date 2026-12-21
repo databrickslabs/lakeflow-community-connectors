@@ -49,12 +49,14 @@ from databricks.labs.community_connector.interface import (
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (
     campaign_channels,
+    CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS,
     CAMPAIGNS_MAX_WINDOWS_PER_BATCH,
     CAMPAIGNS_WINDOW_SECONDS,
     CURSOR_FIELD,
     DEFAULT_MAX_RECORDS_PER_BATCH,
     EVENTS_DEFAULT_LOOKBACK_SECONDS,
     EVENTS_DEFAULT_WINDOW_SECONDS,
+    EVENTS_MAX_BATCH_WINDOWS,
     EVENTS_MAX_WINDOWS_PER_BATCH,
     GREATER_THAN_ONLY_TABLES,
     MAX_PAGE_SIZE,
@@ -255,8 +257,10 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                                 (default 10,000); events and campaigns
                                 stop after the window that reaches it.
         page_size             — page size (clamped to the endpoint max).
-        lookback_seconds      — events late-arrival re-read window
-                                (default 3600; 0 turns it off).
+        lookback_seconds      — events / campaigns re-read window after
+                                a read reaches the init time (default
+                                3600 for events, 300 for campaigns;
+                                0 turns it off).
         window_seconds        — events partition window (default 86400).
         start_timestamp       — events backfill start (default: the
                                 account's oldest event).
@@ -271,13 +275,6 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         self._api_key = api_key
         self._api_revision = options.get("api_revision") or DEFAULT_API_REVISION
-        if self._api_revision[:10] >= OMNICHANNEL_CAMPAIGNS_REVISION:
-            raise ValueError(
-                f"Klaviyo api_revision {self._api_revision!r} is not supported: from "
-                f"{OMNICHANNEL_CAMPAIGNS_REVISION} campaigns are omnichannel and have no "
-                f"messages.channel filter, which the campaigns reader needs. Use "
-                f"{DEFAULT_API_REVISION} or an earlier revision."
-            )
         self._campaign_channels = campaign_channels(self._api_revision)
 
         self._session = requests.Session()
@@ -332,6 +329,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if table_name == "metrics":
             return self._read_snapshot_table(table_name, table_options)
         if table_name == "campaigns":
+            self._require_channel_campaigns()
             return self._read_campaigns(start_offset, table_options)
         if table_name == "events":
             return self._read_events(start_offset, table_options)
@@ -376,7 +374,8 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if table_name not in PARTITIONED_TABLES:
             raise NotImplementedError(f"Table '{table_name}' does not support partitioned reads")
         if table_name == "campaigns":
-            return self._campaigns_end_offset(start_offset)
+            self._require_channel_campaigns()
+            return self._campaigns_end_offset(table_options or {}, start_offset)
         return self._events_end_offset(table_options or {}, start_offset)
 
     def get_partitions(  # type: ignore[override]
@@ -413,7 +412,8 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         table_options = table_options or {}
 
         if table_name == "campaigns":
-            return self._campaigns_partitions(start_offset, end_offset)
+            self._require_channel_campaigns()
+            return self._campaigns_partitions(table_options, start_offset, end_offset)
 
         # events — time-window split.
         return self._events_partitions(table_options, start_offset, end_offset)
@@ -435,6 +435,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if table_name == "events":
             return self._read_events_partition(partition, table_options)
         # campaigns
+        self._require_channel_campaigns()
         return self._read_campaigns_partition(partition, table_options)
 
     def batch_read_follows_offsets(self, table_name: str, table_options: dict[str, str]) -> bool:
@@ -719,7 +720,27 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if start is None:
             return []
         end = (end_offset or {}).get("cursor") or self._init_ts
+        if start_offset is None and end_offset is None:
+            self._check_batch_window_count(table_options, start, end)
         return self._events_windows(table_options, start, end)
+
+    def _check_batch_window_count(
+        self, table_options: dict[str, str], start: str, end: str
+    ) -> None:
+        """Raise before planning more than ``EVENTS_MAX_BATCH_WINDOWS`` windows.
+
+        Counted arithmetically, so a tiny ``window_seconds`` over a long
+        history fails at once instead of building millions of partitions.
+        """
+        window = self._events_window_seconds(table_options)
+        span = (_parse_iso(end) - _parse_iso(start)).total_seconds()
+        count = -(-int(span) // window) if span > 0 else 0
+        if count > EVENTS_MAX_BATCH_WINDOWS:
+            raise ValueError(
+                f"A batch read of events from {start} to {end} would plan {count} windows "
+                f"of window_seconds={window}, more than {EVENTS_MAX_BATCH_WINDOWS}. Raise "
+                f"'window_seconds' or set a later 'start_timestamp'."
+            )
 
     def _read_events_partition(
         self, partition: dict, table_options: dict[str, str]
@@ -782,31 +803,80 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 stamp = flatten_record(first).get("updated_at") if first else None
                 if _try_parse_iso(stamp) is not None:
                     stamps.append(stamp)
-            self._oldest_campaign = min(stamps, key=_parse_iso) if stamps else None
+            # Whole-second ``Z`` form, like every other window boundary
+            # (rounded down, so the oldest campaign is still in the window).
+            self._oldest_campaign = (
+                _format_iso(min(_parse_iso(s) for s in stamps)) if stamps else None
+            )
         return self._oldest_campaign
 
-    def _campaigns_read_start(self, start_offset: dict | None) -> str | None:
-        """The saved ``cursor``, or the oldest campaign on a first read."""
-        return (start_offset or {}).get("cursor") or self._oldest_campaign_updated_at()
+    def _require_channel_campaigns(self) -> None:
+        """Raise for a revision whose campaigns have no channel filter.
 
-    def _campaigns_end_offset(self, start_offset: dict | None) -> dict:
+        From ``OMNICHANNEL_CAMPAIGNS_REVISION`` campaigns are omnichannel
+        and the ``messages.channel`` filter this reader needs is gone.
+        Checked only on the campaigns paths, so the other tables still
+        work on a newer revision.
+        """
+        if self._api_revision[:10] >= OMNICHANNEL_CAMPAIGNS_REVISION:
+            raise ValueError(
+                f"Klaviyo api_revision {self._api_revision!r} is not supported for "
+                f"campaigns: from {OMNICHANNEL_CAMPAIGNS_REVISION} campaigns are "
+                f"omnichannel and have no messages.channel filter, which the campaigns "
+                f"reader needs. Use {DEFAULT_API_REVISION} or an earlier revision for "
+                f"campaigns; the other tables work on this revision."
+            )
+
+    @staticmethod
+    def _campaigns_lookback(table_options: dict[str, str]) -> int:
+        return parse_int_option(
+            table_options, "lookback_seconds", CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
+        )
+
+    def _campaigns_read_start(
+        self, table_options: dict[str, str], start_offset: dict | None
+    ) -> str | None:
+        """Start of the campaigns range to read after ``start_offset``.
+
+        The saved ``cursor``, moved back by ``lookback_seconds`` when the
+        previous read reached the init time (CDC merge on ``id``); with no
+        offset, the oldest campaign.
+        """
+        cursor = (start_offset or {}).get("cursor")
+        if not cursor:
+            return self._oldest_campaign_updated_at()
+        if (start_offset or {}).get("drained"):
+            return _subtract_seconds(cursor, self._campaigns_lookback(table_options))
+        return cursor
+
+    def _campaigns_end_offset(
+        self, table_options: dict[str, str], start_offset: dict | None
+    ) -> dict:
         """End offset of the next campaigns batch, shared by both read paths.
 
         The init time, or the end of ``CAMPAIGNS_MAX_WINDOWS_PER_BATCH``
         windows after the read start, so a long history spans batches.
-        An offset already at the init time is returned unchanged.
+        ``drained`` marks an offset at the init time.  An offset already
+        there is returned unchanged, so ``Trigger.AvailableNow`` ends.
         """
+        lookback = self._campaigns_lookback(table_options)
+        if lookback >= CAMPAIGNS_WINDOW_SECONDS:
+            raise ValueError(
+                f"Table option 'lookback_seconds' ({lookback}) must be less than one "
+                f"campaigns window ({CAMPAIGNS_WINDOW_SECONDS} seconds)"
+            )
         cursor = (start_offset or {}).get("cursor")
         if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
-            return {"cursor": cursor}
-        start = self._campaigns_read_start(start_offset)
+            return {"cursor": cursor, "drained": True}
+        start = self._campaigns_read_start(table_options, start_offset)
         if start is None:
-            return {"cursor": self._init_ts}
+            return {"cursor": self._init_ts, "drained": True}
         limit = _add_seconds(start, CAMPAIGNS_WINDOW_SECONDS * CAMPAIGNS_MAX_WINDOWS_PER_BATCH)
-        return {"cursor": min(limit, self._init_ts, key=_parse_iso)}
+        end = min(limit, self._init_ts, key=_parse_iso)
+        return {"cursor": end, "drained": end == self._init_ts}
 
     def _campaigns_partitions(
-        self, start_offset: dict | None, end_offset: dict | None
+        self, table_options: dict[str, str], start_offset: dict | None, end_offset: dict | None
     ) -> list[dict]:
         """One partition per window and channel, ordered by window.
 
@@ -815,7 +885,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """
         if start_offset is not None and end_offset is not None and start_offset == end_offset:
             return []
-        start = self._campaigns_read_start(start_offset)
+        start = self._campaigns_read_start(table_options or {}, start_offset)
         if start is None:
             return []
         end = (end_offset or {}).get("cursor") or self._init_ts
@@ -835,10 +905,10 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         and returns that window's end as the offset.  A campaign belongs
         to exactly one channel.
         """
-        end_offset = self._campaigns_end_offset(start_offset)
-        if (start_offset or {}).get("cursor") == end_offset["cursor"]:
+        end_offset = self._campaigns_end_offset(table_options, start_offset)
+        if end_offset == start_offset:
             return iter([]), start_offset
-        start = self._campaigns_read_start(start_offset)
+        start = self._campaigns_read_start(table_options, start_offset)
         if start is None:
             return iter([]), end_offset
 
@@ -852,7 +922,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             self._max_records(table_options),
         )
         if stopped_at is not None:
-            return iter(rows), {"cursor": stopped_at}
+            return iter(rows), {"cursor": stopped_at, "drained": False}
         return iter(rows), end_offset
 
     def _read_campaigns_partition(

@@ -697,6 +697,7 @@ sort=updated_at
 - **Cursor field:** `updated_at`
 - **Sort:** `sort=updated_at`
 - **Filter:** `equals(messages.channel,'<channel>'),greater-or-equal(updated_at,<window start>),less-than(updated_at,<window end>)`. The range from the saved `cursor` (or the oldest campaign) to the connector's start time is split into 30-day windows, at most 12 per microbatch, and each window is read once per channel; results are unioned. A single-driver batch stops after the window that reaches `max_records_per_batch`.
+- **Lookback:** only after a read has caught up to the connector's start time; the next read starts `lookback_seconds` (default 300) before the cursor, so updates committed just after a read are not missed. Repeats merge on `id`.
 - **Primary key:** `id`
 - **Quirk:** Must make separate paginated requests per channel (`email`, `sms`, `mobile_push` on `2026-07-15`). Store channel as an additional column or handle in the connector.
 
