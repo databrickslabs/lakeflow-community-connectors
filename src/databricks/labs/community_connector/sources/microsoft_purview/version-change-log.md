@@ -13,6 +13,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - `data_products` and `terms` fail when the server returns the same page again, as a server that ignores `skip` would, instead of ending the read early with no error.
 - Every API error names the URL that failed, without its query string. A 401 or 403 also says that the token may have expired or may lack the needed role. On the data quality calls of the `dq_*` tables, it names a Data Quality role on the governance domain.
 - A 200 whose JSON body is `null` fails the read with an error naming the call and the URL without its query string, so it can't read as "not found" and empty a `dq_*` snapshot or clear an `fqn`.
+- `dq_rule_results` fails the read with the `dq_snapshots` "unrecognized response" error when a snapshots response is a list, instead of an `AttributeError`. `dq_rules` and `dq_rule_results` fail the read on a rule or result whose `id` is missing or empty, with an error naming the table and the URL, instead of writing a null primary key. Microsoft's reference for the Data Quality API doesn't mark `id` as required.
 - The docs now record that Purview's `orderBy` can't sort `data_products` or `terms` by `lastModifiedAt` (live on 2026-12-17), and which values `order_by` accepts.
 
 ### Compatibility
