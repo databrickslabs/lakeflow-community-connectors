@@ -435,8 +435,10 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     "purview_tenant_id": self.tenant_id,
                 }
             return
+        # The records first: page_records raises on a body that isn't a dict.
+        results = page_records(body, "rules", "dq_snapshots")
         job = body.get("job")
-        for raw in page_records(body, "rules", "dq_snapshots"):
+        for raw in results:
             yield {
                 **ids,
                 **{k: raw.get(k) for k in _RESULT_FIELDS},

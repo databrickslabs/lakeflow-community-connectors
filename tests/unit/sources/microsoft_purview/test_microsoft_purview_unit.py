@@ -1419,6 +1419,18 @@ class TestDataQualityTables:
         with pytest.raises(RuntimeError, match="unrecognized dq_snapshots response"):
             _read(_dq(_routes(**snaps)), "dq_rule_results")
 
+    @pytest.mark.parametrize("body", [[], [_SNAPSHOT]])
+    def test_a_snapshot_list_body_raises_the_labelled_error(self, body):
+        # The records are read before job, so a list body gets the labelled
+        # error and not AttributeError from body.get("job").
+        snaps = {"data-products/[^/]+/data-assets/[^/]+/snapshots$": _ok(body)}
+        with pytest.raises(RuntimeError) as err:
+            _read(_dq(_routes(**snaps)), "dq_rule_results")
+        assert str(err.value) == (
+            "Microsoft Purview API returned an unrecognized dq_snapshots response: "
+            "expected a list under 'rules', got list"
+        )
+
     def test_a_null_body_error_names_the_url_without_its_query(self):
         session = _Session([_NullResp()])
         with pytest.raises(RuntimeError) as err:
