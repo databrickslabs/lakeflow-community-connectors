@@ -42,7 +42,7 @@
     {
       "method": "GET",
       "url": "https://app.energyquantified.com/api/periods/DE-TransnetBW%20Solar%20Photovoltaic%20Installed%20MW%20Capacity/",
-      "count": 10,
+      "count": 4,
       "param_shapes": [
         [
           "begin",

@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "generated_at": "2026-12-21T18:57:19.818391Z",
+  "generated_at": "2026-12-21T20:02:25.920030Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/instances/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-14+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-21+18%3A56%3A58%2B00%3A00",
+      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-14+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-21+20%3A02%3A08%2B00%3A00",
       "status": "validated",
       "calls": 17,
       "matched": 17,
@@ -38,10 +38,10 @@
     {
       "method": "GET",
       "spec_path": "/api/periods/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/periods/DE-TransnetBW%20Solar%20Photovoltaic%20Installed%20MW%20Capacity/?begin=2026-01-01&end=2026-01-31&timezone=UTC",
+      "sample_url": "https://app.energyquantified.com/api/periods/DE-TransnetBW%20Solar%20Photovoltaic%20Installed%20MW%20Capacity/?begin=2026-01-01&end=2026-05-10&timezone=UTC",
       "status": "validated",
-      "calls": 10,
-      "matched": 10,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
