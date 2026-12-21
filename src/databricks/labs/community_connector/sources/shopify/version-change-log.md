@@ -2,24 +2,26 @@
 
 Newest releases first. Versions match `version` in `sources/shopify/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
-## 0.1.2 — 2026-12-19 - PATCH
+## 1.0.0 — 2026-12-21 - MAJOR
 
 ### Changes
-- When `max_records_per_batch` cuts a CDC batch, keep reading records that share the last emitted `updated_at` and stop at the first strictly greater value, so same-second ties are not skipped on the next microbatch. For `fulfillments` and `refunds`, finish the current order in full, then look ahead through every remaining order in the window and emit children whose cursor equals the batch's maximum child cursor, so same-timestamp ties in later orders are not skipped on the next microbatch even when those orders were edited after the boundary.
+- When `max_records_per_batch` cuts a CDC batch, keep reading records that share the last emitted `updated_at` and stop at the first strictly greater value, so same-second ties are not skipped on the next microbatch. For `fulfillments` and `refunds`, finish the current order in full, then look ahead through at most 10 later parent orders and emit children whose cursor is at or before the batch's maximum child cursor (`ts <= max_seen`), so same-timestamp ties and older children in those later orders are not skipped on the next microbatch.
 
 ### Compatibility
-- Existing pipelines keep working. `customers`, `products`, `orders`, `fulfillments` and `refunds` may now emit extra rows past the cap when they share the cap-boundary timestamp. A tie group larger than the cap is unbounded, so a batch can exceed `max_records_per_batch` by the size of that tie group.
-- After the cap, `fulfillments` and `refunds` issue one extra sub-resource GET per remaining order in the `updated_at` window, on every capped batch. A small `max_records_per_batch` therefore repeats that full-window walk and can hit Shopify rate limits. Older children in later orders (cursor below the batch maximum) are still skipped; a parent-order cursor redesign is left to a follow-up.
+- Breaking change affecting `customers`, `products`, `orders`, `fulfillments` and `refunds`: tables ingested with 0.1.1 may be missing rows that shared a cap-boundary timestamp, and `fulfillments` / `refunds` may also be missing older children of later orders. A tie group larger than the cap is unbounded, so a batch can exceed `max_records_per_batch` by the size of that tie group.
+- After the cap, `fulfillments` and `refunds` issue at most 10 extra sub-resource GETs per capped batch. Shopify REST's leaky bucket is about 2 extra requests per second, so 10 GETs is a few seconds of budget and covers a same-second tie group that spilled across a handful of later orders. Children in orders past that bound can still be skipped.
 - Requires framework `lakeflow-community-connectors>=0.1.0`.
 
 ### Upgrade instructions
-- No action required.
+- Run a full refresh of `customers`, `products`, `orders`, `fulfillments` and `refunds` after upgrading. Tables ingested with 0.1.1 can be missing rows that 0.1.1 skipped; the cursor offset has moved past them, so incremental reads will not recover those rows.
+- No action required for `locations` or `inventory_levels`.
 
 ### Rollback
-- Downgrading to 0.1.1 restores skipping same-timestamp records when a batch cap lands inside a tie group.
+- Downgrading to 0.1.1 restores skipping same-timestamp records and older later-order children when a batch cap lands inside a tie group; prefer a forward fix.
 
 ### References
 - Issue: https://github.com/databrickslabs/lakeflow-community-connectors/issues/356
+- PR: https://github.com/databrickslabs/lakeflow-community-connectors/pull/377
 
 ## 0.1.1 — 2026-12-16 - PATCH
 
