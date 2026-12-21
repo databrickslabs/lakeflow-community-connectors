@@ -61,17 +61,24 @@ Workflow:
 1. Run pytest as a live run. Before you run it, check whether the test class mixes in
    `LakeflowConnectWriteBackTests`. If it does, a live run also runs the
    write-back tests, which POST, PUT and DELETE records in the account
-   in the config. Ask the developer to confirm before such a run (or run
-   with `-k "not write and not delete"` to leave them out).
+   in the config. You run as a foreground subagent and cannot ask the
+   developer, so follow the write-back decision in your prompt: if it
+   says to skip them (or says nothing), run with
+   `-k "not write_to_source and not after_write and not delete_and_read"`
+   (this leaves out only the three tests that write; it keeps
+   `test_read_table_deletes`). Run them only if the prompt says the
+   developer confirmed.
    ```bash
    CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
      pytest tests/unit/sources/{source}/ -v
    ```
 2. Inspect `<cassette>.validation.json` and `<cassette>.coverage.json`.
-   Before they are committed, check that no `sample_url` contains a key
-   or a token: the validator stores full request URLs (a connector that
-   sends its key in the query string or path would leak it).
+   Before they are committed, check that no `sample_url` (validation
+   report) and no `endpoints[].url` (coverage report) contains a key or
+   a token: the validation report stores full request URLs and the
+   coverage report stores request paths, so a key in the query string
+   or the path would leak.
 3. **Treat live-validator drift as the primary signal**: when the
    validator reports wrapper / pagination / filter mismatches, fix the
    simulator `endpoints.yaml` (and optionally re-seed the corpus from

@@ -236,10 +236,10 @@ mode until that lands.
 
 ## Re-recording after a source-API change
 
-1. Delete the old cassette: `rm tests/unit/sources/{source}/cassettes/*.json`
+1. Delete the old raw cassette only: `rm tests/unit/sources/{source}/cassettes/Test{Source}Connector.json`. Keep the two committed reports (`*.json.validation.json`, `*.json.coverage.json`); the run rewrites them.
 2. Re-run in `live` mode with live creds: `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/`
-3. Inspect the diff in the cassette JSON — it should reflect the API change
-4. Commit the new cassette alongside the connector change
+3. Inspect the new cassette and the diff in the two reports — they should reflect the API change. Check that no `sample_url` or `endpoints[].url` in the reports contains a key or a token.
+4. Commit the two reports alongside the connector change. The raw cassette is gitignored and stays local; re-seed the corpus from it with `tools.cassette_to_corpus` if the responses changed.
 
 ## Limitations (v1)
 
