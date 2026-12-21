@@ -219,6 +219,24 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
 
         return {"cursor": next_cursor}
 
+    @staticmethod
+    def _resolve_cdc_batch(
+        records: list, start_offset: dict | None, next_offset: dict,
+    ) -> tuple[Iterator[dict], dict]:
+        """Build the (records, offset) result of a legacy CDC read.
+
+        Spark fails a micro-batch that has records but ends at the offset it
+        started from (``SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE``). A re-read
+        inside the ``lookback_seconds`` window can end up there: every record it
+        returns is at or before the checkpoint cursor, so the cursor does not
+        move. Those records overlap the previous batch, so the batch is returned
+        empty and the offset is kept.
+
+        A read that starts with no offset is never emptied.
+        """
+        stalled = bool(start_offset) and next_offset == start_offset
+        return (iter([]) if stalled else iter(records)), next_offset
+
     # ================================================================
     # Table-Specific Read Methods
     # ================================================================
@@ -521,7 +539,7 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         next_offset = self._compute_next_offset(
             next_cursor, cursor, start_offset, records,
         )
-        return iter(records), next_offset
+        return self._resolve_cdc_batch(records, start_offset, next_offset)
 
     def _fetch_channel_messages(
         self, team_id, channel_id, fetch_params,
@@ -770,7 +788,7 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         next_offset = self._compute_next_offset(
             next_cursor, cursor, start_offset, records,
         )
-        return iter(records), next_offset
+        return self._resolve_cdc_batch(records, start_offset, next_offset)
 
     def _fetch_replies_for_message(
         self, team_id, channel_id, message_id, fetch_params,

@@ -2,6 +2,24 @@
 
 Newest releases first. Versions match `version` in `sources/microsoft_teams/pyproject.toml`. See CONTRIBUTING.md (Versioning) for when to bump and how to write an entry.
 
+## 0.1.2 — 2026-12-21 - PATCH
+
+### Changes
+- Legacy CDC reads of `messages` and `message_replies` (`use_delta_api` `false`) no longer fail the stream with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`. When a re-read inside the `lookback_seconds` window returns only records at the checkpoint cursor, the connector now returns an empty batch and keeps the offset, instead of returning records with an unchanged offset.
+
+### Compatibility
+- No configuration change. The offset format is unchanged.
+
+### Upgrade instructions
+- No action required.
+
+### Rollback
+- Safe. Downgrading brings back the failure above on affected re-reads.
+
+### References
+- Issue: https://github.com/databrickslabs/lakeflow-community-connectors/issues/407
+- Related: #307
+
 ## 0.1.1 — 2026-12-16 - PATCH
 
 ### Changes
