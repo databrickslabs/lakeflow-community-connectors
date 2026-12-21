@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-18T10:51:18.820094Z",
+  "endpoints": [
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/businessdomains",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/businessdomains?api-version=2026-03-20-preview",
+      "status": "validated",
+      "calls": 16,
+      "matched": 16,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataAssets/{dataAssetId}",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataAssets/00000000-0000-0000-0000-000000000001?api-version=2026-03-20-preview&includeExtendedProperties=false&includeLineage=false",
+      "status": "validated",
+      "calls": 8,
+      "matched": 8,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataProducts",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts?api-version=2026-03-20-preview&top=100&domainId=00000000-0000-0000-0000-000000000002&skip=0",
+      "status": "validated",
+      "calls": 27,
+      "matched": 27,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/dataProducts/{dataProductId}/relationships",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/dataProducts/00000000-0000-0000-0000-000000000003/relationships?api-version=2026-03-20-preview&entityType=DATAASSET",
+      "status": "validated",
+      "calls": 21,
+      "matched": 21,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/catalog/terms",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/catalog/terms?api-version=2026-03-20-preview&top=100&domainId=00000000-0000-0000-0000-000000000002&skip=0",
+      "status": "validated",
+      "calls": 3,
+      "matched": 3,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/assets",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000002/assets?api-version=2026-01-12-preview&dataProductId=00000000-0000-0000-0000-000000000000",
+      "status": "validated",
+      "calls": 21,
+      "matched": 21,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/rules",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/rules?api-version=2026-01-12-preview",
+      "status": "validated",
+      "calls": 5,
+      "matched": 5,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/snapshots",
+      "sample_url": "https://api.purview-service.microsoft.com/datagovernance/quality/business-domains/00000000-0000-0000-0000-000000000004/data-products/00000000-0000-0000-0000-000000000003/data-assets/00000000-0000-0000-0000-000000000001/snapshots?api-version=2026-01-12-preview",
+      "status": "validated",
+      "calls": 8,
+      "matched": 8,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 8,
+    "endpoints_validated": 8,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}
