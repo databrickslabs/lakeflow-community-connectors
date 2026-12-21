@@ -723,6 +723,30 @@ class TestTableOptionsToQueryParams:
             assert key not in params
 
     @pytest.mark.parametrize("table", ["data_products", "terms"])
+    def test_a_table_page_size_sets_top_through_the_data_source(self, table):
+        # The pipeline reads a table with .option("tableName", ...) and
+        # .options(**table_config) (pipeline/ingestion_pipeline.py), and
+        # LakeflowSource.__init__ builds the connector from those options
+        # (sparkpds/lakeflow_datasource.py). So a table's page_size reaches it.
+        from databricks.labs.community_connector.sources.microsoft_purview import (
+            MicrosoftPurviewDataSource,
+        )
+
+        table_config = {"page_size": "7"}
+        source = MicrosoftPurviewDataSource(
+            {"tableName": table, "tenant_id": "tenant-abc", "access_token": "fake-token"}
+            | table_config
+        )
+        session = _Session([_Resp(json_body={"value": [], "count": 0})])
+        source.lakeflow_connect._session = session
+        rows, _ = source.simpleStreamReader(source.schema()).read({})
+        assert list(rows) == []
+        ((url, params),) = session.calls
+        path = {"data_products": "dataProducts", "terms": "terms"}[table]
+        assert url.endswith(f"/datagovernance/catalog/{path}")
+        assert params["top"] == "7"
+
+    @pytest.mark.parametrize("table", ["data_products", "terms"])
     @pytest.mark.parametrize("value", ["dom-1,dom-2", "dom-1,", " , "])
     def test_a_comma_in_domain_id_raises_on_catalog_tables(self, monkeypatch, table, value):
         # The API's domainId filter takes one value; the dq_* tables take a list in
