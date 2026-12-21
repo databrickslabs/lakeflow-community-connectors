@@ -89,7 +89,7 @@ The connector defines the ingestion mode, primary key, and incremental cursor fo
 | `dq_rules` | Data quality rules | `snapshot` | `businessDomainId`, `dataProductId`, `assetId`, `id` | n/a |
 | `dq_rule_results` | Latest run, per rule | `snapshot` | `businessDomainId`, `dataProductId`, `assetId`, `id` | n/a |
 
-All primary keys are server-assigned UUIDs stored as strings. The two `cdc` tables share the same incremental cursor field, `systemData.lastModifiedAt` (a nested, ISO-8601 UTC date-time string — which sorts lexicographically). `business_domains` is fetched as a full snapshot each run because the domain taxonomy changes infrequently.
+The `business_domains`, `data_products` and `terms` keys are server-assigned UUIDs stored as strings. The `dq_*` keys are the API's IDs, stored as strings, and `dataProductId` is all zeros for an asset outside any data product. The two `cdc` tables share the same incremental cursor field, `systemData.lastModifiedAt` (a nested, ISO-8601 UTC date-time string — which sorts lexicographically). `business_domains` is fetched as a full snapshot each run because the domain taxonomy changes infrequently.
 
 ### How the metadata assembles across tables
 
@@ -129,7 +129,7 @@ Purview JSON fields are mapped to Spark types as follows:
 
 | Purview field type | Example fields | Connector Spark type | Notes |
 |--------------------|----------------|----------------------|-------|
-| UUID (string) | `id`, `domain`, `parentId`, contact `id`, `systemData.*By` | `StringType` | Never cast UUIDs to binary/long. |
+| UUID (string) | `id` of `business_domains`, `data_products` and `terms`; `domain`, `parentId`, contact `id`, `systemData.*By` | `StringType` | Never cast UUIDs to binary/long. |
 | ISO-8601 date-time (string) | `systemData.createdAt`, `systemData.lastModifiedAt`, `systemData.expiredAt` | `StringType` | UTC ISO-8601; lexicographically ordered, which is what the incremental cursor relies on. |
 | string / enum | `name`, `description`, `status`, `type`, `updateFrequency` | `StringType` | |
 | boolean | `endorsed`, `isRestricted`, `isLeaf`, `managedAttributes[].isRequired` | `BooleanType` | |
