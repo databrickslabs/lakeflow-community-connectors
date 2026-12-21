@@ -749,3 +749,49 @@ def test_latest_offset_rejects_a_table_that_is_not_partitioned():
     # Act / Assert: the same answer as get_partitions.
     with pytest.raises(NotImplementedError, match="tokens_by_wallet"):
         _make_connector().latest_offset("tokens_by_wallet", {}, {})
+
+
+# --------------------------------------------------------------------------- #
+# Code review: network slug, NFT contract key, transfer start_time, direction
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("network", ["attacker.example?x=", "eth-mainnet/../x", "ETH MAINNET"])
+def test_a_network_that_is_not_a_slug_is_rejected(network):
+    # Act / Assert: the network is part of the host that gets the Bearer key.
+    with pytest.raises(ValueError, match="network"):
+        AlchemyLakeflowConnect({"api_key": API_KEY, "network": network})
+
+
+def test_an_nft_without_a_contract_address_raises(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        alchemy_module, "api_call", lambda *_a, **_k: {"ownedNfts": [{"tokenId": "1"}]}
+    )
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="without a contract address"):
+        list(_make_connector().read_table("nfts_by_wallet", {}, {"wallet_address": WALLET})[0])
+
+
+def test_an_unparseable_transfer_start_time_raises(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(alchemy_module, "api_call", FakeTransfersApi([]))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_time"):
+        _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET, "start_time": "2026/12/01"}
+        )
+
+
+def test_an_empty_direction_means_both(monkeypatch):
+    # Arrange
+    fake = FakeTransfersApi([])
+    monkeypatch.setattr(alchemy_module, "api_call", fake)
+
+    # Act
+    _make_connector().read_table("wallet_transfers", {}, {"wallet_address": WALLET, "direction": ""})
+
+    # Assert
+    assert fake.calls[0]["direction"] == "both"

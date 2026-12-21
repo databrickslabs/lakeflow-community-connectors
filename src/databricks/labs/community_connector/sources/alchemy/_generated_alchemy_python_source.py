@@ -1584,6 +1584,13 @@ def register_lakeflow_source(spark):
                 raise ValueError("Alchemy connector requires 'api_key'")
             self._api_key = api_key
             self._default_network = options.get("network") or DEFAULT_NETWORK
+            # The network becomes part of the NFT v3 hostname, which receives the
+            # Bearer key, so only a plain network slug is accepted.
+            if not _NETWORK_SLUG.fullmatch(self._default_network):
+                raise ValueError(
+                    f"Alchemy connection option 'network' must look like 'eth-mainnet', "
+                    f"got {self._default_network!r}"
+                )
 
             self._session = requests.Session()
             self._session.headers.update(
@@ -1872,7 +1879,10 @@ def register_lakeflow_source(spark):
                 "maxCount": parse_int_option(table_options, "page_size", TRANSFERS_DEFAULT_PAGE_SIZE),
                 "toTimestamp": self._init_ts,
             }
-            cursor = start_offset.get("cursor") or table_options.get("start_time")
+            start_time = (table_options.get("start_time") or "").strip() or None
+            if start_time and _parse_iso(start_time) is None:
+                raise ValueError(f"wallet_transfers: unparseable start_time {start_time!r}")
+            cursor = start_offset.get("cursor") or start_time
             if cursor:
                 body["fromTimestamp"] = cursor
             seen = frozenset(start_offset.get("seen_ids") or [])
@@ -2204,6 +2214,12 @@ def register_lakeflow_source(spark):
                 )
                 for nft in _required(body, "ownedNfts", "nfts_by_wallet") or []:
                     rec = normalise_nft_record(dict(nft))
+                    if not rec.get("contract_address"):
+                        # Part of the primary key; never emit it null.
+                        raise RuntimeError(
+                            f"nfts_by_wallet: Alchemy returned an NFT without a contract "
+                            f"address for wallet {wallet}"
+                        )
                     rec["owner"] = wallet
                     rec["network"] = network
                     yield rec
@@ -2398,7 +2414,7 @@ def register_lakeflow_source(spark):
 
 
     def _transfer_direction(table_options: dict[str, str]) -> str:
-        direction = table_options.get("direction", "both")
+        direction = table_options.get("direction") or "both"
         if direction not in TRANSFERS_DIRECTIONS:
             raise ValueError(f"wallet_transfers direction must be one of {list(TRANSFERS_DIRECTIONS)}")
         return direction
@@ -2436,6 +2452,9 @@ def register_lakeflow_source(spark):
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
+
+
+    _NETWORK_SLUG = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 
 
     def _required(body: dict[str, Any], key: str, label: str) -> Any:
