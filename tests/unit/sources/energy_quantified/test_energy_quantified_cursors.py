@@ -289,7 +289,7 @@ def test_range_tables_have_a_finite_default_batch_cap(monkeypatch):
     _, offset = _make_connector().read_table("timeseries", {}, options)
 
     # Assert: the batch stopped after the first window instead of reading them all.
-    assert _entry(offset) == {"cursor": "2026-04-11"}
+    assert _entry(offset) == {"cursor": "2026-04-11", "resume": True}
 
 
 # --------------------------------------------------------------------------- #

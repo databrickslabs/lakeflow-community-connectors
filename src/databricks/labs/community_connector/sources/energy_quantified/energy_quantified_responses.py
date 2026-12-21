@@ -220,11 +220,12 @@ def explode_ohlc_response(curve_name: str, body: dict[str, Any]) -> list[dict[st
         if not isinstance(item, dict):
             continue
         product = item.get("product") or {}
-        if not product.get("delivery"):
-            # ``delivery`` is part of the key, and the framework drops a
-            # row whose key has a null, so stop rather than lose it.
+        missing = [k for k in ("delivery", "front") if product.get(k) in (None, "")]
+        if missing:
+            # Both are part of the key, and the framework drops a row whose
+            # key has a null, so stop rather than lose it.
             raise RuntimeError(
-                f"Energy Quantified ohlc returned a product without 'delivery' for {curve_name}"
+                f"Energy Quantified ohlc returned a product without {missing} for {curve_name}"
             )
         rows.append(
             {
@@ -301,7 +302,13 @@ def explode_srmc_response(
         except (TypeError, ValueError):
             front = None
     delivery = contract.get("delivery") or table_options.get("delivery")
-    contract_key = _srmc_contract_key(front, delivery)
+    # The key follows how the contract was queried: a delivery query keeps
+    # ``delivery:<date>`` even when the response also names a front, which
+    # changes as the contract rolls.
+    if table_options.get("delivery"):
+        contract_key = _srmc_contract_key(None, delivery)
+    else:
+        contract_key = _srmc_contract_key(front, delivery)
 
     rows: list[dict[str, Any]] = []
     for item in data_items:

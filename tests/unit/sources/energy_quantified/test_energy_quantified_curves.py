@@ -643,3 +643,83 @@ def test_an_ohlc_product_without_delivery_raises():
     # Act / Assert: a null key column would make the framework drop the row.
     with pytest.raises(RuntimeError, match="delivery"):
         explode_ohlc_response(CURVE, body)
+
+
+# --------------------------------------------------------------------------- #
+# Code review: no backward cursor, resume without lookback, timezones,
+# ohlc front, srmc key by query
+# --------------------------------------------------------------------------- #
+
+
+def test_a_lowered_end_date_never_moves_a_saved_cursor_backward():
+    # Arrange
+    options = {"curve_name": CURVE, "period": "month", "front": "1", "end_date": "2026-05-01"}
+    saved = _wrap({"cursor": "2026-05-15"})
+
+    # Act
+    end = _make_connector().latest_offset("ohlc", options, saved)
+
+    # Assert
+    assert _entry(end) == {"cursor": "2026-05-15"}
+
+
+def test_a_resumed_batch_does_not_re_read_the_lookback(monkeypatch):
+    # Arrange: a cut entry from an earlier batch of the same read.
+    calls: list = []
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", _fake_timeseries(calls))
+    options = {"curve_name": CURVE, "lookback_days": "7", "partition_days": "5"}
+
+    # Act
+    _make_connector().read_table("timeseries", _wrap({"cursor": "2026-05-10", "resume": True}), options)
+
+    # Assert: reading resumes at the cut, not seven days before it.
+    assert calls[0][1] == "2026-05-10"
+
+
+def test_a_non_utc_timezone_keeps_the_hours_before_local_midnight(monkeypatch):
+    # Arrange: rows after UTC midnight of today, inside the local window.
+    rows = [{"curve_name": CURVE, "datetime": f"{INIT_DATE}T03:00:00+00:00"}]
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", lambda *_a: rows)
+    part = {"curve_name": CURVE, "begin": "2026-05-19", "end": INIT_DATE}
+
+    # Act
+    kept = list(
+        _make_connector().read_partition(
+            "timeseries", part, {"curve_name": CURVE, "timezone": "Europe/Gas_Day"}
+        )
+    )
+    utc = list(_make_connector().read_partition("timeseries", part, {"curve_name": CURVE}))
+
+    # Assert: the API's end bounds non-UTC windows; UTC still cuts at midnight.
+    assert len(kept) == 1 and utc == []
+
+
+def test_an_ohlc_product_without_front_raises():
+    # Arrange
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
+        explode_ohlc_response,
+    )
+
+    body = {"data": [{"product": {"traded_at": "2026-05-01", "period": "month", "delivery": "2026-06-01"}}]}
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="front"):
+        explode_ohlc_response(CURVE, body)
+
+
+def test_the_srmc_key_follows_a_delivery_query_even_when_a_front_is_returned():
+    # Arrange
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
+        explode_srmc_response,
+    )
+
+    body = {
+        "contract": {"period": "month", "front": 3, "delivery": "2027-03-01"},
+        "data": [{"date": "2026-12-01", "value": 1.0}],
+    }
+
+    # Act
+    (row,) = explode_srmc_response(CURVE, body, {"period": "month", "delivery": "2027-03-01"})
+
+    # Assert: stable as the contract rolls from front 3 to front 2.
+    assert row["contract_key"] == "delivery:2027-03-01"

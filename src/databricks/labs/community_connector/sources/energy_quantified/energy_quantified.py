@@ -394,7 +394,13 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             if has_cursor or self._resolve_range_start_date(table_options) < self._cursor_end(
                 table_options
             ):
-                entries[curve] = self._end_entry(table_name, table_options)
+                end_entry = self._end_entry(table_name, table_options)
+                saved_cursor = (saved.get(curve) or {}).get("cursor")
+                if saved_cursor and saved_cursor > end_entry["cursor"]:
+                    # A lowered end_date must not move a saved cursor
+                    # backward (a later run would re-read and duplicate).
+                    continue
+                entries[curve] = end_entry
         if not entries:
             return start_offset or {}
         return {"curves": entries}
@@ -484,7 +490,9 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if not end or saved_entry == end_entry:
             return None
         if saved:
-            return saved, end, True
+            # A cursor saved by a batch-limit cut resumes the same read, so
+            # it does not re-apply the lookback.
+            return saved, end, not saved_entry.get("resume")
         return self._resolve_range_start_date(table_options), end, False
 
     def _curve_windows(
@@ -586,6 +594,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         text while still being before it in UTC, and vice versa.
         """
         time_field = RANGE_TABLE_TIME_FIELDS[table_name]
+        if (table_options.get("timezone") or "UTC").strip().upper() != "UTC":
+            # The API reads begin/end in the requested timezone, so its own
+            # exclusive ``end`` already bounds the window; a UTC-midnight cut
+            # here would drop the hours between UTC and local midnight that
+            # the next window (starting at local midnight) never asks for.
+            return rows
         end_dt = parse_iso_date_or_datetime(self._data_end(table_name, table_options))
         return [row for row in rows if not _at_or_after(row.get(time_field), end_dt)]
 
@@ -1053,7 +1067,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         # the limit may only stop the walk at a window ending past it.
         resume_dt = parse_iso_date_or_datetime(since)
         for window in self._curve_windows(
-            table_name, table_options, start, cursor_end, bool(since)
+            table_name, table_options, start, cursor_end, bool(since) and not saved.get("resume")
         ):
             batch = fetch(curve_options, window["begin"], window["end"])
             records.extend(self._before_data_end(table_name, table_options, batch))
@@ -1071,7 +1085,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 # Resume at the end of the last fully returned window.  A
                 # batch can exceed the limit by up to one window's rows;
                 # lower ``partition_days`` for a tighter bound.
-                return records, {"cursor": window["end"]}
+                return records, {"cursor": window["end"], "resume": True}
         return records, terminal
 
     # ------------------------------------------------------------------ #

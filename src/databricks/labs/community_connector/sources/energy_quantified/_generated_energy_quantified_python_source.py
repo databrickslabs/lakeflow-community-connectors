@@ -1268,11 +1268,12 @@ def register_lakeflow_source(spark):
             if not isinstance(item, dict):
                 continue
             product = item.get("product") or {}
-            if not product.get("delivery"):
-                # ``delivery`` is part of the key, and the framework drops a
-                # row whose key has a null, so stop rather than lose it.
+            missing = [k for k in ("delivery", "front") if product.get(k) in (None, "")]
+            if missing:
+                # Both are part of the key, and the framework drops a row whose
+                # key has a null, so stop rather than lose it.
                 raise RuntimeError(
-                    f"Energy Quantified ohlc returned a product without 'delivery' for {curve_name}"
+                    f"Energy Quantified ohlc returned a product without {missing} for {curve_name}"
                 )
             rows.append(
                 {
@@ -1349,7 +1350,13 @@ def register_lakeflow_source(spark):
             except (TypeError, ValueError):
                 front = None
         delivery = contract.get("delivery") or table_options.get("delivery")
-        contract_key = _srmc_contract_key(front, delivery)
+        # The key follows how the contract was queried: a delivery query keeps
+        # ``delivery:<date>`` even when the response also names a front, which
+        # changes as the contract rolls.
+        if table_options.get("delivery"):
+            contract_key = _srmc_contract_key(None, delivery)
+        else:
+            contract_key = _srmc_contract_key(front, delivery)
 
         rows: list[dict[str, Any]] = []
         for item in data_items:
@@ -2120,7 +2127,13 @@ def register_lakeflow_source(spark):
                 if has_cursor or self._resolve_range_start_date(table_options) < self._cursor_end(
                     table_options
                 ):
-                    entries[curve] = self._end_entry(table_name, table_options)
+                    end_entry = self._end_entry(table_name, table_options)
+                    saved_cursor = (saved.get(curve) or {}).get("cursor")
+                    if saved_cursor and saved_cursor > end_entry["cursor"]:
+                        # A lowered end_date must not move a saved cursor
+                        # backward (a later run would re-read and duplicate).
+                        continue
+                    entries[curve] = end_entry
             if not entries:
                 return start_offset or {}
             return {"curves": entries}
@@ -2210,7 +2223,9 @@ def register_lakeflow_source(spark):
             if not end or saved_entry == end_entry:
                 return None
             if saved:
-                return saved, end, True
+                # A cursor saved by a batch-limit cut resumes the same read, so
+                # it does not re-apply the lookback.
+                return saved, end, not saved_entry.get("resume")
             return self._resolve_range_start_date(table_options), end, False
 
         def _curve_windows(
@@ -2312,6 +2327,12 @@ def register_lakeflow_source(spark):
             text while still being before it in UTC, and vice versa.
             """
             time_field = RANGE_TABLE_TIME_FIELDS[table_name]
+            if (table_options.get("timezone") or "UTC").strip().upper() != "UTC":
+                # The API reads begin/end in the requested timezone, so its own
+                # exclusive ``end`` already bounds the window; a UTC-midnight cut
+                # here would drop the hours between UTC and local midnight that
+                # the next window (starting at local midnight) never asks for.
+                return rows
             end_dt = parse_iso_date_or_datetime(self._data_end(table_name, table_options))
             return [row for row in rows if not _at_or_after(row.get(time_field), end_dt)]
 
@@ -2779,7 +2800,7 @@ def register_lakeflow_source(spark):
             # the limit may only stop the walk at a window ending past it.
             resume_dt = parse_iso_date_or_datetime(since)
             for window in self._curve_windows(
-                table_name, table_options, start, cursor_end, bool(since)
+                table_name, table_options, start, cursor_end, bool(since) and not saved.get("resume")
             ):
                 batch = fetch(curve_options, window["begin"], window["end"])
                 records.extend(self._before_data_end(table_name, table_options, batch))
@@ -2797,7 +2818,7 @@ def register_lakeflow_source(spark):
                     # Resume at the end of the last fully returned window.  A
                     # batch can exceed the limit by up to one window's rows;
                     # lower ``partition_days`` for a tighter bound.
-                    return records, {"cursor": window["end"]}
+                    return records, {"cursor": window["end"], "resume": True}
             return records, terminal
 
         # ------------------------------------------------------------------ #
