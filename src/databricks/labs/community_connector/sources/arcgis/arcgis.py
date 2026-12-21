@@ -710,8 +710,8 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         HTTP 429 and 5xx are retried by the session's adapter. ArcGIS also reports
         server errors such as a query timeout as HTTP 200 with ``{"error": {"code": 504}}``,
         which the adapter cannot see, so those codes are retried here. Both kinds of
-        retry spend one ``max_retries`` budget per call. Redirects are not followed: the token header would go
-        with them to whatever host the ``Location`` names.
+        retry spend one ``max_retries`` budget per call. Redirects are not followed:
+        the token header would go with them to whatever host the ``Location`` names.
         """
         query = {"f": "json", **(params or {})}
         retries_left, attempt = self._max_retries, 0
