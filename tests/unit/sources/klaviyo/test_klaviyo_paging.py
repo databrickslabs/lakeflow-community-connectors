@@ -222,7 +222,7 @@ def test_events_default_start_is_the_oldest_event(monkeypatch):
     parts = _connector().get_partitions("events", {})
 
     # Assert
-    assert parts[0]["start"] == "2026-01-08T14:36:10+00:00"
+    assert parts[0]["start"] == "2026-01-08T14:36:10Z"
 
 
 def test_campaigns_read_table_uses_the_streaming_offset_and_partitions(monkeypatch):

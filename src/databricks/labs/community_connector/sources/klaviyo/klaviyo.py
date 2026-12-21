@@ -77,6 +77,8 @@ _LOG = logging.getLogger(__name__)
 
 BASE_URL = "https://a.klaviyo.com/api"
 DEFAULT_API_REVISION = "2026-07-15"
+# From this revision campaigns are omnichannel (no messages.channel filter).
+OMNICHANNEL_CAMPAIGNS_REVISION = "2026-10-15"
 _ONE_SECOND = timedelta(seconds=1)
 
 # Tables read through ``SupportsPartitionedStream`` (time windows /
@@ -269,6 +271,13 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         self._api_key = api_key
         self._api_revision = options.get("api_revision") or DEFAULT_API_REVISION
+        if self._api_revision[:10] >= OMNICHANNEL_CAMPAIGNS_REVISION:
+            raise ValueError(
+                f"Klaviyo api_revision {self._api_revision!r} is not supported: from "
+                f"{OMNICHANNEL_CAMPAIGNS_REVISION} campaigns are omnichannel and have no "
+                f"messages.channel filter, which the campaigns reader needs. Use "
+                f"{DEFAULT_API_REVISION} or an earlier revision."
+            )
         self._campaign_channels = campaign_channels(self._api_revision)
 
         self._session = requests.Session()
@@ -614,7 +623,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             first = next(
                 iter(paginate_get(self._session, f"{BASE_URL}/events/", params, "events")), None
             )
-            self._oldest_event = flatten_record(first).get("datetime") if first else None
+            raw = flatten_record(first).get("datetime") if first else None
+            parsed = _try_parse_iso(raw)
+            # Whole-second ``Z`` form, like every other window boundary; the
+            # floor only moves the start earlier, and rows before the real
+            # start are still skipped by the window check.
+            self._oldest_event = _format_iso(parsed) if parsed else None
         return self._oldest_event
 
     def _events_read_start(

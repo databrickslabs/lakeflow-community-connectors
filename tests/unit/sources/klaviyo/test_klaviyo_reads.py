@@ -975,3 +975,29 @@ def test_an_event_exactly_at_a_window_start_is_read(monkeypatch):
 
     # Assert: windows are [start, end).
     assert [r["id"] for r in rows] == ["at_start"]
+
+
+# --------------------------------------------------------------------------- #
+# Code review: unsupported revisions, the first events window start
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("revision", ["2026-10-15", "2026-10-15.pre", "2027-01-15"])
+def test_an_omnichannel_revision_is_rejected_at_start(revision):
+    # Act / Assert: a clear error now, not an opaque 400 on campaigns later.
+    with pytest.raises(ValueError, match="omnichannel"):
+        kmod.KlaviyoLakeflowConnect({"api_key": "pk_test", "api_revision": revision})
+
+
+def test_the_first_events_window_starts_on_a_whole_second(monkeypatch):
+    # Arrange: the oldest event has fractional seconds and an offset.
+    oldest = _record("first", "datetime", "2026-05-01T10:11:12.345+00:00")
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([oldest], "datetime"))
+
+    # Act
+    parts = _connector().get_partitions("events", {})
+
+    # Assert: the same form as every other boundary, and the event is still read.
+    assert parts[0]["start"] == "2026-05-01T10:11:12Z"
+    rows = list(_connector().read_partition("events", parts[0], {}))
+    assert [r["id"] for r in rows] == ["first"]
