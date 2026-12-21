@@ -73,10 +73,15 @@ This is the partitioned-stream equivalent of the `end_offset == start_offset` ru
 
 **How to guarantee termination:** Cap the offset at init time. Record `datetime.now(UTC)` in `__init__` (`self._init_time`) and have `latest_offset` return `min(source_high_water_mark, self._init_time)`. Once the stream catches up to `_init_time` — either because there was finite data, or because subsequent microbatches have drained everything up to that cap — `latest_offset` stabilises and the trigger terminates. Data arriving after `_init_time` is picked up by the next trigger, which creates a fresh connector instance with a newer `_init_time`.
 
+The sample below needs a fresh reader to advance beyond `_init_time`, so it follows the `LakeflowConnect.requires_trigger_available_now` docstring and requires `lakeflow-community-connectors>=0.3.0`. Keep the default `False` for tables whose reader can refresh its target.
+
 ```python
 def __init__(self, options):
     super().__init__(options)
     self._init_time = datetime.now(timezone.utc).isoformat()
+
+def requires_trigger_available_now(self, table_name, table_options):
+    return True  # All tables in this example share the fixed target.
 
 def latest_offset(self, table_name, table_options, start_offset=None):
     source_max = self._query_source_high_water_mark(table_name)  # e.g. max updated_at
