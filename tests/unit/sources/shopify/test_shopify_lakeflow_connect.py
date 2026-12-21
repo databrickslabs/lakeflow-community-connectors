@@ -5,7 +5,7 @@ no network) — pulled from
 ``src/databricks/labs/community_connector/source_simulator/specs/shopify/``.
 
 Live-mode runs against a real Shopify store via env vars:
-``CONNECTOR_TEST_MODE=record CONNECTOR_TEST_CONFIG_JSON='{"shop":...,
+``CONNECTOR_TEST_MODE=live CONNECTOR_TEST_CONFIG_JSON='{"shop":...,
 "access_token":...,"api_version":...}' pytest tests/unit/sources/shopify/``
 """
 
