@@ -1431,6 +1431,29 @@ class TestDataQualityTables:
             "expected a list under 'rules', got list"
         )
 
+    @pytest.mark.parametrize(
+        "table,leaf",
+        [("dq_rules", "rules"), ("dq_rule_results", "snapshots")],
+    )
+    @pytest.mark.parametrize("rule_id", ["absent", None, ""])
+    def test_a_record_without_an_id_raises(self, table, leaf, rule_id):
+        # Microsoft's reference doesn't mark id as required on a rule or a
+        # snapshot result; read as is, it would be a null primary key.
+        rule = {k: v for k, v in _SNAPSHOT["rules"][0].items() if k != "id"}
+        if rule_id != "absent":
+            rule["id"] = rule_id
+        body = [rule] if leaf == "rules" else dict(_SNAPSHOT, rules=[rule])
+        route = f"data-products/[^/]+/data-assets/[^/]+/{leaf}$"
+        with pytest.raises(RuntimeError) as err:
+            _read(_dq(_routes(**{route: _ok(body)})), table)
+        url = (
+            f"{DEFAULT_ENDPOINT}/datagovernance/quality/business-domains/{_SUB}"
+            f"/data-products/{_PROD}/data-assets/{_CAT}/{leaf}"
+        )
+        assert str(err.value) == (
+            f"Microsoft Purview API returned a {table} record with no id from {url}."
+        )
+
     def test_a_null_body_error_names_the_url_without_its_query(self):
         session = _Session([_NullResp()])
         with pytest.raises(RuntimeError) as err:

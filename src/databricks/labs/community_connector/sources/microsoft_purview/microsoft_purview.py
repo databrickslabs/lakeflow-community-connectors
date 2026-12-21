@@ -141,6 +141,16 @@ def _domain_roots(value: Any) -> list[str]:
     return roots
 
 
+def _require_id(raw: dict[str, Any], table_name: str, url: str) -> None:
+    """Microsoft's reference doesn't mark ``id`` as required on a rule or a
+    snapshot result. A record without one would get a null primary key, so it
+    raises, naming the table and the URL (built without a query string)."""
+    if not raw.get("id"):
+        raise RuntimeError(
+            f"Microsoft Purview API returned a {table_name} record with no id from {url}."
+        )
+
+
 def _single_domain(value: str) -> str:
     """``domain_id`` of ``data_products`` or ``terms``, sent as is: the API's
     ``domainId`` filter takes one value, so a comma raises."""
@@ -412,9 +422,10 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             yield {**ids, "fqn": fqn, "purview_tenant_id": self.tenant_id}
             return
         leaf = "rules" if table_name == "dq_rules" else "snapshots"
+        url = f"{scope['url']}/{leaf}"
         body = api_get(
             self._session,
-            f"{scope['url']}/{leaf}",
+            url,
             scope["params"],
             f"dq_{leaf}",
             missing_ok=(leaf == "snapshots"),
@@ -425,6 +436,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
             return
         if table_name == "dq_rules":
             for raw in page_records(body, None, "dq_rules"):
+                _require_id(raw, table_name, url)
                 yield {
                     **ids,
                     **{k: raw.get(k) for k in _RULE_FIELDS},
@@ -439,6 +451,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         results = page_records(body, "rules", "dq_snapshots")
         job = body.get("job")
         for raw in results:
+            _require_id(raw, table_name, url)
             yield {
                 **ids,
                 **{k: raw.get(k) for k in _RESULT_FIELDS},
