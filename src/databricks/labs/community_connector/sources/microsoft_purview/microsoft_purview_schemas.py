@@ -215,11 +215,9 @@ TERMS_SCHEMA = StructType(
 # is kept whole as JSON; ``column``, ``columns``, ``condition`` and
 # ``pattern`` are its common keys. ``filters`` and ``threshold`` (JSON) sit
 # beside it on the rule, and ``rule_json`` is the whole rule as received.
-_DQ_SCOPE_FIELDS = [
-    StructField("businessDomainId", StringType(), False),
-    StructField("dataProductId", StringType(), False),
-    StructField("assetId", StringType(), False),
-]
+# DQ_SCOPE is the scope of every dq_* row, and the start of its primary key.
+DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
+_DQ_SCOPE_FIELDS = [StructField(k, StringType(), False) for k in DQ_SCOPE]
 
 DQ_ASSETS_SCHEMA = StructType(
     _DQ_SCOPE_FIELDS
@@ -314,15 +312,15 @@ TABLE_METADATA: dict[str, dict] = {
     # no timestamp, so the DQ tables are snapshots: rule results hold the
     # latest run per asset.
     "dq_assets": {
-        "primary_keys": ["businessDomainId", "dataProductId", "assetId"],
+        "primary_keys": list(DQ_SCOPE),
         "ingestion_type": "snapshot",
     },
     "dq_rules": {
-        "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+        "primary_keys": [*DQ_SCOPE, "id"],
         "ingestion_type": "snapshot",
     },
     "dq_rule_results": {
-        "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+        "primary_keys": [*DQ_SCOPE, "id"],
         "ingestion_type": "snapshot",
     },
 }

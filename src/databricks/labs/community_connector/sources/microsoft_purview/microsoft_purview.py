@@ -85,6 +85,7 @@ from databricks.labs.community_connector.sources.microsoft_purview.microsoft_pur
     DEFAULT_ENDPOINT,
     DEFAULT_PAGE_SIZE,
     DQ_API_VERSION,
+    DQ_SCOPE,
     DQ_TABLES,
     MAX_PAGE_SIZE,
     STANDALONE_DATA_PRODUCT_ID,
@@ -121,7 +122,6 @@ _DQ_BASE = "/datagovernance/quality/business-domains"
 _DQ_OPTION = "include_data_quality"
 _DOMAIN_OPTION = "domain_id"
 _ROOTS_OPTION = "root_domain_ids"
-_DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
 _RULE_FIELDS = ("id", "name", "description", "type", "status")
 _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
 
@@ -379,7 +379,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
         counts: Counter = Counter()
         for scope in self._dq_scopes(roots, counts):
-            scope_key = tuple(scope[k] for k in _DQ_SCOPE)
+            scope_key = tuple(scope[k] for k in DQ_SCOPE)
             if scope_key in seen:
                 continue
             seen.add(scope_key)
@@ -408,7 +408,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         fqns: dict[str, str | None],
         counts: Counter,
     ) -> Iterator[dict[str, Any]]:
-        ids = {k: scope[k] for k in _DQ_SCOPE}
+        ids = {k: scope[k] for k in DQ_SCOPE}
         if table_name == "dq_assets":
             # Only a product scope's assetId is a catalog asset ID; a standalone
             # scope carries the fqn from the DQ asset list. Several data products
@@ -486,9 +486,7 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                     if rel.get("entityId"):
                         yield {
                             "kind": "product",
-                            "businessDomainId": pdomain,
-                            "dataProductId": pid,
-                            "assetId": rel["entityId"],
+                            **dict(zip(DQ_SCOPE, (pdomain, pid, rel["entityId"]))),
                             "params": dq_params,
                             "url": f"{self.endpoint}{_DQ_BASE}/{quote(pdomain, safe='')}"
                             f"/data-products/{quote(pid, safe='')}"
@@ -502,9 +500,9 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
                 if raw.get("assetId"):
                     yield {
                         "kind": "standalone",
-                        "businessDomainId": domain,
-                        "dataProductId": STANDALONE_DATA_PRODUCT_ID,
-                        "assetId": raw["assetId"],
+                        **dict(
+                            zip(DQ_SCOPE, (domain, STANDALONE_DATA_PRODUCT_ID, raw["assetId"]))
+                        ),
                         "fqn": raw.get("fqn"),
                         "params": standalone,
                         "url": f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}"
