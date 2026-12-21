@@ -176,9 +176,10 @@ def next_link_paginate(
     page, says whether more records exist); a ``nextLink`` already followed
     raises instead of looping.
 
-    Used for ``businessdomains`` (``$skipToken`` continuation), ``dataProducts``
-    and ``terms`` (``skip``/``top``) — all three share the ``{value, nextLink}``
-    envelope.
+    Used for ``businessdomains`` (``$skipToken`` continuation), read by the
+    ``business_domains`` table and by the domain walk of the ``dq_*`` tables,
+    and for ``dataProducts/{id}/relationships``, a data product's data assets
+    for the ``dq_*`` tables. Both share the ``{value, nextLink}`` envelope.
     """
     page_params: dict[str, str] | None = dict(params)
     next_url: str | None = url

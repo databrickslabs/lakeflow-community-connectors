@@ -6,7 +6,7 @@ by ``LakeflowConnectTests`` (``test_microsoft_purview_lakeflow_connect.py``);
 this file targets the pieces that harness does not fully drive:
 
 * auth / connection configuration (token precedence, required options),
-* the ``nextLink`` pagination helper (all three endpoints share it),
+* the pagination helpers (``nextLink``, ``skip``/``top`` and continuation token),
 * retry + non-200 error handling,
 * the client-side incremental cursor engine (strict ``> since`` boundary so a
   non-empty batch always advances the offset, the
