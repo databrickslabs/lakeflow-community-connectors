@@ -15,12 +15,16 @@
 #                                   connector walks backward by issue
 #                                   date using issued-at-latest /
 #                                   issued-at-earliest.
-# * /periods/{curve_name}/        → open intervals; range filter via
-#                                   begin/end.
+# * /periods/{curve_name}/        → open intervals, read as a snapshot
+#                                   in one begin/end request per curve.
 # * /ohlc/{curve_name}/           → OHLC time-series; range filter via
 #                                   begin/end.
 # * /srmc/{curve_name}/timeseries/→ derived SRMC time-series; range
 #                                   filter via begin/end.
+#
+# Range filters: ``begin`` is inclusive and ``end`` exclusive (``op: lt``),
+# as on the live API, so a row dated on a window edge is served by one
+# window only.
 #
 # Curve name encoding: the connector URL-encodes spaces, '/', and '+'
 # in curve names so the same path here contains percent-escapes.  The
@@ -29,7 +33,7 @@
 # fixed-shape prefix and suffix.
 #
 # Cursor capping (Trigger.AvailableNow termination): the four append /
-# cdc tables clamp their offsets at `_init_ts` (or `_init_date`).  The
+# cdc tables (timeseries, instances, ohlc, srmc) clamp their offsets at `_init_ts` (or `_init_date`).  The
 # corresponding endpoints declare `synthesize_future_records` so the
 # simulator injects rows past init time and the cap is actually
 # exercised — otherwise the corpus would naturally fit inside the cap
@@ -104,7 +108,7 @@ endpoints:
           denominator: "h"
     params:
       begin:        {role: filter, field: d, op: gte}
-      end:          {role: filter, field: d, op: lte}
+      end:          {role: filter, field: d, op: lt}
       timezone:     {role: ignore}
       frequency:    {role: ignore}
       aggregation:  {role: ignore}
@@ -147,7 +151,9 @@ endpoints:
       count: 3
 
   # ===================================================================== #
-  # Periods — open-interval range query
+  # Periods — open intervals, read as a snapshot (one request per curve
+  # from start_date).  The live API cuts each period at begin / end;
+  # the simulator filters on the period's ``begin`` instead.
   # ===================================================================== #
 
   - path: "/api/periods/{curve_name}/"
@@ -173,12 +179,9 @@ endpoints:
           denominator: "h"
     params:
       begin:    {role: filter, field: begin, op: gte}
-      end:      {role: filter, field: begin, op: lte}
+      end:      {role: filter, field: begin, op: lt}
       timezone: {role: ignore}
       unit:     {role: ignore}
-    synthesize_future_records:
-      cursor_field: begin
-      count: 3
 
   # ===================================================================== #
   # OHLC — range query by trading date
@@ -206,7 +209,7 @@ endpoints:
           denominator: "t"
     params:
       begin:    {role: filter, field: product.traded_at, op: gte}
-      end:      {role: filter, field: product.traded_at, op: lte}
+      end:      {role: filter, field: product.traded_at, op: lt}
       period:   {role: filter, field: product.period, op: eq}
       delivery: {role: filter, field: product.delivery, op: eq}
       front:    {role: filter, field: product.front, op: eq}
@@ -275,7 +278,7 @@ endpoints:
           denominator: "MWh"
     params:
       begin:             {role: filter, field: d, op: gte}
-      end:               {role: filter, field: d, op: lte}
+      end:               {role: filter, field: d, op: lt}
       period:            {role: ignore}
       front:             {role: ignore}
       delivery:          {role: ignore}

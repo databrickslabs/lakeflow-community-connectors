@@ -200,13 +200,13 @@ def test_forward_days_reads_values_after_today_without_moving_the_cursor(monkeyp
 
 def test_forward_days_partitions_follow_the_cursor_end(monkeypatch):
     # Arrange
-    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_periods", lambda *_a: [])
+    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_timeseries", lambda *_a: [])
     options = {"curve_name": CURVE, "start_date": "2026-05-18", "forward_days": "3"}
     connector = _make_connector()
 
     # Act
-    end = connector.latest_offset("periods", options, {})
-    parts = connector.get_partitions("periods", options, {}, end)
+    end = connector.latest_offset("timeseries", options, {})
+    parts = connector.get_partitions("timeseries", options, {}, end)
 
     # Assert
     assert _entry(end) == DONE
@@ -281,7 +281,7 @@ def test_a_tag_dropped_as_stale_and_published_at_the_floor_time_is_read(monkeypa
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("table_name", ["timeseries", "periods"])
+@pytest.mark.parametrize("table_name", ["timeseries", "ohlc"])
 def test_a_first_sync_with_start_date_at_the_end_saves_no_cursor(table_name):
     # Arrange
     options = {"curve_name": CURVE, "start_date": INIT_DATE}
@@ -418,9 +418,10 @@ def test_a_batch_read_of_instances_reads_past_the_batch_limit(monkeypatch):
 def test_batch_reads_follow_offsets_for_instances_and_range_tables():
     # Act / Assert
     connector = _make_connector()
-    for table in ("instances", "timeseries", "periods", "ohlc", "srmc"):
+    for table in ("instances", "timeseries", "ohlc", "srmc"):
         assert connector.batch_read_follows_offsets(table, {})
-    assert not connector.batch_read_follows_offsets("curves", {})
+    for snapshot in ("curves", "periods"):
+        assert not connector.batch_read_follows_offsets(snapshot, {})
 
 
 # --------------------------------------------------------------------------- #
@@ -533,9 +534,10 @@ def test_a_range_response_of_the_wrong_shape_raises(monkeypatch, table_name, bod
     monkeypatch.setattr(eq_module, "api_get", lambda *_a, **_k: body)
     options = {"curve_name": CURVE, "period": "month", "front": "1", "start_date": "2026-05-10"}
 
-    # Act / Assert
+    # Act / Assert (``periods`` reads lazily, so drain the records too)
     with pytest.raises(RuntimeError, match=table_name):
-        _make_connector().read_table(table_name, {}, options)
+        records, _ = _make_connector().read_table(table_name, {}, options)
+        list(records)
 
 
 def test_an_empty_range_window_is_still_read_as_empty(monkeypatch):

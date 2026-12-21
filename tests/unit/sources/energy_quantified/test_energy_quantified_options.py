@@ -2,7 +2,7 @@
 
 Covers the strict option parsers, ``start_date`` / ``end_date``
 handling, the ``instances`` default cap and high-water mark, range
-tables resumed from a middle cursor, and the ``periods`` sequence
+tables resumed from a middle cursor, and the ``periods`` read-time
 column.  Reuses the fakes from ``test_energy_quantified_paging``.
 """
 
@@ -194,11 +194,11 @@ def test_timeseries_value_with_local_offset_before_cap_is_kept(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# periods: revisions are sequenced by read time
+# periods: every row records when it was read
 # --------------------------------------------------------------------------- #
 
 
-def test_periods_rows_carry_fetched_at_used_as_sequence(monkeypatch):
+def test_periods_rows_carry_fetched_at(monkeypatch):
     # Arrange
     body = {"curve": {"name": CURVE}, "data": [{"begin": "2026-05-01", "end": None, "v": 1.0}]}
     monkeypatch.setattr(eq_module, "api_get", lambda *a, **k: body)
@@ -209,7 +209,7 @@ def test_periods_rows_carry_fetched_at_used_as_sequence(monkeypatch):
     )
 
     # Assert
-    assert TABLE_METADATA["periods"]["cursor_field"] == "fetched_at"
+    assert TABLE_METADATA["periods"]["ingestion_type"] == "snapshot"
     assert "fetched_at" in TABLE_SCHEMAS["periods"].fieldNames()
     assert rows[0]["fetched_at"]
     assert eq_utils.parse_iso_date_or_datetime(rows[0]["fetched_at"]) is not None

@@ -410,44 +410,6 @@ def test_range_table_cap_does_not_skip_rest_of_window(monkeypatch, table_name):
     assert _entry(final_offset) == {"cursor": INIT_DATE}
 
 
-def test_periods_capped_lookback_always_moves_cursor_forward(monkeypatch):
-    # Arrange: lookback (7d) wider than a window (5d) — a cut inside the
-    # lookback zone would hand back a cursor behind the one we resumed from.
-    def fake_fetch(_self, _options, begin, end):
-        return [{**row, "begin": row["datetime"]} for row in _daily_rows(begin, end)]
-
-    monkeypatch.setattr(EnergyQuantifiedLakeflowConnect, "_fetch_periods", fake_fetch)
-    connector = _make_connector()
-    options = {
-        "curve_name": CURVE,
-        "start_date": "2026-04-01",
-        "partition_days": "5",
-        "lookback_days": "7",
-        "max_records_per_batch": "3",
-    }
-    offset = _wrap({"cursor": "2026-05-01"})
-
-    # Act / Assert: the partitioned path widens the first window back
-    # by exactly lookback_days.
-    partitions = connector.get_partitions("periods", options, offset, _wrap({"cursor": INIT_DATE}))
-    assert partitions[0]["begin"] == "2026-04-24"
-    days: list[str] = []
-    for _ in range(MAX_BATCHES):
-        rows, next_offset = connector.read_table("periods", offset, options)
-        days.extend(r["begin"] for r in rows)
-        if next_offset == offset:
-            break
-        assert _entry(next_offset)["cursor"] > _entry(offset)["cursor"], "cursor did not advance"
-        offset = next_offset
-    assert _entry(offset) == {"cursor": INIT_DATE, "as_of": INIT_TS}
-    # Every day from the lookback start to the cap is read, none lost.
-    # Days inside a batch's lookback zone are read again by design (this
-    # is a cdc table; the upsert keeps the newest read).
-    expected = [r["datetime"] for r in _daily_rows("2026-04-24", INIT_DATE)]
-    assert sorted(set(days)) == expected
-    assert all(day < INIT_DATE for day in days)
-
-
 # --------------------------------------------------------------------------- #
 # ohlc: start_date outside subscription history
 # --------------------------------------------------------------------------- #

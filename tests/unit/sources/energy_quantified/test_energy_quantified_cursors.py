@@ -248,7 +248,7 @@ def test_curves_fetches_the_next_page_only_when_the_first_is_consumed(monkeypatc
     ("table_name", "key", "value"),
     [
         ("timeseries", "partition_days", "0"),
-        ("periods", "lookback_days", "-1"),
+        ("timeseries", "lookback_days", "-1"),
         ("instances", "limit", "0"),
     ],
 )
@@ -258,7 +258,7 @@ def test_option_below_its_minimum_raises(monkeypatch, table_name, key, value):
     monkeypatch.setattr(
         EnergyQuantifiedLakeflowConnect, f"_fetch_{table_name}", lambda *_a, **_k: [], raising=False
     )
-    start = _wrap({"cursor": "2026-05-10"}) if table_name == "periods" else {}
+    start = _wrap({"cursor": "2026-05-10"}) if key == "lookback_days" else {}
 
     # Act / Assert
     with pytest.raises(ValueError, match=key):
@@ -359,8 +359,8 @@ def test_timeseries_is_cdc_sequenced_by_fetched_at(monkeypatch):
     assert rows[0]["fetched_at"]
 
 
-@pytest.mark.parametrize("table_name", ["timeseries", "periods"])
-def test_lookback_applies_from_a_saved_cursor_only(table_name):
+def test_lookback_applies_from_a_saved_cursor_only():
+    table_name = "timeseries"
     # Arrange
     options = {"curve_name": CURVE, "start_date": "2026-05-01", "lookback_days": "7"}
     connector = _make_connector()

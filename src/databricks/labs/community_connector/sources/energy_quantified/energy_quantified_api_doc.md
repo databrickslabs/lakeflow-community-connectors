@@ -93,7 +93,7 @@ Curves are **not static** — Energy Quantified publishes new curves as new data
 | `curves` | (all) | `snapshot` | Catalog of available curves |
 | `timeseries` | `TIMESERIES`, `SCENARIO_TIMESERIES` | `cdc` | Main time-series fact data (re-read over `lookback_days`) |
 | `instances` | `INSTANCE` | `append` | Forecast instances (latest-first list) |
-| `periods` | `PERIOD` | `append` | Open-interval data |
+| `periods` | `PERIOD` | `snapshot` | Open-interval data, one request per curve |
 | `ohlc` | `OHLC` | `append` | Market OHLC records |
 | `srmc` | `OHLC` (derived) | `append` | Short-run marginal cost (derived from OHLC) |
 
@@ -456,16 +456,16 @@ Some curves include a `capacity` field per period (for outage data):
 | `value` | double | `data[].v` |
 | `capacity` | double / null | Installed capacity (outage curves only) |
 | `unit` | string | From top-level `unit` |
-| `fetched_at` | timestamp (UTC) | Added by the connector, not the API: when the row was read. Used as the CDC sequence column. |
+| `fetched_at` | timestamp (UTC) | Added by the connector, not the API: when the row was read. |
 
 ### Primary Key
 `(curve_name, begin)` — `end` is nullable for open-ended periods (e.g. ongoing outages) so it's deliberately not part of the PK; the connector's `TABLE_METADATA["periods"]["primary_keys"]` reflects this.
 
 ### Cursor Field
-`begin` — filter by `begin >= <last_seen_begin>` on next run. Because periods can be updated (e.g. outage revised), use a lookback window of at least 7 days to catch revisions to recently opened intervals. A revised period keeps its `begin`, so `begin` cannot order versions; the connector's `cursor_field` (the CDC `sequence_by`) is `fetched_at`, so the newest read wins.
+None. The API cuts each period at the request's `begin` and `end`: a period that started before `begin` comes back starting at `begin`, and one still running at `end` comes back ending at `end`. A windowed or lookback read would therefore store one period as several rows with different `begin` keys (the recorded corpus showed this). The connector reads each curve in one request instead.
 
 ### Ingestion Type
-`cdc` — period boundaries can be revised (especially outage data). Re-fetch overlapping windows on each sync. As for `timeseries`, `forward_days` extends the read past today.
+`snapshot` — each run reads every curve from `start_date` to today (or an earlier `end_date`, or `forward_days` after today) in one request and replaces the table, so revised periods (especially outage data) are picked up on the next run. Periods are cut only at `start_date` and at the end of the read.
 
 ### Required `table_options`
 `curve_name` (string) — must be a curve with `curve_type=PERIOD` — or `curve_names` (a JSON list of such curves).

@@ -144,9 +144,18 @@ def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[d
 
 
 def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-    """Flatten one instance object (full-load form) into per-delivery rows."""
-    if not isinstance(body, dict):
-        return []
+    """Flatten one instance object (full-load form) into per-delivery rows.
+
+    An instance without a ``data`` list raises naming the curve: read as
+    zero rows, its tag mark would still move past it, so that forecast
+    would never be fetched again.  An empty list is a real empty instance.
+    """
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list):
+        raise RuntimeError(
+            f"Energy Quantified instances returned an instance of curve {curve_name!r} "
+            "without a data list; not reading it as an empty instance"
+        )
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
@@ -156,7 +165,7 @@ def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dic
     issued = instance.get("issued")
     tag = instance.get("tag") or ""
     rows: list[dict[str, Any]] = []
-    for item in body.get("data", []) or []:
+    for item in data:
         if not isinstance(item, dict):
             continue
         rows.append(

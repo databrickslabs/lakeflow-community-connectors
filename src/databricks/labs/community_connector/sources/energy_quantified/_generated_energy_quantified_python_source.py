@@ -805,8 +805,7 @@ def register_lakeflow_source(spark):
         # Because EQ allows nullable ``end`` we fall back to (curve_name,
         # begin) as the effective PK and surface ``end`` as a regular
         # nullable column.  ``capacity`` is populated for outage curves
-        # only.  ``fetched_at`` is the UTC time the connector read the row;
-        # it orders revisions of the same period (see TABLE_METADATA).
+        # only.  ``fetched_at`` is the UTC time the connector read the row.
         "periods": StructType(
             [
                 StructField("curve_name", StringType(), False),
@@ -891,7 +890,7 @@ def register_lakeflow_source(spark):
         },
         "timeseries": {
             "primary_keys": ["curve_name", "datetime"],
-            # cdc with a lookback, like ``periods``: forecast and actual
+            # cdc with a lookback: forecast and actual
             # values can be revised or published late, so recent days are
             # re-read and the newest read (``fetched_at``) wins.
             "cursor_field": "fetched_at",
@@ -904,13 +903,12 @@ def register_lakeflow_source(spark):
         },
         "periods": {
             "primary_keys": ["curve_name", "begin"],
-            # The framework uses ``cursor_field`` as the CDC ``sequence_by``.
-            # A revised period keeps its ``begin``, so sequencing on
-            # ``begin`` would tie old and new versions; ``fetched_at``
-            # (UTC read time) makes the newest read win.  The read range
-            # itself is still driven by ``begin`` (RANGE_TABLE_TIME_FIELDS).
-            "cursor_field": "fetched_at",
-            "ingestion_type": "cdc",
+            # A snapshot, read in one request per curve.  Energy Quantified
+            # cuts each period at the request's ``begin`` / ``end``, so a
+            # windowed (incremental) read split one period into several rows
+            # with different ``begin`` keys.  One request from ``start_date``
+            # cuts a period only there and at the data end.
+            "ingestion_type": "snapshot",
         },
         "ohlc": {
             "primary_keys": ["curve_name", "traded_at", "period", "front", "delivery"],
@@ -942,12 +940,11 @@ def register_lakeflow_source(spark):
     # Range-query (begin/end) tables and the record field that places each
     # row in time.  This is the single list of range tables: the connector
     # dispatches reads from it, and these are the tables split across
-    # partitions.  ``instances`` uses a backward-walking cursor and
-    # ``curves`` is a single paginated catalog; both stay on the single-
-    # driver path.
+    # partitions.  ``instances`` uses a backward-walking cursor, ``curves``
+    # is a single paginated catalog and ``periods`` is a snapshot read in
+    # one request per curve; all three stay on the single-driver path.
     RANGE_TABLE_TIME_FIELDS: dict[str, str] = {
         "timeseries": "datetime",
-        "periods": "begin",
         "ohlc": "traded_at",
         "srmc": "date",
     }
@@ -987,14 +984,13 @@ def register_lakeflow_source(spark):
 
     API_BASE_URL = "https://app.energyquantified.com/api"
 
-    # Default lookback window for ``periods`` (a CDC table) when no
-    # explicit ``lookback_days`` is provided.  EQ periods can be revised
-    # (notably outages), so we re-scan a small recent window to catch
-    # updates.  Seven days matches the recommendation in the api_doc.
+    # Default lookback window for ``timeseries`` (a CDC table) when no
+    # explicit ``lookback_days`` is provided.  Values can be revised or
+    # published late, so a small recent window is re-read to catch them.
     DEFAULT_LOOKBACK_DAYS = 7
 
     # CDC range tables re-read ``lookback_days`` before a saved cursor.
-    LOOKBACK_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+    LOOKBACK_TABLES: frozenset[str] = frozenset({"timeseries"})
 
     # ``instances`` per-tag marks: a mark more than this many days behind the
     # newest one is dropped, so the query floor never trails further than
@@ -1007,9 +1003,10 @@ def register_lakeflow_source(spark):
     # per-tag marks skip the instances already read in that margin.
     INSTANCES_PUBLISH_MARGIN_DAYS = 1
 
-    # CDC range tables that may read past today (``forward_days``): values
-    # dated in the future (weather and scenario curves) are re-read on each
-    # run that reaches today and merge on ``fetched_at``.
+    # Tables that may read past today (``forward_days``): values dated in
+    # the future (weather and scenario curves, planned periods).
+    # ``timeseries`` re-reads them on each run that reaches today and merges
+    # on ``fetched_at``; the ``periods`` snapshot reads them every run.
     FORWARD_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
     DEFAULT_FORWARD_DAYS = 0
     MAX_FORWARD_DAYS = 366
@@ -1192,9 +1189,18 @@ def register_lakeflow_source(spark):
 
 
     def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
-        """Flatten one instance object (full-load form) into per-delivery rows."""
-        if not isinstance(body, dict):
-            return []
+        """Flatten one instance object (full-load form) into per-delivery rows.
+
+        An instance without a ``data`` list raises naming the curve: read as
+        zero rows, its tag mark would still move past it, so that forecast
+        would never be fetched again.  An empty list is a real empty instance.
+        """
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list):
+            raise RuntimeError(
+                f"Energy Quantified instances returned an instance of curve {curve_name!r} "
+                "without a data list; not reading it as an empty instance"
+            )
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
@@ -1204,7 +1210,7 @@ def register_lakeflow_source(spark):
         issued = instance.get("issued")
         tag = instance.get("tag") or ""
         rows: list[dict[str, Any]] = []
-        for item in body.get("data", []) or []:
+        for item in data:
             if not isinstance(item, dict):
                 continue
             rows.append(
@@ -1993,15 +1999,16 @@ def register_lakeflow_source(spark):
                 cursor in the offset, so a curve added later backfills from
                 ``start_date`` on its own.
             lookback_days (optional)
-                Cursor lookback for the ``timeseries`` and ``periods`` CDC
-                tables (default 7).  Re-reads recent days on every run
+                Cursor lookback for the ``timeseries`` CDC table
+                (default 7).  Re-reads recent days on every run
                 (each new connector instance) to catch revisions.
             forward_days (optional)
                 ``timeseries`` and ``periods``: also read this many days
                 after today (default 0) on every run, for
                 curves with future values (weather, scenarios).
             partition_days (optional)
-                Per-partition window size for partitioned reads.  Default
+                Per-partition window size for the partitioned range
+                tables (not ``periods``, read in one request).  Default
                 30 days; tune to balance executor parallelism against
                 request count.
             max_records_per_batch (optional)
@@ -2076,6 +2083,8 @@ def register_lakeflow_source(spark):
                 return self._read_curves(table_options)
             if table_name == "instances":
                 return self._read_instances_curves(start_offset, table_options)
+            if table_name == "periods":
+                return self._read_periods(table_options)
 
             # Range-query tables.  They prefer the partitioned path (via
             # ``read_partition``) but must remain usable from the single-
@@ -2092,9 +2101,10 @@ def register_lakeflow_source(spark):
         def is_partitioned(self, table_name: str) -> bool:
             """Return whether this table runs through the partitioned path.
 
-            ``curves`` (paginated catalog) and ``instances`` (cursor walk-
-            backward) stay on the single-driver path.  The four range-
-            query tables benefit from parallel reads.
+            ``curves`` (paginated catalog), ``instances`` (cursor walk-
+            backward) and ``periods`` (snapshot, one request per curve) stay
+            on the single-driver path.  The three range-query tables benefit
+            from parallel reads.
             """
             return table_name in PARTITIONED_TABLES
 
@@ -2141,7 +2151,7 @@ def register_lakeflow_source(spark):
         def _end_entry(self, table_name: str, table_options: dict[str, str]) -> dict:
             """A curve's entry once its read reaches the cursor end.
 
-            For the CDC tables (``timeseries``, ``periods``) it also records
+            For the CDC table (``timeseries``) it also records
             the run (``as_of``, the init time), so each new run re-reads the
             lookback and ``forward_days`` windows even when the cursor date
             has not moved; within one run the entry is stable, so
@@ -2241,7 +2251,7 @@ def register_lakeflow_source(spark):
             ``[start, end)`` in ``partition_days`` windows, widened back by
             ``lookback_days`` when ``start`` is a saved cursor of a CDC
             table.  When ``end`` is the init date, the ``forward_days``
-            windows after it follow (``timeseries`` / ``periods``).
+            windows after it follow (``timeseries``).
             """
             partition_days = parse_bounded_int_option(
                 table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
@@ -2335,6 +2345,45 @@ def register_lakeflow_source(spark):
                 return rows
             end_dt = parse_iso_date_or_datetime(self._data_end(table_name, table_options))
             return [row for row in rows if not _at_or_after(row.get(time_field), end_dt)]
+
+        # ================================================================== #
+        # periods — one request per curve (snapshot)
+        # ================================================================== #
+
+        def _read_periods(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
+            """Read every curve's periods from ``start_date`` to the data end, once.
+
+            Energy Quantified cuts each period at the request's ``begin`` and
+            ``end``.  Windows (or a lookback) would add cuts, and each cut
+            piece would become its own row with its own ``begin`` key, so the
+            table would hold overlapping pieces of one period.  One request
+            per curve cuts a period only at ``start_date`` and the data end.
+            No offset is kept: each run reads the whole range again.
+            """
+            curves = resolve_curve_names(table_options, "periods")
+            start = self._resolve_range_start_date(table_options)
+            end = self._periods_end(table_options)
+            if start >= end:
+                return iter(()), {}
+            return self._iter_periods(curves, table_options, start, end), {}
+
+        def _iter_periods(
+            self, curves: list[str], table_options: dict[str, str], start: str, end: str
+        ) -> Iterator[dict]:
+            """Yield each curve's periods, one request (and one curve in memory) at a time."""
+            for curve in curves:
+                yield from self._fetch_periods(_curve_options(table_options, curve), start, end)
+
+        def _periods_end(self, table_options: dict[str, str]) -> str:
+            """The exclusive end of a ``periods`` read.
+
+            An ``end_date`` before today, else today plus ``forward_days``
+            (never past an explicit ``end_date``).
+            """
+            cursor_end = self._cursor_end(table_options)
+            if cursor_end != self._init_date:
+                return cursor_end
+            return self._data_end("periods", table_options)
 
         # ================================================================== #
         # curves — paginated catalog (snapshot)
@@ -2715,7 +2764,8 @@ def register_lakeflow_source(spark):
                 upper = to_eq_datetime(next_upper)
 
         # ================================================================== #
-        # Range-query readers (timeseries / ohlc / srmc / periods)
+        # Range-query readers (timeseries / ohlc / srmc; periods reuses
+        # ``_fetch_periods`` for its single request)
         #
         # Each ``_read_*`` helper handles the single-driver fallback path:
         # it walks the date range in partition-sized windows internally
@@ -2731,7 +2781,6 @@ def register_lakeflow_source(spark):
             """
             fetchers = {
                 "timeseries": self._fetch_timeseries,
-                "periods": self._fetch_periods,
                 "ohlc": self._fetch_ohlc,
                 "srmc": self._fetch_srmc,
             }

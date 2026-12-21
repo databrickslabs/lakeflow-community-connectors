@@ -161,8 +161,7 @@ TABLE_SCHEMAS: dict[str, StructType] = {
     # Because EQ allows nullable ``end`` we fall back to (curve_name,
     # begin) as the effective PK and surface ``end`` as a regular
     # nullable column.  ``capacity`` is populated for outage curves
-    # only.  ``fetched_at`` is the UTC time the connector read the row;
-    # it orders revisions of the same period (see TABLE_METADATA).
+    # only.  ``fetched_at`` is the UTC time the connector read the row.
     "periods": StructType(
         [
             StructField("curve_name", StringType(), False),
@@ -247,7 +246,7 @@ TABLE_METADATA: dict[str, dict] = {
     },
     "timeseries": {
         "primary_keys": ["curve_name", "datetime"],
-        # cdc with a lookback, like ``periods``: forecast and actual
+        # cdc with a lookback: forecast and actual
         # values can be revised or published late, so recent days are
         # re-read and the newest read (``fetched_at``) wins.
         "cursor_field": "fetched_at",
@@ -260,13 +259,12 @@ TABLE_METADATA: dict[str, dict] = {
     },
     "periods": {
         "primary_keys": ["curve_name", "begin"],
-        # The framework uses ``cursor_field`` as the CDC ``sequence_by``.
-        # A revised period keeps its ``begin``, so sequencing on
-        # ``begin`` would tie old and new versions; ``fetched_at``
-        # (UTC read time) makes the newest read win.  The read range
-        # itself is still driven by ``begin`` (RANGE_TABLE_TIME_FIELDS).
-        "cursor_field": "fetched_at",
-        "ingestion_type": "cdc",
+        # A snapshot, read in one request per curve.  Energy Quantified
+        # cuts each period at the request's ``begin`` / ``end``, so a
+        # windowed (incremental) read split one period into several rows
+        # with different ``begin`` keys.  One request from ``start_date``
+        # cuts a period only there and at the data end.
+        "ingestion_type": "snapshot",
     },
     "ohlc": {
         "primary_keys": ["curve_name", "traded_at", "period", "front", "delivery"],
@@ -298,12 +296,11 @@ SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 # Range-query (begin/end) tables and the record field that places each
 # row in time.  This is the single list of range tables: the connector
 # dispatches reads from it, and these are the tables split across
-# partitions.  ``instances`` uses a backward-walking cursor and
-# ``curves`` is a single paginated catalog; both stay on the single-
-# driver path.
+# partitions.  ``instances`` uses a backward-walking cursor, ``curves``
+# is a single paginated catalog and ``periods`` is a snapshot read in
+# one request per curve; all three stay on the single-driver path.
 RANGE_TABLE_TIME_FIELDS: dict[str, str] = {
     "timeseries": "datetime",
-    "periods": "begin",
     "ohlc": "traded_at",
     "srmc": "date",
 }
@@ -343,14 +340,13 @@ MIN_INTERVAL_BETWEEN_REQUESTS = 0.0667  # seconds (~15 req/s)
 
 API_BASE_URL = "https://app.energyquantified.com/api"
 
-# Default lookback window for ``periods`` (a CDC table) when no
-# explicit ``lookback_days`` is provided.  EQ periods can be revised
-# (notably outages), so we re-scan a small recent window to catch
-# updates.  Seven days matches the recommendation in the api_doc.
+# Default lookback window for ``timeseries`` (a CDC table) when no
+# explicit ``lookback_days`` is provided.  Values can be revised or
+# published late, so a small recent window is re-read to catch them.
 DEFAULT_LOOKBACK_DAYS = 7
 
 # CDC range tables re-read ``lookback_days`` before a saved cursor.
-LOOKBACK_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
+LOOKBACK_TABLES: frozenset[str] = frozenset({"timeseries"})
 
 # ``instances`` per-tag marks: a mark more than this many days behind the
 # newest one is dropped, so the query floor never trails further than
@@ -363,9 +359,10 @@ DEFAULT_TAG_MAX_AGE_DAYS = 7
 # per-tag marks skip the instances already read in that margin.
 INSTANCES_PUBLISH_MARGIN_DAYS = 1
 
-# CDC range tables that may read past today (``forward_days``): values
-# dated in the future (weather and scenario curves) are re-read on each
-# run that reaches today and merge on ``fetched_at``.
+# Tables that may read past today (``forward_days``): values dated in
+# the future (weather and scenario curves, planned periods).
+# ``timeseries`` re-reads them on each run that reaches today and merges
+# on ``fetched_at``; the ``periods`` snapshot reads them every run.
 FORWARD_TABLES: frozenset[str] = frozenset({"periods", "timeseries"})
 DEFAULT_FORWARD_DAYS = 0
 MAX_FORWARD_DAYS = 366

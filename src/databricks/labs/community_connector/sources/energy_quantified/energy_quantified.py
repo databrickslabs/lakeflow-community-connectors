@@ -6,7 +6,7 @@ behind a single ``LakeflowConnect`` implementation.
 The connector exposes six tables drawn from EQ's curve-centric data
 model.  Five of them are curve-scoped (``curve_name`` for one curve, or
 ``curve_names`` for a JSON list of curves; the offset keeps one entry per
-curve under ``"curves"``) and four use range queries that map naturally
+curve under ``"curves"``); three use range queries that map naturally
 to partitioned reads:
 
     +-------------+------------+----------+-----------------------------+
@@ -15,7 +15,7 @@ to partitioned reads:
     | curves      | snapshot   | -        | No (single page sequence)   |
     | timeseries  | cdc        | datetime*| Yes (begin/end range)       |
     | instances   | append     | issued   | No (cursor walk-backward)   |
-    | periods     | cdc        | begin*   | Yes (begin/end range)       |
+    | periods     | snapshot   | -        | No (one request per curve)  |
     | ohlc        | append     | traded_at| Yes (begin/end range)       |
     | srmc        | append     | date     | Yes (begin/end range)       |
     +-------------+------------+----------+-----------------------------+
@@ -25,9 +25,13 @@ to partitioned reads:
 
 For partitioned tables the connector implements
 ``SupportsPartitionedStream`` so Spark can split a date range across
-executors.  ``is_partitioned`` returns ``False`` for ``curves`` and
-``instances`` so the framework falls back to ``simpleStreamReader``
-for those two.
+executors.  ``is_partitioned`` returns ``False`` for ``curves``,
+``instances`` and ``periods`` so the framework falls back to
+``simpleStreamReader`` for those three.
+
+``periods`` is a snapshot because Energy Quantified cuts each period at
+the request's ``begin`` / ``end``: a windowed read would split one
+period into several rows with different ``begin`` keys.
 
 See ``energy_quantified_api_doc.md`` for full endpoint details, the
 ``+`` encoding quirk for curve names, EQ's ``Europe/Gas_Day`` synthetic
@@ -260,15 +264,16 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             cursor in the offset, so a curve added later backfills from
             ``start_date`` on its own.
         lookback_days (optional)
-            Cursor lookback for the ``timeseries`` and ``periods`` CDC
-            tables (default 7).  Re-reads recent days on every run
+            Cursor lookback for the ``timeseries`` CDC table
+            (default 7).  Re-reads recent days on every run
             (each new connector instance) to catch revisions.
         forward_days (optional)
             ``timeseries`` and ``periods``: also read this many days
             after today (default 0) on every run, for
             curves with future values (weather, scenarios).
         partition_days (optional)
-            Per-partition window size for partitioned reads.  Default
+            Per-partition window size for the partitioned range
+            tables (not ``periods``, read in one request).  Default
             30 days; tune to balance executor parallelism against
             request count.
         max_records_per_batch (optional)
@@ -343,6 +348,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             return self._read_curves(table_options)
         if table_name == "instances":
             return self._read_instances_curves(start_offset, table_options)
+        if table_name == "periods":
+            return self._read_periods(table_options)
 
         # Range-query tables.  They prefer the partitioned path (via
         # ``read_partition``) but must remain usable from the single-
@@ -359,9 +366,10 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     def is_partitioned(self, table_name: str) -> bool:
         """Return whether this table runs through the partitioned path.
 
-        ``curves`` (paginated catalog) and ``instances`` (cursor walk-
-        backward) stay on the single-driver path.  The four range-
-        query tables benefit from parallel reads.
+        ``curves`` (paginated catalog), ``instances`` (cursor walk-
+        backward) and ``periods`` (snapshot, one request per curve) stay
+        on the single-driver path.  The three range-query tables benefit
+        from parallel reads.
         """
         return table_name in PARTITIONED_TABLES
 
@@ -408,7 +416,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     def _end_entry(self, table_name: str, table_options: dict[str, str]) -> dict:
         """A curve's entry once its read reaches the cursor end.
 
-        For the CDC tables (``timeseries``, ``periods``) it also records
+        For the CDC table (``timeseries``) it also records
         the run (``as_of``, the init time), so each new run re-reads the
         lookback and ``forward_days`` windows even when the cursor date
         has not moved; within one run the entry is stable, so
@@ -508,7 +516,7 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         ``[start, end)`` in ``partition_days`` windows, widened back by
         ``lookback_days`` when ``start`` is a saved cursor of a CDC
         table.  When ``end`` is the init date, the ``forward_days``
-        windows after it follow (``timeseries`` / ``periods``).
+        windows after it follow (``timeseries``).
         """
         partition_days = parse_bounded_int_option(
             table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
@@ -602,6 +610,45 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             return rows
         end_dt = parse_iso_date_or_datetime(self._data_end(table_name, table_options))
         return [row for row in rows if not _at_or_after(row.get(time_field), end_dt)]
+
+    # ================================================================== #
+    # periods — one request per curve (snapshot)
+    # ================================================================== #
+
+    def _read_periods(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
+        """Read every curve's periods from ``start_date`` to the data end, once.
+
+        Energy Quantified cuts each period at the request's ``begin`` and
+        ``end``.  Windows (or a lookback) would add cuts, and each cut
+        piece would become its own row with its own ``begin`` key, so the
+        table would hold overlapping pieces of one period.  One request
+        per curve cuts a period only at ``start_date`` and the data end.
+        No offset is kept: each run reads the whole range again.
+        """
+        curves = resolve_curve_names(table_options, "periods")
+        start = self._resolve_range_start_date(table_options)
+        end = self._periods_end(table_options)
+        if start >= end:
+            return iter(()), {}
+        return self._iter_periods(curves, table_options, start, end), {}
+
+    def _iter_periods(
+        self, curves: list[str], table_options: dict[str, str], start: str, end: str
+    ) -> Iterator[dict]:
+        """Yield each curve's periods, one request (and one curve in memory) at a time."""
+        for curve in curves:
+            yield from self._fetch_periods(_curve_options(table_options, curve), start, end)
+
+    def _periods_end(self, table_options: dict[str, str]) -> str:
+        """The exclusive end of a ``periods`` read.
+
+        An ``end_date`` before today, else today plus ``forward_days``
+        (never past an explicit ``end_date``).
+        """
+        cursor_end = self._cursor_end(table_options)
+        if cursor_end != self._init_date:
+            return cursor_end
+        return self._data_end("periods", table_options)
 
     # ================================================================== #
     # curves — paginated catalog (snapshot)
@@ -982,7 +1029,8 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
             upper = to_eq_datetime(next_upper)
 
     # ================================================================== #
-    # Range-query readers (timeseries / ohlc / srmc / periods)
+    # Range-query readers (timeseries / ohlc / srmc; periods reuses
+    # ``_fetch_periods`` for its single request)
     #
     # Each ``_read_*`` helper handles the single-driver fallback path:
     # it walks the date range in partition-sized windows internally
@@ -998,7 +1046,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         """
         fetchers = {
             "timeseries": self._fetch_timeseries,
-            "periods": self._fetch_periods,
             "ohlc": self._fetch_ohlc,
             "srmc": self._fetch_srmc,
         }

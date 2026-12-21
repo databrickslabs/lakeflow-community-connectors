@@ -5,10 +5,11 @@ no network) — pulled from
 ``src/databricks/labs/community_connector/source_simulator/specs/energy_quantified/``.
 
 The connector implements both ``LakeflowConnect`` and
-``SupportsPartitionedStream`` — four of its six tables (``timeseries``,
-``periods``, ``ohlc``, ``srmc``) split a date range across partitions,
-while ``curves`` (paginated snapshot) and ``instances`` (cursor walk
-backward) stay on the single-driver path.
+``SupportsPartitionedStream`` — three of its six tables (``timeseries``,
+``ohlc``, ``srmc``) split a date range across partitions, while
+``curves`` (paginated snapshot), ``instances`` (cursor walk backward)
+and ``periods`` (snapshot, one request per curve) stay on the
+single-driver path.
 
 Live-mode runs against the real Energy Quantified API via env vars::
 
