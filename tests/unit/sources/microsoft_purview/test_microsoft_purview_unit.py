@@ -1717,6 +1717,18 @@ def _sim_ids():
     return {"dq_assets": assets, "dq_rules": rules, "dq_rule_results": results}
 
 
+_SIM_TABLES = "databricks://0c0ffee0-0000-4000-8000-00000000f00d/catalogs/demo/schemas/sales/tables"
+
+
+def _sim_fqns():
+    """The fqn of each corpus asset, written out by hand: a product asset's comes
+    from its catalog record, a standalone asset's from the DQ asset list."""
+    tables = ["customers", "orders", "order_lines", "invoices", "payments", "regions"]
+    fqns = {_cat(n): f"{_SIM_TABLES}/{t}" for n, t in enumerate(tables, start=1)}
+    fqns.update({_dq_asset(n): f"{_SIM_TABLES}/staging_{n}" for n in range(1, 8)})
+    return fqns
+
+
 class TestDataQualityThroughSimulator:
     """The connector against the simulator: every page of both paths is read,
     and missing snapshots don't stop the read."""
@@ -1757,6 +1769,27 @@ class TestDataQualityThroughSimulator:
     @staticmethod
     def _in(domains, table):
         return {k for k in _sim_ids()[table] if k[0] in domains}
+
+    def test_each_corpus_asset_has_its_exact_fqn(self):
+        # An asset the simulator doesn't hold would get the template's fqn, so
+        # the exact value shows that each lookup used the right asset ID.
+        from databricks.labs.community_connector.source_simulator.simulator import Simulator
+        from databricks.labs.community_connector.source_simulator.specs.microsoft_purview import (
+            handlers,
+        )
+
+        spec = Path(handlers.__file__).resolve().parents[1]
+        with Simulator(
+            mode="simulate", spec_path=spec / "endpoints.yaml", corpus_dir=spec / "corpus"
+        ):
+            conn = _connector(include_data_quality="true", page_size="2")
+            rows = _read(conn, "dq_assets")
+        keys = TABLE_METADATA["dq_assets"]["primary_keys"]
+        fqns = _sim_fqns()
+        assert len(rows) == len(fqns)
+        assert {tuple(r[k] for k in keys): r["fqn"] for r in rows} == {
+            k: fqns[k[2]] for k in _sim_ids()["dq_assets"]
+        }
 
     @pytest.mark.parametrize("table", ["dq_assets", "dq_rules", "dq_rule_results"])
     def test_complete_primary_keys(self, table):
@@ -1985,8 +2018,12 @@ class TestSimulatorMatchesLiveShapes:
         assert error["code"] == "DataCatalogNotFoundError"
         assert error["message"] == f"DataAsset with id {_DELETED_CAT} does not exist."
 
-    def test_any_other_data_asset_returns_a_record_with_the_live_keys(self):
-        # The live validator sends live asset IDs, which the corpus doesn't hold.
+    def test_an_unknown_data_asset_gets_a_template_with_the_live_keys_only(self):
+        """The live validator sends live asset IDs, which the corpus doesn't hold,
+        so the simulator answers them with a template. This checks the template's
+        keys only, not its values; the fqn of each corpus asset is checked in
+        ``TestDataQualityThroughSimulator``, and the live 404 for a deleted asset
+        in ``test_a_data_asset_marked_deleted_returns_the_live_404``."""
         import requests
 
         asset = "00000000-0000-0000-0000-0000000000a1"
