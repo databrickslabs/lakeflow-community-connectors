@@ -2179,7 +2179,8 @@ def register_lakeflow_source(spark):
             params = self._initial_params("events", table_options)
             params["sort"] = CURSOR_FIELD["events"]
             params["filter"] = (
-                f"greater-or-equal(datetime,{partition['start']}),less-than(datetime,{partition['end']})"
+                f"greater-or-equal(datetime,{partition['start']}),"
+                f"less-than(datetime,{partition['end']})"
             )
             start_dt, end_dt = _parse_iso(partition["start"]), _parse_iso(partition["end"])
             skipped = emitted = 0
