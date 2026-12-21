@@ -15,12 +15,16 @@ Offset keys:
     keyword cursors).
   - ``cursor_field``: the field ``cursor`` belongs to; a read fails if the
     table's cursor field changed since.
+  - ``cursor_type``: the mapping type of the cursor field, so a cursor saved
+    in epoch millis (``date``) is rescaled when an alias or data stream
+    widens the field to ``date_nanos``.
   - ``lookback_for``: the cursor whose lookback window was (or is being) read.
   - ``window_pos``: position inside that window while it is read in batches.
 
 Offsets hold no per-run values, so a micro-batch replayed by a new connector
-instance after a restart ends at the same offset. Whether this run already
-re-read its lookback window is kept on the instance instead.
+instance after a restart ends at the same offset, unless documents arrived
+past the first run's read limit (see ``_high_watermark``). Whether this run
+already re-read its lookback window is kept on the instance instead.
 """
 
 import logging
@@ -416,6 +420,11 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                 f"to '{cursor_field}'. Run a full refresh, or set the cursor_field table "
                 f"option to '{stored_field}'."
             )
+        field_type = self._field_type(table_name, cursor_field)
+        # Returned unchanged when there is nothing to read: rescaling alone
+        # must not move the offset.
+        stored_offset = start_offset
+        start_offset = _offset_in_units(table_name, start_offset, cursor_field, field_type)
         cursor = start_offset.get("cursor")
         high_watermark = self._high_watermark(table_name, cursor_field)
         if high_watermark is None or (cursor is not None and cursor >= high_watermark):
@@ -423,7 +432,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                 "No new documents in '%s': %s cursor %s, read limit %s",
                 table_name, cursor_field, cursor, high_watermark,
             )
-            return iter([]), start_offset
+            return iter([]), stored_offset
         lookback = (
             self._lookback(table_name, cursor_field, ingestion_type, table_options)
             if first_read
@@ -440,10 +449,11 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                 "No documents in '%s' with %s after %s up to the read limit %s",
                 table_name, cursor_field, lower, high_watermark,
             )
-            return iter([]), start_offset
+            return iter([]), stored_offset
         end_offset: dict[str, Any] = {
             "cursor": last_cursor if cursor is None else max(last_cursor, cursor),
             "cursor_field": cursor_field,
+            "cursor_type": field_type,
         }
         if lookback_for is not None:
             end_offset["lookback_for"] = lookback_for
@@ -522,6 +532,14 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
 
         ``date`` / ``date_nanos`` cursors stop at ``_init_time``. Other cursor
         types stop at the largest value present on the first read.
+
+        The limit belongs to the instance, not the offset: ``read_table`` gets
+        only the start offset, so it can't tell a replayed micro-batch from the
+        first batch of a new update, which must get a new limit. A batch that
+        ended at the limit and is replayed by a new instance can therefore
+        read documents that arrived in between; the framework logs a warning,
+        and the next batch reads them again (upserts for ``cdc``, duplicate
+        rows for ``append``; see the README).
         """
         key = (table_name, cursor_field)
         if key in self._high_watermarks:
@@ -541,8 +559,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
                     "query": {"exists": {"field": cursor_field}},
                 },
             )
-            _raise_on_shard_failures(resp, table_name)
-            hits = (resp.get("hits") or {}).get("hits") or []
+            hits = _hits(resp, table_name)
             value = hits[0]["sort"][0] if hits else None
         self._high_watermarks[key] = value
         return value
@@ -572,8 +589,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         resp = self._client.post(
             "/_search", body=body, params={"allow_partial_search_results": "false"}
         )
-        _raise_on_shard_failures(resp, table_name)
-        return (resp.get("hits") or {}).get("hits") or []
+        return _hits(resp, table_name)
 
     def _open_pit(self, table_name: str, keep_alive: str) -> str:
         resp = self._client.post(f"/{table_name}/_pit", params={"keep_alive": keep_alive})
@@ -667,6 +683,57 @@ def _resume_point(start_offset: dict, lookback: Any) -> tuple[Any, Any]:
     if lookback and start_offset.get("lookback_for") != cursor:
         return cursor - lookback, cursor
     return cursor, None
+
+
+# Offset keys that hold cursor sort values.
+_CURSOR_VALUE_KEYS = ("cursor", "lookback_for", "window_pos")
+
+
+def _offset_in_units(
+    table_name: str, offset: dict, cursor_field: str, field_type: str | None
+) -> dict:
+    """The offset with its cursor values in the sort units of ``field_type``.
+
+    An alias or data stream whose backing indices map the cursor as ``date``
+    and ``date_nanos`` sorts it as ``date_nanos``, so a new backing index can
+    turn an epoch-millis cursor into an epoch-nanos one. Millis convert to
+    nanos exactly. Nanos can't be truncated to millis without skipping or
+    repeating documents of that millisecond, so that change fails instead.
+    """
+    stored = offset.get("cursor_type")
+    if stored is None or stored == field_type:
+        return offset
+    if stored not in _UNITS_PER_SECOND and field_type not in _UNITS_PER_SECOND:
+        return offset  # numeric widening, e.g. long to double: same values
+    if stored == "date" and field_type == "date_nanos":
+        factor = _UNITS_PER_SECOND["date_nanos"] // _UNITS_PER_SECOND["date"]
+        rescaled = {
+            key: value * factor if key in _CURSOR_VALUE_KEYS and value is not None else value
+            for key, value in offset.items()
+        }
+        rescaled["cursor_type"] = field_type
+        return rescaled
+    raise ValueError(
+        f"The cursor_field '{cursor_field}' of '{table_name}' was read as '{stored}' and is "
+        f"now mapped as '{field_type}', so the stored cursor is in other units. Run a full "
+        "refresh of the table."
+    )
+
+
+def _hits(resp: dict, table_name: str) -> list[dict]:
+    """The hits of a search response, failing on shard failures or a malformed body.
+
+    A body without ``hits.hits`` must not read as zero documents: a snapshot
+    table would then be emptied.
+    """
+    _raise_on_shard_failures(resp, table_name)
+    hits = (resp.get("hits") or {}).get("hits") if isinstance(resp, dict) else None
+    if not isinstance(hits, list):
+        raise RuntimeError(
+            f"Search on '{table_name}' returned no 'hits.hits' list; not treating the "
+            "response as empty."
+        )
+    return hits
 
 
 def _raise_on_shard_failures(resp: dict, table_name: str) -> None:

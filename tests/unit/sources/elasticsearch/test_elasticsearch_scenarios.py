@@ -209,7 +209,10 @@ def test_cdc_lookback_rereads_window_once_per_run(connector):
         records, again = next_run.read_table("lcc_orders", offset, {})
         assert list(records) == [] and again == offset
 
-        records, offset = next_run.read_table("lcc_orders", stored, {"lookback_seconds": "0"})
+        # A new instance, so that only the option can turn the re-read off.
+        records, offset = ElasticsearchLakeflowConnect(_CONFIG).read_table(
+            "lcc_orders", stored, {"lookback_seconds": "0"}
+        )
         assert list(records) == [] and offset == stored
 
         # The update after that: the cursor didn't move, so the window isn't re-read
@@ -317,7 +320,8 @@ def test_endpoint_must_be_https(endpoint):
 def test_retries_apply_to_every_scheme():
     client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
     adapters = client.session.adapters.values()
-    assert all(a.max_retries.total == 3 for a in adapters)
+    assert all(a.max_retries.total == a.max_retries.status == 5 for a in adapters)
+    assert all(a.max_retries.backoff_factor == 2 for a in adapters)
     long_wait = HTTPResponse(status=429, headers={"Retry-After": "3600"})
     short_wait = HTTPResponse(status=429, headers={"Retry-After": "2"})
     for retry in (a.max_retries for a in adapters):
@@ -706,6 +710,8 @@ def test_malformed_values_become_null_instead_of_failing():
         properties,
     )
     assert doc == {k: None for k in properties}
+    # float(10**400) raises OverflowError, not ValueError
+    assert normalize_document({"f": 10**400, "n": 10**400}, properties) == {"f": None, "n": None}
     # outside the 64-bit range of a long column
     for big in (1e20, -(2**63) - 1, 2**63, "100000000000000000000"):
         assert normalize_document({"n": big}, properties) == {"n": None}
@@ -941,3 +947,113 @@ def test_verify_ssl_is_on_unless_set_to_false(value, expected):
     options = dict(_CONFIG) if value is None else {**_CONFIG, "verify_ssl": value}
     client = ElasticsearchLakeflowConnect(options)._client  # pylint: disable=protected-access
     assert client._verify_ssl is expected  # pylint: disable=protected-access
+
+
+# --------------------------------------------------------------------------- #
+# Fourth review
+# --------------------------------------------------------------------------- #
+
+
+def test_offsets_carry_the_cursor_type(connector):
+    _, offset = connector.read_table("lcc_orders", {}, {"max_records_per_batch": "5"})
+    assert offset["cursor_type"] == "date"
+    _, offset = connector.read_table("lcc-events", {}, {"ingestion_type": "append"})
+    assert offset["cursor_type"] == "date_nanos"
+
+
+def test_millis_cursor_is_rescaled_when_the_cursor_becomes_date_nanos(connector):
+    # As after a data stream rollover to a backing index that maps @timestamp
+    # as date_nanos: the stored cursor is epoch millis, the sort is now nanos.
+    options = {"ingestion_type": "append", "max_records_per_batch": "1000"}
+    docs = _corpus(_backing_index("lcc-events"))
+    nanos = sorted(_epoch_nanos(d["_source"]["@timestamp"]) for d in docs)
+    millis = nanos[len(nanos) // 2] // 10**6
+    stored = {"cursor": millis, "cursor_field": "@timestamp", "cursor_type": "date"}
+    records, offset = connector.read_table("lcc-events", stored, options)
+    expected = {d["_id"] for d in docs if _epoch_nanos(d["_source"]["@timestamp"]) > millis * 10**6}
+    assert 0 < len(expected) < len(docs)
+    assert {r["_id"] for r in records} == expected
+    assert offset["cursor_type"] == "date_nanos" and offset["cursor"] == nanos[-1]
+
+
+def test_nanos_cursor_on_a_date_field_asks_for_a_full_refresh(connector):
+    stored = {"cursor": 10**18, "cursor_field": "updated_at", "cursor_type": "date_nanos"}
+    with pytest.raises(ValueError, match="full refresh"):
+        connector.read_table("lcc_orders", stored, {})
+
+
+@pytest.mark.parametrize(
+    "table, options",
+    [
+        ("lcc_orders", {"ingestion_type": "snapshot"}),
+        ("lcc_orders", {}),
+        ("lcc_metrics", {"cursor_field": "seq"}),  # read-limit search
+    ],
+)
+def test_search_response_without_hits_fails_instead_of_reading_nothing(table, options):
+    with Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    ):
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        post = connector._client.post  # pylint: disable=protected-access
+
+        def no_hits(path, body=None, params=None):
+            resp = post(path, body=body, params=params)
+            return {k: v for k, v in resp.items() if k != "hits"} if path.endswith("_search") else resp
+
+        connector._client.post = no_hits  # pylint: disable=protected-access
+        with pytest.raises(RuntimeError, match="no 'hits.hits' list"):
+            records, _ = connector.read_table(table, {}, options)
+            list(records)  # snapshots read lazily
+
+
+def test_replay_past_the_read_limit_is_logged(caplog):
+    # Documents the limit in the README: a batch that ended at the read limit,
+    # replayed by a new instance after more documents arrived, reads them too.
+    options = {"cursor_field": "seq", "max_records_per_batch": "1000"}
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        records, end = ElasticsearchLakeflowConnect(_CONFIG).read_table("lcc_metrics", {}, options)
+        assert len(list(records)) == len(_corpus("lcc_metrics"))  # ended at the read limit
+        late = {"_id": "late-doc", "_source": {"seq": 10**6, "name": "late", "value": 1.0}}
+        sim.corpus.tables["lcc_metrics"] = list(sim.corpus.get("lcc_metrics")) + [late]
+        with caplog.at_level(logging.WARNING):
+            rows = list(_stream_reader("lcc_metrics", options).readBetweenOffsets({}, end))
+        assert "late-doc" in {row["_id"] for row in rows}
+        assert "without landing on the logged end offset" in caplog.text
+
+
+def test_alias_over_indices_with_shared_ids_and_a_widened_cursor():
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        cluster = copy.deepcopy(sim.corpus.get("_cluster"))
+        metrics = next(e for e in cluster["indices"] if e["name"] == "lcc_metrics")
+        older = copy.deepcopy(metrics)
+        older["name"] = "lcc_metrics_2025"
+        older["mappings"]["properties"]["seq"] = {"type": "integer"}
+        older["mappings"]["properties"]["value"] = {"type": "float"}
+        cluster["indices"].append(older)
+        cluster["aliases"].append(
+            {"name": "lcc_metrics_all", "indices": ["lcc_metrics_2025", "lcc_metrics"]}
+        )
+        sim.corpus.tables["_cluster"] = cluster
+        sim.corpus.tables["lcc_metrics_2025"] = copy.deepcopy(list(sim.corpus.get("lcc_metrics")))
+
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        options = {"cursor_field": "seq", "max_records_per_batch": "5"}
+        schema = connector.get_table_schema("lcc_metrics_all", options)
+        assert schema["seq"].dataType == LongType() and schema["value"].dataType == DoubleType()
+
+        batches = _walk(connector, "lcc_metrics_all", options)
+        rows = [r for b in batches for r in b]
+        docs = _corpus("lcc_metrics")
+        # every document of both indices exactly once ...
+        assert len(rows) == len({(r["_index"], r["_id"]) for r in rows}) == 2 * len(docs)
+        # ... while their _id values collide, which the ["_index", "_id"] key override covers
+        assert len({r["_id"] for r in rows}) == len(docs)
+        for row in rows:
+            parse_value(row, schema)

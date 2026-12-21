@@ -108,8 +108,8 @@ class ElasticsearchClient:
         auth: ElasticsearchAuth,
         verify_ssl: bool = True,
         timeout: tuple[float, float] = DEFAULT_TIMEOUT,
-        max_retries: int = 3,
-        backoff_factor: float = 0.5,
+        max_retries: int = 5,
+        backoff_factor: float = 2.0,
     ) -> None:
         self._endpoint = endpoint.rstrip("/")
         self._auth = auth

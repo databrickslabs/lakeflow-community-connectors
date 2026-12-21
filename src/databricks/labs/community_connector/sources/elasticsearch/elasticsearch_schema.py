@@ -487,7 +487,7 @@ def _to_float(value: Any) -> float | None:
         return None
     try:
         result = float(value.strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: float(10**400)
         return None
     return result if math.isfinite(result) else None
 

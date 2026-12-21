@@ -39,7 +39,7 @@ Example objects in the simulator corpus (`source_simulator/specs/elasticsearch/c
 
 ## **Object Schema**
 
-- `GET /{target}/_mapping` ([Get mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-mapping)) returns one entry per concrete index: `{"<index>": {"mappings": {"properties": {...}}}}`. For an alias or data stream there is one entry per backing index; the connector merges their properties and fails on a field mapped with two different types.
+- `GET /{target}/_mapping` ([Get mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-mapping)) returns one entry per concrete index: `{"<index>": {"mappings": {"properties": {...}}}}`. For an alias or data stream there is one entry per backing index; the connector merges their properties. A field mapped with two types of one family is widened (integer types to `long`, integer and floating-point types to `double`, `date` and `date_nanos` to `date_nanos`); other type differences, such as `keyword` and `long`, fail.
 - Mappings are typeless since 7.x (`mappings.properties`). Each field has a `type`; objects omit it and have `properties`; `nested` fields have `type: nested` and `properties`; multi-fields live under `fields` (for example `title.raw`).
 - Fields with `type: alias` and runtime fields are never in `_source`. With `dynamic: false`, unmapped `_source` keys exist but are not in the mapping.
 
@@ -76,7 +76,7 @@ Every document is identified by `_id`, unique within one index only. It is retur
 - **Highest cursor value** (for non-date cursors): `POST /{target}/_search` with `{"size": 1, "_source": false, "sort": [{"<cursor>": {"order": "desc"}}], "query": {"exists": {"field": "<cursor>"}}}`.
 - **Partial results:** by default a search returns HTTP 200 with hits from the healthy shards when some shards fail (`_shards.failed > 0`). The URL parameter `allow_partial_search_results=false` makes it fail instead; it is not accepted in the request body (`parsing_exception`, verified on 8.19).
 - **Limits:** `size` at most 10,000 per request (`index.max_result_window` does not apply to `search_after`). Sorting on `text` fails (no doc values); sorting on `_id` is disabled by default in 8.x.
-- **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429/5xx with exponential backoff, honoring `Retry-After`.
+- **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429/5xx up to 5 times with exponential backoff (`backoff_factor` 2: about 60 s in total), honoring `Retry-After` up to a cap.
 
 ## **Field Type Mapping**
 
@@ -84,8 +84,8 @@ Reference: [Field data types](https://www.elastic.co/docs/reference/elasticsearc
 
 | Elasticsearch | Spark | Notes |
 |---|---|---|
-| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, ... | `StringType` | Multi-valued: JSON array string. |
-| `long`, `integer`, `short`, `byte`, `token_count` | `LongType` | |
+| `keyword`, `text`, `match_only_text`, `wildcard`, `constant_keyword`, `ip`, `version`, `token_count`, ... | `StringType` | Multi-valued: JSON array string. `token_count` keeps its `_source` value, the analyzed text; the count itself is only in doc values. |
+| `long`, `integer`, `short`, `byte` | `LongType` | |
 | `unsigned_long` | `DecimalType(20, 0)` | Exceeds signed long. |
 | `double`, `float`, `half_float`, `scaled_float`, `rank_feature` | `DoubleType` | |
 | `boolean` | `BooleanType` | |

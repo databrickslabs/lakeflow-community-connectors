@@ -24,9 +24,12 @@ This documentation provides setup instructions and reference information for the
 | `password` | string | one auth method | Password for `username`. | |
 | `authentication` | string | no | `API_KEY`, `BEARER` or `BASIC`. When omitted, the connector uses the first method whose credentials are set, in the order `api_key`, `token`, `username`/`password`. | `API_KEY` |
 | `verify_ssl` | boolean | no | `false` disables TLS certificate verification, which exposes credentials and data to interception (see **TLS** below). Default `true`. | `true` |
-| `externalOptionsAllowList` | string | yes | Table options the pipeline may pass to the connector. Must be exactly: `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` | `array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive` |
 
-`externalOptionsAllowList` is required because the connector supports per-table options (see [Table Configurations](#table-configurations)).
+**`externalOptionsAllowList`**: the Unity Catalog connection also needs this property, because the connector supports per-table options (see [Table Configurations](#table-configurations)). It lists the table options the pipeline may pass to the connector. Set it to exactly:
+
+```
+array_fields,cursor_field,ingestion_type,lookback_seconds,max_records_per_batch,page_size,pit_keep_alive
+```
 
 ### Obtain the Connection Parameters
 
@@ -68,6 +71,16 @@ The connection can also be created using the standard Unity Catalog API.
 
 Tables are discovered at run time: every **open index, alias and data stream** visible to the credentials is a table, under its exact Elasticsearch name (for example `orders`, `orders_current`, `logs-app-default`). Hidden indices (including data stream backing indices) and names starting with `.` are not listed. Each table is one name; wildcards (`logs-*`) and comma-separated lists are rejected.
 
+The connector has no fixed table list. Typical tables, with the defaults the connector picks for them:
+
+| Example table | Kind | Default ingestion | Cursor |
+|---|---|---|---|
+| `orders` | index with an `updated_at` date field | `cdc` | `updated_at` |
+| `orders_current` | alias over one or more order indices | `cdc` | `updated_at` |
+| `logs-app-default` | data stream | `cdc` (`append` via `ingestion_type`) | `@timestamp` |
+| `product_catalog` | index without a date field named `@timestamp`, `timestamp` or `updated_at` | `snapshot` | none |
+| `metrics` | index with a numeric sequence field | `snapshot` (`cdc` via `cursor_field: seq`) | `seq` when configured |
+
 | Aspect | Behavior |
 |---|---|
 | Primary key | `_id` (document id). The connector adds `_id` and `_index` (the backing index of each document) as non-null string columns. `_id` is unique within one index only; see the next row for aliases. |
@@ -85,6 +98,10 @@ Searches run with `allow_partial_search_results=false`: if a shard fails, the re
 For `cdc` tables with a `date` / `date_nanos` cursor, a pipeline update first re-reads the `lookback_seconds` (default 60) before the stored cursor, in batches of `max_records_per_batch`. The window isn't re-read when the cursor hasn't moved since the last re-read: the offset would stay the same, and an offset that doesn't change can't carry records. This picks up documents that were written with an older cursor value or became searchable late (Elasticsearch makes new documents searchable after its refresh interval, 1 second by default). Re-read documents are upserted by `_id`, so this adds no duplicates. `append` tables have no lookback, because re-read documents would be inserted twice.
 
 A pipeline update reads documents up to the moment it started: `date` / `date_nanos` cursors stop at the start time, numeric and `keyword` cursors at the largest value present when the table is first read. Later documents are picked up by the next update.
+
+**Restarts and `append` tables**: when an update fails after a micro-batch was planned but before it was committed, Spark replays that micro-batch on restart. The replay runs with the read limit of the restarted update, not the original one. If the micro-batch ended at the read limit (fewer than `max_records_per_batch` documents were left), the replay also reads documents that arrived between the original start and the restart, and the next micro-batch reads them again. In a `cdc` table they are upserted by key, so nothing changes. In an `append` table they are inserted twice. The pipeline log then shows the warning `Replay of table '<table>' ... without landing on the logged end offset`. To remove the duplicates, deduplicate by `_index` and `_id`, or run a full refresh. Micro-batches that ended at `max_records_per_batch` replay exactly.
+
+When an alias or data stream gets a backing index that maps the `date` cursor as `date_nanos`, the stored cursor is converted to nanoseconds and the table continues where it stopped. The reverse change (`date_nanos` to `date`) fails the read with an error asking for a full refresh, because the cursor can't be shortened to milliseconds without skipping or repeating documents.
 
 The cursor must only grow: a document that is indexed or updated with a cursor value lower than the last ingested one (minus the lookback for `cdc`) is not picked up until the next full refresh. An edit to a document that doesn't change its cursor value, for example `@timestamp`, isn't picked up either. `updated_at`-style fields that the writer sets on every change work well.
 
@@ -238,6 +255,8 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 - **`Search on '<table>' failed on N of M shards`**: a shard was unavailable; the read stops rather than skip its documents. Retry once the cluster is green.
 - **`More than N documents in '<table>' share <field> = <value>`**: the cursor has too few distinct values; use a more selective `cursor_field` or raise `max_records_per_batch`.
 - **`'<table>' was read with cursor_field 'x' and now resolves to 'y'`**: the default cursor changed (for example a newly mapped `@timestamp`). Set `cursor_field` to the old field, or run a full refresh.
+- **`The cursor_field '<field>' of '<table>' was read as 'date_nanos' and is now mapped as 'date'`**: the backing indices that mapped the cursor as `date_nanos` are gone. Run a full refresh.
+- **Duplicate rows in an `append` table after a failed update**: see **Restarts and `append` tables** in [How incremental reads work](#how-incremental-reads-work).
 
 ## References
 
