@@ -1715,7 +1715,9 @@ def register_lakeflow_source(spark):
                         if rel.get("entityId"):
                             yield {
                                 "kind": "product",
-                                **dict(zip(DQ_SCOPE, (pdomain, pid, rel["entityId"]))),
+                                "businessDomainId": pdomain,
+                                "dataProductId": pid,
+                                "assetId": rel["entityId"],
                                 "params": dq_params,
                                 "url": f"{self.endpoint}{_DQ_BASE}/{quote(pdomain, safe='')}"
                                 f"/data-products/{quote(pid, safe='')}"
@@ -1729,9 +1731,9 @@ def register_lakeflow_source(spark):
                     if raw.get("assetId"):
                         yield {
                             "kind": "standalone",
-                            **dict(
-                                zip(DQ_SCOPE, (domain, STANDALONE_DATA_PRODUCT_ID, raw["assetId"]))
-                            ),
+                            "businessDomainId": domain,
+                            "dataProductId": STANDALONE_DATA_PRODUCT_ID,
+                            "assetId": raw["assetId"],
                             "fqn": raw.get("fqn"),
                             "params": standalone,
                             "url": f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}"
