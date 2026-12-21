@@ -846,11 +846,9 @@ def register_lakeflow_source(spark):
     # is kept whole as JSON; ``column``, ``columns``, ``condition`` and
     # ``pattern`` are its common keys. ``filters`` and ``threshold`` (JSON) sit
     # beside it on the rule, and ``rule_json`` is the whole rule as received.
-    _DQ_SCOPE_FIELDS = [
-        StructField("businessDomainId", StringType(), False),
-        StructField("dataProductId", StringType(), False),
-        StructField("assetId", StringType(), False),
-    ]
+    # DQ_SCOPE is the scope of every dq_* row, and the start of its primary key.
+    DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
+    _DQ_SCOPE_FIELDS = [StructField(k, StringType(), False) for k in DQ_SCOPE]
 
     DQ_ASSETS_SCHEMA = StructType(
         _DQ_SCOPE_FIELDS
@@ -945,15 +943,15 @@ def register_lakeflow_source(spark):
         # no timestamp, so the DQ tables are snapshots: rule results hold the
         # latest run per asset.
         "dq_assets": {
-            "primary_keys": ["businessDomainId", "dataProductId", "assetId"],
+            "primary_keys": list(DQ_SCOPE),
             "ingestion_type": "snapshot",
         },
         "dq_rules": {
-            "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+            "primary_keys": [*DQ_SCOPE, "id"],
             "ingestion_type": "snapshot",
         },
         "dq_rule_results": {
-            "primary_keys": ["businessDomainId", "dataProductId", "assetId", "id"],
+            "primary_keys": [*DQ_SCOPE, "id"],
             "ingestion_type": "snapshot",
         },
     }
@@ -1132,9 +1130,10 @@ def register_lakeflow_source(spark):
         page, says whether more records exist); a ``nextLink`` already followed
         raises instead of looping.
 
-        Used for ``businessdomains`` (``$skipToken`` continuation), ``dataProducts``
-        and ``terms`` (``skip``/``top``) — all three share the ``{value, nextLink}``
-        envelope.
+        Used for ``businessdomains`` (``$skipToken`` continuation), read by the
+        ``business_domains`` table and by the domain walk of the ``dq_*`` tables,
+        and for ``dataProducts/{id}/relationships``, a data product's data assets
+        for the ``dq_*`` tables. Both share the ``{value, nextLink}`` envelope.
         """
         page_params: dict[str, str] | None = dict(params)
         next_url: str | None = url
@@ -1352,7 +1351,6 @@ def register_lakeflow_source(spark):
     _DQ_OPTION = "include_data_quality"
     _DOMAIN_OPTION = "domain_id"
     _ROOTS_OPTION = "root_domain_ids"
-    _DQ_SCOPE = ("businessDomainId", "dataProductId", "assetId")
     _RULE_FIELDS = ("id", "name", "description", "type", "status")
     _RESULT_FIELDS = "id name totalRows passedRows failedRows emptyRows miscastRows score".split()
 
@@ -1370,6 +1368,16 @@ def register_lakeflow_source(spark):
         if not roots:
             raise ValueError(f"{_ROOTS_OPTION} has no domain ID: {value!r}")
         return roots
+
+
+    def _require_id(raw: dict[str, Any], table_name: str, url: str) -> None:
+        """Microsoft's reference doesn't mark ``id`` as required on a rule or a
+        snapshot result. A record without one would get a null primary key, so it
+        raises, naming the table and the URL (built without a query string)."""
+        if not raw.get("id"):
+            raise RuntimeError(
+                f"Microsoft Purview API returned a {table_name} record with no id from {url}."
+            )
 
 
     def _single_domain(value: str) -> str:
@@ -1600,7 +1608,7 @@ def register_lakeflow_source(spark):
             fqns: dict[str, str | None] = {}  # catalog asset ID -> fqn, for this read only
             counts: Counter = Counter()
             for scope in self._dq_scopes(roots, counts):
-                scope_key = tuple(scope[k] for k in _DQ_SCOPE)
+                scope_key = tuple(scope[k] for k in DQ_SCOPE)
                 if scope_key in seen:
                     continue
                 seen.add(scope_key)
@@ -1629,7 +1637,7 @@ def register_lakeflow_source(spark):
             fqns: dict[str, str | None],
             counts: Counter,
         ) -> Iterator[dict[str, Any]]:
-            ids = {k: scope[k] for k in _DQ_SCOPE}
+            ids = {k: scope[k] for k in DQ_SCOPE}
             if table_name == "dq_assets":
                 # Only a product scope's assetId is a catalog asset ID; a standalone
                 # scope carries the fqn from the DQ asset list. Several data products
@@ -1643,9 +1651,10 @@ def register_lakeflow_source(spark):
                 yield {**ids, "fqn": fqn, "purview_tenant_id": self.tenant_id}
                 return
             leaf = "rules" if table_name == "dq_rules" else "snapshots"
+            url = f"{scope['url']}/{leaf}"
             body = api_get(
                 self._session,
-                f"{scope['url']}/{leaf}",
+                url,
                 scope["params"],
                 f"dq_{leaf}",
                 missing_ok=(leaf == "snapshots"),
@@ -1656,6 +1665,7 @@ def register_lakeflow_source(spark):
                 return
             if table_name == "dq_rules":
                 for raw in page_records(body, None, "dq_rules"):
+                    _require_id(raw, table_name, url)
                     yield {
                         **ids,
                         **{k: raw.get(k) for k in _RULE_FIELDS},
@@ -1666,8 +1676,11 @@ def register_lakeflow_source(spark):
                         "purview_tenant_id": self.tenant_id,
                     }
                 return
+            # The records first: page_records raises on a body that isn't a dict.
+            results = page_records(body, "rules", "dq_snapshots")
             job = body.get("job")
-            for raw in page_records(body, "rules", "dq_snapshots"):
+            for raw in results:
+                _require_id(raw, table_name, url)
                 yield {
                     **ids,
                     **{k: raw.get(k) for k in _RESULT_FIELDS},
@@ -1702,9 +1715,7 @@ def register_lakeflow_source(spark):
                         if rel.get("entityId"):
                             yield {
                                 "kind": "product",
-                                "businessDomainId": pdomain,
-                                "dataProductId": pid,
-                                "assetId": rel["entityId"],
+                                **dict(zip(DQ_SCOPE, (pdomain, pid, rel["entityId"]))),
                                 "params": dq_params,
                                 "url": f"{self.endpoint}{_DQ_BASE}/{quote(pdomain, safe='')}"
                                 f"/data-products/{quote(pid, safe='')}"
@@ -1718,9 +1729,9 @@ def register_lakeflow_source(spark):
                     if raw.get("assetId"):
                         yield {
                             "kind": "standalone",
-                            "businessDomainId": domain,
-                            "dataProductId": STANDALONE_DATA_PRODUCT_ID,
-                            "assetId": raw["assetId"],
+                            **dict(
+                                zip(DQ_SCOPE, (domain, STANDALONE_DATA_PRODUCT_ID, raw["assetId"]))
+                            ),
                             "fqn": raw.get("fqn"),
                             "params": standalone,
                             "url": f"{self.endpoint}{_DQ_BASE}/{quote(domain, safe='')}"
