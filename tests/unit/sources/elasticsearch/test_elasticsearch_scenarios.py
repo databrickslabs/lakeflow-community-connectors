@@ -1057,3 +1057,94 @@ def test_alias_over_indices_with_shared_ids_and_a_widened_cursor():
         assert len({r["_id"] for r in rows}) == len(docs)
         for row in rows:
             parse_value(row, schema)
+
+
+# --------------------------------------------------------------------------- #
+# Fifth review
+# --------------------------------------------------------------------------- #
+
+
+def test_late_document_in_an_already_read_window_is_read_once_the_cursor_moves():
+    # Review scenario: update 2 finds nothing new and ends at
+    # {cursor: C, lookback_for: C}. A document X at C - 30 s becomes searchable
+    # late; Y arrives at C + 40 s. The update that reads Y must re-read the
+    # window of C and pick X up too.
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    options = {"max_records_per_batch": "1000", "lookback_seconds": "60"}
+
+    def update(offset: dict) -> tuple[set[str], dict]:
+        # one pipeline update: a new instance read until the offset stops moving
+        connector, ids = ElasticsearchLakeflowConnect(_CONFIG), set()
+        for _ in range(20):
+            records, new_offset = connector.read_table("lcc_orders", offset, options)
+            records = list(records)
+            if new_offset == offset:
+                assert not records
+                return ids, offset
+            ids |= {r["_id"] for r in records}
+            offset = new_offset
+        raise AssertionError("update did not terminate")
+
+    def add(doc_id: str, updated_at: str) -> None:
+        doc = {"_id": doc_id, "_source": {"status": "open", "updated_at": updated_at}}
+        sim.corpus.tables["lcc_orders"] = list(sim.corpus.get("lcc_orders")) + [doc]
+
+    with sim:
+        _, first = update({})
+        reread, second = update(first)
+        assert reread and second["lookback_for"] == second["cursor"] == first["cursor"]
+        assert update(second) == (set(), second)  # nothing new: nothing read
+
+        add("late-x", "2026-11-01T00:04:30Z")  # C - 30 s
+        # X alone can't move the offset, so it waits for the next new document
+        assert update(second) == (set(), second)
+        add("new-y", "2026-11-01T00:05:40Z")  # C + 40 s
+        ids, third = update(second)
+        assert {"late-x", "new-y"} <= ids and third["cursor"] > second["cursor"]
+
+
+def test_lookback_window_is_paged_by_one_instance(connector):
+    _, final_offset = connector.read_table("lcc_orders", {}, {"max_records_per_batch": "1000"})
+    one_instance = ElasticsearchLakeflowConnect(_CONFIG)  # still inside the fixture's simulator
+    options = {"lookback_seconds": "180", "max_records_per_batch": "7"}
+    offset, batches = {"cursor": final_offset["cursor"]}, []
+    for _ in range(20):
+        records, new_offset = one_instance.read_table("lcc_orders", offset, options)
+        records = list(records)
+        if new_offset == offset:
+            assert not records
+            break
+        batches.append(records)
+        offset = new_offset
+    else:
+        raise AssertionError("lookback re-read did not terminate")
+    assert [len(b) for b in batches] == [7, 7, 7]
+    assert len({r["_id"] for b in batches for r in b}) == 21
+    assert offset["cursor"] == final_offset["cursor"] and "window_pos" not in offset
+
+
+def test_window_that_fills_the_batch_exactly_still_moves_the_offset():
+    # The window (C - 180 s, C] holds 21 documents plus the late X: with a limit
+    # of 22, the batch stops at C right before Y. The offset must still change,
+    # or the re-read records (X among them) would be dropped.
+    sim = Simulator(
+        mode=MODE_SIMULATE, spec_path=_SPEC_DIR / "endpoints.yaml", corpus_dir=_CORPUS_DIR
+    )
+    with sim:
+        _, final = ElasticsearchLakeflowConnect(_CONFIG).read_table(
+            "lcc_orders", {}, {"max_records_per_batch": "1000"}
+        )
+        window_read = {**final, "lookback_for": final["cursor"]}
+        late = {"_id": "late-x", "_source": {"updated_at": "2026-11-01T00:04:30Z"}}
+        new = {"_id": "new-y", "_source": {"updated_at": "2026-11-01T00:05:40Z"}}
+        sim.corpus.tables["lcc_orders"] = list(sim.corpus.get("lcc_orders")) + [late, new]
+        connector = ElasticsearchLakeflowConnect(_CONFIG)
+        options = {"lookback_seconds": "180", "max_records_per_batch": "22"}
+        records, offset = connector.read_table("lcc_orders", window_read, options)
+        records = list(records)
+        assert len(records) == 22 and "late-x" in {r["_id"] for r in records}
+        assert offset["window_pos"] == final["cursor"]
+        records, _ = connector.read_table("lcc_orders", offset, options)
+        assert [r["_id"] for r in records] == ["new-y"]

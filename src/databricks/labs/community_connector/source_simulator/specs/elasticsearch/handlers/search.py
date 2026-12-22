@@ -288,6 +288,14 @@ def _concrete_indices(corpus: Any, target: str) -> list[str]:
 
 
 def _merged_properties(corpus: Any, concrete: list[str]) -> dict:
+    """Top-level properties of the indices, the last index winning per field.
+
+    Simpler than Elasticsearch: types aren't widened, and ``_sort_value``
+    ignores ``numeric_type``. An alias over a ``date_nanos`` index followed by
+    a ``date`` index therefore sorts in millis here, where Elasticsearch (and
+    the connector's merged mapping) uses nanos. Scenario tests that need
+    widened sorting must list the widest index last.
+    """
     by_name = {e["name"]: e for e in _cluster(corpus)["indices"]}
     merged: dict = {}
     for name in concrete:

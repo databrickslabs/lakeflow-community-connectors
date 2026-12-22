@@ -1691,7 +1691,7 @@ def register_lakeflow_source(spark):
                     "append table; use it with ingestion_type 'cdc' only."
                 )
             field_type = self._field_type(table_name, cursor_field)
-            if ingestion_type != "cdc" or field_type not in _UNITS_PER_SECOND:
+            if not _lookback_applies(ingestion_type, field_type):
                 raise ValueError(
                     "lookback_seconds only applies to cdc tables with a date or date_nanos "
                     f"cursor; '{table_name}' is {ingestion_type} with cursor "
@@ -1809,7 +1809,7 @@ def register_lakeflow_source(spark):
         ) -> Any:
             """Lookback in cursor sort units: cdc tables with a date cursor only."""
             field_type = self._field_type(table_name, cursor_field)
-            if ingestion_type != "cdc" or field_type not in _UNITS_PER_SECOND:
+            if not _lookback_applies(ingestion_type, field_type):
                 return 0
             seconds = _non_negative_int(options, "lookback_seconds", DEFAULT_CDC_LOOKBACK_SECONDS)
             return seconds * _UNITS_PER_SECOND[field_type]
@@ -1826,16 +1826,20 @@ def register_lakeflow_source(spark):
 
             Stops at ``max_records_per_batch`` but never between two documents with
             the same cursor value, so resuming strictly after the last cursor value
-            neither skips nor repeats documents (safe for ``append`` too). A run of
+            neither skips nor repeats documents (safe for ``append`` too, except for
+            a replay after a restart; see :meth:`_high_watermark`). A run of
             equal cursor values longer than the limit is read in full up to
             ``MAX_TIE_RUN_FACTOR`` times the limit; a longer run fails the read.
 
             For ``cdc`` tables with a date cursor, the first read of a table by
             this instance (once per pipeline update) starts ``lookback_seconds``
             before the stored cursor, picking up documents that became searchable
-            late. It is skipped when the window of the stored cursor was already
-            re-read (the cursor didn't move since), because an offset that doesn't
-            change can't carry records. The window is paged like any other batch:
+            late. When the window of the stored cursor was already re-read
+            (``lookback_for == cursor``), it is re-read only if a document with a
+            newer cursor exists: without one the offset would not change, and an
+            offset that doesn't change can't carry records. Late documents in that
+            window then wait for the first update that moves the cursor, which
+            re-reads the window. The window is paged like any other batch:
             ``window_pos`` in the offset is the position inside the window,
             ``lookback_for`` the cursor the window belongs to.
             """
@@ -1866,6 +1870,18 @@ def register_lakeflow_source(spark):
                 if first_read
                 else 0
             )
+            if (
+                lookback
+                and cursor is not None
+                and start_offset.get("window_pos") is None
+                and start_offset.get("lookback_for") == cursor
+                and not self._has_documents_after(table_name, cursor_field, cursor, high_watermark)
+            ):
+                logger.info(
+                    "No new documents in '%s' after %s cursor %s (its lookback window was read)",
+                    table_name, cursor_field, cursor,
+                )
+                return iter([]), stored_offset
             lower, lookback_for = _resume_point(start_offset, lookback)
 
             started = time.monotonic()
@@ -1885,8 +1901,13 @@ def register_lakeflow_source(spark):
             }
             if lookback_for is not None:
                 end_offset["lookback_for"] = lookback_for
-                if stopped_at_limit and last_cursor < lookback_for:
+                # ``<=``: a batch that stops right at the window's end must still
+                # change the offset, so the next read resumes after the window.
+                if stopped_at_limit and last_cursor <= lookback_for:
                     end_offset["window_pos"] = last_cursor
+            if end_offset == start_offset:
+                # Re-read records can't travel on an unchanged offset.
+                return iter([]), stored_offset
             logger.info(
                 "Read %d documents from '%s' (%s after %s up to %s) in %.1fs",
                 len(records), table_name, cursor_field, lower, last_cursor,
@@ -1992,6 +2013,26 @@ def register_lakeflow_source(spark):
             self._high_watermarks[key] = value
             return value
 
+        def _has_documents_after(
+            self, table_name: str, cursor_field: str, cursor: Any, high_watermark: Any
+        ) -> bool:
+            """Whether a document has a cursor value after ``cursor``, up to the read limit."""
+            field_type = self._field_type(table_name, cursor_field)
+            resp = self._client.post(
+                f"/{table_name}/_search",
+                params={"allow_partial_search_results": "false"},
+                body={
+                    "size": 1,
+                    "_source": False,
+                    "track_total_hits": False,
+                    "sort": [_cursor_sort(cursor_field, field_type, "asc")],
+                    "query": {"exists": {"field": cursor_field}},
+                    "search_after": [cursor],
+                },
+            )
+            hits = _hits(resp, table_name)
+            return bool(hits) and hits[0]["sort"][0] <= high_watermark
+
         def _search_page(
             self,
             table_name: str,
@@ -2086,6 +2127,11 @@ def register_lakeflow_source(spark):
         return None
 
 
+    def _lookback_applies(ingestion_type: str, field_type: str | None) -> bool:
+        """The lookback re-read is for ``cdc`` tables with a date cursor only."""
+        return ingestion_type == "cdc" and field_type in _UNITS_PER_SECOND
+
+
     def _cursor_sort(cursor_field: str, field_type: str | None, order: str) -> dict:
         """Sort clause for the cursor that also works across indices of an alias.
 
@@ -2108,7 +2154,7 @@ def register_lakeflow_source(spark):
             return None, None
         if start_offset.get("window_pos") is not None:
             return start_offset["window_pos"], start_offset.get("lookback_for", cursor)
-        if lookback and start_offset.get("lookback_for") != cursor:
+        if lookback:
             return cursor - lookback, cursor
         return cursor, None
 
