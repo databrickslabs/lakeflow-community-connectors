@@ -1189,7 +1189,7 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 10. **`pageKey` placement**: Portfolio asset endpoints return `pageKey` inside `data`; `wallet_transfers` (`transfers/by-address`) returns it at the top level.
 
-11. **NFT `tokenId` format inconsistency**: Some contracts return tokenId as a decimal string, others as a hex string with `0x` prefix. Normalize to decimal for consistent primary keys.
+11. **NFT `tokenId` format differs by API**: NFT v3 (`getNFTsForOwner`, `getNFTMetadata`) returns `tokenId` as a decimal string (every NFT v3 response in the 2026-12-22 live cassette did), while Transfers By Wallet returns `nfts.tokens[].tokenId` as hex with a `0x` prefix. The connector keeps each value as the API returns it and does not normalise it, so `nfts_by_wallet` and `nft_metadata` keys are decimal strings. To join `wallet_transfers` NFT tokens to them, convert the hex value to decimal first.
 
 12. **`getFloorPrice` 5-minute cache**: Polling more frequently than 5 minutes wastes CUs without returning fresher data.
 

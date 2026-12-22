@@ -1188,6 +1188,10 @@ def register_lakeflow_source(spark):
             wait = float(retry_after) if retry_after else backoff
         except (TypeError, ValueError):
             wait = backoff
+        if not math.isfinite(wait) or wait < 0:
+            # A negative, NaN or infinite value would make time.sleep raise or
+            # hang; fall back to the backoff.
+            wait = backoff
         return min(wait + random.uniform(0, 1), MAX_RETRY_WAIT_SECONDS)
 
 
@@ -2011,9 +2015,19 @@ def register_lakeflow_source(spark):
                         rows.append(row)
                         if len(rows) >= max_records:
                             return rows
-                    page_key = page.get("pageKey")
-                    if not transfers or not page_key:
+                    next_key = page.get("pageKey")
+                    if not next_key:
                         return rows
+                    if not transfers and next_key == page_key:
+                        # An empty page that hands back the same key would loop
+                        # forever; stop instead of re-sending one request.
+                        raise RuntimeError(
+                            "wallet_transfers: Alchemy returned an empty page with the "
+                            "pageKey it was sent; stopping instead of re-requesting it"
+                        )
+                    # An empty page can still carry a pageKey while Alchemy scans
+                    # a range with no matches, so keep paging until it is unset.
+                    page_key = next_key
             finally:
                 if skipped:
                     _LOG.warning(
@@ -2149,15 +2163,18 @@ def register_lakeflow_source(spark):
             end_time: str,
             start_inclusive: bool,
         ) -> list[dict]:
-            """Rows for one window, excluding any after the init-time cap.
+            """Rows for one window, excluding any after ``end_time`` or the init cap.
 
             Alchemy includes both ``startTime`` and ``endTime``, and adjacent
             windows share a boundary, so a window that continues an earlier one
             (``start_inclusive=False``) drops the point at its start; the
-            earlier window already emitted it.
+            earlier window already emitted it.  A point after ``end_time`` (for
+            example a bucket Alchemy rounds up to) belongs to the next window,
+            which reads it, so it is dropped here rather than emitted twice.
             """
             init_dt = _parse_iso(self._init_ts)
             start_dt = _parse_iso(start_time)
+            end_dt = _parse_iso(end_time)
             rows = []
             for rec in self._fetch_token_prices_historical(
                 table_options, start_time=start_time, end_time=end_time
@@ -2171,7 +2188,7 @@ def register_lakeflow_source(spark):
                         f"parseable timestamp ({rec.get('timestamp')!r}) between "
                         f"{start_time} and {end_time}."
                     )
-                if stamp > init_dt:
+                if stamp > init_dt or (end_dt is not None and stamp > end_dt):
                     continue
                 if not start_inclusive and stamp <= start_dt:
                     continue
@@ -2261,15 +2278,15 @@ def register_lakeflow_source(spark):
         def _read_nfts_by_wallet(self, table_options: dict[str, str]) -> tuple[Iterator[dict], dict]:
             wallet = require_option(table_options, "wallet_address", "nfts_by_wallet")
             network = self._resolve_nft_network("nfts_by_wallet")
+            # Checked here, not in the lazy generator, so a bad value fails when
+            # read_table is called rather than when Spark first pulls a row.
+            page_size = _nfts_page_size(table_options)
             # Snapshot; rows are streamed page by page so a wallet with many
             # NFTs is never held in memory at once.
-            return self._iter_nfts_by_wallet(wallet, network, table_options), {}
+            return self._iter_nfts_by_wallet(wallet, network, page_size), {}
 
-        def _iter_nfts_by_wallet(
-            self, wallet: str, network: str, table_options: dict[str, str]
-        ) -> Iterator[dict]:
+        def _iter_nfts_by_wallet(self, wallet: str, network: str, page_size: int) -> Iterator[dict]:
             url = self._nft_v3_url("nfts_by_wallet", network)
-            page_size = _nfts_page_size(table_options)
             page_key: str | None = None
             while True:
                 params: dict[str, Any] = {
@@ -2448,14 +2465,16 @@ def register_lakeflow_source(spark):
         def _resolve_start_time(self, table_options: dict[str, str]) -> str:
             """Return ISO 8601 start time for the historical-prices range.
 
-            Defaults to ``end_time - max_window`` if ``start_time`` is not
+            Defaults to ``end - max_window`` if ``start_time`` is not
             explicitly supplied, so the connector always has a bounded
-            request window.
+            request window.  ``end`` is the earlier of ``end_time`` and the
+            init time, so a future ``end_time`` still reads the last window
+            before now instead of a range that has not happened yet.
             """
             explicit = table_options.get("start_time")
             if explicit:
                 return explicit
-            end_dt = _parse_iso(self._resolve_end_time(table_options))
+            end_dt = _parse_iso(_earlier_of(self._resolve_end_time(table_options), self._init_ts))
             return (end_dt - timedelta(days=_interval_window_days(table_options))).isoformat()
 
         def _resolve_end_time(self, table_options: dict[str, str]) -> str:

@@ -223,7 +223,7 @@ Practical implications:
 - **`wallet_transfers` reads forward from its cursor.** Each sync requests only transfers at or after the last emitted `blockTimestamp` (oldest first), so cost scales with new activity, not history. The first sync reads the wallet's whole history unless you set `start_time`; `max_records_per_batch` (default 10,000) splits it across batches.
 - **`nft_floor_prices` is cached for ~5 minutes** server-side — polling more frequently wastes CUs without returning fresher data.
 
-The connector retries 429 / 500 / 503 responses with exponential backoff (initial 1s, doubled per retry, up to 5 attempts) and honours `Retry-After` when present. 400 / 401 / 403 / 404 are non-retriable and propagate as errors.
+The connector retries 429 / 500 / 503 responses with exponential backoff (initial 1s, doubled per retry, up to 5 attempts) and honours `Retry-After` when present (a negative or non-numeric value falls back to the backoff). 400 / 401 / 403 / 404 are non-retriable and propagate as errors.
 
 ## Troubleshooting
 
@@ -274,11 +274,11 @@ The connector retries 429 / 500 / 503 responses with exponential backoff (initia
 
 **Fix:** Use `tokenMetadata.decimals` to scale downstream: `Decimal(tokenBalance) / Decimal(10 ** decimals)`.
 
-### NFT `tokenId` mixes decimal and hex forms across rows
+### NFT `tokenId` is decimal in the NFT tables and hex in `wallet_transfers`
 
-**Cause:** Different NFT contracts return `tokenId` in different forms (some decimal, some `0x...` hex). Alchemy passes them through.
+**Cause:** NFT v3 (`nfts_by_wallet`, `nft_metadata`) returns `tokenId` as a decimal string, while Transfers By Wallet returns `nfts.tokens[].tokenId` as `0x...` hex. The connector keeps each value as Alchemy returns it.
 
-**Fix:** Normalise downstream — convert `0x`-prefixed values with `int(token_id, 16)` and cast everything to a uniform type.
+**Fix:** To join `wallet_transfers` NFT tokens to the NFT tables, convert the hex value with `int(token_id, 16)` and compare it as a string with the decimal `tokenId`.
 
 ## Limitations
 

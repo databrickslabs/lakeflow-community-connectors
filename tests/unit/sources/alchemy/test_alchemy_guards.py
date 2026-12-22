@@ -8,8 +8,10 @@ combinations that would read the wrong thing.
 import logging
 
 import pytest
+import requests
 
 from databricks.labs.community_connector.sources.alchemy import alchemy as alchemy_module
+from databricks.labs.community_connector.sources.alchemy import alchemy_utils
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 from tests.unit.sources.alchemy.test_alchemy_paging import (
     API_KEY,
@@ -328,3 +330,86 @@ def test_an_nft_metadata_response_without_a_contract_gets_the_requested_one(
     (rec,) = list(records)
     assert rec["contract"]["address"] == "0xabc"
     assert rec["contract_address"] == "0xabc"
+
+
+# --------------------------------------------------------------------------- #
+# Paging, window edges, default start and retry waits
+# --------------------------------------------------------------------------- #
+
+
+def test_an_empty_transfers_page_with_a_page_key_keeps_paging(monkeypatch):
+    pages = [
+        {"transfers": [], "pageKey": "p2"},
+        {"transfers": [_transfer(1)], "pageKey": None},
+    ]
+    api = RecordingApi(pages)
+    monkeypatch.setattr(alchemy_module, "api_call", api)
+    records, offset = _make_connector().read_table(
+        "wallet_transfers", {}, {"wallet_address": WALLET}
+    )
+    assert _ids(list(records)) == _ids([_transfer(1)])
+    assert len(api.calls) == 2
+    assert api.calls[1]["body"]["pageKey"] == "p2"
+    assert offset["cursor"]
+
+
+def test_empty_transfers_pages_that_repeat_one_page_key_raise(monkeypatch):
+    monkeypatch.setattr(
+        alchemy_module, "api_call", RecordingApi([{"transfers": [], "pageKey": "p2"}])
+    )
+    with pytest.raises(RuntimeError, match="wallet_transfers"):
+        _make_connector().read_table("wallet_transfers", {}, {"wallet_address": WALLET})
+
+
+def test_a_historical_point_after_the_window_end_is_left_to_the_next_window(monkeypatch):
+    stamps = [
+        "2026-05-10T00:00:00+00:00",
+        "2026-05-11T00:00:00+00:00",
+        "2026-05-12T00:00:00+00:00",
+        "2026-05-13T00:00:00+00:00",
+    ]
+
+    def fake_fetch(_self, _options, *, start_time, end_time):
+        del start_time, end_time
+        return [{"symbol": "ETH", "timestamp": s, "value": "1"} for s in stamps]
+
+    monkeypatch.setattr(
+        alchemy_module.AlchemyLakeflowConnect, "_fetch_token_prices_historical", fake_fetch
+    )
+    rows = _make_connector()._historical_rows(  # pylint: disable=protected-access
+        {"symbol": "ETH"},
+        start_time="2026-05-10T00:00:00+00:00",
+        end_time="2026-05-12T00:00:00+00:00",
+        start_inclusive=True,
+    )
+    assert [r["timestamp"] for r in rows] == stamps[:3]
+
+
+def test_a_future_end_time_without_start_time_reads_the_last_window(monkeypatch):
+    _capture_windows(monkeypatch)
+    options = {"symbol": "ETH", "interval": "1d", "end_time": "2027-12-31T00:00:00+00:00"}
+    connector = _make_connector()
+    offset = connector.latest_offset(TABLE, options, {})
+    assert offset.get("cursor") == INIT_TS
+    partitions = connector.get_partitions(TABLE, options, {}, offset)
+    assert partitions
+    assert partitions[0]["start"] < INIT_TS
+    assert partitions[-1]["end"] == INIT_TS
+
+
+@pytest.mark.parametrize("header", ["-5", "nan", "inf", "-inf"])
+def test_a_bad_retry_after_falls_back_to_the_backoff(header):
+    resp = requests.Response()
+    resp.headers["Retry-After"] = header
+    wait = alchemy_utils._retry_wait(resp, 2.0)  # pylint: disable=protected-access
+    assert 2.0 <= wait <= 3.0
+
+
+def test_a_bad_nfts_page_size_raises_when_read_table_is_called(monkeypatch):
+    api = RecordingApi([{"ownedNfts": [], "pageKey": None}])
+    monkeypatch.setattr(alchemy_module, "api_call", api)
+    with pytest.raises(ValueError, match="page_size"):
+        _make_connector().read_table(
+            "nfts_by_wallet", {}, {"wallet_address": WALLET, "page_size": "abc"}
+        )
+    assert not api.calls

@@ -10,6 +10,7 @@ Centralises:
 """
 
 import logging
+import math
 import random
 import re
 import time
@@ -74,6 +75,10 @@ def _retry_wait(resp: requests.Response | None, backoff: float) -> float:
     try:
         wait = float(retry_after) if retry_after else backoff
     except (TypeError, ValueError):
+        wait = backoff
+    if not math.isfinite(wait) or wait < 0:
+        # A negative, NaN or infinite value would make time.sleep raise or
+        # hang; fall back to the backoff.
         wait = backoff
     return min(wait + random.uniform(0, 1), MAX_RETRY_WAIT_SECONDS)
 
