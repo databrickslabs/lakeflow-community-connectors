@@ -242,10 +242,12 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         stalled = bool(start_offset) and next_offset == start_offset
         if stalled and records:
             logger.warning(
-                "Teams CDC read returned %d record(s) but the offset did not advance "
-                "(cursor %s); the batch is returned empty. Records newer than the "
-                "connector's start time are read by the next triggered run, so run "
-                "this table on a schedule and not as a continuous stream.",
+                "Teams CDC read found %d record(s) at or before the checkpoint cursor %s "
+                "and the offset did not advance, so the batch is returned empty. This "
+                "is expected when a re-read overlaps the previous batch. If it repeats "
+                "in a long-running query, records newer than the connector's start "
+                "time wait for the next triggered run: schedule these tables as "
+                "triggered runs and not as a continuous stream.",
                 len(records), next_offset.get("cursor"),
             )
         return (iter([]) if stalled else iter(records)), next_offset
