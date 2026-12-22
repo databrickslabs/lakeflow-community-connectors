@@ -25,6 +25,7 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     _instance,
     _instance_keys,
     _make_connector,
+    _next_run_connector,
     _wrap,
 )
 
@@ -51,13 +52,14 @@ def test_tag_published_later_at_an_issue_time_already_read_is_still_read(monkeyp
     # Act
     published.append(_instance("2026-05-18 00:00:00+00:00", tag="ec"))
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
-    later_rows, later_offset = _drain(_make_connector(), "instances", OPTIONS, offset)
+    later_rows, later_offset = _drain(_next_run_connector(), "instances", OPTIONS, offset)
 
     # Assert: the offset kept a mark per tag (the floor one publish margin
     # below the oldest), and the late ``ec`` was read.
     assert _entry(offset) == {
         "issued": "2026-05-16 00:00:00+00:00",
         "tags": {"ec": "2026-05-17 00:00:00+00:00", "gfs": "2026-05-18 00:00:00+00:00"},
+        "window_top": "2026-05-20 00:00:00+00:00",
     }
     assert {(r["issued"], r["tag"]) for r in later_rows} == {("2026-05-18 00:00:00+00:00", "ec")}
     keys = _instance_keys(list(first_rows) + later_rows)
@@ -308,7 +310,7 @@ def test_a_stopped_tag_no_longer_holds_the_floor_back(monkeypatch):
 
     # Act: a second sync with no new data.
     fake.calls.clear()
-    rows, again = _drain(_make_connector(), "instances", OPTIONS, offset)
+    rows, again = _drain(_next_run_connector(), "instances", OPTIONS, offset)
 
     # Assert: the stale mark was dropped, so the floor is one publish
     # margin below the newest mark and the empty sync is one cheap request.

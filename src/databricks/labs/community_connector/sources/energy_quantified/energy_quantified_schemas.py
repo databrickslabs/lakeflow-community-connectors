@@ -294,11 +294,11 @@ SUPPORTED_TABLES: list[str] = list(TABLE_SCHEMAS.keys())
 # =============================================================================
 
 # Range-query (begin/end) tables and the record field that places each
-# row in time.  This is the single list of range tables: the connector
-# dispatches reads from it, and these are the tables split across
-# partitions.  ``instances`` uses a backward-walking cursor, ``curves``
-# is a single paginated catalog and ``periods`` is a snapshot read in
-# one request per curve; all three stay on the single-driver path.
+# row in time.  These are the tables split across partitions; the
+# connector uses the field to keep rows inside each window.
+# ``instances`` uses a backward-walking cursor, ``curves`` is a single
+# paginated catalog and ``periods`` is a snapshot read in one request
+# per curve; all three stay on the single-driver path.
 RANGE_TABLE_TIME_FIELDS: dict[str, str] = {
     "timeseries": "datetime",
     "ohlc": "traded_at",

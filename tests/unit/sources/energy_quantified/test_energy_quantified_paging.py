@@ -33,6 +33,7 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
 
 INIT_TS = "2026-05-20 00:00:00+00:00"
 INIT_DATE = "2026-05-20"
+NEXT_RUN_TS = "2026-05-20 01:00:00+00:00"
 CURVE = "Test Curve MWh/h H Forecast"
 MAX_BATCHES = 100
 # Guards against a non-terminating page walk hanging the suite.
@@ -48,6 +49,17 @@ def _make_connector() -> EnergyQuantifiedLakeflowConnect:
     # Pin the init-time cap so tests don't depend on the wall clock.
     connector._init_ts = INIT_TS  # pylint: disable=protected-access
     connector._init_date = INIT_DATE  # pylint: disable=protected-access
+    return connector
+
+
+def _next_run_connector() -> EnergyQuantifiedLakeflowConnect:
+    """A connector for the next run: a fresh instance with a later init time.
+
+    A finished ``instances`` window keeps its top, and the same instance
+    does not walk it again, so a later sync needs a later init time.
+    """
+    connector = _make_connector()
+    connector._init_ts = NEXT_RUN_TS  # pylint: disable=protected-access
     return connector
 
 
@@ -277,13 +289,67 @@ def test_instances_walk_stops_when_server_ignores_upper_bound(monkeypatch):
     monkeypatch.setattr(eq_module, "api_get", ignoring_api_get)
     options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
 
-    # Act
-    rows, _ = _drain(_make_connector(), "instances", options)
-
-    # Assert
-    assert len(rows) == 2 * 2
-    # One more than before: the probe of the stuck issue time.
+    # Act / Assert: the walk raises, so the offset stays where it was,
+    # instead of moving the marks past instances it never read.
+    with pytest.raises(RuntimeError, match="issued-at-latest"):
+        _drain(_make_connector(), "instances", options)
     assert len(calls) <= 6
+
+
+def test_instances_with_an_unparseable_issued_raises(monkeypatch):
+    # Arrange: the instance cannot be placed, so its mark cannot move.
+    bad = _instance("2026-05-12 06:00:00+00:00")
+    bad["instance"]["issued"] = "not a time"
+    monkeypatch.setattr(
+        eq_module, "api_get", lambda *_a, **_k: [_instance("2026-05-13 06:00:00+00:00"), bad]
+    )
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=f"issued.*{CURVE}|{CURVE}.*issued"):
+        _make_connector().read_table("instances", {}, options)
+
+
+def test_instances_finished_window_is_not_walked_again_by_the_same_instance(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi(_seven_hourly_instances())
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    connector = _make_connector()
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+
+    # Act: a window that ends with rows, then the next call of the same run.
+    records, offset = connector.read_table("instances", {}, options)
+    rows = list(records)
+    calls_after_first = len(fake.calls)
+    again_rows, again_offset = connector.read_table("instances", offset, options)
+
+    # Assert: the finished offset keeps its top, so the next call returns
+    # at once with the same offset and makes no request.
+    assert len(rows) == 7 * 2
+    assert _entry(offset)["window_top"] == INIT_TS
+    assert "next_upper" not in _entry(offset)
+    assert list(again_rows) == [] and again_offset == offset
+    assert len(fake.calls) == calls_after_first
+
+
+def test_instances_finished_window_is_read_again_by_a_later_run(monkeypatch):
+    # Arrange: a run finished a window; a later run starts after a new instance.
+    instances = _seven_hourly_instances()
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(instances))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01"}
+    first = _make_connector()
+    first._init_ts = "2026-05-16 12:00:00+00:00"  # pylint: disable=protected-access
+    rows_before, offset = _drain(first, "instances", options)
+
+    # Act: the next run has a later init time and sees the 17th.
+    later = _make_connector()
+    rows_after, final = _drain(later, "instances", options, start_offset=offset)
+
+    # Assert: each instance is read exactly once across the two runs.
+    issued = sorted(r["issued"] for r in rows_before + rows_after)
+    assert len(issued) == 7 * 2 and len(set(issued)) == 7
+    assert sorted({r["issued"] for r in rows_after}) == ["2026-05-17 06:00:00+00:00"]
+    assert _entry(final)["window_top"] == INIT_TS
 
 
 def test_instances_compares_issued_as_datetimes_not_text(monkeypatch):

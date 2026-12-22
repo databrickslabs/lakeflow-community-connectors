@@ -938,11 +938,11 @@ def register_lakeflow_source(spark):
     # =============================================================================
 
     # Range-query (begin/end) tables and the record field that places each
-    # row in time.  This is the single list of range tables: the connector
-    # dispatches reads from it, and these are the tables split across
-    # partitions.  ``instances`` uses a backward-walking cursor, ``curves``
-    # is a single paginated catalog and ``periods`` is a snapshot read in
-    # one request per curve; all three stay on the single-driver path.
+    # row in time.  These are the tables split across partitions; the
+    # connector uses the field to keep rows inside each window.
+    # ``instances`` uses a backward-walking cursor, ``curves`` is a single
+    # paginated catalog and ``periods`` is a snapshot read in one request
+    # per curve; all three stay on the single-driver path.
     RANGE_TABLE_TIME_FIELDS: dict[str, str] = {
         "timeseries": "datetime",
         "ohlc": "traded_at",
@@ -1072,8 +1072,8 @@ def register_lakeflow_source(spark):
         on the wire (``{"resolution": {"frequency": "PT1H", "timezone":
         "CET"}}``).  We flatten them to top-level columns so the schema
         can express them as plain fields and downstream consumers don't
-        have to walk a struct for them.  Fallbacks to the flat form let
-        simulator corpora that pre-flatten the response keep working.
+        have to walk a struct for them.  Both the live API and the
+        simulator corpus always send the ``resolution`` block.
         """
         if not isinstance(raw, dict):
             return {}
@@ -1086,8 +1086,8 @@ def register_lakeflow_source(spark):
             "area_sink": raw.get("area_sink"),
             "area_source": raw.get("area_source"),
             "place": _slim_place(raw.get("place")),
-            "frequency": (resolution or {}).get("frequency") or raw.get("frequency"),
-            "timezone": (resolution or {}).get("timezone") or raw.get("timezone"),
+            "frequency": resolution.get("frequency"),
+            "timezone": resolution.get("timezone"),
             "categories": raw.get("categories"),
             "unit": raw.get("unit"),
             "denominator": raw.get("denominator"),
@@ -1335,17 +1335,11 @@ def register_lakeflow_source(spark):
         curve = (inner.get("curve") if inner else None) or body.get("curve") or {}
         embedded = embedded_curve(curve)
         contract = body.get("contract") or (inner.get("contract") if inner else None) or {}
-        # EQ names this ``srmc_options`` on the wire; tolerate the
-        # alternative ``options`` spelling for simulator corpora and the
-        # nested inner-envelope placement (simulator can only put extras
-        # at one nesting level, so corpora that key off the inner
-        # ``timeseries`` block carry ``srmc_options`` there).
+        # EQ sends ``srmc_options`` at the top level.  The simulator can
+        # only put extras at one nesting level, so its corpus carries them
+        # in the inner ``timeseries`` block instead.
         options = (
-            body.get("srmc_options")
-            or body.get("options")
-            or (inner.get("srmc_options") if inner else None)
-            or (inner.get("options") if inner else None)
-            or {}
+            body.get("srmc_options") or (inner.get("srmc_options") if inner else None) or {}
         )
 
         period = contract.get("period") or table_options.get("period") or ""
@@ -1848,15 +1842,11 @@ def register_lakeflow_source(spark):
         """Parse an EQ ``issued`` value to an aware UTC datetime.
 
         EQ may return ``issued`` with a local offset (``+02:00``), so
-        values must be compared as datetimes, never as text.  Naive values
-        are taken as UTC.
+        values must be compared as datetimes, never as text.
+        ``parse_iso_date_or_datetime`` always returns an aware value.
         """
         parsed = parse_iso_date_or_datetime(value)
-        if parsed is None:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
+        return None if parsed is None else parsed.astimezone(timezone.utc)
 
 
     class _InstancesWalk(NamedTuple):
@@ -2359,8 +2349,13 @@ def register_lakeflow_source(spark):
             table would hold overlapping pieces of one period.  One request
             per curve cuts a period only at ``start_date`` and the data end.
             No offset is kept: each run reads the whole range again.
+
+            ``start_date`` is required: with the 30-day default, each run
+            would replace the table with the last 30 days and delete every
+            period that ended before them.
             """
             curves = resolve_curve_names(table_options, "periods")
+            require_option(table_options, "start_date", "periods")
             start = self._resolve_range_start_date(table_options)
             end = self._periods_end(table_options)
             if start >= end:
@@ -2532,12 +2527,18 @@ def register_lakeflow_source(spark):
             The marks only advance once the whole window has been returned.
             """
             since = start_offset.get("issued") or self._instances_floor(table_options)
-            window_top = start_offset.get("window_top") or self._init_ts
             resume_upper = start_offset.get("next_upper")
+            saved_top = start_offset.get("window_top")
+            # A capped walk resumes inside its saved window.  A finished
+            # window keeps its top too: if this instance's init time is not
+            # past it, there is nothing new to read, so return at once.
+            window_top = saved_top if resume_upper is not None and saved_top else self._init_ts
             since_dt = _parse_issued(since)
             top_dt = _parse_issued(window_top)
             if since_dt is None or top_dt is None:
                 raise ValueError(f"Invalid instances offset: {start_offset!r}")
+            if resume_upper is None and saved_top and _parse_issued(saved_top) >= top_dt:
+                return [], start_offset
             marks = _parse_marks(start_offset.get("tags"))
             if resume_upper is None and since_dt >= top_dt:
                 return [], start_offset
@@ -2571,7 +2572,7 @@ def register_lakeflow_source(spark):
                 start_offset,
                 since_dt,
                 _merge_marks(marks, highs),
-                walk.records,
+                (walk.records, window_top),
                 max_age=timedelta(days=self._tag_max_age_days(table_options)),
             )
 
@@ -2586,7 +2587,7 @@ def register_lakeflow_source(spark):
             start_offset: dict,
             since_dt: datetime,
             new_marks: dict[str, datetime],
-            records: list[dict],
+            read: tuple[list[dict], str],
             *,
             max_age: timedelta,
         ) -> tuple[list[dict], dict]:
@@ -2606,7 +2607,14 @@ def register_lakeflow_source(spark):
             after the floor, so its instances in the queried range are not
             emitted again; it is dropped once the floor passes it.  If such a
             tag comes back, it is read from its mark (or the floor) onward.
+
+            ``read`` is the walk's rows and the window's top.  The top is
+            kept in the offset, so the next call of the same run returns at
+            once instead of walking the window again.  When the walk found
+            nothing new, the offset is returned unchanged, so a run with no
+            new instances does not move the offset.
             """
+            records, window_top = read
             if new_marks:
                 newest = max(new_marks.values())
                 fresh = [m for m in new_marks.values() if m >= newest - max_age]
@@ -2615,9 +2623,10 @@ def register_lakeflow_source(spark):
             else:
                 floor = since_dt
             next_offset = {"issued": to_eq_datetime(floor), "tags": _format_marks(new_marks)}
-            if next_offset == start_offset:
+            unchanged = {k: start_offset.get(k) for k in next_offset} == next_offset
+            if unchanged and not records:
                 return [], start_offset
-            return records, next_offset
+            return records, {**next_offset, "window_top": window_top}
 
         def _instances_floor(self, table_options: dict[str, str]) -> str:
             """Return the exclusive lower bound for a first ``instances`` sync.
@@ -2701,8 +2710,13 @@ def register_lakeflow_source(spark):
                 instance = ts_obj.get("instance") or {}
                 issued_dt = _parse_issued(instance.get("issued"))
                 if issued_dt is None:
-                    _LOG.warning("Skipping instance without a valid 'issued': %r", instance)
-                    return None, False, False
+                    # Its tag's mark cannot be placed, so skipping it would
+                    # let the marks move past an instance never read.
+                    raise RuntimeError(
+                        f"Energy Quantified returned an instance of {curve_name!r} without a "
+                        f"valid 'issued' ({instance.get('issued')!r}); the instances sync stops "
+                        "instead of skipping it."
+                    )
                 if cut_at is not None and issued_dt < cut_at:
                     return issued_dt, False, True
                 tag = instance.get("tag") or ""
@@ -2755,36 +2769,32 @@ def register_lakeflow_source(spark):
                 next_upper = oldest - _ISSUED_STEP
                 if next_upper >= _parse_issued(upper):
                     # The bound did not move: the server is ignoring
-                    # ``issued-at-latest``.  Stop rather than loop forever.
-                    _LOG.warning(
-                        "Energy Quantified ignored issued-at-latest=%s; stopping the instances walk",
-                        upper,
+                    # ``issued-at-latest``.  Raise, so the offset stays where
+                    # it is instead of moving past instances never read.
+                    raise RuntimeError(
+                        f"Energy Quantified ignored issued-at-latest={upper} for {curve_name!r}; "
+                        "stopping the instances walk"
                     )
-                    return _InstancesWalk(records, None, newest)
                 upper = to_eq_datetime(next_upper)
 
         # ================================================================== #
         # Range-query readers (timeseries / ohlc / srmc; periods reuses
         # ``_fetch_periods`` for its single request)
         #
-        # Each ``_read_*`` helper handles the single-driver fallback path:
-        # it walks the date range in partition-sized windows internally
-        # and returns a (records, offset) tuple suitable for read_table.
-        # The corresponding ``_fetch_*`` helper handles a single window
-        # and is what the partitioned path calls from read_partition.
+        # ``_read_range_curve`` handles the single-driver path: it walks one
+        # curve's date range in partition-sized windows and returns
+        # ``(rows, entry)``.  The ``_fetch_*`` helpers each read a single
+        # window; the partitioned path calls them from read_partition.
         # ================================================================== #
 
         def _range_fetcher(self, table_name: str):
-            """Return the per-window fetcher for a range table.
-
-            The table list itself lives in ``RANGE_TABLE_TIME_FIELDS``.
-            """
+            """Return the per-window fetcher for a range table."""
             fetchers = {
                 "timeseries": self._fetch_timeseries,
                 "ohlc": self._fetch_ohlc,
                 "srmc": self._fetch_srmc,
             }
-            if table_name not in RANGE_TABLE_TIME_FIELDS:
+            if table_name not in fetchers:
                 raise ValueError(f"Table '{table_name}' is not a range-query table")
             return fetchers[table_name]
 
@@ -3102,7 +3112,7 @@ def register_lakeflow_source(spark):
 
 
     # =========================================================================== #
-    # Response normalisation helpers
+    # Pagination headers
     # =========================================================================== #
 
 

@@ -465,7 +465,7 @@ Some curves include a `capacity` field per period (for outage data):
 None. The API cuts each period at the request's `begin` and `end`: a period that started before `begin` comes back starting at `begin`, and one still running at `end` comes back ending at `end`. A windowed or lookback read would therefore store one period as several rows with different `begin` keys (the recorded corpus showed this). The connector reads each curve in one request instead.
 
 ### Ingestion Type
-`snapshot` — each run reads every curve from `start_date` to today (or an earlier `end_date`, or `forward_days` after today) in one request and replaces the table, so revised periods (especially outage data) are picked up on the next run. Periods are cut only at `start_date` and at the end of the read.
+`snapshot` — each run reads every curve from `start_date` to today (or an earlier `end_date`, or `forward_days` after today) in one request and replaces the table, so revised periods (especially outage data) are picked up on the next run. Periods are cut only at `start_date` and at the end of the read. `start_date` is required for this table: with a rolling default, each run would delete every period that ended before the window.
 
 ### Required `table_options`
 `curve_name` (string) — must be a curve with `curve_type=PERIOD` — or `curve_names` (a JSON list of such curves).

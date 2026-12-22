@@ -34,6 +34,7 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     _entry,
     _instance,
     _make_connector,
+    _next_run_connector,
     _wrap,
 )
 
@@ -268,7 +269,7 @@ def test_a_tag_dropped_as_stale_and_published_at_the_floor_time_is_read(monkeypa
     # Act: ``M`` is then published at ``D``'s newest issue time.
     published.append(_instance("2026-05-17 00:00:00+00:00", tag="M"))
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
-    rows, _ = _drain(_make_connector(), "instances", options, offset)
+    rows, _ = _drain(_next_run_connector(), "instances", options, offset)
 
     # Assert: the floor sits a day below ``D``'s mark, so ``M`` is read
     # and ``D`` is not repeated.
@@ -447,7 +448,7 @@ def test_a_stale_tag_between_the_floor_and_the_age_limit_is_not_emitted_twice(mo
     # Act: a new instance moves the offset, so the window is walked again.
     published.append(_instance("2026-05-18 00:00:00+00:00", tag="A"))
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
-    later, _ = _drain(_make_connector(), "instances", options, offset)
+    later, _ = _drain(_next_run_connector(), "instances", options, offset)
 
     # Assert: ``X`` was read once, and only the new ``A`` instance after that.
     x_rows = [r for r in first + later if r["tag"] == "X"]
@@ -577,8 +578,29 @@ def test_tags_past_the_page_edge_are_read_by_the_probe(monkeypatch):
     # Act
     rows, _ = _drain(_make_connector(), "instances", options)
 
-    # Assert: every tag is read once.
+    # Assert: every tag is read once (two rows per instance).
     assert sorted({r["tag"] for r in rows}) == ["a", "b", "c"]
+    assert len(rows) == 6
+    assert len({(r["issued"], r["tag"], r["datetime"]) for r in rows}) == 6
+
+
+def test_one_tag_short_of_the_api_maximum_at_one_issue_time_is_read(monkeypatch):
+    # Arrange: 24 tags (one below the API maximum) at one issue time.
+    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
+        MAX_INSTANCES_LIMIT,
+    )
+
+    tags = [f"t{i:02d}" for i in range(MAX_INSTANCES_LIMIT - 1)]
+    published = [_instance("2026-05-17 00:00:00+00:00", tag=t) for t in tags]
+    monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
+    options = {"curve_name": CURVE, "start_date": "2026-05-01", "limit": "2"}
+
+    # Act: no error, because every tag fits in one request at the maximum.
+    rows, _ = _drain(_make_connector(), "instances", options)
+
+    # Assert
+    assert sorted({r["tag"] for r in rows}) == tags
+    assert len(rows) == 2 * len(tags)
 
 
 # --------------------------------------------------------------------------- #

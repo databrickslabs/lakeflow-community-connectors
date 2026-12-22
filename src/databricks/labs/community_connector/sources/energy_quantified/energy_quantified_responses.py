@@ -27,8 +27,8 @@ def normalise_curve(raw: dict[str, Any]) -> dict[str, Any]:
     on the wire (``{"resolution": {"frequency": "PT1H", "timezone":
     "CET"}}``).  We flatten them to top-level columns so the schema
     can express them as plain fields and downstream consumers don't
-    have to walk a struct for them.  Fallbacks to the flat form let
-    simulator corpora that pre-flatten the response keep working.
+    have to walk a struct for them.  Both the live API and the
+    simulator corpus always send the ``resolution`` block.
     """
     if not isinstance(raw, dict):
         return {}
@@ -41,8 +41,8 @@ def normalise_curve(raw: dict[str, Any]) -> dict[str, Any]:
         "area_sink": raw.get("area_sink"),
         "area_source": raw.get("area_source"),
         "place": _slim_place(raw.get("place")),
-        "frequency": (resolution or {}).get("frequency") or raw.get("frequency"),
-        "timezone": (resolution or {}).get("timezone") or raw.get("timezone"),
+        "frequency": resolution.get("frequency"),
+        "timezone": resolution.get("timezone"),
         "categories": raw.get("categories"),
         "unit": raw.get("unit"),
         "denominator": raw.get("denominator"),
@@ -290,17 +290,11 @@ def explode_srmc_response(
     curve = (inner.get("curve") if inner else None) or body.get("curve") or {}
     embedded = embedded_curve(curve)
     contract = body.get("contract") or (inner.get("contract") if inner else None) or {}
-    # EQ names this ``srmc_options`` on the wire; tolerate the
-    # alternative ``options`` spelling for simulator corpora and the
-    # nested inner-envelope placement (simulator can only put extras
-    # at one nesting level, so corpora that key off the inner
-    # ``timeseries`` block carry ``srmc_options`` there).
+    # EQ sends ``srmc_options`` at the top level.  The simulator can
+    # only put extras at one nesting level, so its corpus carries them
+    # in the inner ``timeseries`` block instead.
     options = (
-        body.get("srmc_options")
-        or body.get("options")
-        or (inner.get("srmc_options") if inner else None)
-        or (inner.get("options") if inner else None)
-        or {}
+        body.get("srmc_options") or (inner.get("srmc_options") if inner else None) or {}
     )
 
     period = contract.get("period") or table_options.get("period") or ""

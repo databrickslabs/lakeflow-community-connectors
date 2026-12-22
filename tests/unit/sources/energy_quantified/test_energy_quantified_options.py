@@ -34,6 +34,7 @@ from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     _entry,
     _instance,
     _make_connector,
+    _next_run_connector,
     _wrap,
 )
 
@@ -175,6 +176,28 @@ def test_capped_range_table_resumed_from_middle_cursor_reads_every_day_once(monk
     assert _entry(offset) == {"cursor": INIT_DATE}
 
 
+def test_capped_timeseries_with_a_lookback_never_returns_a_cursor_behind_the_saved_one(
+    monkeypatch,
+):
+    # Arrange: the lookback starts the walk three days behind the saved
+    # cursor, and every one-day window already fills the batch limit.
+    _patch_range_fetch(monkeypatch, "timeseries", [])
+    options = {
+        **RANGE_OPTIONS,
+        "partition_days": "1",
+        "lookback_days": "3",
+        "max_records_per_batch": "1",
+    }
+    saved = _wrap({"cursor": "2026-05-10"})
+
+    # Act
+    _, offset = _make_connector().read_table("timeseries", saved, options)
+
+    # Assert: the cut is at the first window ending after the saved
+    # cursor, so the cursor moves forward, not back into the lookback.
+    assert _entry(offset) == {"cursor": "2026-05-11", "resume": True}
+
+
 def test_timeseries_value_with_local_offset_before_cap_is_kept(monkeypatch):
     # Arrange: 00:30+01:00 on the cap date is 23:30Z the day before.
     def fake_fetch(_self, _options, _begin, _end):
@@ -263,13 +286,14 @@ def test_instances_published_after_a_sync_is_read_by_the_next_sync(monkeypatch):
     # Act: by the next sync the 18th's instance has been published.
     published.append(_instance("2026-05-18 06:00:00+00:00"))
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
-    later_rows, _ = _drain(_make_connector(), "instances", options, start_offset=offset)
+    later_rows, _ = _drain(_next_run_connector(), "instances", options, start_offset=offset)
 
     # Assert: the mark stayed at the newest issue read (the floor one
     # publish margin below it), so the late instance is not skipped.
     assert _entry(offset) == {
         "issued": "2026-05-16 06:00:00+00:00",
         "tags": {"": "2026-05-17 06:00:00+00:00"},
+        "window_top": "2026-05-20 00:00:00+00:00",
     }
     assert {r["issued"] for r in first_rows} == {"2026-05-17 06:00:00+00:00"}
     assert {r["issued"] for r in later_rows} == {"2026-05-18 06:00:00+00:00"}
@@ -285,7 +309,11 @@ def test_instances_empty_window_keeps_the_floor_as_cursor(monkeypatch):
 
     # Assert
     assert not rows
-    assert _entry(offset) == {"issued": "2026-04-30 23:59:59+00:00", "tags": {}}
+    assert _entry(offset) == {
+        "issued": "2026-04-30 23:59:59+00:00",
+        "tags": {},
+        "window_top": "2026-05-20 00:00:00+00:00",
+    }
 
 
 # --------------------------------------------------------------------------- #

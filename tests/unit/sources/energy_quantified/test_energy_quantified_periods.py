@@ -169,3 +169,16 @@ def test_an_instance_without_a_data_list_raises_naming_the_curve(monkeypatch):
         EnergyQuantifiedLakeflowConnect.read_table(
             _make_connector(), "instances", {}, {"curve_name": CURVE, "start_date": "2026-05-18"}
         )
+
+
+def test_periods_without_start_date_raises(monkeypatch):
+    # Arrange: a default 30-day start would make each snapshot run delete
+    # every period that ended before it, so ``start_date`` is required.
+    fake = FakePeriodsApi()
+    monkeypatch.setattr(eq_module, "api_get", fake)
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_date"):
+        records, _ = _make_connector().read_table("periods", {}, {"curve_name": CURVE})
+        list(records)
+    assert not fake.calls
