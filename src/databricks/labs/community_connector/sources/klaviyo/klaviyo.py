@@ -24,8 +24,12 @@ microbatch.  After a read reaches the init time, the next re-reads
 (default 3600) before the cursor to catch events recorded late with a
 back-dated ``datetime``; re-read rows merge on ``id``.  ``campaigns``
 is read the same way in 30-day ``updated_at`` windows, one partition per
-window and channel, with the offset ``{"cursor": <end of the range read>}``
-and at most 12 windows per microbatch.  Other tables use ``read_table``.
+window and channel, with the offset ``{"cursor": <end of the range read>,
+"drained": <reached the init time>}``, at most 12 windows per microbatch
+and a 300 s default lookback.  Other tables use ``read_table``; the
+cursor-walk tables add ``"drained"`` and ``"until"`` (the init time of
+the read that drained) to their offset and, on the next instance,
+re-read ``lookback_seconds`` (default 300) before the cursor.
 
 Records ``{type, id, attributes, relationships}`` are flattened to
 ``{id, type, ...attributes}`` so primary keys are flat columns.
@@ -53,6 +57,7 @@ from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import 
     CAMPAIGNS_MAX_WINDOWS_PER_BATCH,
     CAMPAIGNS_WINDOW_SECONDS,
     CURSOR_FIELD,
+    CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS,
     DEFAULT_MAX_RECORDS_PER_BATCH,
     EVENTS_DEFAULT_LOOKBACK_SECONDS,
     EVENTS_DEFAULT_WINDOW_SECONDS,
@@ -215,6 +220,14 @@ def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str]]:
     """Unpack ``(cursor, seen_ids)`` from a cursor-walk offset."""
     state = state or {}
     return state.get("cursor"), frozenset(state.get("seen_ids") or [])
+
+
+def _lookback_state(state: dict, lookback: int) -> dict:
+    """The walk state to read from: ``lookback`` seconds back when drained."""
+    cursor = state.get("cursor")
+    if not (state.get("drained") and lookback > 0 and cursor):
+        return state
+    return {"cursor": _subtract_seconds(cursor, lookback)}
 
 
 def _next_cursor_state(new_rows: list[dict], cursor_field: str, state: dict | None) -> dict:
@@ -477,20 +490,22 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         state: dict | None,
         max_records: int,
         transform: Callable[[dict], dict],
-    ) -> tuple[list[dict], dict]:
-        """Walk pages oldest first; return ``(rows, next_state)``.
+    ) -> tuple[list[dict], dict, bool]:
+        """Walk pages oldest first; return ``(rows, next_state, drained)``.
 
         Emits rows after the stored cursor (plus rows at the cursor
         timestamp whose ``id`` was not yet emitted) and before the init
         time, stopping after ``max_records`` rows.  Rows come back oldest
         first, so the walk stops at the first row at or past the init
-        time instead of reading the remaining pages.
+        time instead of reading the remaining pages.  ``drained`` is True
+        unless the walk stopped at ``max_records``.
         """
         cursor, seen = _cursor_state(state)
         cursor_dt = _parse_iso(cursor) if cursor else None
         init_dt = _parse_iso(self._init_ts)
         rows: list[dict] = []
         skipped = 0
+        drained = True
         pacer = self._pacer(label)
         for raw in paginate_get(self._session, url, params, label, pacer=pacer):
             row = transform(raw)
@@ -508,6 +523,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 raise RuntimeError(f"Klaviyo returned {label} out of {cursor_field} order")
             rows.append(row)
             if len(rows) >= max_records:
+                drained = False
                 break
         _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
         _LOG.info(
@@ -517,7 +533,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             cursor,
             self._init_ts,
         )
-        return rows, _next_cursor_state(rows, cursor_field, state)
+        return rows, _next_cursor_state(rows, cursor_field, state), drained
 
     def _cursor_filter(self, table_name: str, lower: str | None) -> list[str]:
         """Server-side filter parts: a superset of the rows still needed.
@@ -545,24 +561,50 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
     def _read_incremental(
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
-        """Single-driver incremental read for the single-cursor tables."""
-        cursor, _ = _cursor_state(start_offset)
+        """Single-driver incremental read for the single-cursor tables.
+
+        After a read that reached the init time (``drained``), the next
+        instance re-reads ``lookback_seconds`` before the cursor, so a row
+        stamped before that read but visible only after it is still read;
+        re-read rows merge on ``id``.  A drained offset is returned
+        unchanged on the instance that wrote it (``until`` is its init
+        time), so a read converges without repeating rows.  A capped
+        backfill (not drained) has no lookback.
+        """
+        lookback = parse_int_option(
+            table_options,
+            "lookback_seconds",
+            CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS,
+            allow_zero=True,
+        )
+        until = start_offset.get("until")
+        if start_offset.get("drained") and until and _parse_iso(until) >= _parse_iso(self._init_ts):
+            return iter([]), start_offset
+        state = _lookback_state(start_offset, lookback)
+        cursor, _ = _cursor_state(state)
         params = self._initial_params(table_name, table_options)
         params["sort"] = CURSOR_FIELD[table_name]
         filters = self._cursor_filter(table_name, cursor)
         if filters:
             params["filter"] = ",".join(filters)
-        rows, end_offset = self._walk_cursor(
+        rows, end_offset, drained = self._walk_cursor(
             url=f"{BASE_URL}/{table_name}/",
             params=params,
             label=table_name,
             cursor_field=CURSOR_FIELD[table_name],
-            state=start_offset,
+            state=state,
             max_records=self._max_records(table_options),
             transform=lambda raw: _json_encode_columns(
                 flatten_record(raw), VARIANT_COLUMNS.get(table_name, ())
             ),
         )
+        if not rows:
+            # Nothing new: keep the saved position, never the lookback start.
+            end_offset = {
+                k: v for k, v in start_offset.items() if k in ("cursor", "seen_ids")
+            }
+        if drained and end_offset:
+            end_offset = {**end_offset, "drained": True, "until": self._init_ts}
         return iter(rows), end_offset
 
     # ================================================================== #
@@ -667,14 +709,18 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if cursor and _parse_iso(cursor) >= _parse_iso(self._init_ts):
             return {"cursor": cursor, "drained": True}
         start = self._events_read_start(table_options, start_offset)
+        if start is None:
+            # No events and no start_timestamp: plan nothing, as
+            # ``_read_events`` does, so the next run looks for the oldest
+            # event again instead of committing the init time.
+            return dict(start_offset or {})
         end = self._init_ts
-        if start is not None:
-            window = self._events_window_seconds(table_options)
-            # The lookback is shorter than 500 windows (validated), so
-            # this limit is always past the cursor: every batch moves on.
-            limit = _add_seconds(start, window * EVENTS_MAX_WINDOWS_PER_BATCH)
-            if _parse_iso(limit) < _parse_iso(end):
-                end = limit
+        window = self._events_window_seconds(table_options)
+        # The lookback is shorter than 500 windows (validated), so this
+        # limit is always past the cursor: every batch moves on.
+        limit = _add_seconds(start, window * EVENTS_MAX_WINDOWS_PER_BATCH)
+        if _parse_iso(limit) < _parse_iso(end):
+            end = limit
         return {"cursor": end, "drained": end == self._init_ts}
 
     def _events_windows(self, table_options: dict[str, str], start: str, end: str) -> list[dict]:
@@ -695,6 +741,11 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         start = self._events_read_start(table_options, start_offset)
         if end_offset == start_offset or start is None:
             return iter([]), start_offset
+        if not start_offset:
+            # A first read (the batch fallback when get_partitions raised):
+            # the whole history follows through the offsets, so fail now on
+            # the same window count get_partitions rejects.
+            self._check_batch_window_count(table_options, start, self._init_ts)
         rows, stopped_at = _read_windows_until_limit(
             self._events_windows(table_options, start, end_offset["cursor"]),
             lambda window: self._read_events_partition(window, table_options),

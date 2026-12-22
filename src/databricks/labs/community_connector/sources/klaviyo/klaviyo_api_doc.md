@@ -345,7 +345,7 @@ sort=updated
 - **Type:** `cdc` (incremental upsert)
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated` (ascending) ensures pages are in cursor order
-- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). After a read has caught up to the connector's start time, the next run starts `lookback_seconds` (default 300) before the cursor; re-read rows merge on `id`. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
 - **Page size:** 100 (maximum)
 
@@ -540,7 +540,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). After a read has caught up to the connector's start time, the next run starts `lookback_seconds` (default 300) before the cursor; re-read rows merge on `id`. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
 - **Note:** The `filter` operator for `updated` is `greater-than` only (no `greater-or-equal`, verified live).
 
@@ -876,7 +876,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
+- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). After a read has caught up to the connector's start time, the next run starts `lookback_seconds` (default 300) before the cursor; re-read rows merge on `id`. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
 - **Primary key:** `id`
 - **Page size:** 50 (maximum) — flows are typically few hundred records; full pagination is fast
 
@@ -990,7 +990,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
+- **Filter:** `filter=greater-than(updated,<cursor − 1 s>)`. The connector asks for one second below the cursor (the operator is `greater-than` only), then skips rows before the cursor and ids it already emitted at the cursor timestamp (kept in the offset). After a read has caught up to the connector's start time, the next run starts `lookback_seconds` (default 300) before the cursor; re-read rows merge on `id`. Rows at or past the connector's start time are left for the next run (the walk stops at the first one, as results come oldest first).
 - **Primary key:** `id`
 - **Note:** Segment `definition` is a nested object of arbitrary shape; the connector sends it as a JSON string and stores it as `VARIANT`.
 
@@ -1082,7 +1082,7 @@ sort=updated
 - **Type:** `cdc`
 - **Cursor field:** `updated`
 - **Sort:** `sort=updated`
-- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). No lookback. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
+- **Filter:** `filter=greater-or-equal(updated,<cursor>)`. The connector skips ids it already emitted at the cursor timestamp (kept in the offset). After a read has caught up to the connector's start time, the next run starts `lookback_seconds` (default 300) before the cursor; re-read rows merge on `id`. Rows at or past the connector's start time are left for the next run (the walk stops at the first one).
 - **Primary key:** `id`
 
 #### Rate Limits

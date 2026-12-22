@@ -1116,3 +1116,129 @@ def test_the_first_campaigns_window_starts_on_a_whole_second(monkeypatch):
     # Assert
     assert parts[0]["since"] == "2026-05-01T10:11:12Z"
     assert [r["id"] for r in rows] == ["first"]
+
+
+# --------------------------------------------------------------------------- #
+# Cursor-walk lookback; empty events account; batch window cap on read_table
+# --------------------------------------------------------------------------- #
+
+CURSOR_WALK = ["profiles", "lists", "flows", "segments", "templates"]
+LATER_INIT_TS = "2026-05-21T00:00:00Z"
+
+
+def _later_connector():
+    connector = _connector()
+    connector._init_ts = LATER_INIT_TS  # pylint: disable=protected-access
+    return connector
+
+
+@pytest.mark.parametrize("table", CURSOR_WALK)
+def test_cursor_walk_rereads_the_lookback_after_a_drained_read(monkeypatch, table):
+    # Arrange: the first run drains up to ``_stamp(10)``.  Then a row stamped
+    # four minutes earlier becomes visible (inside the 300 s default), and
+    # one stamped six minutes earlier (outside it).
+    recs = [_record("a", "updated", _stamp(5)), _record("b", "updated", _stamp(10))]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    _, offset = _drain(_connector(), table, {})
+    assert offset["drained"] is True
+    pages.records = sorted(
+        recs + [_record("late", "updated", _stamp(6)), _record("old", "updated", _stamp(4))],
+        key=lambda r: r["attributes"]["updated"],
+    )
+
+    # Act: the next run (a new instance, later init time).
+    rows, _ = _drain(_later_connector(), table, {}, offset)
+
+    # Assert: the late row inside the lookback is read; re-read rows merge on id.
+    ids = {r["id"] for r in rows}
+    assert "late" in ids
+    assert "old" not in ids
+
+
+@pytest.mark.parametrize("table", CURSOR_WALK)
+def test_cursor_walk_lookback_zero_reads_only_after_the_cursor(monkeypatch, table):
+    # Arrange
+    recs = [_record("a", "updated", _stamp(5)), _record("b", "updated", _stamp(10))]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    options = {"lookback_seconds": "0"}
+    _, offset = _drain(_connector(), table, options)
+    pages.records = sorted(
+        recs + [_record("late", "updated", _stamp(9))],
+        key=lambda r: r["attributes"]["updated"],
+    )
+
+    # Act
+    rows, _ = _drain(_later_connector(), table, options, offset)
+
+    # Assert: no lookback, and the rows already read are not repeated.
+    assert not rows
+
+
+def test_cursor_walk_drained_offset_on_the_same_instance_does_not_move(monkeypatch):
+    # Arrange
+    pages = FakePages([_record("a", "updated", _stamp(5))], "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    connector = _connector()
+    _, offset = connector.read_table("profiles", {}, {})
+    calls = len(pages.calls)
+
+    # Act
+    records, again = connector.read_table("profiles", offset, {})
+
+    # Assert: converges with no rows and no request, so AvailableNow ends.
+    assert not list(records)
+    assert again == offset
+    assert len(pages.calls) == calls
+
+
+def test_cursor_walk_lookback_is_skipped_while_a_backfill_is_capped(monkeypatch):
+    # Arrange: five rows a minute apart, read one per batch.
+    recs = [_record(f"p{i}", "updated", _stamp(i)) for i in range(5)]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, "updated"))
+
+    # Act: each capped batch on a new instance (as a streaming trigger would).
+    rows, offset = [], {}
+    for _ in range(10):
+        records, offset = _later_connector().read_table(
+            "profiles", offset, {"max_records_per_batch": "1"}
+        )
+        rows.extend(records)
+        if offset.get("drained"):
+            break
+
+    # Assert: no row repeats during the capped backfill.
+    ids = [r["id"] for r in rows]
+    assert ids == [f"p{i}" for i in range(5)]
+
+
+def test_events_latest_offset_and_read_table_agree_on_an_empty_account(monkeypatch):
+    # Arrange: no events and no ``start_timestamp``.
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "datetime"))
+    connector = _connector()
+
+    # Act
+    latest = connector.latest_offset("events", {}, {})
+    records, offset = connector.read_table("events", {}, {})
+
+    # Assert: both leave the offset where it was, so the next run looks again.
+    assert not list(records)
+    assert latest == offset == {}
+
+
+def test_the_batch_window_cap_also_stops_the_read_table_fallback(monkeypatch):
+    # Arrange: ``get_partitions`` raised, so the batch reader falls back to
+    # ``read_whole_table``; it must fail at once too, not read 2.6M windows.
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+        read_whole_table,
+    )
+
+    pages = FakePages([], "datetime")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    options = {"window_seconds": "60", "start_timestamp": "2021-05-20T00:00:00Z"}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="window_seconds"):
+        list(read_whole_table(_connector(), "events", options))
+    assert not pages.calls

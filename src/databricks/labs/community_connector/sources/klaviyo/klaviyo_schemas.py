@@ -358,15 +358,8 @@ TABLE_SCHEMAS: dict[str, StructType] = {
 # Table metadata — ingestion type, PK, cursor
 # =============================================================================
 #
-# Per api_doc:
-#   - profiles   cdc       cursor=updated
-#   - events     cdc       cursor=datetime  (time windows + lookback)
-#   - lists      cdc       cursor=updated  (greater-than-only filter)
-#   - campaigns  cdc       cursor=updated_at  (channel fan-out)
-#   - metrics    snapshot  (no time filter available)
-#   - flows      cdc       cursor=updated
-#   - segments   cdc       cursor=updated  (greater-than-only filter)
-#   - templates  cdc       cursor=updated
+# ``TABLE_METADATA`` is the source of truth; the filter dialect of each
+# table is in ``GREATER_THAN_ONLY_TABLES`` below.
 
 TABLE_METADATA: dict[str, dict] = {
     "profiles": {
@@ -466,6 +459,12 @@ SEEN_IDS_WARN_THRESHOLD = 1_000
 # time the next one re-reads this many seconds before the cursor to pick
 # up late arrivals; re-read rows merge harmlessly.
 EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
+
+# The cursor-walk tables (profiles, lists, flows, segments, templates)
+# are CDC (merged on ``id``).  After a read reaches the init time, the
+# next instance re-reads this many seconds before the cursor, for an
+# update stamped before that read but visible only after it.
+CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS = 300
 
 # ``events`` reads (both paths): window size, and the most windows one
 # microbatch covers, counted after the lookback (the next microbatch
