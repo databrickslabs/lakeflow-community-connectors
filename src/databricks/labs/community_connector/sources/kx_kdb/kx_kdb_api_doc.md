@@ -43,14 +43,17 @@ layout can be discovered and ingested.
 
 `list_tables()` scans date directories and returns the union of their table
 children, in lower case; with the layout above it returns `quotes` and
-`trades`. `discovery_sample_dates` can limit the number of dates inspected
-during discovery. A table's first date is found once; later refreshes list
+`trades`. `discovery_sample_dates` limits discovery to the oldest N dates
+(dates are sorted); a value that is not a whole number of at least 0 fails
+with an error naming the option. A table's first date is found once; later refreshes list
 only the dates after its newest known date.
 
 `get_table_schema()` reads `meta` of the first selected splayed partition
 with PyKX. The HDB root is never loaded as a q database. KDB types are mapped
-to Spark scalar types. A string `date` column is added when the physical table
-does not already contain one. q column names are case-sensitive and Spark's
+to Spark types. Every table gets a string `date` column that holds the
+partition name, such as `2024.01.31`. If the table also stores a physical
+`date` column, the partition name wins and that file is not read, as in a q
+query on the partitioned table. q column names are case-sensitive and Spark's
 are not, so two columns that differ only by case (`Price`, `price`) fail
 schema inference with an error naming both. Column names must be single path
 components. Columns that appear only in later dates are not read; the driver
@@ -72,6 +75,9 @@ Common mappings include:
 | timestamp/datetime | `TimestampType` in UTC (microsecond precision, exact over q's whole range) |
 | timespan | `LongType` (nanoseconds) |
 | date/month/minute/second/time | `StringType` in q format, such as `2024.01.31` or `09:30:00.123` |
+| typed nested list (meta `J`, `F`, `P`, ...) | `ArrayType` of the element's type above |
+| list of strings (meta `C`) | `StringType`, one string per row |
+| mixed general list (blank meta type) | `StringType` holding JSON, such as `[1, "a", null]` |
 
 Null integer, float, timestamp, and temporal values become Spark nulls. q
 integer infinities (`0W`) keep their integer value. q timestamps carry no time
@@ -81,7 +87,11 @@ datetimes are computed from their raw offsets from 2000.01.01, because PyKX's ow
 conversion wraps values after 2262; `0Wp` and `-0Wp` arrive as q's extreme
 dates (2292 and 1707), and datetime infinities become nulls. The null symbol is
 ingested as an empty string; null chars and null GUIDs keep their q values
-(a space and the all-zero GUID).
+(a space and the all-zero GUID). Array elements follow the same rules. In JSON
+text, q nulls and float infinities are `null`, because JSON has no NaN or
+infinity. Each task checks the element type of every non-empty row of a
+typed nested column, so a `J` column whose rows hold floats fails the task
+instead of being converted.
 
 ## Ingestion contract
 
@@ -117,10 +127,15 @@ If the newest date, or a date that changed within the minimum age, is not
 complete, the batch stops before it and the offset does not move past it. Any
 other incomplete date ends the batch just before it, so the dates before it
 are committed, and then fails the next batch with the partition path and
-reason; it is never skipped. A date without the table's directory (a sparse
-table) is admitted as empty, and the offset moves past it: a table directory
-that appears later for that date is not read. Each table's dates must
-therefore land in date order.
+reason; it is never skipped. A date without the table's directory is
+incomplete in the same way: it ends the batch, then fails with an error that
+names `missing_tables`. With `missing_tables` set to `skip` (a sparse table),
+such a date is admitted as empty and the offset moves past it, so a table
+directory that appears later for that date is not read, and each table's
+dates must land in date order. A `.d` file that lists no columns (for
+example, copied only up to its 8-byte header) is incomplete. A date
+directory that disappears after it was listed fails the read instead of
+reading as empty.
 
 With `missing_columns` set to `null`, an older date whose `.d` lists columns
 without a file is admitted if at least one column has a file; the missing
@@ -143,7 +158,9 @@ changed for a day, each batch logs a warning instead of an info message.
 
 A batch read (no offsets, for example a full read outside a stream) applies
 the same completeness rules but no caps: it reads every complete date at
-once.
+once. The caps only bound micro-batches, and a batch read must return the
+whole table in one plan; limit a large batch read with `start_date` and
+`end_date`.
 
 ## Partition model
 
@@ -200,7 +217,7 @@ nested-column companion files), and `sym`.
 | `kdbx_offline_bundle_sha256` | With a bundle | SHA-256 of the offline bundle; required whenever a bundle is used |
 | `kdbx_license_file_path` | No | KX license file or directory in the license Volume; defaults to `license_volume_path`; `k4.lic` selects a commercial k4 license |
 | `kdbx_license_kind` | No | `k4` or `kc`; selects `--k4b64lic`/`k4.lic` or `--b64lic`/`kc.lic`; defaults to the license file name, otherwise `kc` |
-| `discovery_sample_dates` | No | Date count used for table discovery; `0` scans all |
+| `discovery_sample_dates` | No | Number of the oldest dates scanned when listing tables; `0` scans all |
 
 The parameters above belong on the connection. On a test managed pipeline, a
 table option could not replace a value set on the connection, but it could
@@ -243,8 +260,7 @@ a child process while it initializes embedded q. Without the `pykx`
 directory, the process fails with an error naming the wheels to stage. KDB-X
 either:
 
-- is already in the pipeline environment, and `QLIC` points
-  at `license_volume_path`; or
+- is already in the pipeline environment; or
 - comes from a KDB-X offline bundle staged in the license Volume. On each
   node, the first Python process takes a file lock in an owner-only directory
   under the temporary directory, copies the bundle to local disk, checks the
@@ -252,6 +268,9 @@ either:
   `install_kdb.sh --offline -y`. Later processes on the node reuse the
   install. A directory that is not owner-only, or is a symbolic link, is not
   reused; a private directory is used instead.
+
+Which directory `QLIC` points at in each case is defined once, in the
+`license_volume_path` description of `connector_spec.yaml`.
 
 PyKX is imported after setup. Setup sets only `QLIC`, `QHOME` (the install's
 `.kx` directory), `PYKX_LICENSED`, and adds the install's `bin` directory to
@@ -280,12 +299,12 @@ Secret handling:
 | --- | --- | --- |
 | `start_date` | First available date | Inclusive lower discovery filter |
 | `end_date` | Last available date | Inclusive upper discovery filter |
-| `ingestion_mode` | `append` | Must remain `append` |
 | `max_dates_per_batch` | `1000` | Most dates admitted to one micro-batch |
 | `max_tasks_per_batch` | `5000` | Most tasks in one micro-batch, except a single larger date |
 | `max_rows_per_task` | `1000000` | Most rows in one task |
 | `min_partition_age_minutes` | `0` | Minimum time since a date's last file change before it is admitted |
 | `missing_columns` | `fail` | `fail` or `null`; how an older date's `.d` column without a file is handled |
+| `missing_tables` | `fail` | `fail` or `skip`; how a date without the table's directory (a sparse table) is handled |
 
 
 ## Runtime requirements

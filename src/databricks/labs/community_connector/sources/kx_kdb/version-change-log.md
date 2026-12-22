@@ -9,8 +9,8 @@ Newest releases first. Versions match `version` in `sources/kx_kdb/pyproject.tom
 - **Source:** KX KDB+ historical database (HDB) of splayed, date-partitioned tables in a Unity Catalog Volume, read through PyKX without a running q process.
 - **Connection:** `hdb_root_path` and `license_volume_path` (a commercial KX license); KDB-X either preinstalled or staged as an offline bundle in the license Volume, with its `kdbx_offline_bundle_sha256`. In `ingest.py` pipelines, a table option that names a connection option fails the update.
 - **Tables:** every table directory found under the HDB date partitions.
-- **Ingestion types:** `append` (all tables), admitted one complete date partition at a time.
-- **Types:** q timestamps arrive as UTC; a date that stores a column with another type than the schema fails its batch instead of being coerced.
+- **Ingestion types:** `append` (all tables), admitted one complete date partition at a time. A date without the table's directory fails unless the table option `missing_tables` is `skip`.
+- **Types:** q timestamps arrive as UTC; typed nested columns are arrays and mixed lists are JSON text; a date that stores a column with another type than the schema fails its batch instead of being coerced.
 
 ### Compatibility
 - Requires framework `lakeflow-community-connectors>=0.1.0`.

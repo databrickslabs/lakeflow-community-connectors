@@ -100,8 +100,9 @@ OPTIONS (
 The bundle is found in `license_volume_path` or its sibling `kdbx` directory;
 set `kdbx_offline_bundle_path` to use another file in the Volume. Compute the
 digest with `sha256sum l64arm-bundle.zip`; it is required with a bundle,
-because the bundle's installer runs on every node. Without a bundle, `QLIC` points at
-`license_volume_path` and PyKX and KDB-X must already be installed.
+because the bundle's installer runs on every node. Which directory `QLIC`
+points at in each setup is defined once, in the `license_volume_path`
+description of `connector_spec.yaml`.
 
 ## KDB-X installation
 
@@ -114,6 +115,26 @@ When a bundle is configured, the first Python worker on each node:
 Other Python workers on the node wait for the install and reuse it. A bundle
 that is replaced while an update runs fails that update, so all workers use
 the same KDB-X build.
+
+### Exit condition for the installer path
+
+`runtime.py` installs packages and runs subprocesses at read time because the
+framework has no way yet to give a connector a native runtime. It is a
+stopgap for this connector only; other connectors should not copy it. It is
+removed in steps, all tracked in
+[#378](https://github.com/databrickslabs/lakeflow-community-connectors/issues/378):
+
+- When [#361](https://github.com/databrickslabs/lakeflow-community-connectors/issues/361)
+  is fixed (the managed-ingestion schema worker gets the pipeline
+  environment): remove the PyKX wheel install from the license Volume and
+  its `pip` subprocess.
+- When KX publishes a stable PyKX 4: move the `pykx==4.0.0b5` pin to it.
+- When the pipeline environment can provide KDB-X itself (a stable PyKX 4
+  that ships it, or a framework way to install a native runtime): remove the
+  offline bundle install (`install_kdb.sh`, the per-node lock and the bundle
+  options).
+
+After these steps, `runtime.py` keeps only the license setup (`QLIC`).
 
 ## PyKX wheels
 
@@ -189,7 +210,11 @@ directory, such a process fails with an error that names the wheels to stage.
 - `install_kdb.sh` accepts the license only as a command-line argument
   (`--b64lic`/`--k4b64lic`), so while the installer runs, other users and
   processes on the same node can read the base64 license in the process list.
-  Use a preinstalled runtime to avoid this exposure.
+  In its non-interactive mode (`-y`) there is no file or standard-input
+  option; it reads standard input only in interactive mode, which also asks
+  menu questions. The installer also prints the license to its own output;
+  the connector removes it from logs and errors. Use a preinstalled runtime to
+  avoid this exposure.
 - Offline bundle members with absolute paths, `..` components, or symbolic
   links are rejected before extraction.
 - Setup changes only `QLIC`, `QHOME`, `PYKX_LICENSED`, and, once, `PATH` in
@@ -205,12 +230,12 @@ directory, such a process fails with an error that names the wheels to stage.
 | Parameter | Required | Description |
 | --- | --- | --- |
 | `hdb_root_path` | Yes | HDB root containing `sym` and date directories |
-| `license_volume_path` | Yes | Directory (or license file) holding `kc.lic` or `k4.lic`. Must be inside a Unity Catalog Volume to use an offline bundle or `kdbx_license_file_path`; every bootstrap file must be in that Volume |
+| `license_volume_path` | Yes | Directory (or license file) holding `kc.lic`, `k4.lic` or `kx.lic` (read as a `kc` license). Must be inside a Unity Catalog Volume to use an offline bundle or `kdbx_license_file_path`; every bootstrap file must be in that Volume |
 | `kdbx_offline_bundle_path` | No | KDB-X offline bundle in the license Volume; use `l64arm-bundle.zip` on current serverless ARM64 and `l64-bundle.zip` on x86_64. Defaults to a bundle in `license_volume_path` or its sibling `kdbx` directory |
 | `kdbx_offline_bundle_sha256` | With a bundle | SHA-256 of the offline bundle, checked on every node before installing; required whenever a bundle is used |
 | `kdbx_license_file_path` | No | License file or directory in the license Volume; defaults to `license_volume_path`. `k4.lic` selects a commercial k4 license |
 | `kdbx_license_kind` | No | `k4` (commercial `k4.lic`) or `kc` (`kc.lic`); defaults to the license file name, otherwise `kc` |
-| `discovery_sample_dates` | No | Dates sampled during discovery; `0` scans all |
+| `discovery_sample_dates` | No | Number of the oldest dates scanned when listing tables; `0` (the default) scans all |
 
 ## Table options
 
@@ -218,12 +243,12 @@ directory, such a process fails with an error that names the wheels to stage.
 | --- | --- | --- |
 | `start_date` | First date | Inclusive partition filter |
 | `end_date` | Last date | Inclusive partition filter |
-| `ingestion_mode` | `append` | Only `append` is supported |
 | `max_dates_per_batch` | `1000` | Most dates admitted to one micro-batch |
 | `max_tasks_per_batch` | `5000` | Most Spark tasks in one micro-batch; a single larger date is still admitted alone |
 | `max_rows_per_task` | `1000000` | Most rows read by one Spark task |
 | `min_partition_age_minutes` | `0` | Minimum time since a date's last file change before it is admitted |
 | `missing_columns` | `fail` | `fail` stops at an older date whose `.d` lists a column without a file; `null` reads such columns as nulls and logs a warning. The newest date always needs every column |
+| `missing_tables` | `fail` | `fail` stops at a date that has no directory for the table; `skip` admits such a date as empty (a sparse table), and a directory that appears for it later is not read |
 
 The connection's `externalOptionsAllowList` lists these options (see
 `connector_spec.yaml`); a test managed pipeline did not enforce that list
@@ -279,11 +304,16 @@ in each table's `table_configuration`.
    is admitted only when its `.d` file and every column it lists exist. The
    table's newest date must also have columns of equal length. When
    `min_partition_age_minutes` is set, no file of the date may have changed
-   within that time. The batch stops before the newest date, or a recently
-   changed date, until it passes. Any other incomplete date ends the batch
-   just before it, so earlier dates are committed, and then fails the next
-   batch instead of being skipped. Admission stops at `max_dates_per_batch`
-   dates or `max_tasks_per_batch` tasks.
+   within that time. Only the files the check reads are looked at: `.d` and
+   the column used for the row count on older dates, `.d` and every column
+   on the newest date. A `.d` file that lists no columns, such as one copied only up to
+   its header, is incomplete. The batch stops before the newest date, or a
+   recently changed date, until it passes. Any other incomplete date ends the
+   batch just before it, so earlier dates are committed, and then fails the
+   next batch instead of being skipped. A date without the table's directory
+   is incomplete too, unless `missing_tables` is `skip`; a date directory that
+   disappears after it was listed fails the read. Admission stops at
+   `max_dates_per_batch` dates or `max_tasks_per_batch` tasks.
 3. `get_partitions()` reads each admitted date's row count from the first
    column in `.d` and emits JSON-serializable
    `{date_partition, row_offset, row_count, total_rows}` descriptors of at
@@ -292,7 +322,10 @@ in each table's `table_configuration`.
    exists, has `total_rows` rows and has the q type of the schema, and reads
    only its rows, in slices of at most 10,000 rows. A column stored with
    another type fails the task with an error that names the column and both
-   types; values are never coerced to null. Records are emitted as Python
+   types; values are never coerced to null. A typed nested column (q meta
+   type such as `J`, `F` or `P`) is an array of the element type, and each row
+   must hold that element type; a mixed list column (blank meta type) is JSON
+   text, with q nulls and float infinities as `null`. Records are emitted as Python
    dictionaries, q timestamps (`p` and `z`) are timezone-aware UTC values, and
    null symbols are ingested as empty strings. A task whose symbol columns hold an
    index past the end of the loaded root `sym` file fails instead, before it
@@ -310,8 +343,9 @@ in each table's `table_configuration`.
   table with columns such as `Price` and `price` fails schema inference with an
   error naming both. Rename one of them in the HDB.
 - Dates written earlier than the committed offset (backfills) are not read.
-  This includes a table directory that appears for a date the offset has
-  already passed, so each table's dates must land in date order.
+  With `missing_tables` set to `skip`, this includes a table directory that
+  appears for a date the offset has already passed, so each table's dates
+  must land in date order.
 - Completeness relies on the writer creating `.d` after the column files, as
   `.Q.dpft` does. A writer that creates `.d` first or rewrites columns in
   place is detected only with `min_partition_age_minutes`, or when a column
