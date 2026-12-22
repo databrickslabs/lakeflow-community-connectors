@@ -1,4 +1,4 @@
-"""Guards against short or mislabelled reads (seventh review).
+"""Guards against short or mislabelled reads.
 
 Portfolio partial results, batch reads past the record cap, replayed
 first batches, historical points without a timestamp, and option
@@ -167,7 +167,7 @@ def test_an_nfts_page_size_above_100_is_capped_with_a_warning(monkeypatch, caplo
 
 
 # --------------------------------------------------------------------------- #
-# Eighth review
+# Request flags and the init-time cap
 # --------------------------------------------------------------------------- #
 
 
@@ -224,3 +224,107 @@ def test_an_end_time_after_the_sync_start_caps_the_cursor_there(monkeypatch):
     assert later_offset["cursor"] == "2026-05-23T00:00:00+00:00"
     stamps = [r["timestamp"] for r in first + later]
     assert len(stamps) == len(set(stamps))
+
+
+def test_get_partitions_in_batch_mode_ends_at_the_sync_start():
+    options = {
+        "symbol": "ETH",
+        "interval": "1d",
+        "start_time": "2026-05-10T00:00:00+00:00",
+        "end_time": "2026-06-30T00:00:00+00:00",
+    }
+    partitions = _make_connector().get_partitions(TABLE, options, None, None)
+    assert partitions
+    assert partitions[-1]["end"] == INIT_TS
+
+
+# --------------------------------------------------------------------------- #
+# Response shapes that would read short
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("error", ["boom", ["boom"], 5])
+def test_a_transfers_page_with_a_non_object_error_raises_naming_the_table(monkeypatch, error):
+    page = {"transfers": [], "pageKey": None, "error": error}
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([page]))
+    with pytest.raises(RuntimeError, match="wallet_transfers"):
+        records, _ = _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET}
+        )
+        list(records)
+
+
+def test_a_non_object_transfers_error_is_scrubbed_of_the_key(monkeypatch):
+    page = {"transfers": [], "pageKey": None, "error": f"bad key {API_KEY}"}
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([page]))
+    with pytest.raises(RuntimeError) as info:
+        records, _ = _make_connector().read_table(
+            "wallet_transfers", {}, {"wallet_address": WALLET}
+        )
+        list(records)
+    assert API_KEY not in str(info.value)
+
+
+FLOOR_OPTIONS = {"contract_address": "0xabc"}
+
+
+@pytest.mark.parametrize("body", [[], "x", None])
+def test_a_non_object_floor_price_body_raises(monkeypatch, body):
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([body]))
+    with pytest.raises(RuntimeError, match="nft_floor_prices"):
+        records, _ = _make_connector().read_table("nft_floor_prices", {}, FLOOR_OPTIONS)
+        list(records)
+
+
+@pytest.mark.parametrize("body", [{}, {"openSea": "n/a", "looksRare": None}])
+def test_a_floor_price_body_without_marketplace_blocks_raises(monkeypatch, body):
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([body]))
+    with pytest.raises(RuntimeError, match="no marketplace blocks"):
+        records, _ = _make_connector().read_table("nft_floor_prices", {}, FLOOR_OPTIONS)
+        list(records)
+
+
+def test_a_floor_price_body_with_one_block_is_read(monkeypatch):
+    body = {"openSea": {"floorPrice": 1.5, "priceCurrency": "ETH"}, "note": "x"}
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([body]))
+    records, _ = _make_connector().read_table("nft_floor_prices", {}, FLOOR_OPTIONS)
+    assert [r["marketplace"] for r in records] == ["openSea"]
+
+
+@pytest.mark.parametrize(
+    "table, options, body",
+    [
+        ("token_prices_by_symbol", {"symbols": "ETH"}, {"data": None}),
+        ("token_prices_by_address", {"addresses": "eth-mainnet:0xabc"}, {"data": None}),
+        ("nfts_by_wallet", {"wallet_address": WALLET}, {"ownedNfts": None, "pageKey": None}),
+        ("tokens_by_wallet", {"wallet_address": WALLET}, {"data": None}),
+    ],
+)
+def test_a_null_required_value_raises_naming_the_table(monkeypatch, table, options, body):
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([body]))
+    with pytest.raises(RuntimeError, match=table):
+        records, _ = _make_connector().read_table(table, {}, options)
+        list(records)
+
+
+def test_a_null_historical_page_raises(monkeypatch):
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([{"data": None}]))
+    options = {"symbol": "ETH", "interval": "1d", "start_time": "2026-05-10T00:00:00+00:00"}
+    connector = _make_connector()
+    partitions = connector.get_partitions(TABLE, options, None, None)
+    with pytest.raises(RuntimeError, match=TABLE):
+        list(connector.read_partition(TABLE, partitions[0], options))
+
+
+@pytest.mark.parametrize("contract", [None, {}])
+def test_an_nft_metadata_response_without_a_contract_gets_the_requested_one(
+    monkeypatch, contract
+):
+    body = {"tokenId": "1", "contract": contract}
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([body]))
+    records, _ = _make_connector().read_table(
+        "nft_metadata", {}, {"contract_address": "0xabc", "token_id": "1"}
+    )
+    (rec,) = list(records)
+    assert rec["contract"]["address"] == "0xabc"
+    assert rec["contract_address"] == "0xabc"

@@ -68,6 +68,10 @@ endpoints:
         extras: {pageKey: null, totalCount: 0}
 
   # ---- wallet_transfers (append, blockTimestamp cursor) ----
+  # The live validator compares the first record of each live page with
+  # the first corpus record.  Live pages can start with a fungible
+  # (``fungible``) or an NFT (``nfts``) transfer, so the first corpus
+  # record carries both keys; the rest keep their real shapes.
   - path: "/data/v1/{api_key}/transfers/by-address"
     method: POST
     corpus: wallet_transfers

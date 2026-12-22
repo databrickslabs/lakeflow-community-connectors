@@ -663,7 +663,13 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """
         for attempt in range(TRANSFERS_PARTIAL_ERROR_RETRIES + 1):
             page = api_call(self._session, "POST", url, "wallet_transfers", json_body=body)
-            partial = (page.get("error") or {}).get("partialErrors") or []
+            error = page.get("error")
+            if error is not None and not isinstance(error, dict):
+                raise RuntimeError(
+                    f"Alchemy returned a wallet_transfers page with an unexpected error "
+                    f"field: {scrub_key(str(error), url)}"
+                )
+            partial = (error or {}).get("partialErrors") or []
             if not partial:
                 return page
             states = sorted({str(err.get("state")) for err in partial})
@@ -844,7 +850,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 "marketCap": point.get("marketCap"),
                 "totalVolume": point.get("totalVolume"),
             }
-            for point in _required(page, "data", "token_prices_historical") or []
+            for point in _required(page, "data", "token_prices_historical")
         ]
 
     # ================================================================== #
@@ -909,7 +915,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 params=params,
                 headers=self._nft_headers(),
             )
-            for nft in _required(body, "ownedNfts", "nfts_by_wallet") or []:
+            for nft in _required(body, "ownedNfts", "nfts_by_wallet"):
                 rec = normalise_nft_record(dict(nft))
                 if not rec.get("contract_address"):
                     # Part of the primary key; never emit it null.
@@ -945,7 +951,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         rec["network"] = network
         # A response without a ``contract`` block gets the requested
         # address, so the shape stays consistent.
-        if rec.get("contract") is None:
+        if not rec.get("contract"):
             rec["contract"] = {"address": contract}
         # ``contract_address`` is part of the primary key; never leave it null.
         if not rec.get("contract_address"):
@@ -1002,8 +1008,10 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             headers=self._nft_headers(),
         )
         # Response is a dynamic object keyed by marketplace name.
+        if not isinstance(body, dict):
+            raise RuntimeError("Alchemy returned a non-object response for nft_floor_prices")
         records: list[dict] = []
-        for marketplace, payload in (body or {}).items():
+        for marketplace, payload in body.items():
             if not isinstance(payload, dict):
                 continue
             records.append(
@@ -1017,6 +1025,12 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                     "retrievedAt": payload.get("retrievedAt") or self._init_ts,
                     "error": payload.get("error"),
                 }
+            )
+        if not records:
+            # A snapshot read with no rows would remove the stored ones.
+            raise RuntimeError(
+                "Alchemy returned no marketplace blocks for nft_floor_prices; "
+                "not treating it as empty, so stored rows are not removed"
             )
         return iter(records), {}
 
@@ -1045,7 +1059,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 label,
                 json_body=request_body,
             )
-            data = _required(page, "data", label) or {}
+            data = _required(page, "data", label)
             if page.get("error"):
                 # A partial result: some of the wallet's data is missing.
                 # A snapshot read of it would delete the missing rows.
@@ -1163,13 +1177,13 @@ _NETWORK_SLUG = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 
 
 def _required(body: dict[str, Any], key: str, label: str) -> Any:
-    """``body[key]``, raising if the key is missing.
+    """``body[key]``, raising if the key is missing or ``null``.
 
     A 200 response without it would otherwise read as an empty page,
     and on a snapshot table an empty read removes the stored rows.  A
-    present but empty value (``[]``, ``null``) is returned as is.
+    present but empty value (``[]``, ``{}``) is returned as is.
     """
-    if not isinstance(body, dict) or key not in body:
+    if not isinstance(body, dict) or body.get(key) is None:
         raise RuntimeError(
             f"Alchemy returned a response for {label} without {key!r}; "
             "not treating it as empty, so stored rows are not removed"

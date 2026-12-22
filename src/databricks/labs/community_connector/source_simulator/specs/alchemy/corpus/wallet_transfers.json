@@ -15,6 +15,9 @@
       "value": 10000000.0,
       "decimals": 9,
       "asset": "MATH"
+    },
+    "nfts": {
+      "tokens": []
     }
   },
   {
