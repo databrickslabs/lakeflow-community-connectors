@@ -153,7 +153,7 @@ You can also create the connection separately before creating a pipeline:
    | `tenant_id` | `a1b2c3d4-e5f6-7890-abcd-ef1234567890` (example) | Azure AD tenant ID (GUID format) |
    | `client_id` | `f9e8d7c6-b5a4-3210-9876-543210fedcba` (example) | Application (client) ID (GUID format) |
    | `client_secret` | `abc123~xyz789.aBcDeFgHiJkLmNoPqRsTuVwXyZ` (example) | Client secret value (from Azure Portal) |
-   | `externalOptionsAllowList` | `tableName,tableNameList,tableConfigs,team_id,channel_id,message_id,start_date,top,max_pages_per_batch,lookback_seconds,fetch_all_teams,fetch_all_channels,fetch_all_messages,use_delta_api,max_concurrent_threads` | **REQUIRED:** Comma-separated list of allowed options. Includes framework options (tableName, tableNameList, tableConfigs) and connector-specific table options. |
+   | `externalOptionsAllowList` | `tableName,tableNameList,tableConfigs,team_id,channel_id,message_id,start_date,top,max_pages_per_batch,lookback_seconds,fetch_all_teams,fetch_all_channels,fetch_all_messages,use_delta_api,max_concurrent_threads,max_records_per_batch` | **REQUIRED:** Comma-separated list of allowed options. Includes framework options (tableName, tableNameList, tableConfigs) and connector-specific table options. |
 
    **📝 Note on Credentials:**
    - Enter your actual Azure AD credentials directly in the connection
@@ -712,6 +712,7 @@ These are set inside the `table_configuration` map alongside any source-specific
 |--------------------|-------------------|---------|----------------------------------------------------------------|
 | `start_date`       | String (ISO 8601) | None    | Initial cursor for first sync (e.g., `2025-01-01T00:00:00Z`)   |
 | `lookback_seconds` | String (integer)  | `300`   | Lookback window in seconds (see critical note below)           |
+| `max_records_per_batch` | String (integer) | `0` (no cap) | Stops reading further channels once a batch has this many records. Read only when `use_delta_api` is `true`; the legacy readers (`use_delta_api` `false`) ignore it. |
 
 **⚠️ CRITICAL:** `lookback_seconds` must be >= your pipeline run frequency to avoid missing messages.
 

@@ -7,6 +7,8 @@ Newest releases first. Versions match `version` in `sources/microsoft_teams/pypr
 ### Changes
 - Legacy CDC reads of `messages` and `message_replies` (`use_delta_api` `false`) no longer fail the stream with `SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE`. When a re-read inside the `lookback_seconds` window returns only records at the checkpoint cursor, the connector now returns an empty batch and keeps the offset, instead of returning records with an unchanged offset.
 - The connector logs a warning when it empties a batch this way. Run these tables as triggered runs, for example hourly, and not as a continuous stream: in a long-running query, records newer than the connector's start time wait until the query restarts. The README's scheduling guidance now says this.
+- A 429 `Retry-After` wait is capped at 300 seconds (`MAX_RETRY_AFTER_SECONDS`), so one throttled call cannot hold a read for hours.
+- The README documents that `max_records_per_batch` is read only with `use_delta_api` `true`, and lists it in the `externalOptionsAllowList` example.
 - Known limits: a `messages` read that starts with an empty offset can still return records without advancing it (tracked in #307). A new record with exactly the checkpoint's `lastModifiedDateTime` is held back until a later record moves the cursor.
 
 ### Compatibility

@@ -164,3 +164,53 @@ class TestMessageRepliesStalledRereadThroughTheClient:
         batch, offset = self._read(monkeypatch, start, newer)
         assert sorted(r["id"] for r in batch) == ["r-60", "r-new"]
         assert offset == {"cursor": self.LATER}
+
+
+class _Response:
+    def __init__(self, status_code, headers=None, body=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self._body = body or {}
+        self.text = ""
+
+    def json(self):
+        return self._body
+
+
+class TestRetryAfterCap:
+    """A throttled call waits for `Retry-After`, but never longer than the cap."""
+
+    def _client(self, monkeypatch, responses, sleeps):
+        from datetime import datetime, timedelta, timezone
+
+        from databricks.labs.community_connector.sources.microsoft_teams import (
+            microsoft_teams_utils as utils,
+        )
+
+        client = utils.MicrosoftGraphClient("tenant", "client", "secret")
+        client._access_token = "token"
+        client._token_expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+        replies = iter(responses)
+        monkeypatch.setattr(utils.requests, "get", lambda *a, **k: next(replies))
+        monkeypatch.setattr(utils.time, "sleep", sleeps.append)
+        return client, utils
+
+    def test_long_retry_after_is_capped(self, monkeypatch):
+        sleeps = []
+        client, utils = self._client(
+            monkeypatch,
+            [_Response(429, {"Retry-After": "86400"}), _Response(200, body={"value": []})],
+            sleeps,
+        )
+        assert client.make_request("https://graph.test/x") == {"value": []}
+        assert sleeps == [utils.MAX_RETRY_AFTER_SECONDS]
+
+    def test_short_retry_after_is_honoured(self, monkeypatch):
+        sleeps = []
+        client, _ = self._client(
+            monkeypatch,
+            [_Response(429, {"Retry-After": "7"}), _Response(200, body={"value": []})],
+            sleeps,
+        )
+        client.make_request("https://graph.test/x")
+        assert sleeps == [7]

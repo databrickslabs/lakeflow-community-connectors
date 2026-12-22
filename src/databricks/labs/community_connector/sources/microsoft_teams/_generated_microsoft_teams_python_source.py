@@ -917,6 +917,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/microsoft_teams/microsoft_teams_utils.py
     ########################################################
 
+    MAX_RETRY_AFTER_SECONDS = 300
+
+
     class MicrosoftGraphClient:
         """HTTP client for Microsoft Graph API with OAuth 2.0 and retry logic."""
 
@@ -1023,7 +1026,10 @@ def register_lakeflow_source(spark):
                         )
 
                     elif response.status_code == 429:
-                        retry_after = int(response.headers.get("Retry-After", 60))
+                        retry_after = min(
+                            int(response.headers.get("Retry-After", 60)),
+                            MAX_RETRY_AFTER_SECONDS,
+                        )
                         time.sleep(retry_after)
                         continue
 

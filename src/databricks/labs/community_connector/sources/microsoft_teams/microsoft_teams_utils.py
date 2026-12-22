@@ -12,6 +12,10 @@ from typing import Any
 
 import requests
 
+# Longest wait honoured for a 429 `Retry-After` header, so one throttled call
+# cannot hold a read for longer than a trigger run.
+MAX_RETRY_AFTER_SECONDS = 300
+
 
 class MicrosoftGraphClient:
     """HTTP client for Microsoft Graph API with OAuth 2.0 and retry logic."""
@@ -119,7 +123,10 @@ class MicrosoftGraphClient:
                     )
 
                 elif response.status_code == 429:
-                    retry_after = int(response.headers.get("Retry-After", 60))
+                    retry_after = min(
+                        int(response.headers.get("Retry-After", 60)),
+                        MAX_RETRY_AFTER_SECONDS,
+                    )
                     time.sleep(retry_after)
                     continue
 
