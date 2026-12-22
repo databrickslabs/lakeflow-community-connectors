@@ -71,9 +71,8 @@ use `-k "not write_to_source and not after_write and not delete_and_read"`, whic
 Prompt: source name, implementation path, the credentials path
 (the local JSON file the user picked when running
 ``collect-credentials``) so the subagent can run live mode if
-applicable, and the write-back decision (`write-back tests: run (user
-confirmed)` or `write-back tests: skip`; omit it if there are no
-write-back tests).
+applicable, and the write-back decision (`write-back tests: run (developer confirmed)`
+or `write-back tests: skip`; omit it if there are no write-back tests).
 
 After subagent: run `pytest {TESTS}/ -v --tb=short` yourself using a
 **synchronous** Bash call with `timeout=60000` (60s). No env vars —
