@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-22T08:11:40.767067Z",
+  "generated_at": "2026-12-22T17:09:57.491752Z",
   "endpoints": [
     {
       "method": "POST",
@@ -39,14 +39,12 @@
       "method": "POST",
       "spec_path": "/data/v1/{api_key}/transfers/by-address",
       "sample_url": "https://api.g.alchemy.com/data/v1/{api_key}/transfers/by-address",
-      "status": "mismatched",
+      "status": "validated",
       "calls": 3,
-      "matched": 2,
-      "mismatched": 1,
+      "matched": 3,
+      "mismatched": 0,
       "no_spec": 0,
-      "issues": [
-        "record fields in live missing from corpus: ['nfts']"
-      ]
+      "issues": []
     },
     {
       "method": "GET",
@@ -128,8 +126,8 @@
   ],
   "summary": {
     "endpoints_total": 11,
-    "endpoints_validated": 10,
-    "endpoints_mismatched": 1,
+    "endpoints_validated": 11,
+    "endpoints_mismatched": 0,
     "endpoints_missing_spec": 0
   }
 }
