@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "generated_at": "2026-12-22T08:14:16.463203Z",
+  "generated_at": "2026-12-22T17:10:47.185818Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/campaigns/",
-      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-22T08%3A13%3A35Z%29",
+      "sample_url": "https://a.klaviyo.com/api/campaigns/?sort=updated_at&filter=equals%28messages.channel%2C%27email%27%29%2Cless-than%28updated_at%2C2026-12-22T17%3A09%3A59Z%29",
       "status": "validated",
       "calls": 75,
       "matched": 75,
@@ -29,8 +29,8 @@
       "spec_path": "/api/flows/",
       "sample_url": "https://a.klaviyo.com/api/flows/?page%5Bsize%5D=50&sort=updated",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -40,8 +40,8 @@
       "spec_path": "/api/lists/",
       "sample_url": "https://a.klaviyo.com/api/lists/?page%5Bsize%5D=10&sort=updated",
       "status": "validated",
-      "calls": 2,
-      "matched": 2,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -62,8 +62,8 @@
       "spec_path": "/api/profiles/",
       "sample_url": "https://a.klaviyo.com/api/profiles/?page%5Bsize%5D=100&sort=updated",
       "status": "validated",
-      "calls": 2,
-      "matched": 2,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -73,8 +73,8 @@
       "spec_path": "/api/segments/",
       "sample_url": "https://a.klaviyo.com/api/segments/?page%5Bsize%5D=10&sort=updated",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -84,8 +84,8 @@
       "spec_path": "/api/templates/",
       "sample_url": "https://a.klaviyo.com/api/templates/?page%5Bsize%5D=10&sort=updated",
       "status": "validated",
-      "calls": 3,
-      "matched": 3,
+      "calls": 4,
+      "matched": 4,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
