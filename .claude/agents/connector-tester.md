@@ -1,6 +1,6 @@
 ---
 name: connector-tester
-description: "Validate a connector implementation by running its pytest suite, diagnosing failures, and applying fixes until all tests pass. Operates in either simulate mode (offline, no creds) or record mode (live, validates simulator drift)."
+description: "Validate a connector implementation by running its pytest suite, diagnosing failures, and applying fixes until all tests pass. Operates in either mode=simulate (offline, no creds) or mode=record (a live run with CONNECTOR_TEST_MODE=live that validates simulator drift)."
 model: opus
 color: red
 memory: local 
@@ -58,24 +58,31 @@ or `CONNECTOR_TEST_CONFIG_*` env var supplied by the caller.
 
 Workflow:
 
-1. Run pytest in record mode:
+1. Run pytest as a live run. Before you run it, check whether the test class mixes in
+   `LakeflowConnectWriteBackTests`. If it does, a live run also runs the
+   write-back tests, which POST, PUT and DELETE records in the account
+   in the config. Ask the developer to confirm before such a run (or run
+   with `-k "not write and not delete"` to leave them out).
    ```bash
-   CONNECTOR_TEST_MODE=record \
+   CONNECTOR_TEST_MODE=live \
      CONNECTOR_TEST_CONFIG_PATH=<path or use _JSON> \
      pytest tests/unit/sources/{source}/ -v
    ```
 2. Inspect `<cassette>.validation.json` and `<cassette>.coverage.json`.
+   Before they are committed, check that no `sample_url` contains a key
+   or a token: the validator stores full request URLs (a connector that
+   sends its key in the query string or path would leak it).
 3. **Treat live-validator drift as the primary signal**: when the
    validator reports wrapper / pagination / filter mismatches, fix the
    simulator `endpoints.yaml` (and optionally re-seed the corpus from
    the cassette via `tools.cassette_to_corpus`). Only fix the connector
    if a request actually fails, not merely diffs.
-4. Re-run record mode after each spec edit. The cassette refreshes as
+4. Re-run the live run after each spec edit. The cassette refreshes as
    new requests are exercised.
 5. Iterate until validator drift is gone, coverage is complete, and all
    tests pass.
 
-In record mode, large-account tests can take a long time — set
+In live mode, large-account tests can take a long time — set
 `dev_table_config.json` to constrain windows / batch sizes (see skill).
 
 ## Key References
