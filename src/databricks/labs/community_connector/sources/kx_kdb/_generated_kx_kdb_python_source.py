@@ -702,6 +702,14 @@ def register_lakeflow_source(spark):
     _PANDAS_NULL_TYPES = frozenset({"NaTType", "NAType"})
 
 
+    class TypedValues(list):
+        """Column values that are already in their Spark type, with nulls as None.
+
+        The exact raw paths (integers, timestamps, booleans, symbols, GUIDs) build
+        these, so ``iter_records`` does not convert each value a second time.
+        """
+
+
     def iter_records(
         values_by_name: dict[str, list],
         *,
@@ -715,12 +723,17 @@ def register_lakeflow_source(spark):
         Each column is converted once with the coercer for its schema type. The
         ``date`` column and columns absent from ``values_by_name`` are filled in.
         """
-        spark_types = {column["name"]: column.get("spark_type", "") for column in column_defs}
+        defs = {column["name"]: column for column in column_defs}
         columns = []
         for column_name in column_names:
             if column_name in values_by_name:
-                coerce = column_coercer(spark_types.get(column_name, ""))
-                columns.append([coerce(value) for value in values_by_name[column_name]])
+                values = values_by_name[column_name]
+                if isinstance(values, TypedValues):
+                    columns.append(values)
+                    continue
+                column_def = defs.get(column_name, {})
+                coerce = column_coercer(column_def.get("spark_type", ""), column_def.get("q_type"))
+                columns.append([coerce(value) for value in values])
             elif column_name == "date":
                 columns.append([date_partition] * row_count)
             else:
@@ -729,11 +742,18 @@ def register_lakeflow_source(spark):
             yield dict(zip(column_names, row))
 
 
-    def column_coercer(spark_type: str) -> Callable[[object], object]:
-        """Return the function that converts one plain Python value to ``spark_type``."""
-        normalized_type = str(spark_type or "").lower()
+    def column_coercer(spark_type: str, q_type: str | None = None) -> Callable[[object], object]:
+        """Return the function that converts one plain Python value to ``spark_type``.
+
+        ``ArrayType(X)`` converts each element with the coercer of ``X``. A string
+        column whose q type is blank (a mixed general list) is written as JSON.
+        """
+        text = str(spark_type or "")
+        if text.startswith("ArrayType(") and text.endswith(")"):
+            return _array_coercer(column_coercer(text[len("ArrayType(") : -1]))
+        normalized_type = text.lower()
         if "string" in normalized_type:
-            return _to_text
+            return _to_json_text if q_type == "" else _to_text
         if "timestamp" in normalized_type:
             return _to_timestamp
         if "boolean" in normalized_type:
@@ -763,6 +783,44 @@ def register_lakeflow_source(spark):
 
     def _to_plain(value):
         return None if is_null(value) else value
+
+
+    def _array_coercer(element: Callable[[object], object]) -> Callable[[object], object]:
+        def coerce(value):
+            if value is None:
+                return None
+            if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+                raise ValueError(f"Expected a list for an array column, got {type(value).__name__}.")
+            return [element(item) for item in value]
+
+        return coerce
+
+
+    def _to_json_text(value):
+        """Return ``value`` as JSON text; q nulls and float infinities become null."""
+        if value is None:
+            return None
+        return json.dumps(_json_safe(value), allow_nan=False, ensure_ascii=False)
+
+
+    def _json_safe(value):
+        if isinstance(value, (list, tuple)):
+            return [_json_safe(item) for item in value]
+        if is_null(value):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).decode("utf-8", "replace")
+        if isinstance(value, datetime):
+            return _as_utc(value).isoformat()
+        if isinstance(value, (date, time_of_day)):
+            return value.isoformat()
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, (str, bool, int, float)):
+            return value
+        return str(value)
 
 
     def _to_text(value):
@@ -1037,7 +1095,7 @@ def register_lakeflow_source(spark):
                 table_names: set[str] = set()
                 for date_partition in date_partitions:
                     for child_name in _scan_child_directories(
-                        hdb_child_path(root.root_path, date_partition)
+                        hdb_child_path(root.root_path, date_partition), missing_ok=True
                     ):
                         table_names.add(child_name.lower())
                 tables = tuple(sorted(table_names))
@@ -1076,8 +1134,11 @@ def register_lakeflow_source(spark):
         return result
 
 
-    def normalize_partition_date(raw_value: str | None) -> str | None:
-        """Normalize supported date formats to KDB's YYYY.MM.DD partition format."""
+    def normalize_partition_date(raw_value: str | None, option: str = "") -> str | None:
+        """Normalize supported date formats to KDB's YYYY.MM.DD partition format.
+
+        ``option`` names the table option the value came from, for the error.
+        """
         if raw_value is None:
             return None
         value = str(raw_value).strip()
@@ -1085,8 +1146,10 @@ def register_lakeflow_source(spark):
             return None
         parsed = _parse_date(value)
         if parsed is None:
+            source = f"{option} " if option else ""
             raise ValueError(
-                f"Invalid KDB partition date {value!r}; expected YYYY.MM.DD, YYYY-MM-DD, or YYYY/MM/DD."
+                f"Invalid {source}KDB partition date {value!r}; expected YYYY.MM.DD, "
+                "YYYY-MM-DD, or YYYY/MM/DD."
             )
         return parsed
 
@@ -1140,7 +1203,19 @@ def register_lakeflow_source(spark):
         return sorted(date_partitions)
 
 
-    def _scan_child_directories(parent_path: str) -> list[str]:
+    def _listed_date_missing(date_path: str) -> FileNotFoundError:
+        return FileNotFoundError(
+            f"HDB date partition {date_path} was listed but no longer exists. Date "
+            "directories must not be removed or renamed while the connector reads the HDB."
+        )
+
+
+    def _scan_child_directories(parent_path: str, *, missing_ok: bool = False) -> list[str]:
+        """Return the subdirectory names of a listed date directory.
+
+        A date that disappears after it was listed raises, so it cannot be taken
+        for a date without tables; ``missing_ok`` is for table discovery only.
+        """
         children = []
         try:
             with os.scandir(parent_path) as scanned:
@@ -1149,7 +1224,9 @@ def register_lakeflow_source(spark):
                     if entry.is_dir(follow_symlinks=False):
                         children.append(entry.name)
         except (FileNotFoundError, NotADirectoryError):
-            return []
+            if missing_ok:
+                return []
+            raise _listed_date_missing(parent_path) from None
         return children
 
 
@@ -1162,6 +1239,7 @@ def register_lakeflow_source(spark):
     ) -> dict[str, os.DirEntry] | None:
         """Return the entries of one splayed table partition, or None if it is absent.
 
+        The date directory itself must still exist: it was listed during discovery.
         Every entry, including ``.d`` and nested-column companion files such as
         ``col#``, must be a real file or directory rather than a symbolic link.
         """
@@ -1171,7 +1249,7 @@ def register_lakeflow_source(spark):
             with os.scandir(date_path) as scanned:
                 table_entry = next((entry for entry in scanned if entry.name == table_name), None)
         except (FileNotFoundError, NotADirectoryError):
-            return None
+            raise _listed_date_missing(date_path) from None
         if table_entry is None:
             return None
         _reject_symlink(table_entry, "table directory")
@@ -1194,8 +1272,13 @@ def register_lakeflow_source(spark):
 
         With ``known`` (an earlier discovery of the same table), dates up to its
         newest date are not listed again: HDB dates are immutable, so only later
-        dates can add a newer partition.
+        dates can add a newer partition. If a date that ``known`` relies on is no
+        longer listed, the table is discovered again from scratch.
         """
+        if known is not None and not {known.first_partition, known.latest_partition}.issubset(
+            date_partitions
+        ):
+            known = None
         if known is not None:
             actual_name, first_partition = known.actual_name, known.first_partition
             floor = known.latest_partition
@@ -1264,12 +1347,16 @@ def register_lakeflow_source(spark):
         return _DISCOVERY_CACHE.table(root_path, table_name).latest_partition
 
 
-    def partition_last_modified(entries: dict[str, os.DirEntry]) -> float:
-        """Return the newest modification time, in epoch seconds, of a partition's files."""
-        return max(
-            (entry.stat(follow_symlinks=False).st_mtime for entry in entries.values()),
-            default=0.0,
-        )
+    def partition_last_modified(
+        entries: dict[str, os.DirEntry], names: Sequence[str] | None = None
+    ) -> float:
+        """Return the newest modification time, in epoch seconds, of a partition's files.
+
+        With ``names``, only those entries are checked: each ``stat`` over a UC
+        Volume FUSE mount costs tens of milliseconds.
+        """
+        selected = entries.values() if names is None else (entries[n] for n in names if n in entries)
+        return max((entry.stat(follow_symlinks=False).st_mtime for entry in selected), default=0.0)
 
 
     def discover_table_partitions(
@@ -1281,7 +1368,8 @@ def register_lakeflow_source(spark):
         """Return every date from the table's first to its newest directory.
 
         Interior dates are included even when they have no table directory, which
-        is how a sparse table looks on disk; callers treat those dates as empty.
+        is how a sparse table looks on disk; callers fail on those dates unless the
+        table option ``missing_tables`` is ``skip``.
         """
         normalized_start = normalize_partition_date(start_date)
         normalized_end = normalize_partition_date(end_date)
@@ -1346,6 +1434,9 @@ def register_lakeflow_source(spark):
     _RUNTIME_LOCK = ProcessLocalLock()
     _PREPARED_RUNTIME_KEYS: set[str] = ProcessLocalSet()
     _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
+    # Runtime key of the PyKX module loaded in this process: embedded q starts once
+    # per process, with the license and KDB-X build it found at import.
+    _LOADED_RUNTIME: dict[str, str] = ProcessLocalDict()
     _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
     _INSTALL_MARKER = ".kdbx-installed"
     _PYKX_MARKER = ".pykx-installed"
@@ -1666,7 +1757,19 @@ def register_lakeflow_source(spark):
         """Install KDB-X if configured, set the license environment, and import PyKX."""
         runtime_key = _runtime_key(config)
         with _RUNTIME_LOCK:
+            loaded_key = _LOADED_RUNTIME.get("key")
+            if loaded_key is not None and loaded_key != runtime_key and "pykx" in sys.modules:
+                # Checked before the environment changes: QLIC, QHOME and PATH must
+                # keep describing the runtime that is already loaded.
+                raise RuntimeError(
+                    "PyKX is already loaded in this Python process with another KX license "
+                    "or KDB-X build. One process runs one KDB-X runtime, so all KX KDB "
+                    "connections used by one pipeline must share license_volume_path, "
+                    "the license file and the offline bundle."
+                )
             if runtime_key not in _PREPARED_RUNTIME_KEYS:
+                if not config.license_b64:
+                    _require_license_in_directory(config.license_directory)
                 home = (
                     _runtime_home(config) if config.uses_offline_bundle or config.license_b64 else None
                 )
@@ -1676,7 +1779,28 @@ def register_lakeflow_source(spark):
                 _PREPARED_RUNTIME_KEYS.add(runtime_key)
             install_home = _runtime_home(config) if config.uses_offline_bundle else None
             with _home_during_import(install_home):
-                return _import_pykx(config)
+                module = _import_pykx(config)
+            _LOADED_RUNTIME.setdefault("key", runtime_key)
+            return module
+
+
+    def _require_license_in_directory(license_directory: str) -> None:
+        """Fail early when ``QLIC`` would point at a directory without a KX license.
+
+        Without it, PyKX fails later with a q license error that names no option.
+        """
+        directory = Path(_fuse_path(license_directory))
+        for file_name in _LICENSE_FILE_NAMES:
+            try:
+                if (directory / file_name).is_file():
+                    return
+            except OSError:
+                continue
+        raise RuntimeError(
+            f"No KX license file ({', '.join(_LICENSE_FILE_NAMES)}) was found in "
+            f"license_volume_path {license_directory!r}. Put the license in that directory, "
+            "or set kdbx_license_file_path to the license file in the same Volume."
+        )
 
 
     @contextlib.contextmanager
@@ -1710,13 +1834,20 @@ def register_lakeflow_source(spark):
             if exc.name != "pykx":
                 raise
             if not config.pykx_wheel_directory:
+                volume_note = (
+                    f" license_volume_path {config.license_directory!r} is not inside a Unity "
+                    "Catalog Volume (/Volumes/<catalog>/<schema>/<volume>/...), so no "
+                    f"'{PYKX_WHEEL_DIRECTORY_NAME}' directory was looked for; move it into one."
+                    if _license_volume_root(config.license_directory) is None
+                    else ""
+                )
                 raise RuntimeError(
                     f"PyKX is not installed in this Python process ({sys.executable}). The "
                     f"connector wheel depends on {PYKX_REQUIREMENT!r}. Managed-ingestion "
                     "analysis workers run the connector without the pipeline environment; "
                     f"for them, stage the wheels of {_wheel_requirement_names()} in a "
                     f"'{PYKX_WHEEL_DIRECTORY_NAME}' directory next to the license directory "
-                    "in the license_volume_path Volume."
+                    f"in the license_volume_path Volume.{volume_note}"
                 ) from exc
         _install_pykx_wheels(config, _runtime_home(config))
         importlib.invalidate_caches()
@@ -1928,7 +2059,17 @@ def register_lakeflow_source(spark):
                 return
             marker.unlink(missing_ok=True)
             started = time.perf_counter()
-            install()
+            try:
+                install()
+            except Exception as exc:
+                logger.error(
+                    "%s event=install_failed home=%s duration_ms=%s error=%s",
+                    label,
+                    home,
+                    round((time.perf_counter() - started) * 1000),
+                    type(exc).__name__,
+                )
+                raise
             marker.write_text("installed\n", encoding="utf-8")
             logger.info(
                 "%s event=install home=%s duration_ms=%s",
@@ -1987,7 +2128,9 @@ def register_lakeflow_source(spark):
         cwd: str,
     ) -> None:
         # Without `-y` the script falls into interactive mode and hangs on its
-        # first prompt. install_kdb.sh accepts the license only as an argument.
+        # first prompt. With `-y`, install_kdb.sh takes the license only from
+        # --b64lic/--k4b64lic and validates it; it reads stdin only in interactive
+        # mode, together with menu answers (KDB-X 5.0 bundle).
         args = ["bash", str(installer_path), "--offline", "-y", *_installer_license_args(config)]
         label = "install_kdb.sh --offline"
         install = _run_subprocess(
@@ -2018,6 +2161,9 @@ def register_lakeflow_source(spark):
         # install_kdb.sh prompts for missing optional bundle components even
         # with -y; an inherited open stdin would block it until the timeout.
         kwargs.setdefault("stdin", subprocess.DEVNULL)
+        # The only two callers: pip installs the hash-pinned PyKX wheels for a
+        # process without PyKX (#361), and install_kdb.sh installs KDB-X from the
+        # offline bundle. Both are bootstrap steps that go away with #361 and #378.
         try:
             return subprocess.run(
                 args,
@@ -2122,10 +2268,14 @@ def register_lakeflow_source(spark):
                 f"Offline KDB-X bundle {config.offline_bundle_path!r} has no pinned "
                 f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}; it is not installed."
             )
-        if _file_sha256(local_path) != config.offline_bundle_sha256:
+        actual = _file_sha256(local_path)
+        if actual != config.offline_bundle_sha256:
             raise RuntimeError(
                 f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
-                f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."
+                f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}: its copy on this node has SHA-256 "
+                f"{actual} and {local_path.stat().st_size} bytes, expected "
+                f"{config.offline_bundle_sha256}. A copy that is still being uploaded, or a "
+                "different bundle, gives this error."
             )
 
 
@@ -2265,10 +2415,25 @@ def register_lakeflow_source(spark):
     # Timespans (16h) become nanosecond longs because Python timedelta drops
     # sub-microsecond precision. Month, date, minute, second, and time columns
     # (13h, 14h, 17h-19h) become q-formatted strings with nulls as generic null.
+    # Rows of a nested column (a general list once indexed) get the same
+    # conversion one row vector at a time.
     _READ_ROWS_Q = (
-        "{[columns; off; m] idx: off + til m; {[idx; c] v: c idx; "
-        "$[16h=type v; `long$v; (type v) in 13 14 17 18 19h; "
-        "{$[null x; (::); string x]} each v; v]}[idx] each columns}"
+        "{[columns; off; m] idx: off + til m; "
+        "conv: {$[16h=type x; `long$x; (type x) in 13 14 17 18 19h; "
+        "{$[null x; (::); string x]} each x; x]}; "
+        "{[idx; conv; c] v: c idx; $[0h=type v; conv each v; conv v]}[idx; conv] each columns}"
+    )
+    # The schema comes from the first date at or after start_date and is cached by
+    # table name, so start_date alone cannot pick up a new column type.
+    _TYPE_CHANGE_ADVICE = (
+        "A column must keep its type across dates. Rewrite this date with the schema "
+        "type. If the type changed for good, run a full refresh with start_date set to "
+        "the first date with the new type, so the schema is inferred again; dates "
+        "before start_date are not read."
+    )
+    # q types of the non-empty rows of one row range of a nested column.
+    _NESTED_ROW_TYPES_Q = (
+        "{[c; off; m] r: c off + til m; distinct type each r where 0 < count each r}"
     )
     # q type number of a column vector for each ``meta`` type character. Symbol
     # columns are stored enumerated (20h-76h); nested columns are general lists
@@ -2381,7 +2546,13 @@ def register_lakeflow_source(spark):
         signature = _sym_file_signature(sym_file)
         with _SYM_DOMAIN_LOCK:
             if _LOADED_SYM_DOMAIN.get(sym_file) != signature:
-                kx.q(_LOAD_SYM_DOMAIN_Q, sym_file)
+                try:
+                    kx.q(_LOAD_SYM_DOMAIN_Q, sym_file)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"q could not load the HDB sym file {sym_file}: {type(exc).__name__}: "
+                        f"{exc}. If sym is still being copied, retry once it is complete."
+                    ) from exc
                 _LOADED_SYM_DOMAIN.clear()
                 _LOADED_SYM_DOMAIN[sym_file] = signature
         return sym_file
@@ -2458,6 +2629,9 @@ def register_lakeflow_source(spark):
             return shape
 
         counted = readable if check_all_columns else readable[:1]
+        recent = _recent_shape(entries, counted, partition_path, min_age_seconds)
+        if recent is not None:
+            return recent
         try:
             counts = _int_list(
                 kx.q(
@@ -2515,6 +2689,9 @@ def register_lakeflow_source(spark):
         for column in readable:
             count = _simple_vector_length(hdb_child_path(partition_path, column), entries[column])
             if count is not None:
+                recent = _recent_shape(entries, (column,), partition_path, min_age_seconds)
+                if recent is not None:
+                    return recent
                 return PartitionShape(
                     present=True,
                     complete=True,
@@ -2551,23 +2728,35 @@ def register_lakeflow_source(spark):
         partition_path = hdb_child_path(hdb_root_path, date_partition, kdb_table_name)
         if not _is_regular_file(entries, ".d"):
             return entries, partition_path, _incomplete(partition_path, "has no .d file")
-        if min_age_seconds > 0:
-            age = time.time() - partition_last_modified(entries)
-            if age < min_age_seconds:
-                return (
-                    entries,
-                    partition_path,
-                    PartitionShape(
-                        present=True,
-                        complete=False,
-                        recent=True,
-                        reason=(
-                            f"{partition_path} was modified {age:.0f}s ago, less than the "
-                            f"configured minimum age of {min_age_seconds:.0f}s"
-                        ),
-                    ),
-                )
-        return entries, partition_path, None
+        return entries, partition_path, _recent_shape(entries, (".d",), partition_path, min_age_seconds)
+
+
+    def _recent_shape(
+        entries: dict[str, os.DirEntry],
+        names: Sequence[str],
+        partition_path: str,
+        min_age_seconds: float,
+    ) -> PartitionShape | None:
+        """Return a recent, incomplete shape when one of ``names`` changed within the minimum age.
+
+        Only ``.d`` and the columns the check reads are looked at: the first
+        counted column for the header probe of an older date, every column for the
+        q check of the newest date.
+        """
+        if min_age_seconds <= 0:
+            return None
+        age = time.time() - partition_last_modified(entries, names)
+        if age >= min_age_seconds:
+            return None
+        return PartitionShape(
+            present=True,
+            complete=False,
+            recent=True,
+            reason=(
+                f"{partition_path} was modified {age:.0f}s ago, less than the "
+                f"configured minimum age of {min_age_seconds:.0f}s"
+            ),
+        )
 
 
     def _check_columns(
@@ -2587,7 +2776,10 @@ def register_lakeflow_source(spark):
         if missing and not allow_missing_columns:
             return missing, [], _incomplete(partition_path, f"is missing column files {missing}")
         if not columns:
-            return [], [], PartitionShape(present=True, complete=True, row_count=0)
+            # q writes .d last, and a .d copied or written only up to its header
+            # lists no names. Admitting it as an empty date would move the offset
+            # past rows that are still on their way.
+            return [], [], _incomplete(partition_path, "has a .d file that lists no columns")
         readable = [column for column in columns if column not in missing]
         if not readable:
             return (
@@ -2600,19 +2792,30 @@ def register_lakeflow_source(spark):
 
     def _read_symbol_list_file(path: str) -> list[str] | None:
         """Return the names in a q symbol-list file such as ``.d``, or None if unrecognized."""
-        with open(path, "rb") as handle:
-            raw = handle.read(_MAX_SYMBOL_LIST_BYTES + 1)
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(_MAX_SYMBOL_LIST_BYTES + 1)
+        except OSError:
+            # Let q read it; q reports a failure with the partition and reason.
+            return None
         if len(raw) > _MAX_SYMBOL_LIST_BYTES or not raw.startswith(_SYMBOL_LIST_MAGIC):
             return None
         body = raw[_SYMBOL_LIST_HEADER_BYTES:]
         if not body:
+            # Only the header (or part of it): no column names yet.
             return []
         if not body.endswith(b"\0"):
             return None
         try:
-            return [name.decode("utf-8") for name in body[:-1].split(b"\0")]
+            names = [name.decode("utf-8") for name in body[:-1].split(b"\0")]
         except UnicodeDecodeError:
             return None
+        # q writes 0 in header bytes 4-7 of a symbol list. A writer that stores the
+        # count there must agree with the names; otherwise q decides.
+        stored_count = int.from_bytes(raw[4:_SYMBOL_LIST_HEADER_BYTES], "little")
+        if stored_count and stored_count != len(names):
+            return None
+        return names
 
 
     def _simple_vector_length(path: str, entry: os.DirEntry) -> int | None:
@@ -2733,11 +2936,22 @@ def register_lakeflow_source(spark):
                 row_count,
             )
 
+            nested = _typed_nested_columns(column_defs, physical_columns)
             for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
+                _check_nested_rows(
+                    kx, partition_path, columns, physical_columns, nested, row_offset + offset, size
+                )
                 vectors = kx.q(_READ_ROWS_Q, columns, int(row_offset + offset), int(size))
-                values_by_name = _column_values(physical_columns, vectors, expected_rows=size)
+                values_by_name = _column_values(
+                    physical_columns,
+                    vectors,
+                    expected_rows=size,
+                    row_vector_columns=_array_columns(nested),
+                )
                 for column in symbol_columns:
-                    values_by_name[column] = [_symbol_text(value) for value in values_by_name[column]]
+                    values_by_name[column] = TypedValues(
+                        _symbol_text(value) for value in values_by_name[column]
+                    )
                 yield from iter_records(
                     values_by_name,
                     row_count=size,
@@ -2767,9 +2981,8 @@ def register_lakeflow_source(spark):
             if want and not _q_type_matches(want, q_type):
                 raise RuntimeError(
                     f"Table partition {partition_path} column {name!r} has q type "
-                    f"{_q_type_name(q_type)}, but the inferred schema has {want!r}. A column "
-                    "must keep its type across dates; rewrite the partition with the schema "
-                    "type, or set start_date after this date to skip it."
+                    f"{_q_type_name(q_type)}, but the inferred schema has {want!r}. "
+                    f"{_TYPE_CHANGE_ADVICE}"
                 )
 
 
@@ -2779,8 +2992,65 @@ def register_lakeflow_source(spark):
         number = _Q_TYPE_NUMBERS.get(type_char)
         if number is not None:
             return q_type == number
-        # Uppercase and blank meta characters describe nested columns.
+        element = _Q_TYPE_NUMBERS.get(type_char.lower())
+        if element is not None:
+            # A mapped list of type-``element`` lists, or a general list whose rows
+            # are checked one by one (``_check_nested_rows``).
+            return q_type in (0, 77, 77 + element)
+        # A blank meta character describes a mixed general list.
         return q_type == 0 or q_type >= 77
+
+
+    def _typed_nested_columns(column_defs: List[dict], physical_columns: list[str]) -> dict[str, str]:
+        """Return ``{name: meta type}`` for read nested columns with one element type."""
+        nested = {}
+        for column in column_defs:
+            type_char = str(column.get("q_type") or "")
+            if (
+                column["name"] in physical_columns
+                and len(type_char) == 1
+                and type_char.isupper()
+                and type_char.lower() in _Q_TYPE_NUMBERS
+            ):
+                nested[column["name"]] = type_char
+        return nested
+
+
+    def _array_columns(nested: dict[str, str]) -> set[str]:
+        """Return the typed nested columns read as arrays.
+
+        A ``C`` column holds one q string per row and stays text.
+        """
+        return {name for name, type_char in nested.items() if type_char != "C"}
+
+
+    def _check_nested_rows(
+        kx,
+        partition_path: str,
+        columns,
+        physical_columns: list[str],
+        nested: dict[str, str],
+        row_offset: int,
+        row_count: int,
+    ) -> None:
+        """Fail when a row of a typed nested column holds another q type.
+
+        The column-level type of a nested column does not show its element type,
+        so a ``J`` column whose rows became floats would otherwise be coerced.
+        """
+        for name, type_char in nested.items():
+            column = columns[physical_columns.index(name)]
+            found = set(
+                _int_list(kx.q(_NESTED_ROW_TYPES_Q, column, int(row_offset), int(row_count)))
+            )
+            want = _Q_TYPE_NUMBERS[type_char.lower()]
+            other = sorted(found - {want})
+            if other:
+                raise RuntimeError(
+                    f"Table partition {partition_path} column {name!r} has rows of q type "
+                    f"{', '.join(_q_type_name(t) for t in other)}, but the inferred schema "
+                    f"has {type_char!r} (lists of {_q_type_name(want)}). {_TYPE_CHANGE_ADVICE}"
+                )
 
 
     def _q_type_name(q_type: int) -> str:
@@ -2830,9 +3100,16 @@ def register_lakeflow_source(spark):
 
 
     def _column_values(
-        columns: list[str], vectors, expected_rows: int | None = None
+        columns: list[str],
+        vectors,
+        expected_rows: int | None = None,
+        row_vector_columns: set[str] | frozenset[str] = frozenset(),
     ) -> dict[str, list]:
-        """Return one list of plain Python values per column, in ``columns`` order."""
+        """Return one list of plain Python values per column, in ``columns`` order.
+
+        Columns in ``row_vector_columns`` are typed nested columns: each row is a
+        q vector and converts like a simple column, to a list.
+        """
         if vectors is None:
             items = []
         else:
@@ -2852,7 +3129,12 @@ def register_lakeflow_source(spark):
                 f"KDB returned {len(items)} column vectors for {len(columns)} requested columns."
             )
         values_by_name = {
-            column_name: _vector_to_values(vector) for column_name, vector in zip(columns, items)
+            column_name: (
+                _row_vector_values(vector)
+                if column_name in row_vector_columns
+                else _vector_to_values(vector)
+            )
+            for column_name, vector in zip(columns, items)
         }
         lengths = {name: len(values) for name, values in values_by_name.items()}
         expected = {expected_rows} if expected_rows is not None else set()
@@ -2880,9 +3162,9 @@ def register_lakeflow_source(spark):
         if values is vector:
             return None
         if isinstance(values, (bytes, bytearray)):
-            return list(values)
+            return TypedValues(values)
         null = _Q_INTEGER_NULLS.get(q_type)
-        return [None if value == null else int(value) for value in values]
+        return TypedValues(None if value == null else int(value) for value in values)
 
 
     def _raw_temporal_values(vector):
@@ -2901,14 +3183,14 @@ def register_lakeflow_source(spark):
             return None
         if q_type == 12:
             null = _Q_INTEGER_NULLS[7]
-            return [
+            return TypedValues(
                 None if value == null else _Q_EPOCH + timedelta(microseconds=int(value) // 1000)
                 for value in values
-            ]
-        return [
+            )
+        return TypedValues(
             _Q_EPOCH + timedelta(days=float(value)) if math.isfinite(value) else None
             for value in values
-        ]
+        )
 
 
     def _vector_to_values(vector):
@@ -2936,6 +3218,20 @@ def register_lakeflow_source(spark):
             return [_plain_python_value(values)]
 
 
+    def _row_vector_values(vector) -> list:
+        """Convert a nested column one row vector at a time; each row becomes a list."""
+        try:
+            rows = list(vector)
+        except TypeError:
+            rows = list(to_python(vector))
+        result = []
+        for row in rows:
+            values = _vector_to_values(row)
+            # An empty or single-element row can come back as an atom.
+            result.append(values if isinstance(values, list) else [values])
+        return result
+
+
     def _simple_column_converter(q_type):
         """Return the list conversion for a q vector type whose ``.py()`` is already plain."""
         if q_type in (1, 8, 9, 11) or (q_type is not None and 20 <= q_type <= 76):
@@ -2947,7 +3243,7 @@ def register_lakeflow_source(spark):
 
 
     def _guid_texts(values: list) -> list:
-        return [None if value is None else str(value) for value in values]
+        return TypedValues(None if value is None else str(value) for value in values)
 
 
     def _plain_python_value(value):
@@ -2998,6 +3294,26 @@ def register_lakeflow_source(spark):
         "g": "StringType",
         "C": "StringType",
     }
+    # A nested column whose rows are q strings (meta type C) stays one string per
+    # row. Other typed nested columns (meta J, F, P, ...) become arrays of the
+    # element's scalar type. A mixed general list (blank meta type) has no single
+    # element type, so each row is stored as JSON text.
+    _ARRAY_TYPE_PREFIX = "ArrayType("
+
+
+    def nested_element_type(type_char: str) -> str | None:
+        """Return the Spark element type of a typed nested q column, or None."""
+        if len(type_char) != 1 or not type_char.isupper() or type_char == "C":
+            return None
+        return Q_META_TYPE_TO_SPARK.get(type_char.lower())
+
+
+    def array_element_type(spark_type: str) -> str | None:
+        """Return ``X`` for a ``ArrayType(X)`` column type, or None."""
+        text = str(spark_type or "")
+        if text.startswith(_ARRAY_TYPE_PREFIX) and text.endswith(")"):
+            return text[len(_ARRAY_TYPE_PREFIX) : -1]
+        return None
 
 
     def _unique_column_defs(columns: List[dict]) -> List[dict]:
@@ -3043,7 +3359,11 @@ def register_lakeflow_source(spark):
 
 
     def _map_meta_type_char(type_char) -> str:
-        return Q_META_TYPE_TO_SPARK.get(_clean_type_char(type_char), "StringType")
+        clean = _clean_type_char(type_char)
+        element = nested_element_type(clean)
+        if element is not None:
+            return f"{_ARRAY_TYPE_PREFIX}{element})"
+        return Q_META_TYPE_TO_SPARK.get(clean, "StringType")
 
 
     def infer_schema_from_partition(
@@ -3118,6 +3438,7 @@ def register_lakeflow_source(spark):
     def columns_to_spark_schema(columns: List[dict]):
         """Convert a list of column definitions to a StructType."""
         from pyspark.sql.types import (
+            ArrayType,
             BooleanType,
             DoubleType,
             FloatType,
@@ -3139,17 +3460,17 @@ def register_lakeflow_source(spark):
             "TimestampType": TimestampType(),
         }
 
+        def spark_type(name: str):
+            element = array_element_type(name)
+            if element is not None:
+                return ArrayType(type_map.get(element, StringType()), containsNull=True)
+            return type_map.get(name, StringType())
+
         fields = []
         # The columns come from infer_schema_from_partition, which already checked
         # that their names are unique.
         for column in columns:
-            fields.append(
-                StructField(
-                    column["name"],
-                    type_map.get(column["spark_type"], StringType()),
-                    nullable=True,
-                )
-            )
+            fields.append(StructField(column["name"], spark_type(column["spark_type"]), nullable=True))
         return StructType(fields)
 
 
@@ -3165,6 +3486,7 @@ def register_lakeflow_source(spark):
     # Each date probe is a few FUSE round trips; threads overlap them.
     _PROBE_THREADS = 16
     _MISSING_COLUMN_POLICIES = ("fail", "null")
+    _MISSING_TABLE_POLICIES = ("fail", "skip")
     # An incomplete newest date whose files have not changed for this long is
     # logged as a warning: its writer has probably stopped.
     _STALE_DATE_SECONDS = 24 * 60 * 60
@@ -3205,7 +3527,7 @@ def register_lakeflow_source(spark):
             # The runtime config is built on the driver and travels with the
             # serialized connector object to executors.
             self.runtime_config = build_runtime_config(self.options)
-            self.discovery_sample_dates = self._int_option("discovery_sample_dates", 0)
+            self.discovery_sample_dates = self._non_negative_int_option("discovery_sample_dates", 0)
             self._schema_cache: dict[str, StructType] = {}
             self._column_cache: dict[str, list[dict]] = {}
             self._table_dir_cache: dict[str, str] = {}
@@ -3225,9 +3547,9 @@ def register_lakeflow_source(spark):
             return self._schema_cache[cache_key]
 
         def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
-            connection_keys = sorted(
-                set(table_options).intersection((*_CONNECTION_OPTIONS, *UNSUPPORTED_BOOTSTRAP_OPTIONS))
-            )
+            # Options are case-insensitive (pyspark.sql.datasource), so compare in lower case.
+            reserved = {key.lower() for key in (*_CONNECTION_OPTIONS, *UNSUPPORTED_BOOTSTRAP_OPTIONS)}
+            connection_keys = sorted(key for key in table_options if str(key).lower() in reserved)
             if connection_keys:
                 raise ValueError(
                     f"Table {table_name!r} sets connection options {connection_keys} in its "
@@ -3295,12 +3617,15 @@ def register_lakeflow_source(spark):
             max_rows = self._max_rows_per_task(table_options)
             min_age = self._min_partition_age_seconds(table_options)
             allow_missing = self._allow_missing_columns(table_options)
+            skip_missing_tables = self._skip_missing_tables(table_options)
             newest = latest_table_partition(self.hdb_root_path, table_name)
             shapes = self._partition_shapes(table_name, selected, newest, min_age, allow_missing)
             descriptors: list[dict] = []
             total_rows = 0
             for partition in selected:
-                shape = shapes[partition]
+                shape = _require_table_directory(
+                    table_name, partition, shapes[partition], skip_missing_tables
+                )
                 if not shape.complete:
                     raise RuntimeError(
                         f"KX KDB table {table_name!r} date {partition} is in this batch but "
@@ -3389,6 +3714,7 @@ def register_lakeflow_source(spark):
             max_rows = self._max_rows_per_task(table_options)
             min_age = self._min_partition_age_seconds(table_options)
             allow_missing = self._allow_missing_columns(table_options)
+            skip_missing_tables = self._skip_missing_tables(table_options)
 
             if capped:
                 candidates = candidates[:max_dates]
@@ -3397,7 +3723,9 @@ def register_lakeflow_source(spark):
             admitted: list[str] = []
             tasks = 0
             for partition in candidates:
-                shape = shapes[partition]
+                shape = _require_table_directory(
+                    table_name, partition, shapes[partition], skip_missing_tables
+                )
                 if not shape.complete:
                     if partition == newest or shape.recent:
                         self._log_waiting_date(table_name, partition, shape)
@@ -3410,6 +3738,10 @@ def register_lakeflow_source(spark):
                             shape.reason,
                         )
                         break
+                    if not shape.present:
+                        raise RuntimeError(
+                            f"KX KDB table {table_name!r} date {partition} {shape.reason}."
+                        )
                     raise RuntimeError(
                         f"KX KDB table {table_name!r} date {partition} is incomplete: "
                         f"{shape.reason}. Only the newest date of a table may still be "
@@ -3458,11 +3790,14 @@ def register_lakeflow_source(spark):
             """Log a date the batch waits for, as a warning once its files are a day old."""
             idle_seconds = 0.0
             if not shape.recent:
-                entries = scan_partition_table(
-                    self.hdb_root_path, partition, self._actual_table_name(table_name)
-                )
+                actual_name = self._actual_table_name(table_name)
+                entries = scan_partition_table(self.hdb_root_path, partition, actual_name)
                 if entries:
                     idle_seconds = time.time() - partition_last_modified(entries)
+                elif entries is not None:
+                    # A writer that stopped right after mkdir leaves no files to date.
+                    table_path = hdb_child_path(self.hdb_root_path, partition, actual_name)
+                    idle_seconds = time.time() - os.stat(table_path).st_mtime
             if idle_seconds >= _STALE_DATE_SECONDS:
                 logger.warning(
                     "KX KDB table=%s date %s is still incomplete and its files have not "
@@ -3613,11 +3948,17 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"KX KDB connector requires {key!r} to be an absolute filesystem path")
             return value
 
-        def _int_option(self, key: str, default: int) -> int:
-            value = str(self.options.get(key, "")).strip()
-            if not value:
+        def _non_negative_int_option(self, key: str, default: int) -> int:
+            raw = str(self.options.get(key, "")).strip()
+            if not raw:
                 return default
-            return int(value)
+            try:
+                value = int(raw)
+            except ValueError:
+                raise ValueError(f"{key} must be a non-negative integer, got {raw!r}") from None
+            if value < 0:
+                raise ValueError(f"{key} must be a non-negative integer, got {raw!r}")
+            return value
 
         @staticmethod
         def _positive_int_option(table_options: dict[str, str], key: str, default: int) -> int:
@@ -3659,15 +4000,16 @@ def register_lakeflow_source(spark):
                 raise ValueError(f"Unsupported missing_columns {policy!r}. Expected 'fail' or 'null'.")
             return policy == "null"
 
-        def _validate_table_options(self, table_options: dict[str, str]) -> None:
-            self._ingestion_mode(table_options)
-            self._allow_missing_columns(table_options)
+        @staticmethod
+        def _skip_missing_tables(table_options: dict[str, str]) -> bool:
+            policy = str(table_options.get("missing_tables", "fail")).strip().lower() or "fail"
+            if policy not in _MISSING_TABLE_POLICIES:
+                raise ValueError(f"Unsupported missing_tables {policy!r}. Expected 'fail' or 'skip'.")
+            return policy == "skip"
 
-        def _ingestion_mode(self, table_options: dict[str, str]) -> str:
-            mode = str(table_options.get("ingestion_mode", "append")).strip().lower()
-            if mode != "append":
-                raise ValueError(f"Unsupported ingestion_mode {mode!r}. KX KDB supports append only.")
-            return mode
+        def _validate_table_options(self, table_options: dict[str, str]) -> None:
+            self._allow_missing_columns(table_options)
+            self._skip_missing_tables(table_options)
 
         def _actual_table_name(self, table_name: str) -> str:
             cache_key = table_name.lower()
@@ -3683,8 +4025,8 @@ def register_lakeflow_source(spark):
             return discover_table_partitions(
                 root_path=self.hdb_root_path,
                 table_name=table_name,
-                start_date=normalize_partition_date(table_options.get("start_date")),
-                end_date=normalize_partition_date(table_options.get("end_date")),
+                start_date=normalize_partition_date(table_options.get("start_date"), "start_date"),
+                end_date=normalize_partition_date(table_options.get("end_date"), "end_date"),
             )
 
         def _column_defs(self, table_name: str, table_options: dict[str, str]) -> list[dict]:
@@ -3717,6 +4059,28 @@ def register_lakeflow_source(spark):
 
             self._column_cache[cache_key] = columns
             return columns
+
+
+    def _require_table_directory(
+        table_name: str, date_partition: str, shape: PartitionShape, skip_missing_tables: bool
+    ) -> PartitionShape:
+        """Treat a date without the table directory as incomplete unless skipping is on.
+
+        Discovery lists every date between a table's first and newest directory,
+        so such a date is never the newest. Admitting it as empty would move the
+        offset past it, and a directory that lands later would never be read.
+        """
+        if shape.present or skip_missing_tables:
+            return shape
+        return PartitionShape(
+            present=False,
+            complete=False,
+            reason=(
+                f"has no {table_name!r} table directory. If this table is not written on "
+                "some dates, set the table option missing_tables to 'skip'; a skipped date "
+                "is not read later"
+            ),
+        )
 
 
     def _row_ranges(date_partition: str, total_rows: int, max_rows_per_task: int) -> list[dict]:
