@@ -192,10 +192,42 @@ def _campaign_window_parts(window: dict, channels: tuple[str, ...]) -> list[dict
     ]
 
 
-def _log_skipped(count: int, label: str, missing: str) -> None:
-    """One warning for the rows a read skipped (``missing`` names what they lacked)."""
-    if count:
-        _LOG.warning("Skipped %d %s records without %s", count, label, missing)
+def _row_stamp(row: dict, cursor_field: str, label: str) -> datetime:
+    """The row's ``cursor_field`` as a datetime; raise if it or the ``id`` is missing.
+
+    Such a row cannot be placed on the cursor, and skipping it would move
+    the cursor past a row that is never read, so the read stops instead.
+    """
+    stamp = _try_parse_iso(row.get(cursor_field))
+    if row.get("id") is None:
+        raise RuntimeError(f"Klaviyo returned a {label} record without an id; stopping the read")
+    if stamp is None:
+        raise RuntimeError(
+            f"Klaviyo returned {label} record {row['id']!r} without a parsable "
+            f"{cursor_field} ({row.get(cursor_field)!r}); stopping the read so the "
+            "cursor does not move past it"
+        )
+    return stamp
+
+
+def _not_behind(end_offset: dict, saved: dict) -> dict:
+    """``end_offset``, but never behind the ``saved`` cursor-walk position.
+
+    A lookback read starts before the saved cursor.  If every row it
+    re-reads sits before that cursor (a row at the cursor was updated
+    later, say), the cursor would move back; keep the saved position
+    instead.  At the same timestamp, keep the ids of both.
+    """
+    saved_cursor, saved_seen = _cursor_state(saved)
+    cursor, seen = _cursor_state(end_offset)
+    if not saved_cursor or not cursor:
+        return end_offset
+    saved_dt, end_dt = _parse_iso(saved_cursor), _parse_iso(cursor)
+    if end_dt < saved_dt:
+        return {"cursor": saved_cursor, "seen_ids": sorted(saved_seen)}
+    if end_dt == saved_dt:
+        return {**end_offset, "seen_ids": sorted(seen | saved_seen)}
+    return end_offset
 
 
 def _read_windows_until_limit(
@@ -530,15 +562,11 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         cursor_dt = _parse_iso(cursor) if cursor else None
         init_dt = _parse_iso(self._init_ts)
         rows: list[dict] = []
-        skipped = 0
         drained = True
         pacer = self._pacer(label)
         for raw in paginate_get(self._session, url, params, label, pacer=pacer):
             row = transform(raw)
-            stamp = _try_parse_iso(row.get(cursor_field))
-            if stamp is None or row.get("id") is None:
-                skipped += 1
-                continue
+            stamp = _row_stamp(row, cursor_field, label)
             if stamp >= init_dt:
                 break
             if cursor_dt is not None and stamp < cursor_dt:
@@ -551,7 +579,6 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             if len(rows) >= max_records:
                 drained = False
                 break
-        _log_skipped(skipped, label, f"a parsable {cursor_field} or an id")
         _LOG.info(
             "Read %d %s rows after cursor %s (init time %s)",
             len(rows),
@@ -624,11 +651,15 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 flatten_record(raw), VARIANT_COLUMNS.get(table_name, ())
             ),
         )
+        saved = {k: v for k, v in start_offset.items() if k in ("cursor", "seen_ids")}
         if not rows:
             # Nothing new: keep the saved position, never the lookback start.
-            end_offset = {
-                k: v for k, v in start_offset.items() if k in ("cursor", "seen_ids")
-            }
+            end_offset = saved
+        elif drained:
+            # A re-read that reached the init time never ends behind the
+            # saved cursor.  A capped one may: the next batch walks on
+            # from there (no lookback) and passes it again.
+            end_offset = _not_behind(end_offset, saved)
         if drained and end_offset:
             # ``until`` is this instance's init time.  A replay of this
             # batch on a new instance (after a restart) re-reads the
@@ -839,20 +870,16 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             f"less-than(datetime,{partition['end']})"
         )
         start_dt, end_dt = _parse_iso(partition["start"]), _parse_iso(partition["end"])
-        skipped = emitted = 0
+        emitted = 0
         for raw in paginate_get(self._session, f"{BASE_URL}/events/", params, "events"):
             row = self._event_row(raw)
-            stamp = _try_parse_iso(row.get("datetime"))
-            if stamp is None:
-                skipped += 1
-                continue
+            stamp = _row_stamp(row, "datetime", "events")
             if stamp < start_dt:
                 continue
             if stamp >= end_dt:
                 break
             emitted += 1
             yield row
-        _log_skipped(skipped, "events", "a parsable datetime")
         _LOG.info(
             "Read %d events rows in [%s, %s)", emitted, partition["start"], partition["end"]
         )
@@ -1014,13 +1041,10 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         until = partition["until"]
         since_dt, until_dt = _parse_iso(since), _parse_iso(until)
         params = self._campaign_params(table_options, channel, since, until)
-        skipped = emitted = 0
+        emitted = 0
         for raw in paginate_get(self._session, f"{BASE_URL}/campaigns/", params, "campaigns"):
             row = {**flatten_record(raw), "channel": channel}
-            stamp = _try_parse_iso(row.get("updated_at"))
-            if stamp is None:
-                skipped += 1
-                continue
+            stamp = _row_stamp(row, "updated_at", "campaigns")
             if stamp >= until_dt:
                 # Oldest first: every later row is past the window too.
                 break
@@ -1028,7 +1052,6 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 continue
             emitted += 1
             yield row
-        _log_skipped(skipped, "campaigns", "a parsable updated_at")
         _LOG.info("Read %d %s campaigns rows in [%s, %s)", emitted, channel, since, until)
 
     # ================================================================== #
@@ -1050,6 +1073,13 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """
         max_size = MAX_PAGE_SIZE.get(table_name, 100)
         if max_size <= 0:
+            if table_options.get("page_size") not in (None, ""):
+                parse_int_option(table_options, "page_size", 1)
+                _LOG.warning(
+                    "page_size has no effect on %s: Klaviyo rejects page[size] there, "
+                    "so the server default page size applies",
+                    table_name,
+                )
             return {}
         requested = parse_int_option(table_options, "page_size", max_size)
         if requested > max_size:

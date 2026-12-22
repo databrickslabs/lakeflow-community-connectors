@@ -17,7 +17,7 @@ import threading
 import time
 from collections import deque
 from typing import Any, Iterator
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -255,7 +255,18 @@ def api_get(
             f"Klaviyo API error for {label} (revision {revision}): "
             f"{response.status_code} {response.text[:500]}"
         )
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as exc:
+        # A 200 that is not JSON (an HTML maintenance or proxy page) is
+        # not retried: the retry policy covers 429 / 5xx and network
+        # errors, and the sync's own retry re-runs the read from its
+        # saved offset.
+        revision = session.headers.get("revision")
+        raise RuntimeError(
+            f"Klaviyo returned a 200 response for {label} (revision {revision}) that is "
+            f"not JSON: {response.text[:200]!r}"
+        ) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -280,13 +291,13 @@ def extract_next_cursor(payload: dict[str, Any]) -> str | None:
         parsed = urlparse(next_url)
     except (TypeError, ValueError):
         return None
-    qs = parse_qs(parsed.query)
-    # The bracketed key is ``page[cursor]`` — parse_qs preserves it
-    # verbatim.
-    cursor_values = qs.get("page[cursor]")
-    if not cursor_values:
-        return None
-    return cursor_values[0]
+    # Percent-decode the raw query by hand: ``parse_qs`` turns a literal
+    # ``+`` into a space, which would corrupt a base64 cursor.
+    for part in parsed.query.split("&"):
+        key, _, value = part.partition("=")
+        if unquote(key) == "page[cursor]" and value:
+            return unquote(value)
+    return None
 
 
 def paginate_get(

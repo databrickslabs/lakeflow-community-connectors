@@ -4,8 +4,8 @@ Reuses the filter-aware ``FakePages`` from ``test_klaviyo_paging``.
 Covers rows sharing one timestamp across several capped batches, the
 ``events`` read path shared by ``read_table`` and the streaming
 partitions (including the drained lookback and the 500-window limit),
-``links.next`` pagination, the stop at the init time, skipped-row
-logging, and HTTP retries on 429 / 503 / dropped connections.
+``links.next`` pagination, the stop at the init time, the errors for rows
+without a cursor or id, and HTTP retries on 429 / 503 / dropped connections.
 """
 
 import logging
@@ -70,7 +70,7 @@ def test_many_ids_at_one_timestamp_log_a_warning(monkeypatch, caplog):
 
 
 # --------------------------------------------------------------------------- #
-# Walk stops at the init time; skipped rows logged once
+# Walk stops at the init time; rows without a cursor or id raise
 # --------------------------------------------------------------------------- #
 
 
@@ -99,21 +99,23 @@ def test_walk_stops_at_the_first_row_past_the_init_time(monkeypatch):
     assert pulled == ["before", "after"]
 
 
-def test_rows_without_a_cursor_are_counted_in_one_warning(monkeypatch, caplog):
-    # Arrange
-    recs = [{"type": "x", "id": f"n{i}", "attributes": {}} for i in range(3)]
-    recs.append(_record("ok", "updated", _stamp(5)))
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"type": "x", "id": "n1", "attributes": {}},
+        {"type": "x", "id": "n1", "attributes": {"updated": "not a time"}},
+        {"type": "x", "attributes": {"updated": "2026-05-01T00:05:00+00:00"}},
+    ],
+    ids=["no-cursor", "bad-cursor", "no-id"],
+)
+def test_a_row_without_a_cursor_or_id_raises_naming_the_table(monkeypatch, bad):
+    # Arrange: skipping it would move the cursor past a row never read.
+    recs = [bad, _record("ok", "updated", _stamp(5))]
     monkeypatch.setattr(kmod, "paginate_get", lambda *a, **k: iter(recs))
 
-    # Act
-    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
-        records, _ = _connector().read_table("profiles", {}, {})
-
-    # Assert
-    assert [r["id"] for r in records] == ["ok"]
-    skipped = [r for r in caplog.records if "Skipped" in r.getMessage()]
-    assert len(skipped) == 1
-    assert "3 profiles" in skipped[0].getMessage()
+    # Act / Assert
+    with pytest.raises(RuntimeError, match="profiles"):
+        _connector().read_table("profiles", {}, {})
 
 
 # --------------------------------------------------------------------------- #
@@ -619,22 +621,21 @@ def test_campaigns_with_no_rows_go_straight_to_the_init_time(monkeypatch):
         ),
     ],
 )
-def test_partition_rows_without_a_timestamp_are_counted_in_one_warning(
-    monkeypatch, caplog, table, field, partition
+@pytest.mark.parametrize("missing", ["timestamp", "id"])
+def test_a_partition_row_without_a_timestamp_or_id_raises_naming_the_table(
+    monkeypatch, table, field, partition, missing
 ):
     # Arrange
-    recs = [{"type": "x", "id": f"n{i}", "attributes": {}} for i in range(2)]
-    recs.append(_record("ok", field, "2026-05-01T12:00:00+00:00"))
+    if missing == "timestamp":
+        bad = {"type": "x", "id": "n1", "attributes": {}}
+    else:
+        bad = {"type": "x", "attributes": {field: "2026-05-01T06:00:00+00:00"}}
+    recs = [bad, _record("ok", field, "2026-05-01T12:00:00+00:00")]
     monkeypatch.setattr(kmod, "paginate_get", lambda *a, **k: iter(recs))
 
-    # Act
-    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
-        rows = list(_connector().read_partition(table, partition, {}))
-
-    # Assert
-    assert [r["id"] for r in rows] == ["ok"]
-    skipped = [r.getMessage() for r in caplog.records if "Skipped" in r.getMessage()]
-    assert skipped == [f"Skipped 2 {table} records without a parsable {field}"]
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=table):
+        list(_connector().read_partition(table, partition, {}))
 
 
 @pytest.mark.parametrize("table", ["profiles", "metrics"])
@@ -1307,3 +1308,98 @@ def test_the_batch_window_cap_also_stops_the_read_table_fallback(monkeypatch):
     with pytest.raises(ValueError, match="window_seconds"):
         list(read_whole_table(_connector(), "events", options))
     assert not pages.calls
+
+
+def test_a_lookback_read_never_moves_the_cursor_behind_the_saved_one(monkeypatch):
+    # Arrange: the first run drains to ``b`` at T = ``_stamp(10)``.  Before
+    # the next run ``b`` is updated past that run's init time, so the
+    # lookback re-read finds only rows before T (the last at T - 120 s).
+    recs = [_record("a", "updated", _stamp(5)), _record("b", "updated", _stamp(10))]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    _, offset = _drain(_connector(), "profiles", {})
+    assert offset["cursor"] == _stamp(10)
+    pages.records = [_record("a", "updated", _stamp(5)), _record("late", "updated", _stamp(8))]
+
+    # Act
+    rows, end = _connector_at(LATER_INIT_TS).read_table("profiles", offset, {})
+
+    # Assert: the re-read rows are emitted, but the cursor stays at T.
+    assert {r["id"] for r in rows} == {"a", "late"}
+    assert end["cursor"] == _stamp(10)
+    assert end["seen_ids"] == ["b"]
+
+
+def test_a_lookback_read_ending_at_the_saved_cursor_keeps_its_seen_ids(monkeypatch):
+    # Arrange: ``b`` and ``c`` share T; ``c`` is gone by the next run.
+    recs = [_record(r, "updated", _stamp(10)) for r in ("b", "c")]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    _, offset = _drain(_connector(), "profiles", {})
+    pages.records = [_record("b", "updated", _stamp(10))]
+
+    # Act
+    _, end = _connector_at(LATER_INIT_TS).read_table("profiles", offset, {})
+
+    # Assert
+    assert end["cursor"] == _stamp(10)
+    assert end["seen_ids"] == ["b", "c"]
+
+
+def _connector_at(init_ts):
+    connector = _connector()
+    connector._init_ts = init_ts  # pylint: disable=protected-access
+    return connector
+
+
+@pytest.mark.parametrize("table", ["campaigns", "metrics"])
+def test_page_size_on_a_table_without_one_logs_a_warning(monkeypatch, caplog, table):
+    # Arrange
+    field = "updated_at" if table == "campaigns" else "updated"
+    recs = [_record("c1", field, "2026-05-10T00:00:00+00:00")]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, field))
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger=kmod.__name__):
+        _connector().read_table(table, {}, {"page_size": "50"})
+
+    # Assert
+    assert f"page_size has no effect on {table}" in caplog.text
+
+
+@pytest.mark.parametrize("table", ["campaigns", "metrics"])
+def test_a_bad_page_size_on_a_table_without_one_still_raises(monkeypatch, table):
+    # Arrange
+    field = "updated_at" if table == "campaigns" else "updated"
+    recs = [_record("c1", field, "2026-05-10T00:00:00+00:00")]
+    monkeypatch.setattr(kmod, "paginate_get", FakePages(recs, field))
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="page_size"):
+        _connector().read_table(table, {}, {"page_size": "abc"})
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("bmV4dDo6+aWQ", "bmV4dDo6+aWQ"), ("bmV4dDo6%2BaWQ", "bmV4dDo6+aWQ"), ("a%3Db", "a=b")],
+)
+def test_the_next_cursor_keeps_a_plus_sign(raw, expected):
+    # Arrange
+    body = {"links": {"next": f"https://a.klaviyo.com/api/profiles/?page%5Bcursor%5D={raw}&x=1"}}
+
+    # Act / Assert
+    assert kutils.extract_next_cursor(body) == expected
+
+
+def test_a_200_that_is_not_json_raises_naming_the_table_and_revision(monkeypatch):
+    # Arrange
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"<html>maintenance</html>"  # pylint: disable=protected-access
+    monkeypatch.setattr(kutils, "request_with_retry", lambda *a, **k: response)
+    session = requests.Session()
+    session.headers["revision"] = "2026-07-15"
+
+    # Act / Assert
+    with pytest.raises(RuntimeError, match=r"profiles.*2026-07-15"):
+        kutils.api_get(session, "https://a.klaviyo.com/api/profiles/", {}, "profiles")
