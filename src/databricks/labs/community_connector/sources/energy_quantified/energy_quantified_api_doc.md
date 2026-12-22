@@ -214,7 +214,7 @@ GET https://app.energyquantified.com/api/timeseries/{curve_name}/
 | `begin` | string (ISO 8601 date) | Yes | — | Start of range, inclusive, e.g. `"2024-01-01"` |
 | `end` | string (ISO 8601 date) | Yes | — | End of range, exclusive |
 | `timezone` | string | No | Curve native | Timezone for returned datetimes (`"UTC"`, `"CET"`, `"Europe/Gas_Day"`, …) |
-| `frequency` | string | No | Curve native | Aggregate to lower resolution (`"P1D"`, `"P1M"`, …) |
+| `frequency` | string | No | Curve native | Aggregate to lower resolution (`"P1D"`, `"P1M"`, …). Each returned row is one bucket keyed by its start; a request whose `begin` or `end` falls inside a bucket returns that bucket aggregated over the requested part only, so the connector aligns windows to bucket starts for `P1W` / `P1M` / `P3M` / `P1Y` |
 | `aggregation` | string | No | `"AVERAGE"` | Aggregation method when `frequency` set: `"AVERAGE"`, `"MAX"`, `"MIN"` |
 | `hour-filter` | string | No | — | Hour bucket filter: `"BASE"`, `"PEAK"` (requires `frequency`) |
 | `threshold` | integer | No | `0` | Max missing values allowed per aggregation frame |
@@ -602,7 +602,7 @@ For connector purposes, `GET /srmc/{curve_name}/timeseries/` is most convenient 
 | `begin` | string (ISO 8601 date) | Yes | — | Start date (inclusive) |
 | `end` | string (ISO 8601 date) | Yes | — | End date (exclusive) |
 | `period` | string | Yes | — | Contract period: `"month"`, `"quarter"`, `"year"` |
-| `front` | integer (≥ 1) | No* | — | Front contract number (*required unless `delivery` provided) |
+| `front` | integer (≥ 1) | No* | — | Front contract number (*required unless `delivery` provided; the connector rejects both together) |
 | `delivery` | string (ISO 8601 date) | No* | — | Specific delivery date (*mutually exclusive with `front`) |
 | `fill` | string | No | — | Gap fill: `"fill-holes"`, `"forward-fill"` |
 | `unit` | string | No | `"EUR/MWh"` | Output unit |
@@ -673,7 +673,7 @@ The `options` block reflects the factors used in the SRMC calculation (useful fo
 ### Required `table_options`
 - `curve_name` (string) — underlying coal/gas OHLC curve name — or `curve_names` (a JSON list)
 - `period` (string) — contract period (`"month"`, `"quarter"`, `"year"`)
-- `front` or `delivery` — at least one required to specify the contract
+- `front` or `delivery` — exactly one required to specify the contract (the connector raises when both are set)
 
 ### Example Request
 ```

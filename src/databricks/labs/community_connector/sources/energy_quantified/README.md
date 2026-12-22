@@ -113,7 +113,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 
 | Option | Description |
 |--------|-------------|
-| `frequency` | Aggregate to a lower resolution: `H`, `P1D`, `P1M`, `P1Y`, …. |
+| `frequency` | Aggregate to a lower resolution: `H`, `P1D`, `P1W`, `P1M`, `P3M`, `P1Y`, …. With `P1W`, `P1M`, `P3M` or `P1Y`, the connector aligns every request to whole buckets (weeks from Monday; months, quarters and years from their first day): the first window and the lookback start move back to their bucket start, and windows never split a bucket, so a partial aggregate never replaces a full one. The first bucket can therefore start before `start_date`. Other frequencies coarser than a day (for example `P2W` or `P6M`) raise an error, because their bucket starts are not known; use `P1D` or finer and aggregate in Databricks. |
 | `aggregation` | Aggregation method when `frequency` is set: `AVERAGE` (default), `MAX`, `MIN`. |
 | `hour_filter` | Hour-bucket filter (`BASE`, `PEAK`) — requires `frequency`. |
 | `threshold` | Max missing values allowed per aggregation frame. |
@@ -127,7 +127,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 | `tags` | Filter by instance tag (e.g. `ec` for ECMWF). |
 | `exclude_tags` | Exclude specific tags. |
 | `frequency` | Aggregation frequency override. |
-| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). When a page fills up at one issue time, the connector re-reads that issue time at the maximum of 25, so tags past the page edge are still read. If 25 or more instances share one issue time, any beyond 25 cannot be reached, so the sync stops with an error naming the issue time; narrow the tags with `tags` / `exclude_tags`. |
+| `limit` | Instances per request; capped at `25` (Energy Quantified's hard limit). When a page fills up at one issue time, the connector re-reads that issue time at the maximum of 25, so tags past the page edge are still read. If 25 or more instances share one issue time, the sync stops with an error naming the issue time: the API returns at most 25, so it cannot show whether more exist. That includes a curve with exactly 25 tags per issue time, where all were read. Narrow the tags with `tags` / `exclude_tags`. |
 
 ### Contract specifiers (`ohlc`, `srmc`)
 
@@ -135,7 +135,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 |--------|------------|-------------|
 | `period` | `ohlc` (optional), `srmc` (required) | Contract period: `year`, `quarter`, `month`, `week`, `day`. |
 | `front` | `ohlc` (optional), `srmc` (required unless `delivery`) | Front contract number (1 = front, 2 = next, …). |
-| `delivery` | `ohlc` (optional), `srmc` (required unless `front`) | Specific delivery date. Mutually exclusive with `front` on `srmc`. |
+| `delivery` | `ohlc` (optional), `srmc` (required unless `front`) | Specific delivery date. Mutually exclusive with `front` on `srmc`: setting both raises an error, because they select different contracts. |
 | `unit` | `ohlc`, `srmc`, `periods` | Output unit conversion. |
 
 ### SRMC calculation factors (`srmc` only)
@@ -206,7 +206,7 @@ To ingest more than one curve into one table, list them in `curve_names` (a JSON
 
 ### Step 3: Run the pipeline
 
-The first run does a full backfill within the configured `start_date` / `end_date` window. Subsequent runs advance each table's cursor and pick up only newly-published data — except `timeseries`, which re-scans the trailing `lookback_days` window (and the `forward_days` window) on every run to catch revisions; its saved cursor records the run (`as_of`) for this. `periods` is a snapshot, so every run reads it again in full and replaces the table. The `instances` cursor keeps one mark per tag: the newest issue time actually read for that tag. A forecast that Energy Quantified publishes some hours after its issue time, or a tag published after another tag of the same issue time, is still picked up by the next run. Each sync queries from one day before the oldest tag's mark, so a tag first seen at (or just after) that issue time is still read; the per-tag marks skip instances already read. The cost is that each sync downloads up to a day of instances again only to skip them. A tag seen for the first time is read only from that point onward.
+The first run does a full backfill within the configured `start_date` / `end_date` window. Subsequent runs advance each table's cursor and pick up only newly-published data — except `timeseries`, which re-scans the trailing `lookback_days` window (and the `forward_days` window) on every run to catch revisions; its saved cursor records the run (`as_of`) for this. A `timeseries` range with an `end_date` in the past is fixed, so once it is read in full later runs do not read it again. `periods` is a snapshot, so every run reads it again in full and replaces the table. The `instances` cursor keeps one mark per tag: the newest issue time actually read for that tag. A forecast that Energy Quantified publishes some hours after its issue time, or a tag published after another tag of the same issue time, is still picked up by the next run. Each sync queries from one day before the oldest tag's mark, so a tag first seen at (or just after) that issue time is still read; the per-tag marks skip instances already read. The cost is that each sync downloads up to a day of instances again only to skip them. A tag seen for the first time is read only from that point onward.
 
 ## Curve Naming Convention
 

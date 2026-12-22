@@ -449,3 +449,82 @@ def days_ago_iso_date(days: int, now: datetime | None = None) -> str:
     """Return ``YYYY-MM-DD`` for ``now() - days``."""
     base = now or datetime.now(timezone.utc)
     return to_iso_date(base - timedelta(days=days))
+
+
+# --------------------------------------------------------------------------- #
+# Aggregation buckets for ``frequency`` coarser than a day
+# --------------------------------------------------------------------------- #
+
+_ISO_FREQUENCY = re.compile(r"^P(\d+)([DWMY])$")
+# Months per bucket for the coarse frequencies whose bucket starts are known:
+# a week starts on Monday; a month, quarter or year on its first day.
+_MONTH_BUCKETS = {("M", 1): 1, ("M", 3): 3, ("Y", 1): 12}
+
+
+def frequency_bucket(frequency: str | None) -> tuple[str, int] | None:
+    """The bucket of a ``frequency`` coarser than a day, or ``None``.
+
+    ``("W", 1)`` for weeks, ``("M", n)`` for buckets of ``n`` months
+    (1, 3 or 12).  ``None`` for no frequency, a day or finer (``P1D``,
+    ``PT1H``, ...), or a value that is not an ISO 8601 duration, so
+    those reads keep their plain windows.  Any other coarse frequency
+    raises: its bucket starts are not known, so windows could still
+    split a bucket.
+    """
+    match = _ISO_FREQUENCY.match((frequency or "").strip().upper())
+    if not match:
+        return None
+    count, unit = int(match.group(1)), match.group(2)
+    if unit == "D" and count == 1:
+        return None
+    if unit == "W" and count == 1:
+        return ("W", 1)
+    if (unit, count) in _MONTH_BUCKETS:
+        return ("M", _MONTH_BUCKETS[(unit, count)])
+    raise ValueError(
+        f"timeseries frequency {frequency!r} is not supported: windows are aligned to "
+        "P1W, P1M, P3M or P1Y buckets (or use P1D or finer and aggregate in Databricks)"
+    )
+
+
+def bucket_start(value: date, bucket: tuple[str, int]) -> date:
+    """The first day of the bucket that holds ``value``."""
+    unit, months = bucket
+    if unit == "W":
+        return value - timedelta(days=value.weekday())
+    month = (value.month - 1) // months * months + 1
+    return date(value.year, month, 1)
+
+
+def next_bucket_start(value: date, bucket: tuple[str, int]) -> date:
+    """The first day of the bucket after the one that holds ``value``."""
+    start = bucket_start(value, bucket)
+    unit, months = bucket
+    if unit == "W":
+        return start + timedelta(days=7)
+    index = start.month - 1 + months
+    return date(start.year + index // 12, index % 12 + 1, 1)
+
+
+def bucket_windows(start: str, end: str, days: int, bucket: tuple[str, int]) -> list[dict]:
+    """``[start, end)`` in windows of about ``days`` that never split a bucket.
+
+    The first window starts at the start of ``start``'s bucket, and
+    every later edge is a bucket start (at least one whole bucket per
+    window), so each bucket is requested whole, by one window.  Only
+    the last window ends at ``end`` itself.
+    """
+    start_dt = parse_iso_date_or_datetime(start)
+    end_dt = parse_iso_date_or_datetime(end)
+    if not start_dt or not end_dt or start_dt >= end_dt:
+        return []
+    cursor, stop = bucket_start(start_dt.date(), bucket), end_dt.date()
+    windows: list[dict] = []
+    while cursor < stop:
+        edge = bucket_start(cursor + timedelta(days=days), bucket)
+        if edge <= cursor:
+            edge = next_bucket_start(cursor, bucket)
+        window_end = min(edge, stop)
+        windows.append({"begin": cursor.isoformat(), "end": window_end.isoformat()})
+        cursor = window_end
+    return windows

@@ -1160,9 +1160,24 @@ def register_lakeflow_source(spark):
         return data
 
 
+    def _object_items(data: list, label: str) -> list[dict]:
+        """``data`` when every item is a JSON object; raise naming ``label`` otherwise.
+
+        A skipped item would be lost: the cursor (or an instance's tag mark)
+        still moves past the window, and ``ohlc`` / ``srmc`` never re-read it.
+        """
+        for item in data:
+            if not isinstance(item, dict):
+                raise RuntimeError(
+                    f"Energy Quantified {label} response has a data item that is not "
+                    f"a JSON object ({type(item).__name__}); not skipping it"
+                )
+        return data
+
+
     def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         """Flatten ``/timeseries/{curve}/`` response into one row per data point."""
-        data = _data_list(body, "timeseries")
+        data = _object_items(_data_list(body, "timeseries"), "timeseries")
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
@@ -1170,8 +1185,6 @@ def register_lakeflow_source(spark):
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
         for item in data:
-            if not isinstance(item, dict):
-                continue
             rows.append(
                 {
                     "curve_name": curve.get("name") or curve_name,
@@ -1201,6 +1214,7 @@ def register_lakeflow_source(spark):
                 f"Energy Quantified instances returned an instance of curve {curve_name!r} "
                 "without a data list; not reading it as an empty instance"
             )
+        _object_items(data, f"instances (curve {curve_name!r})")
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
@@ -1211,8 +1225,6 @@ def register_lakeflow_source(spark):
         tag = instance.get("tag") or ""
         rows: list[dict[str, Any]] = []
         for item in data:
-            if not isinstance(item, dict):
-                continue
             rows.append(
                 {
                     "curve_name": curve.get("name") or curve_name,
@@ -1232,7 +1244,7 @@ def register_lakeflow_source(spark):
 
     def explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
         """Flatten ``/periods/{curve}/`` response into one row per period."""
-        data = _data_list(body, "periods")
+        data = _object_items(_data_list(body, "periods"), "periods")
         resolution = body.get("resolution") or {}
         unit = body.get("unit")
         denominator = body.get("denominator")
@@ -1240,8 +1252,6 @@ def register_lakeflow_source(spark):
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
         for item in data:
-            if not isinstance(item, dict):
-                continue
             rows.append(
                 {
                     "curve_name": curve.get("name") or curve_name,
@@ -1264,15 +1274,13 @@ def register_lakeflow_source(spark):
         Hoists every ``product.*`` field to top-level so the framework
         can use them in the composite primary key.
         """
-        data = _data_list(body, "ohlc")
+        data = _object_items(_data_list(body, "ohlc"), "ohlc")
         unit = body.get("unit")
         denominator = body.get("denominator")
         curve = body.get("curve") or {}
         embedded = embedded_curve(curve)
         rows: list[dict[str, Any]] = []
         for item in data:
-            if not isinstance(item, dict):
-                continue
             product = item.get("product") or {}
             missing = [k for k in ("delivery", "front") if product.get(k) in (None, "")]
             if missing:
@@ -1328,7 +1336,9 @@ def register_lakeflow_source(spark):
         # Some simulator corpora pre-flatten the response — fall back to
         # the outer envelope for ``data`` / ``resolution`` when the nested
         # ``timeseries`` block is absent.
-        data_items = _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc")
+        data_items = _object_items(
+            _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc"), "srmc"
+        )
         resolution = (inner.get("resolution") if inner else None) or body.get("resolution") or {}
         unit = (inner.get("unit") if inner else None) or body.get("unit")
         denominator = (inner.get("denominator") if inner else None) or body.get("denominator")
@@ -1360,8 +1370,6 @@ def register_lakeflow_source(spark):
 
         rows: list[dict[str, Any]] = []
         for item in data_items:
-            if not isinstance(item, dict):
-                continue
             rows.append(
                 {
                     "curve_name": curve.get("name") or curve_name,
@@ -1827,6 +1835,85 @@ def register_lakeflow_source(spark):
         return to_iso_date(base - timedelta(days=days))
 
 
+    # --------------------------------------------------------------------------- #
+    # Aggregation buckets for ``frequency`` coarser than a day
+    # --------------------------------------------------------------------------- #
+
+    _ISO_FREQUENCY = re.compile(r"^P(\d+)([DWMY])$")
+    # Months per bucket for the coarse frequencies whose bucket starts are known:
+    # a week starts on Monday; a month, quarter or year on its first day.
+    _MONTH_BUCKETS = {("M", 1): 1, ("M", 3): 3, ("Y", 1): 12}
+
+
+    def frequency_bucket(frequency: str | None) -> tuple[str, int] | None:
+        """The bucket of a ``frequency`` coarser than a day, or ``None``.
+
+        ``("W", 1)`` for weeks, ``("M", n)`` for buckets of ``n`` months
+        (1, 3 or 12).  ``None`` for no frequency, a day or finer (``P1D``,
+        ``PT1H``, ...), or a value that is not an ISO 8601 duration, so
+        those reads keep their plain windows.  Any other coarse frequency
+        raises: its bucket starts are not known, so windows could still
+        split a bucket.
+        """
+        match = _ISO_FREQUENCY.match((frequency or "").strip().upper())
+        if not match:
+            return None
+        count, unit = int(match.group(1)), match.group(2)
+        if unit == "D" and count == 1:
+            return None
+        if unit == "W" and count == 1:
+            return ("W", 1)
+        if (unit, count) in _MONTH_BUCKETS:
+            return ("M", _MONTH_BUCKETS[(unit, count)])
+        raise ValueError(
+            f"timeseries frequency {frequency!r} is not supported: windows are aligned to "
+            "P1W, P1M, P3M or P1Y buckets (or use P1D or finer and aggregate in Databricks)"
+        )
+
+
+    def bucket_start(value: date, bucket: tuple[str, int]) -> date:
+        """The first day of the bucket that holds ``value``."""
+        unit, months = bucket
+        if unit == "W":
+            return value - timedelta(days=value.weekday())
+        month = (value.month - 1) // months * months + 1
+        return date(value.year, month, 1)
+
+
+    def next_bucket_start(value: date, bucket: tuple[str, int]) -> date:
+        """The first day of the bucket after the one that holds ``value``."""
+        start = bucket_start(value, bucket)
+        unit, months = bucket
+        if unit == "W":
+            return start + timedelta(days=7)
+        index = start.month - 1 + months
+        return date(start.year + index // 12, index % 12 + 1, 1)
+
+
+    def bucket_windows(start: str, end: str, days: int, bucket: tuple[str, int]) -> list[dict]:
+        """``[start, end)`` in windows of about ``days`` that never split a bucket.
+
+        The first window starts at the start of ``start``'s bucket, and
+        every later edge is a bucket start (at least one whole bucket per
+        window), so each bucket is requested whole, by one window.  Only
+        the last window ends at ``end`` itself.
+        """
+        start_dt = parse_iso_date_or_datetime(start)
+        end_dt = parse_iso_date_or_datetime(end)
+        if not start_dt or not end_dt or start_dt >= end_dt:
+            return []
+        cursor, stop = bucket_start(start_dt.date(), bucket), end_dt.date()
+        windows: list[dict] = []
+        while cursor < stop:
+            edge = bucket_start(cursor + timedelta(days=days), bucket)
+            if edge <= cursor:
+                edge = next_bucket_start(cursor, bucket)
+            window_end = min(edge, stop)
+            windows.append({"begin": cursor.isoformat(), "end": window_end.isoformat()})
+            cursor = window_end
+        return windows
+
+
     ########################################################
     # src/databricks/labs/community_connector/sources/energy_quantified/energy_quantified.py
     ########################################################
@@ -2141,14 +2228,17 @@ def register_lakeflow_source(spark):
         def _end_entry(self, table_name: str, table_options: dict[str, str]) -> dict:
             """A curve's entry once its read reaches the cursor end.
 
-            For the CDC table (``timeseries``) it also records
-            the run (``as_of``, the init time), so each new run re-reads the
-            lookback and ``forward_days`` windows even when the cursor date
-            has not moved; within one run the entry is stable, so
-            ``Trigger.AvailableNow`` still ends.
+            For the CDC table (``timeseries``) whose cursor end is today, it
+            also records the run (``as_of``, the init time), so each new run
+            re-reads the lookback and ``forward_days`` windows even when the
+            cursor date has not moved; within one run the entry is stable, so
+            ``Trigger.AvailableNow`` still ends.  An ``end_date`` in the past
+            is a fixed range that no longer changes, so its finished entry is
+            the same on every run and nothing is read again.
             """
-            entry = {"cursor": self._cursor_end(table_options)}
-            if table_name in LOOKBACK_TABLES:
+            cursor_end = self._cursor_end(table_options)
+            entry = {"cursor": cursor_end}
+            if table_name in LOOKBACK_TABLES and cursor_end == self._init_date:
                 entry["as_of"] = self._init_ts
             return entry
 
@@ -2242,6 +2332,13 @@ def register_lakeflow_source(spark):
             ``lookback_days`` when ``start`` is a saved cursor of a CDC
             table.  When ``end`` is the init date, the ``forward_days``
             windows after it follow (``timeseries``).
+
+            With a ``timeseries`` ``frequency`` coarser than a day, the API
+            returns one row per bucket keyed by its start, and a request
+            that begins or ends inside a bucket returns a partial aggregate
+            under that key.  So the start (after the lookback) moves back to
+            its bucket start and every window edge is a bucket start, which
+            also joins the ``forward_days`` windows to the ones before them.
             """
             partition_days = parse_bounded_int_option(
                 table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
@@ -2251,6 +2348,12 @@ def register_lakeflow_source(spark):
                     table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
                 )
                 start = _subtract_days_iso_date(start, lookback)
+            bucket = (
+                frequency_bucket(table_options.get("frequency")) if table_name == "timeseries" else None
+            )
+            if bucket is not None:
+                data_end = self._data_end(table_name, table_options) if end == self._init_date else end
+                return bucket_windows(start, data_end, partition_days, bucket)
             windows = _split_date_range_into_partitions(start, end, partition_days)
             if end == self._init_date:
                 data_end = self._data_end(table_name, table_options)
@@ -2850,8 +2953,6 @@ def register_lakeflow_source(spark):
             terminal = self._end_entry(table_name, table_options)
             if since and (since > cursor_end or saved == terminal):
                 return [], saved
-            if since == cursor_end and table_name not in LOOKBACK_TABLES:
-                return [], saved
             start = since or self._resolve_range_start_date(table_options)
             if not since and start >= cursor_end:
                 return [], None
@@ -2959,6 +3060,11 @@ def register_lakeflow_source(spark):
             if "front" not in table_options and "delivery" not in table_options:
                 raise ValueError(
                     "Table 'srmc' requires either table_options['front'] or table_options['delivery']"
+                )
+            if "front" in table_options and "delivery" in table_options:
+                raise ValueError(
+                    "Table 'srmc' takes either table_options['front'] or table_options['delivery'], "
+                    "not both: they select different contracts"
                 )
 
             params: dict[str, Any] = {"begin": begin, "end": end, "period": period}

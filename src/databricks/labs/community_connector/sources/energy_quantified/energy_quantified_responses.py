@@ -115,9 +115,24 @@ def _data_list(body: Any, label: str) -> list:
     return data
 
 
+def _object_items(data: list, label: str) -> list[dict]:
+    """``data`` when every item is a JSON object; raise naming ``label`` otherwise.
+
+    A skipped item would be lost: the cursor (or an instance's tag mark)
+    still moves past the window, and ``ohlc`` / ``srmc`` never re-read it.
+    """
+    for item in data:
+        if not isinstance(item, dict):
+            raise RuntimeError(
+                f"Energy Quantified {label} response has a data item that is not "
+                f"a JSON object ({type(item).__name__}); not skipping it"
+            )
+    return data
+
+
 def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Flatten ``/timeseries/{curve}/`` response into one row per data point."""
-    data = _data_list(body, "timeseries")
+    data = _object_items(_data_list(body, "timeseries"), "timeseries")
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
@@ -125,8 +140,6 @@ def explode_timeseries_response(curve_name: str, body: dict[str, Any]) -> list[d
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
     for item in data:
-        if not isinstance(item, dict):
-            continue
         rows.append(
             {
                 "curve_name": curve.get("name") or curve_name,
@@ -156,6 +169,7 @@ def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dic
             f"Energy Quantified instances returned an instance of curve {curve_name!r} "
             "without a data list; not reading it as an empty instance"
         )
+    _object_items(data, f"instances (curve {curve_name!r})")
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
@@ -166,8 +180,6 @@ def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dic
     tag = instance.get("tag") or ""
     rows: list[dict[str, Any]] = []
     for item in data:
-        if not isinstance(item, dict):
-            continue
         rows.append(
             {
                 "curve_name": curve.get("name") or curve_name,
@@ -187,7 +199,7 @@ def explode_instance_response(curve_name: str, body: dict[str, Any]) -> list[dic
 
 def explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     """Flatten ``/periods/{curve}/`` response into one row per period."""
-    data = _data_list(body, "periods")
+    data = _object_items(_data_list(body, "periods"), "periods")
     resolution = body.get("resolution") or {}
     unit = body.get("unit")
     denominator = body.get("denominator")
@@ -195,8 +207,6 @@ def explode_periods_response(curve_name: str, body: dict[str, Any]) -> list[dict
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
     for item in data:
-        if not isinstance(item, dict):
-            continue
         rows.append(
             {
                 "curve_name": curve.get("name") or curve_name,
@@ -219,15 +229,13 @@ def explode_ohlc_response(curve_name: str, body: dict[str, Any]) -> list[dict[st
     Hoists every ``product.*`` field to top-level so the framework
     can use them in the composite primary key.
     """
-    data = _data_list(body, "ohlc")
+    data = _object_items(_data_list(body, "ohlc"), "ohlc")
     unit = body.get("unit")
     denominator = body.get("denominator")
     curve = body.get("curve") or {}
     embedded = embedded_curve(curve)
     rows: list[dict[str, Any]] = []
     for item in data:
-        if not isinstance(item, dict):
-            continue
         product = item.get("product") or {}
         missing = [k for k in ("delivery", "front") if product.get(k) in (None, "")]
         if missing:
@@ -283,7 +291,9 @@ def explode_srmc_response(
     # Some simulator corpora pre-flatten the response — fall back to
     # the outer envelope for ``data`` / ``resolution`` when the nested
     # ``timeseries`` block is absent.
-    data_items = _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc")
+    data_items = _object_items(
+        _data_list(inner if isinstance(inner.get("data"), list) else body, "srmc"), "srmc"
+    )
     resolution = (inner.get("resolution") if inner else None) or body.get("resolution") or {}
     unit = (inner.get("unit") if inner else None) or body.get("unit")
     denominator = (inner.get("denominator") if inner else None) or body.get("denominator")
@@ -315,8 +325,6 @@ def explode_srmc_response(
 
     rows: list[dict[str, Any]] = []
     for item in data_items:
-        if not isinstance(item, dict):
-            continue
         rows.append(
             {
                 "curve_name": curve.get("name") or curve_name,

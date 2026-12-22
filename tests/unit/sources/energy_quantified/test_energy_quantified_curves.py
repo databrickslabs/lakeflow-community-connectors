@@ -25,8 +25,11 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
     EnergyQuantifiedLakeflowConnect,
 )
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (
+    explode_instance_response,
     explode_ohlc_response,
+    explode_periods_response,
     explode_srmc_response,
+    explode_timeseries_response,
 )
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
     MAX_INSTANCES_LIMIT,
@@ -313,8 +316,9 @@ def test_latest_offset_returns_end_date_when_it_is_before_today():
         {},
     )
 
-    # Assert
-    assert end == _wrap({"cursor": "2026-05-10", "as_of": INIT_TS})
+    # Assert: a fixed range in the past carries no run stamp, so it is
+    # not read again on later runs.
+    assert end == _wrap({"cursor": "2026-05-10"})
 
 
 # --------------------------------------------------------------------------- #
@@ -747,3 +751,46 @@ def test_srmc_options_at_the_top_level_of_the_body_reach_the_row():
     # Assert
     assert row["efficiency"] == 0.42
     assert row["carbon_emissions"] == 0.36
+
+
+# --------------------------------------------------------------------------- #
+# Data items that are not objects; srmc contract options
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("item", [None, ["2026-05-01", 1.0], "2026-05-01"])
+@pytest.mark.parametrize(
+    ("label", "explode"),
+    [
+        ("timeseries", lambda body: explode_timeseries_response(CURVE, body)),
+        ("periods", lambda body: explode_periods_response(CURVE, body)),
+        ("ohlc", lambda body: explode_ohlc_response(CURVE, body)),
+        ("srmc", lambda body: explode_srmc_response(CURVE, body, {"front": "1"})),
+        ("instances", lambda body: explode_instance_response(CURVE, body)),
+    ],
+)
+def test_a_data_item_that_is_not_an_object_raises(label, explode, item):
+    # Arrange: one good-looking body whose data list holds a non-object.
+    body = {"curve": {"name": CURVE}, "instance": {"issued": INIT_TS}, "data": [item]}
+
+    # Act / Assert: never skipped while the cursor moves past the window.
+    with pytest.raises(RuntimeError, match=label):
+        explode(body)
+
+
+def test_srmc_with_both_front_and_delivery_raises_before_any_request(monkeypatch):
+    # Arrange
+    requests_sent: list = []
+    monkeypatch.setattr(eq_module, "api_get", lambda *a, **_k: requests_sent.append(a))
+    options = {
+        "curve_name": CURVE,
+        "period": "month",
+        "front": "1",
+        "delivery": "2026-07-01",
+        "start_date": "2026-05-10",
+    }
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="front.*delivery"):
+        _make_connector().read_table("srmc", {}, options)
+    assert not requests_sent

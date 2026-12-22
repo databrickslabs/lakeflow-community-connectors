@@ -285,10 +285,12 @@ endpoints:
       fill:              {role: ignore}
       unit:              {role: ignore}
       efficiency:        {role: ignore}
-      carbon_emissions:  {role: ignore}
-      api2_tonne_to_mwh: {role: ignore}
-      gas_therm_to_mwh:  {role: ignore}
-      carbon_tax_area:   {role: ignore}
+      # Query params are hyphenated on the wire (the connector maps the
+      # ``carbon_emissions``-style table options to these names).
+      carbon-emissions:  {role: ignore}
+      api2-tonne-to-mwh: {role: ignore}
+      gas-therm-to-mwh:  {role: ignore}
+      carbon-tax-area:   {role: ignore}
     synthesize_future_records:
       cursor_field: d
       count: 3

@@ -89,8 +89,10 @@ from databricks.labs.community_connector.sources.energy_quantified.energy_quanti
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_utils import (
     RateLimiter,
     api_get,
+    bucket_windows,
     days_ago_iso_date,
     encode_curve_name,
+    frequency_bucket,
     is_date_only,
     parse_bounded_int_option,
     parse_iso_date_or_datetime,
@@ -413,14 +415,17 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     def _end_entry(self, table_name: str, table_options: dict[str, str]) -> dict:
         """A curve's entry once its read reaches the cursor end.
 
-        For the CDC table (``timeseries``) it also records
-        the run (``as_of``, the init time), so each new run re-reads the
-        lookback and ``forward_days`` windows even when the cursor date
-        has not moved; within one run the entry is stable, so
-        ``Trigger.AvailableNow`` still ends.
+        For the CDC table (``timeseries``) whose cursor end is today, it
+        also records the run (``as_of``, the init time), so each new run
+        re-reads the lookback and ``forward_days`` windows even when the
+        cursor date has not moved; within one run the entry is stable, so
+        ``Trigger.AvailableNow`` still ends.  An ``end_date`` in the past
+        is a fixed range that no longer changes, so its finished entry is
+        the same on every run and nothing is read again.
         """
-        entry = {"cursor": self._cursor_end(table_options)}
-        if table_name in LOOKBACK_TABLES:
+        cursor_end = self._cursor_end(table_options)
+        entry = {"cursor": cursor_end}
+        if table_name in LOOKBACK_TABLES and cursor_end == self._init_date:
             entry["as_of"] = self._init_ts
         return entry
 
@@ -514,6 +519,13 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         ``lookback_days`` when ``start`` is a saved cursor of a CDC
         table.  When ``end`` is the init date, the ``forward_days``
         windows after it follow (``timeseries``).
+
+        With a ``timeseries`` ``frequency`` coarser than a day, the API
+        returns one row per bucket keyed by its start, and a request
+        that begins or ends inside a bucket returns a partial aggregate
+        under that key.  So the start (after the lookback) moves back to
+        its bucket start and every window edge is a bucket start, which
+        also joins the ``forward_days`` windows to the ones before them.
         """
         partition_days = parse_bounded_int_option(
             table_options, "partition_days", DEFAULT_PARTITION_DAYS, minimum=1
@@ -523,6 +535,12 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
                 table_options, "lookback_days", DEFAULT_LOOKBACK_DAYS, minimum=0
             )
             start = _subtract_days_iso_date(start, lookback)
+        bucket = (
+            frequency_bucket(table_options.get("frequency")) if table_name == "timeseries" else None
+        )
+        if bucket is not None:
+            data_end = self._data_end(table_name, table_options) if end == self._init_date else end
+            return bucket_windows(start, data_end, partition_days, bucket)
         windows = _split_date_range_into_partitions(start, end, partition_days)
         if end == self._init_date:
             data_end = self._data_end(table_name, table_options)
@@ -1122,8 +1140,6 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         terminal = self._end_entry(table_name, table_options)
         if since and (since > cursor_end or saved == terminal):
             return [], saved
-        if since == cursor_end and table_name not in LOOKBACK_TABLES:
-            return [], saved
         start = since or self._resolve_range_start_date(table_options)
         if not since and start >= cursor_end:
             return [], None
@@ -1231,6 +1247,11 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
         if "front" not in table_options and "delivery" not in table_options:
             raise ValueError(
                 "Table 'srmc' requires either table_options['front'] or table_options['delivery']"
+            )
+        if "front" in table_options and "delivery" in table_options:
+            raise ValueError(
+                "Table 'srmc' takes either table_options['front'] or table_options['delivery'], "
+                "not both: they select different contracts"
             )
 
         params: dict[str, Any] = {"begin": begin, "end": end, "period": period}
