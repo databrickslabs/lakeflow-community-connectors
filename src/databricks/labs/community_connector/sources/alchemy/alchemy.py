@@ -55,7 +55,6 @@ from databricks.labs.community_connector.sources.alchemy.alchemy_utils import (
     parse_csv_option,
     parse_max_records,
     parse_int_option,
-    parse_networks,
     require_option,
     scrub_key,
 )
@@ -222,10 +221,10 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         addresses         — required for token_prices_by_address;
                             ``network:address`` pairs, comma-separated.
         symbol / contract_address
-                           — for token_prices_historical: one is required
-                             (``ValueError`` otherwise); ``symbol`` wins if
-                             both are set.  ``contract_address`` is looked
-                             up on the connection-level ``network``.
+                           — for token_prices_historical: exactly one is
+                             required (``ValueError`` if neither or both
+                             are set).  ``contract_address`` is looked up
+                             on the connection-level ``network``.
         start_time / end_time
                            — for token_prices_historical; ``start_time``
                              also bounds the first wallet_transfers sync.
@@ -504,7 +503,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """Shared reader for the two Portfolio token endpoints (snapshot)."""
         wallet = require_option(table_options, "wallet_address", table_name)
         body: dict[str, Any] = {
-            "addresses": [{"address": wallet, "networks": parse_networks(self._default_network)}],
+            "addresses": [{"address": wallet, "networks": [self._default_network]}],
             **flags,
         }
         records: list[dict] = []
@@ -522,7 +521,7 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         wallet = require_option(table_options, "wallet_address", "nft_collections_by_wallet")
-        networks = parse_networks(self._default_network)
+        networks = [self._default_network]
         body: dict[str, Any] = {
             "addresses": [{"address": wallet, "networks": networks}],
             "withMetadata": True,
@@ -569,6 +568,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             "order": "asc",
             "maxCount": parse_int_option(table_options, "page_size", TRANSFERS_DEFAULT_PAGE_SIZE),
             "toTimestamp": self._init_ts,
+            # Alchemy's default (true) drops zero-value external, internal
+            # and erc20 transfers; the table holds every transfer.
+            "excludeZeroValue": False,
         }
         start_time = (table_options.get("start_time") or "").strip() or None
         if start_time and _parse_iso(start_time) is None:
@@ -889,12 +891,13 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self, wallet: str, network: str, table_options: dict[str, str]
     ) -> Iterator[dict]:
         url = self._nft_v3_url("nfts_by_wallet", network)
+        page_size = _nfts_page_size(table_options)
         page_key: str | None = None
         while True:
             params: dict[str, Any] = {
                 "owner": wallet,
                 "withMetadata": "true",
-                "pageSize": _nfts_page_size(table_options),
+                "pageSize": page_size,
             }
             if page_key:
                 params["pageKey"] = page_key
@@ -940,9 +943,9 @@ class AlchemyLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         )
         rec = normalise_nft_record(dict(body))
         rec["network"] = network
-        # Ensure ``contract`` shape is consistent (sometimes empty
-        # contracts come back as just an address string).
-        if rec.get("contract") is None and contract:
+        # A response without a ``contract`` block gets the requested
+        # address, so the shape stays consistent.
+        if rec.get("contract") is None:
             rec["contract"] = {"address": contract}
         # ``contract_address`` is part of the primary key; never leave it null.
         if not rec.get("contract_address"):

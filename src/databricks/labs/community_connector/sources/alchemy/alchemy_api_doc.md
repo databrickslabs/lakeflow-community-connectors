@@ -469,7 +469,7 @@ POST https://api.g.alchemy.com/data/v1/{apiKey}/transfers/by-address
 | `toTimestamp` | string (ISO 8601) | No | now | **Inclusive** upper bound |
 | `order` | string | No | `desc` | `asc` / `desc`, by `blockTimestamp` (tie order unspecified) |
 | `contractAddresses` | array | No | — | Restrict token / NFT categories to these contracts |
-| `excludeZeroValue` | boolean | No | `true` | Drops zero-value `external`, `internal`, `erc20` |
+| `excludeZeroValue` | boolean | No | `true` | Drops zero-value `external`, `internal`, `erc20`. The connector sends `false`, so zero-value transfers (for example a contract call that sends 0 ETH) are rows too |
 | `maxCount` | integer | No | 100 | Page size (no documented maximum) |
 | `pageKey` | string | No | — | Opaque cursor from the previous response |
 

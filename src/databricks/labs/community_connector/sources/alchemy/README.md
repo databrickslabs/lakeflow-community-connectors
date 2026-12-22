@@ -55,7 +55,7 @@ The connector exposes **11 tables** grouped by API family. Every table requires 
 | `tokens_by_wallet` | Fungible token balances (native + ERC-20 + SPL) enriched with metadata and current USD prices per wallet. | `(address, network, tokenAddress)` | — | snapshot |
 | `token_balances_by_wallet` | Raw on-chain fungible token balances per wallet. No metadata or price enrichment — cheaper than `tokens_by_wallet`. | `(address, network, tokenAddress)` | — | snapshot |
 | `nft_collections_by_wallet` | NFT collections (contracts) held per wallet, with OpenSea metadata. One row per (wallet, network, contract). | `(address, network, contract_address)` | — | snapshot |
-| `wallet_transfers` | Every transfer in or out of a wallet — native (external / internal), ERC-20, ERC-721, ERC-1155 — from Alchemy's Transfers By Wallet API (**beta**). One row per transfer, with token amounts under `fungible` and NFT tokens under `nfts`. | `(network, uniqueId)` | `blockTimestamp` | append |
+| `wallet_transfers` | Every transfer in or out of a wallet — native (external / internal), ERC-20, ERC-721, ERC-1155 — from Alchemy's Transfers By Wallet API (**beta**). One row per transfer, including zero-value transfers (the connector sends `excludeZeroValue: false`), with token amounts under `fungible` and NFT tokens under `nfts`. | `(network, uniqueId)` | `blockTimestamp` | append |
 
 Notes:
 - `tokens_by_wallet` and `token_balances_by_wallet` rewrite `tokenAddress` from `null` to the literal `"NATIVE"` so the primary key stays non-null for native tokens (ETH, MATIC, etc.).

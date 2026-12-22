@@ -206,17 +206,6 @@ def parse_max_records(table_options: dict[str, str]) -> int | None:
     return parse_int_option(table_options, "max_records_per_batch", 0)
 
 
-def parse_networks(default_network: str) -> list[str]:
-    """Return the list of networks the connector will hit for one call.
-
-    ``network`` is a connection-level parameter on this connector —
-    Databricks strips any table-level override before the framework
-    hands us ``table_options`` — so the list is always a single
-    element: the connection-level default.
-    """
-    return [default_network]
-
-
 def parse_csv_option(table_options: dict[str, str], key: str) -> list[str]:
     """Parse a comma-separated option (e.g. ``symbols=ETH,BTC``)."""
     raw = table_options.get(key, "")
