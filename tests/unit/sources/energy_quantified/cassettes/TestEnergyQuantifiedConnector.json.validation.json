@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generated_at": "2026-12-21T20:02:25.920030Z",
+  "generated_at": "2026-12-22T08:19:01.005910Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/api/instances/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-14+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-21+20%3A02%3A08%2B00%3A00",
+      "sample_url": "https://app.energyquantified.com/api/instances/AL%3EXK%20Exchange%20Day-Ahead%20Schedule%20MWh%2Fh%20H%20Forecast/?limit=5&issued-at-earliest=2026-12-15+00%3A00%3A00%2B00%3A00&timezone=UTC&issued-at-latest=2026-12-22+08%3A18%3A47%2B00%3A00",
       "status": "validated",
-      "calls": 17,
-      "matched": 17,
+      "calls": 15,
+      "matched": 15,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -27,7 +27,7 @@
     {
       "method": "GET",
       "spec_path": "/api/ohlc/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/ohlc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/?begin=2026-12-01&end=2026-12-08&period=month&front=1",
+      "sample_url": "https://app.energyquantified.com/api/ohlc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/?begin=2026-12-02&end=2026-12-09&period=month&front=1",
       "status": "validated",
       "calls": 10,
       "matched": 10,
@@ -49,7 +49,7 @@
     {
       "method": "GET",
       "spec_path": "/api/srmc/{curve_name}/timeseries/",
-      "sample_url": "https://app.energyquantified.com/api/srmc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/timeseries/?begin=2026-12-01&end=2026-12-21&period=month&front=1",
+      "sample_url": "https://app.energyquantified.com/api/srmc/Futures%20Coal%20API-2%20USD%2Ft%20ICE%20OHLC/timeseries/?begin=2026-12-02&end=2026-12-22&period=month&front=1",
       "status": "validated",
       "calls": 2,
       "matched": 2,
@@ -60,7 +60,7 @@
     {
       "method": "GET",
       "spec_path": "/api/timeseries/{curve_name}/",
-      "sample_url": "https://app.energyquantified.com/api/timeseries/AL%3EXK%20Exchange%20Day-Ahead%20Capacity%20MW%20H%20Actual/?begin=2026-12-18&end=2026-12-21&timezone=UTC",
+      "sample_url": "https://app.energyquantified.com/api/timeseries/AL%3EXK%20Exchange%20Day-Ahead%20Capacity%20MW%20H%20Actual/?begin=2026-12-19&end=2026-12-22&timezone=UTC",
       "status": "validated",
       "calls": 8,
       "matched": 8,
