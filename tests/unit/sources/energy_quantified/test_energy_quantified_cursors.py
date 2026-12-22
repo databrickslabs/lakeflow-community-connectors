@@ -9,12 +9,19 @@ from ``test_energy_quantified_paging``.
 """
 
 import pytest
+import requests
 
 from databricks.labs.community_connector.sources.energy_quantified import (
     energy_quantified as eq_module,
 )
+from databricks.labs.community_connector.sources.energy_quantified import (
+    energy_quantified_utils as eq_utils,
+)
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified import (
     EnergyQuantifiedLakeflowConnect,
+)
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
+    RANGE_TABLE_TIME_FIELDS,
 )
 from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     CURVE,
@@ -379,10 +386,6 @@ def test_lookback_applies_from_a_saved_cursor_only():
 
 def test_range_fetchers_cover_exactly_the_range_tables():
     # Arrange
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
-        RANGE_TABLE_TIME_FIELDS,
-    )
-
     # Act / Assert: the dispatch map and the range-table list stay in step.
     connector = _make_connector()
     for table in RANGE_TABLE_TIME_FIELDS:
@@ -393,11 +396,6 @@ def test_range_fetchers_cover_exactly_the_range_tables():
 
 def test_retry_warning_names_the_url(monkeypatch, caplog):
     # Arrange
-    from databricks.labs.community_connector.sources.energy_quantified import (  # pylint: disable=import-outside-toplevel
-        energy_quantified_utils as eq_utils,
-    )
-    import requests  # pylint: disable=import-outside-toplevel
-
     ok = requests.Response()
     ok.status_code = 200
     ok._content = b"[]"  # pylint: disable=protected-access

@@ -805,7 +805,8 @@ def register_lakeflow_source(spark):
         # Because EQ allows nullable ``end`` we fall back to (curve_name,
         # begin) as the effective PK and surface ``end`` as a regular
         # nullable column.  ``capacity`` is populated for outage curves
-        # only.  ``fetched_at`` is the UTC time the connector read the row.
+        # only.  There is no read-time column: ``periods`` is a snapshot, and
+        # a time set on every read would make every row look changed each run.
         "periods": StructType(
             [
                 StructField("curve_name", StringType(), False),
@@ -817,7 +818,6 @@ def register_lakeflow_source(spark):
                 StructField("denominator", StringType(), True),
                 StructField("timezone", StringType(), True),
                 StructField("curve", EMBEDDED_CURVE_STRUCT, True),
-                StructField("fetched_at", StringType(), False),
             ]
         ),
         # ---- /ohlc/{curve_name}/ ----
@@ -1733,7 +1733,7 @@ def register_lakeflow_source(spark):
 
     def require_option(table_options: dict[str, str], key: str, table_name: str) -> str:
         """Return a required table option, raising ``ValueError`` if missing."""
-        value = table_options.get(key)
+        value = (table_options.get(key) or "").strip()
         if not value:
             raise ValueError(f"Table '{table_name}' requires table_options['{key}']")
         return value
@@ -2352,14 +2352,20 @@ def register_lakeflow_source(spark):
 
             ``start_date`` is required: with the 30-day default, each run
             would replace the table with the last 30 days and delete every
-            period that ended before them.
+            period that ended before them.  For the same reason a range with
+            no days (``start_date`` in the future, or an ``end_date`` at or
+            before it) raises instead of reading an empty snapshot.
             """
             curves = resolve_curve_names(table_options, "periods")
             require_option(table_options, "start_date", "periods")
             start = self._resolve_range_start_date(table_options)
             end = self._periods_end(table_options)
             if start >= end:
-                return iter(()), {}
+                raise ValueError(
+                    f"Table 'periods' has start_date {start!r} at or after the end of the "
+                    f"read {end!r} (end_date, or today plus forward_days); a snapshot with "
+                    "no rows would empty the table"
+                )
             return self._iter_periods(curves, table_options, start, end), {}
 
         def _iter_periods(
@@ -2530,14 +2536,15 @@ def register_lakeflow_source(spark):
             resume_upper = start_offset.get("next_upper")
             saved_top = start_offset.get("window_top")
             # A capped walk resumes inside its saved window.  A finished
-            # window keeps its top too: if this instance's init time is not
-            # past it, there is nothing new to read, so return at once.
+            # window keeps its top too: if this run's init time is not past
+            # it, there is nothing new to read, so return at once.
             window_top = saved_top if resume_upper is not None and saved_top else self._init_ts
             since_dt = _parse_issued(since)
             top_dt = _parse_issued(window_top)
-            if since_dt is None or top_dt is None:
+            saved_top_dt = _parse_issued(saved_top) if saved_top else None
+            if since_dt is None or top_dt is None or (saved_top and saved_top_dt is None):
                 raise ValueError(f"Invalid instances offset: {start_offset!r}")
-            if resume_upper is None and saved_top and _parse_issued(saved_top) >= top_dt:
+            if resume_upper is None and saved_top_dt is not None and saved_top_dt >= top_dt:
                 return [], start_offset
             marks = _parse_marks(start_offset.get("tags"))
             if resume_upper is None and since_dt >= top_dt:
@@ -2572,7 +2579,8 @@ def register_lakeflow_source(spark):
                 start_offset,
                 since_dt,
                 _merge_marks(marks, highs),
-                (walk.records, window_top),
+                records=walk.records,
+                window_top=window_top,
                 max_age=timedelta(days=self._tag_max_age_days(table_options)),
             )
 
@@ -2587,8 +2595,9 @@ def register_lakeflow_source(spark):
             start_offset: dict,
             since_dt: datetime,
             new_marks: dict[str, datetime],
-            read: tuple[list[dict], str],
             *,
+            records: list[dict],
+            window_top: str,
             max_age: timedelta,
         ) -> tuple[list[dict], dict]:
             """Advance the per-tag marks once a whole window has been read.
@@ -2608,13 +2617,12 @@ def register_lakeflow_source(spark):
             emitted again; it is dropped once the floor passes it.  If such a
             tag comes back, it is read from its mark (or the floor) onward.
 
-            ``read`` is the walk's rows and the window's top.  The top is
-            kept in the offset, so the next call of the same run returns at
+            ``records`` are the walk's rows and ``window_top`` the window's
+            top.  The top is kept in the offset, so the next call of the same run returns at
             once instead of walking the window again.  When the walk found
             nothing new, the offset is returned unchanged, so a run with no
             new instances does not move the offset.
             """
-            records, window_top = read
             if new_marks:
                 newest = max(new_marks.values())
                 fresh = [m for m in new_marks.values() if m >= newest - max_age]
@@ -3003,10 +3011,7 @@ def register_lakeflow_source(spark):
                 rate_limiter=self._rate_limiter,
                 params=params,
             )
-            fetched_at = to_iso_datetime(datetime.now(timezone.utc))
-            return [
-                {**row, "fetched_at": fetched_at} for row in explode_periods_response(curve_name, body)
-            ]
+            return explode_periods_response(curve_name, body)
 
         # ------------------------------------------------------------------ #
         # Param / date resolution helpers

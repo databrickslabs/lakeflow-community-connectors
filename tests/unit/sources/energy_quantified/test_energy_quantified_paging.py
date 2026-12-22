@@ -53,10 +53,10 @@ def _make_connector() -> EnergyQuantifiedLakeflowConnect:
 
 
 def _next_run_connector() -> EnergyQuantifiedLakeflowConnect:
-    """A connector for the next run: a fresh instance with a later init time.
+    """A connector for the next run: a fresh connector with a later init time.
 
-    A finished ``instances`` window keeps its top, and the same instance
-    does not walk it again, so a later sync needs a later init time.
+    A finished ``instances`` window keeps its top, and the same run does
+    not walk it again, so a later sync needs a later init time.
     """
     connector = _make_connector()
     connector._init_ts = NEXT_RUN_TS  # pylint: disable=protected-access
@@ -310,7 +310,7 @@ def test_instances_with_an_unparseable_issued_raises(monkeypatch):
         _make_connector().read_table("instances", {}, options)
 
 
-def test_instances_finished_window_is_not_walked_again_by_the_same_instance(monkeypatch):
+def test_instances_finished_window_is_not_walked_again_by_the_same_run(monkeypatch):
     # Arrange
     fake = FakeInstancesApi(_seven_hourly_instances())
     monkeypatch.setattr(eq_module, "api_get", fake)
@@ -330,6 +330,20 @@ def test_instances_finished_window_is_not_walked_again_by_the_same_instance(monk
     assert "next_upper" not in _entry(offset)
     assert list(again_rows) == [] and again_offset == offset
     assert len(fake.calls) == calls_after_first
+
+
+def test_instances_offset_with_an_unparseable_window_top_raises(monkeypatch):
+    # Arrange
+    fake = FakeInstancesApi(_seven_hourly_instances())
+    monkeypatch.setattr(eq_module, "api_get", fake)
+    offset = _wrap({"issued": "2026-05-01 00:00:00+00:00", "tags": {}, "window_top": "not a time"})
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="Invalid instances offset"):
+        _make_connector().read_table(
+            "instances", offset, {"curve_name": CURVE, "start_date": "2026-05-01"}
+        )
+    assert not fake.calls
 
 
 def test_instances_finished_window_is_read_again_by_a_later_run(monkeypatch):

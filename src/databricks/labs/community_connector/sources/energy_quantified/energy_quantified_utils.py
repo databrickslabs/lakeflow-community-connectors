@@ -357,7 +357,7 @@ def resolve_curve_names(table_options: dict[str, str], table_name: str) -> list[
 
 def require_option(table_options: dict[str, str], key: str, table_name: str) -> str:
     """Return a required table option, raising ``ValueError`` if missing."""
-    value = table_options.get(key)
+    value = (table_options.get(key) or "").strip()
     if not value:
         raise ValueError(f"Table '{table_name}' requires table_options['{key}']")
     return value

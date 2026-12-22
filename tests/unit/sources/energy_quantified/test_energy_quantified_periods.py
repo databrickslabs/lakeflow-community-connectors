@@ -123,20 +123,40 @@ def test_periods_end_follows_end_date_and_forward_days(monkeypatch, extra, expec
     assert fake.calls[0][1]["end"] == expected_end
 
 
-def test_periods_with_start_date_at_the_end_makes_no_request(monkeypatch):
-    # Arrange
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"start_date": "2099-06-01"},
+        {"start_date": INIT_DATE},
+        {"start_date": "2024-01-01", "end_date": "2023-06-01"},
+        {"start_date": "2024-01-01", "end_date": "2024-01-01"},
+    ],
+)
+def test_periods_with_an_empty_range_raises_without_a_request(monkeypatch, extra):
+    # Arrange: ``periods`` is a snapshot, so an empty read would empty the
+    # table and delete every period it held.
     fake = FakePeriodsApi()
     monkeypatch.setattr(eq_module, "api_get", fake)
 
-    # Act
-    records, offset = _make_connector().read_table(
-        "periods", {}, {"curve_name": CURVE, "start_date": INIT_DATE}
-    )
-
-    # Assert
-    assert not list(records)
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_date"):
+        records, _ = _make_connector().read_table("periods", {}, {"curve_name": CURVE, **extra})
+        list(records)
     assert not fake.calls
-    assert offset == {}
+
+
+def test_periods_with_a_blank_start_date_raises(monkeypatch):
+    # Arrange: a blank value would otherwise fall back to the 30-day default.
+    fake = FakePeriodsApi()
+    monkeypatch.setattr(eq_module, "api_get", fake)
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="start_date"):
+        records, _ = _make_connector().read_table(
+            "periods", {}, {"curve_name": CURVE, "start_date": "  "}
+        )
+        list(records)
+    assert not fake.calls
 
 
 @pytest.mark.parametrize("body", [[], {"data": None}])

@@ -456,7 +456,8 @@ Some curves include a `capacity` field per period (for outage data):
 | `value` | double | `data[].v` |
 | `capacity` | double / null | Installed capacity (outage curves only) |
 | `unit` | string | From top-level `unit` |
-| `fetched_at` | timestamp (UTC) | Added by the connector, not the API: when the row was read. |
+
+The connector adds no read-time column: `periods` is a snapshot, and a time set on every read would make every row look changed on each run.
 
 ### Primary Key
 `(curve_name, begin)` — `end` is nullable for open-ended periods (e.g. ongoing outages) so it's deliberately not part of the PK; the connector's `TABLE_METADATA["periods"]["primary_keys"]` reflects this.
@@ -468,7 +469,7 @@ None. The API cuts each period at the request's `begin` and `end`: a period that
 `snapshot` — each run reads every curve from `start_date` to today (or an earlier `end_date`, or `forward_days` after today) in one request and replaces the table, so revised periods (especially outage data) are picked up on the next run. Periods are cut only at `start_date` and at the end of the read. `start_date` is required for this table: with a rolling default, each run would delete every period that ended before the window.
 
 ### Required `table_options`
-`curve_name` (string) — must be a curve with `curve_type=PERIOD` — or `curve_names` (a JSON list of such curves).
+`curve_name` (string) — must be a curve with `curve_type=PERIOD` — or `curve_names` (a JSON list of such curves), and `start_date` (the first day of the snapshot; it must be before the end of the read).
 
 ### Example Request
 ```

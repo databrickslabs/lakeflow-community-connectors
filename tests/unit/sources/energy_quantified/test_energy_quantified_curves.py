@@ -24,6 +24,14 @@ from databricks.labs.community_connector.sources.energy_quantified import (
 from databricks.labs.community_connector.sources.energy_quantified.energy_quantified import (
     EnergyQuantifiedLakeflowConnect,
 )
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (
+    explode_ohlc_response,
+    explode_srmc_response,
+)
+from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (
+    MAX_INSTANCES_LIMIT,
+)
+from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 from tests.unit.sources.energy_quantified.test_energy_quantified_paging import (
     CURVE,
     INIT_DATE,
@@ -400,10 +408,6 @@ def test_every_option_the_code_reads_is_in_the_allowlist():
 
 def test_a_batch_read_of_instances_reads_past_the_batch_limit(monkeypatch):
     # Arrange: five instances of 2 rows each; a batch limit of 2 rows.
-    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
-        read_whole_table,
-    )
-
     published = [_instance(f"2026-05-{day:02d} 06:00:00+00:00") for day in range(10, 15)]
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
     options = {"curve_name": CURVE, "start_date": "2026-05-01", "max_records_per_batch": "2"}
@@ -554,10 +558,6 @@ def test_an_empty_range_window_is_still_read_as_empty(monkeypatch):
 
 def test_more_tags_than_one_request_returns_at_one_issue_time_raises(monkeypatch):
     # Arrange: 25 tags (the API maximum) at one issue time.
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
-        MAX_INSTANCES_LIMIT,
-    )
-
     published = [
         _instance("2026-05-17 00:00:00+00:00", tag=f"t{i}") for i in range(MAX_INSTANCES_LIMIT)
     ]
@@ -586,10 +586,6 @@ def test_tags_past_the_page_edge_are_read_by_the_probe(monkeypatch):
 
 def test_one_tag_short_of_the_api_maximum_at_one_issue_time_is_read(monkeypatch):
     # Arrange: 24 tags (one below the API maximum) at one issue time.
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_schemas import (  # pylint: disable=import-outside-toplevel,line-too-long
-        MAX_INSTANCES_LIMIT,
-    )
-
     tags = [f"t{i:02d}" for i in range(MAX_INSTANCES_LIMIT - 1)]
     published = [_instance("2026-05-17 00:00:00+00:00", tag=t) for t in tags]
     monkeypatch.setattr(eq_module, "api_get", FakeInstancesApi(published))
@@ -658,10 +654,6 @@ def test_only_yyyy_mm_dd_counts_as_a_date(value, ok):
 
 def test_an_ohlc_product_without_delivery_raises():
     # Arrange
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
-        explode_ohlc_response,
-    )
-
     body = {"data": [{"product": {"traded_at": "2026-05-01", "period": "month", "front": 1}}]}
 
     # Act / Assert: a null key column would make the framework drop the row.
@@ -720,10 +712,6 @@ def test_a_non_utc_timezone_keeps_the_hours_before_local_midnight(monkeypatch):
 
 def test_an_ohlc_product_without_front_raises():
     # Arrange
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
-        explode_ohlc_response,
-    )
-
     body = {"data": [{"product": {"traded_at": "2026-05-01", "period": "month", "delivery": "2026-06-01"}}]}
 
     # Act / Assert
@@ -733,10 +721,6 @@ def test_an_ohlc_product_without_front_raises():
 
 def test_the_srmc_key_follows_a_delivery_query_even_when_a_front_is_returned():
     # Arrange
-    from databricks.labs.community_connector.sources.energy_quantified.energy_quantified_responses import (  # pylint: disable=import-outside-toplevel,line-too-long
-        explode_srmc_response,
-    )
-
     body = {
         "contract": {"period": "month", "front": 3, "delivery": "2027-03-01"},
         "data": [{"date": "2026-12-01", "value": 1.0}],
@@ -747,3 +731,19 @@ def test_the_srmc_key_follows_a_delivery_query_even_when_a_front_is_returned():
 
     # Assert: stable as the contract rolls from front 3 to front 2.
     assert row["contract_key"] == "delivery:2027-03-01"
+
+
+def test_srmc_options_at_the_top_level_of_the_body_reach_the_row():
+    # Arrange: the live shape; the simulator corpus nests them instead.
+    body = {
+        "contract": {"period": "month", "front": 1},
+        "srmc_options": {"efficiency": 0.42, "carbon_emissions": 0.36},
+        "data": [{"d": "2026-12-01", "v": 61.5}],
+    }
+
+    # Act
+    (row,) = explode_srmc_response(CURVE, body, {"period": "month", "front": "1"})
+
+    # Assert
+    assert row["efficiency"] == 0.42
+    assert row["carbon_emissions"] == 0.36

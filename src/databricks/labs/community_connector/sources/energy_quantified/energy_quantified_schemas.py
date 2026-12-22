@@ -161,7 +161,8 @@ TABLE_SCHEMAS: dict[str, StructType] = {
     # Because EQ allows nullable ``end`` we fall back to (curve_name,
     # begin) as the effective PK and surface ``end`` as a regular
     # nullable column.  ``capacity`` is populated for outage curves
-    # only.  ``fetched_at`` is the UTC time the connector read the row.
+    # only.  There is no read-time column: ``periods`` is a snapshot, and
+    # a time set on every read would make every row look changed each run.
     "periods": StructType(
         [
             StructField("curve_name", StringType(), False),
@@ -173,7 +174,6 @@ TABLE_SCHEMAS: dict[str, StructType] = {
             StructField("denominator", StringType(), True),
             StructField("timezone", StringType(), True),
             StructField("curve", EMBEDDED_CURVE_STRUCT, True),
-            StructField("fetched_at", StringType(), False),
         ]
     ),
     # ---- /ohlc/{curve_name}/ ----

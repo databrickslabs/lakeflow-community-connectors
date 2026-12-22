@@ -217,12 +217,13 @@ def test_timeseries_value_with_local_offset_before_cap_is_kept(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# periods: every row records when it was read
+# periods: rows carry no read time
 # --------------------------------------------------------------------------- #
 
 
-def test_periods_rows_carry_fetched_at(monkeypatch):
-    # Arrange
+def test_periods_rows_carry_no_fetched_at(monkeypatch):
+    # Arrange: ``periods`` is a snapshot; a read time on every row would
+    # make every stored period look changed on every run.
     body = {"curve": {"name": CURVE}, "data": [{"begin": "2026-05-01", "end": None, "v": 1.0}]}
     monkeypatch.setattr(eq_module, "api_get", lambda *a, **k: body)
 
@@ -233,9 +234,8 @@ def test_periods_rows_carry_fetched_at(monkeypatch):
 
     # Assert
     assert TABLE_METADATA["periods"]["ingestion_type"] == "snapshot"
-    assert "fetched_at" in TABLE_SCHEMAS["periods"].fieldNames()
-    assert rows[0]["fetched_at"]
-    assert eq_utils.parse_iso_date_or_datetime(rows[0]["fetched_at"]) is not None
+    assert "fetched_at" not in TABLE_SCHEMAS["periods"].fieldNames()
+    assert "fetched_at" not in rows[0]
 
 
 # --------------------------------------------------------------------------- #
