@@ -155,3 +155,35 @@ def test_infer_schema_reports_partition_path(monkeypatch, tmp_path):
             date_partition="2024.01.01",
             runtime_config=PyKxRuntimeConfig(license_directory="/tmp/lic"),
         )
+
+
+@pytest.mark.parametrize(
+    ("type_char", "spark_type"),
+    [
+        ("J", "ArrayType(LongType)"),
+        ("F", "ArrayType(DoubleType)"),
+        ("I", "ArrayType(IntegerType)"),
+        ("P", "ArrayType(TimestampType)"),
+        ("D", "ArrayType(StringType)"),
+        ("N", "ArrayType(LongType)"),
+        ("S", "ArrayType(StringType)"),
+        ("C", "StringType"),
+        (" ", "StringType"),
+    ],
+)
+def test_nested_columns_map_to_arrays_of_their_element_type(type_char, spark_type):
+    assert _map_meta_type_char(type_char) == spark_type
+
+
+def test_spark_schema_builds_array_fields():
+    from pyspark.sql.types import ArrayType, DoubleType, LongType
+
+    schema = columns_to_spark_schema(
+        [
+            {"name": "sizes", "spark_type": "ArrayType(LongType)"},
+            {"name": "prices", "spark_type": "ArrayType(DoubleType)"},
+        ]
+    )
+
+    assert schema["sizes"].dataType == ArrayType(LongType(), containsNull=True)
+    assert schema["prices"].dataType == ArrayType(DoubleType(), containsNull=True)

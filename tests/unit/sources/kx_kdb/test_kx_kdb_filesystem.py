@@ -237,3 +237,39 @@ def test_partition_last_modified_is_the_newest_file_time(tmp_path):
 
     assert filesystem.partition_last_modified(entries) == 2_000
     assert filesystem.partition_last_modified({}) == 0.0
+
+
+def test_a_listed_date_that_disappears_raises_instead_of_reading_as_empty(tmp_path):
+    (tmp_path / "sym").write_text("")
+    for date in ("2024.01.01", "2024.01.02", "2024.01.03"):
+        (tmp_path / date / "TRADES").mkdir(parents=True)
+    assert discover_table_partitions(str(tmp_path), "trades")[1] == "2024.01.02"
+
+    (tmp_path / "2024.01.02" / "TRADES").rmdir()
+    (tmp_path / "2024.01.02").rmdir()
+
+    with pytest.raises(FileNotFoundError, match=r"2024\.01\.02 was listed but no longer exists"):
+        filesystem.scan_partition_table(str(tmp_path), "2024.01.02", "TRADES")
+    with pytest.raises(FileNotFoundError, match="was listed"):
+        filesystem.table_partition_exists(str(tmp_path), "2024.01.02", "TRADES")
+
+
+def test_table_listing_ignores_a_date_that_disappears(tmp_path):
+    (tmp_path / "sym").write_text("")
+    (tmp_path / "2024.01.01" / "TRADES").mkdir(parents=True)
+
+    assert filesystem._scan_child_directories(str(tmp_path / "2024.01.09"), missing_ok=True) == []
+
+
+def test_a_removed_newest_date_is_discovered_again(monkeypatch, tmp_path):
+    (tmp_path / "sym").write_text("")
+    for date in ("2024.01.01", "2024.01.02", "2024.01.03"):
+        (tmp_path / date / "TRADES").mkdir(parents=True)
+    assert filesystem.latest_table_partition(str(tmp_path), "trades") == "2024.01.03"
+
+    (tmp_path / "2024.01.03" / "TRADES").rmdir()
+    (tmp_path / "2024.01.03").rmdir()
+    # Expire the cached listings; the table discovery itself is kept as ``known``.
+    monkeypatch.setattr(filesystem._DISCOVERY_CACHE, "_is_fresh", lambda _created: False)
+
+    assert filesystem.latest_table_partition(str(tmp_path), "trades") == "2024.01.02"

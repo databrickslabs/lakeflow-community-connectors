@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from databricks.labs.community_connector.sources.kx_kdb import sym_reader
+from databricks.labs.community_connector.sources.kx_kdb.conversion import column_coercer, iter_records
 from databricks.labs.community_connector.sources.kx_kdb.runtime import PyKxRuntimeConfig
 from databricks.labs.community_connector.sources.kx_kdb.sym_reader import (
     probe_partition_shape,
@@ -50,6 +52,7 @@ class _FakeKx:
         sym_count=100,
         sym_indexes=None,
         types=None,
+        nested_row_types=None,
     ):
         self.columns = columns
         self.dot_d = list(columns) if dot_d is None else dot_d
@@ -57,6 +60,7 @@ class _FakeKx:
         self.sym_count = sym_count
         self.sym_indexes = sym_indexes or {}
         self.types = {**_COLUMN_TYPES, **(types or {})}
+        self.nested_row_types = nested_row_types or {}
         self.mapped_names: list[str] = []
         self.calls: list[tuple[str, tuple]] = []
 
@@ -85,6 +89,9 @@ class _FakeKx:
             return [self.types[name] for name in self.mapped_names]
         if query == sym_reader._MAPPED_COUNTS_Q:
             return [len(column) for column in args[0]]
+        if query == sym_reader._NESTED_ROW_TYPES_Q:
+            name = next(n for n, column in self.columns.items() if column is args[0])
+            return self.nested_row_types.get(name, [])
         if query == sym_reader._READ_ROWS_Q:
             mapped, offset, size = args
             return [column[offset : offset + size] for column in mapped]
@@ -435,12 +442,45 @@ def test_probe_reports_absent_partitions_missing_dot_d_and_recent_files(tmp_path
     assert _probe(tmp_path, min_age_seconds=600).recent
 
 
-def test_probe_handles_an_empty_table(tmp_path):
+def test_probe_treats_a_dot_d_without_names_as_incomplete(tmp_path):
     _q_partition(tmp_path, {}, dot_d=[])
 
     shape = _probe(tmp_path)
 
-    assert (shape.complete, shape.row_count) == (True, 0)
+    assert (shape.present, shape.complete) == (True, False)
+    assert "lists no columns" in shape.reason
+
+
+@pytest.mark.parametrize(
+    "dot_d",
+    [
+        b"\xff\x01\x0b\x00\x02\x00\x00\x00",  # header only, declares 2 names
+        b"\xff\x01\x0b\x00\x00\x00",  # cut inside the header
+    ],
+)
+def test_probe_treats_a_dot_d_cut_at_or_inside_its_header_as_incomplete(tmp_path, dot_d):
+    partition = _q_partition(tmp_path, {"time": _q_vector(12, 8, 5)})
+    (partition / ".d").write_bytes(dot_d)
+
+    shape = _probe(tmp_path)
+
+    assert (shape.present, shape.complete) == (True, False)
+
+
+def test_probe_defers_to_q_when_a_stored_name_count_disagrees(tmp_path):
+    partition = _q_partition(tmp_path, {"time": _q_vector(12, 8, 5)})
+    (partition / ".d").write_bytes(b"\xff\x01\x0b\x00\x02\x00\x00\x00time\0")
+
+    assert _probe(tmp_path) is None
+
+
+def test_q_path_treats_a_dot_d_without_names_as_incomplete(monkeypatch, tmp_path):
+    _q_partition(tmp_path, {"time": _q_vector(12, 8, 5)}, dot_d=[])
+    _use(monkeypatch, _FakeKx({"time": [1, 2, 3, 4, 5]}, dot_d=[]))
+
+    shape = _shape(tmp_path)
+
+    assert (shape.present, shape.complete, shape.row_count) == (True, False, 0)
 
 
 def test_probe_rejects_unsafe_column_names(tmp_path):
@@ -738,3 +778,160 @@ def test_q_read_errors_keep_the_q_message_and_log_a_warning(monkeypatch, tmp_pat
 
     assert "cannot read (RuntimeError: q error)" in shape.reason
     assert "q could not read" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("type_char", "q_type", "expected"),
+    [("J", 84, True), ("J", 0, True), ("J", 77, True), ("J", 86, False), ("C", 87, True)],
+)
+def test_nested_column_types_are_matched_by_element_type(type_char, q_type, expected):
+    assert sym_reader._q_type_matches(type_char, q_type) is expected
+
+
+def test_typed_nested_rows_convert_like_simple_columns():
+    column = [_TypedQVector(7, [1, -(2**63), 3]), _TypedQVector(7, []), _TypedQVector(9, [1.5])]
+
+    values = sym_reader._column_values(["sizes"], [column], row_vector_columns={"sizes"})
+
+    assert values == {"sizes": [[1, None, 3], [], [1.5]]}
+
+
+_NESTED_DEFS = [
+    {"name": "date", "spark_type": "StringType"},
+    {"name": "sizes", "spark_type": "ArrayType(LongType)", "q_type": "J"},
+    {"name": "misc", "spark_type": "StringType", "q_type": ""},
+    {"name": "note", "spark_type": "StringType", "q_type": "C"},
+]
+
+
+def _nested_read(monkeypatch, tmp_path, fake_kx):
+    _partition(tmp_path, ["sizes", "misc", "note"])
+    _use(monkeypatch, fake_kx)
+    return list(
+        read_kdb_row_range(
+            hdb_root_path=str(tmp_path),
+            kdb_table_name="TRADES",
+            date_partition="2024.01.01",
+            column_defs=_NESTED_DEFS,
+            runtime_config=_CONFIG,
+            row_offset=0,
+            row_count=2,
+            total_rows=2,
+        )
+    )
+
+
+def test_nested_columns_are_read_as_arrays_and_json(monkeypatch, tmp_path):
+    fake_kx = _FakeKx(
+        {"sizes": [[1, 2], [3]], "misc": [[1, "a"], [float("nan")]], "note": [b"ab", b""]},
+        types={"sizes": 84, "misc": 0, "note": 87},
+        nested_row_types={"sizes": [7], "note": [10]},
+    )
+
+    records = _nested_read(monkeypatch, tmp_path, fake_kx)
+
+    assert [r["sizes"] for r in records] == [[1, 2], [3]]
+    assert [r["misc"] for r in records] == ['[1, "a"]', "[null]"]
+    # q strings stay one string per row.
+    assert [r["note"] for r in records] == ["ab", ""]
+
+
+def test_a_nested_column_whose_rows_changed_type_fails_the_task(monkeypatch, tmp_path):
+    fake_kx = _FakeKx(
+        {"sizes": [[1.5], [3.5]], "misc": [[1], [2]], "note": [b"a", b"b"]},
+        types={"sizes": 0, "misc": 0, "note": 87},
+        nested_row_types={"sizes": [9]},
+    )
+
+    with pytest.raises(RuntimeError, match=r"'sizes' has rows of q type 'f'.*'J'.*full refresh"):
+        _nested_read(monkeypatch, tmp_path, fake_kx)
+
+
+def test_minimum_age_looks_only_at_dot_d_and_the_counted_column(monkeypatch, tmp_path):
+    partition = _q_partition(
+        tmp_path, {"time": _q_vector(12, 8, 5), "price": _q_vector(9, 8, 5)}
+    )
+    old = time.time() - 3600
+    for name in (".d", "time"):
+        os.utime(partition / name, (old, old))
+
+    # price is neither .d nor the column the header check counts.
+    assert _probe(tmp_path, min_age_seconds=600).complete
+
+    os.utime(partition / "time", None)
+    assert _probe(tmp_path, min_age_seconds=600).recent
+
+
+def test_a_dot_d_that_cannot_be_read_is_left_to_q(monkeypatch, tmp_path):
+    _q_partition(tmp_path, {"time": _q_vector(12, 8, 5)})
+    real_open = open
+
+    def failing_open(path, *args, **kwargs):
+        if str(path).endswith("/.d"):
+            raise PermissionError("denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", failing_open)
+
+    assert _probe(tmp_path) is None
+
+
+def test_a_sym_file_q_cannot_load_is_named_in_the_error(monkeypatch, tmp_path):
+    _partition(tmp_path)
+    fake_kx = _use(monkeypatch, _FakeKx(_three_rows(), fail_on={sym_reader._LOAD_SYM_DOMAIN_Q}))
+
+    with pytest.raises(RuntimeError, match=r"could not load the HDB sym file .*/sym"):
+        sym_reader.ensure_sym_domain(fake_kx, str(tmp_path))
+
+
+@pytest.fixture
+def _new_york_time_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.usefixtures("_new_york_time_zone")
+def test_timestamps_are_utc_whatever_the_session_time_zone():
+    # 2024.01.01D09:30:00 as q stores it: nanoseconds since 2000.01.01.
+    nanos = int((datetime(2024, 1, 1, 9, 30) - datetime(2000, 1, 1)).total_seconds()) * 10**9
+    assert time.strftime("%Z", time.localtime(0)) in {"EST", "EDT"}
+
+    values = sym_reader._vector_to_values(_TypedQVector(12, [nanos, -(2**63)]))
+    records = list(
+        iter_records(
+            {"time": values},
+            row_count=2,
+            date_partition="2024.01.01",
+            column_names=["time"],
+            column_defs=[{"name": "time", "spark_type": "TimestampType", "q_type": "p"}],
+        )
+    )
+
+    assert [r["time"] for r in records] == [datetime(2024, 1, 1, 9, 30, tzinfo=timezone.utc), None]
+    # A naive value (the pandas fallback) is read as UTC too, not as New York time.
+    naive = column_coercer("TimestampType")(datetime(2024, 1, 1, 9, 30))
+    assert naive == datetime(2024, 1, 1, 9, 30, tzinfo=timezone.utc)
+
+
+def test_the_partition_name_wins_over_a_physical_date_column(monkeypatch, tmp_path):
+    _partition(tmp_path, files=("sym", "time", "price", "date"))
+    fake_kx = _use(
+        monkeypatch, _FakeKx({**_three_rows(), "date": ["2023.12.31", "2023.12.31", ""]})
+    )
+    defs = [{"name": "date", "spark_type": "StringType", "q_type": "d"}, *_COLUMN_DEFS[1:]]
+
+    records = _rows(tmp_path, column_defs=defs)
+
+    assert [record["date"] for record in records] == ["2024.01.01"] * 3
+    assert "date" not in fake_kx.mapped_names
+
+
+def test_a_dot_d_written_by_q_stores_no_name_count_in_its_header():
+    # Why the header count cannot be checked: q writes 0 in bytes 4-7.
+    for table, names in (("fxt", 6), ("typ", 9)):
+        raw = (_Q_FILES / "hdb" / "2024.01.01" / table / ".d").read_bytes()
+        assert raw[:4] == b"\xff\x01\x0b\x00" and raw[4:8] == bytes(4)
+        assert len(raw[8:-1].split(b"\0")) == names

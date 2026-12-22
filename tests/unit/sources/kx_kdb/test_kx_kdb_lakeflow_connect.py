@@ -180,6 +180,27 @@ class TestKxKdbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests):
             for offset in (0, 1)
         ]
 
+    def test_stream_reads_every_date_once_then_returns_an_empty_batch(self):
+        # test_read_terminates is skipped for partitioned reads, so this test
+        # runs the micro-batch loop the partitioned stream reader runs.
+        for table in ("trades", "quotes"):
+            options = {"max_dates_per_batch": "1"}
+            start, rows, batches = None, [], 0
+            while True:
+                end = self.connector.latest_offset(table, options, start)
+                if end == (start or {}):
+                    break
+                for partition in self.connector.get_partitions(table, options, start, end):
+                    rows.extend(self.connector.read_partition(table, partition, options))
+                start, batches = end, batches + 1
+                assert batches <= 2, f"{table} did not stop after its two dates"
+
+            assert batches == 2
+            assert len(rows) == len([r for r in self._corpus if r["table"] == table.upper()])
+            assert self.connector.latest_offset(table, options, start) == start
+            records, offset = self.connector.read_table(table, start, options)
+            assert list(records) == [] and offset == start
+
     def test_offline_fixture_covers_two_tables_dates_and_symbols(self):
         assert len(self._corpus) == 8
         assert {row["table"] for row in self._corpus} == {"TRADES", "QUOTES"}

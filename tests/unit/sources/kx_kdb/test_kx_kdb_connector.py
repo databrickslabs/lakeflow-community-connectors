@@ -423,12 +423,15 @@ def test_invalid_batch_options_are_rejected(monkeypatch, tmp_path, key, value):
         connector.latest_offset("trades", {key: value})
 
 
-def test_sparse_interior_date_is_admitted_without_tasks(monkeypatch, tmp_path):
+_SKIP = {"missing_tables": "skip"}
+
+
+def test_sparse_interior_date_is_admitted_without_tasks_when_skipping(monkeypatch, tmp_path):
     connector = _connector(_build_hdb(tmp_path))
     _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})
 
-    assert connector.latest_offset("trades", {}) == {"date_partition": "2024.01.03"}
-    assert [p["date_partition"] for p in connector.get_partitions("trades", {})] == [
+    assert connector.latest_offset("trades", _SKIP) == {"date_partition": "2024.01.03"}
+    assert [p["date_partition"] for p in connector.get_partitions("trades", _SKIP)] == [
         "2024.01.01",
         "2024.01.03",
     ]
@@ -438,14 +441,45 @@ def test_a_sparse_date_is_probed_again_in_case_its_table_appears(monkeypatch, tm
     connector = _connector(_build_hdb(tmp_path))
     shapes = _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})
     start = {"date_partition": "2024.01.01"}
-    end = connector.latest_offset("trades", {"max_dates_per_batch": "1"}, start)
+    end = connector.latest_offset("trades", {"max_dates_per_batch": "1", **_SKIP}, start)
     assert end == {"date_partition": "2024.01.02"}
 
     shapes.by_date["2024.01.02"] = _complete(4)
 
-    assert connector.get_partitions("trades", {}, start, end) == _ranges(
+    assert connector.get_partitions("trades", _SKIP, start, end) == _ranges(
         "2024.01.02", 4, DEFAULT_MAX_ROWS_PER_TASK
     )
+
+
+def test_a_date_without_the_table_directory_fails_by_default(monkeypatch, tmp_path):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})
+
+    # The dates before it are committed first, then the stream fails on it.
+    first = connector.latest_offset("trades", {})
+    assert first == {"date_partition": "2024.01.01"}
+    with pytest.raises(RuntimeError, match=r"2024\.01\.02 has no 'trades' table directory") as err:
+        connector.latest_offset("trades", {}, first)
+    assert "missing_tables" in str(err.value)
+    assert "missing_columns" not in str(err.value)
+    with pytest.raises(RuntimeError, match="missing_tables"):
+        connector.get_partitions("trades", {})
+
+
+def test_a_planned_date_whose_table_directory_is_gone_fails_the_batch(monkeypatch, tmp_path):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})
+    start = {"date_partition": "2024.01.01"}
+
+    with pytest.raises(RuntimeError, match="no longer complete.*missing_tables"):
+        connector.get_partitions("trades", {}, start, {"date_partition": "2024.01.03"})
+
+
+def test_missing_tables_rejects_unknown_values(tmp_path):
+    connector = _connector(_build_hdb(tmp_path))
+
+    with pytest.raises(ValueError, match="missing_tables"):
+        connector.latest_offset("trades", {"missing_tables": "ignore"})
 
 
 # ---------------------------------------------------------------------------
@@ -572,28 +606,6 @@ def test_read_table_metadata_defaults_to_append(tmp_path):
     }
 
 
-def test_read_table_metadata_rejects_snapshot(tmp_path):
-    connector = _connector(_build_hdb(tmp_path))
-
-    with pytest.raises(ValueError, match="append only"):
-        connector.read_table_metadata("trades", {"ingestion_mode": "snapshot"})
-
-
-def test_get_table_schema_rejects_snapshot(monkeypatch, tmp_path):
-    connector = _connector(_build_hdb(tmp_path))
-
-    monkeypatch.setattr(
-        f"{_MODULE}.infer_schema_from_partition",
-        lambda **_: [
-            {"name": "date", "spark_type": "StringType"},
-            {"name": "price", "spark_type": "DoubleType"},
-        ],
-    )
-
-    with pytest.raises(ValueError, match="append only"):
-        connector.get_table_schema("trades", {"ingestion_mode": "snapshot"})
-
-
 def test_read_partition_rejects_descriptor_without_row_range(tmp_path):
     connector = _connector(_build_hdb(tmp_path))
 
@@ -642,3 +654,47 @@ def test_read_partition_routes_row_range_descriptor(monkeypatch, tmp_path):
         )
     )
     assert captured["allow_missing_columns"] is True
+
+
+def test_table_options_cannot_set_connection_keys_in_any_case(tmp_path):
+    connector = _connector(_build_hdb(tmp_path))
+
+    with pytest.raises(ValueError, match="KDBX_OFFLINE_BUNDLE_PATH"):
+        connector.read_table_metadata("trades", {"KDBX_OFFLINE_BUNDLE_PATH": "/Volumes/x/y/z/b.zip"})
+    with pytest.raises(ValueError, match="Kdbx_License_B64"):
+        connector.read_table_metadata("trades", {"Kdbx_License_B64": "abc"})
+
+
+@pytest.mark.parametrize("value", ["abc", "-1", "1.5"])
+def test_discovery_sample_dates_errors_name_the_option(tmp_path, value):
+    with pytest.raises(ValueError, match="discovery_sample_dates must be a non-negative integer"):
+        KxKdbLakeflowConnect(
+            {
+                "hdb_root_path": str(_build_hdb(tmp_path)),
+                "license_volume_path": "/Volumes/main/default/keys",
+                "discovery_sample_dates": value,
+            }
+        )
+
+
+@pytest.mark.parametrize("key", ["start_date", "end_date"])
+def test_invalid_date_options_name_the_option(monkeypatch, tmp_path, key):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch)
+
+    with pytest.raises(ValueError, match=f"Invalid {key} KDB partition date '2024-13-01'"):
+        connector.latest_offset("trades", {key: "2024-13-01"})
+
+
+def test_an_empty_newest_table_directory_idle_for_a_day_is_logged_as_a_warning(
+    monkeypatch, tmp_path, caplog
+):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch, **{"2024_01_03": _incomplete()})
+    two_days_ago = time.time() - 2 * 24 * 3600
+    os.utime(tmp_path / "2024.01.03" / "TRADES", (two_days_ago, two_days_ago))
+
+    with caplog.at_level("INFO"):
+        connector.latest_offset("trades", {})
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "2024.01.03 is still incomplete" in warnings[0]

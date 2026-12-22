@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as time_of_day
 from decimal import Decimal
-from typing import Iterable, Iterator, List
+from typing import Iterable, Iterator, List, Sequence
 
 from databricks.labs.community_connector.sources.kx_kdb.conversion import (
+    TypedValues,
     is_pandas_null,
     iter_records,
     to_python,
@@ -49,10 +50,25 @@ _MAPPED_TYPES_Q = "{[columns] type each columns}"
 # Timespans (16h) become nanosecond longs because Python timedelta drops
 # sub-microsecond precision. Month, date, minute, second, and time columns
 # (13h, 14h, 17h-19h) become q-formatted strings with nulls as generic null.
+# Rows of a nested column (a general list once indexed) get the same
+# conversion one row vector at a time.
 _READ_ROWS_Q = (
-    "{[columns; off; m] idx: off + til m; {[idx; c] v: c idx; "
-    "$[16h=type v; `long$v; (type v) in 13 14 17 18 19h; "
-    "{$[null x; (::); string x]} each v; v]}[idx] each columns}"
+    "{[columns; off; m] idx: off + til m; "
+    "conv: {$[16h=type x; `long$x; (type x) in 13 14 17 18 19h; "
+    "{$[null x; (::); string x]} each x; x]}; "
+    "{[idx; conv; c] v: c idx; $[0h=type v; conv each v; conv v]}[idx; conv] each columns}"
+)
+# The schema comes from the first date at or after start_date and is cached by
+# table name, so start_date alone cannot pick up a new column type.
+_TYPE_CHANGE_ADVICE = (
+    "A column must keep its type across dates. Rewrite this date with the schema "
+    "type. If the type changed for good, run a full refresh with start_date set to "
+    "the first date with the new type, so the schema is inferred again; dates "
+    "before start_date are not read."
+)
+# q types of the non-empty rows of one row range of a nested column.
+_NESTED_ROW_TYPES_Q = (
+    "{[c; off; m] r: c off + til m; distinct type each r where 0 < count each r}"
 )
 # q type number of a column vector for each ``meta`` type character. Symbol
 # columns are stored enumerated (20h-76h); nested columns are general lists
@@ -165,7 +181,13 @@ def ensure_sym_domain(kx, hdb_root_path: str) -> str:
     signature = _sym_file_signature(sym_file)
     with _SYM_DOMAIN_LOCK:
         if _LOADED_SYM_DOMAIN.get(sym_file) != signature:
-            kx.q(_LOAD_SYM_DOMAIN_Q, sym_file)
+            try:
+                kx.q(_LOAD_SYM_DOMAIN_Q, sym_file)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"q could not load the HDB sym file {sym_file}: {type(exc).__name__}: "
+                    f"{exc}. If sym is still being copied, retry once it is complete."
+                ) from exc
             _LOADED_SYM_DOMAIN.clear()
             _LOADED_SYM_DOMAIN[sym_file] = signature
     return sym_file
@@ -242,6 +264,9 @@ def read_partition_shape(
         return shape
 
     counted = readable if check_all_columns else readable[:1]
+    recent = _recent_shape(entries, counted, partition_path, min_age_seconds)
+    if recent is not None:
+        return recent
     try:
         counts = _int_list(
             kx.q(
@@ -299,6 +324,9 @@ def probe_partition_shape(
     for column in readable:
         count = _simple_vector_length(hdb_child_path(partition_path, column), entries[column])
         if count is not None:
+            recent = _recent_shape(entries, (column,), partition_path, min_age_seconds)
+            if recent is not None:
+                return recent
             return PartitionShape(
                 present=True,
                 complete=True,
@@ -335,23 +363,35 @@ def _shape_prelude(
     partition_path = hdb_child_path(hdb_root_path, date_partition, kdb_table_name)
     if not _is_regular_file(entries, ".d"):
         return entries, partition_path, _incomplete(partition_path, "has no .d file")
-    if min_age_seconds > 0:
-        age = time.time() - partition_last_modified(entries)
-        if age < min_age_seconds:
-            return (
-                entries,
-                partition_path,
-                PartitionShape(
-                    present=True,
-                    complete=False,
-                    recent=True,
-                    reason=(
-                        f"{partition_path} was modified {age:.0f}s ago, less than the "
-                        f"configured minimum age of {min_age_seconds:.0f}s"
-                    ),
-                ),
-            )
-    return entries, partition_path, None
+    return entries, partition_path, _recent_shape(entries, (".d",), partition_path, min_age_seconds)
+
+
+def _recent_shape(
+    entries: dict[str, os.DirEntry],
+    names: Sequence[str],
+    partition_path: str,
+    min_age_seconds: float,
+) -> PartitionShape | None:
+    """Return a recent, incomplete shape when one of ``names`` changed within the minimum age.
+
+    Only ``.d`` and the columns the check reads are looked at: the first
+    counted column for the header probe of an older date, every column for the
+    q check of the newest date.
+    """
+    if min_age_seconds <= 0:
+        return None
+    age = time.time() - partition_last_modified(entries, names)
+    if age >= min_age_seconds:
+        return None
+    return PartitionShape(
+        present=True,
+        complete=False,
+        recent=True,
+        reason=(
+            f"{partition_path} was modified {age:.0f}s ago, less than the "
+            f"configured minimum age of {min_age_seconds:.0f}s"
+        ),
+    )
 
 
 def _check_columns(
@@ -371,7 +411,10 @@ def _check_columns(
     if missing and not allow_missing_columns:
         return missing, [], _incomplete(partition_path, f"is missing column files {missing}")
     if not columns:
-        return [], [], PartitionShape(present=True, complete=True, row_count=0)
+        # q writes .d last, and a .d copied or written only up to its header
+        # lists no names. Admitting it as an empty date would move the offset
+        # past rows that are still on their way.
+        return [], [], _incomplete(partition_path, "has a .d file that lists no columns")
     readable = [column for column in columns if column not in missing]
     if not readable:
         return (
@@ -384,19 +427,30 @@ def _check_columns(
 
 def _read_symbol_list_file(path: str) -> list[str] | None:
     """Return the names in a q symbol-list file such as ``.d``, or None if unrecognized."""
-    with open(path, "rb") as handle:
-        raw = handle.read(_MAX_SYMBOL_LIST_BYTES + 1)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_MAX_SYMBOL_LIST_BYTES + 1)
+    except OSError:
+        # Let q read it; q reports a failure with the partition and reason.
+        return None
     if len(raw) > _MAX_SYMBOL_LIST_BYTES or not raw.startswith(_SYMBOL_LIST_MAGIC):
         return None
     body = raw[_SYMBOL_LIST_HEADER_BYTES:]
     if not body:
+        # Only the header (or part of it): no column names yet.
         return []
     if not body.endswith(b"\0"):
         return None
     try:
-        return [name.decode("utf-8") for name in body[:-1].split(b"\0")]
+        names = [name.decode("utf-8") for name in body[:-1].split(b"\0")]
     except UnicodeDecodeError:
         return None
+    # q writes 0 in header bytes 4-7 of a symbol list. A writer that stores the
+    # count there must agree with the names; otherwise q decides.
+    stored_count = int.from_bytes(raw[4:_SYMBOL_LIST_HEADER_BYTES], "little")
+    if stored_count and stored_count != len(names):
+        return None
+    return names
 
 
 def _simple_vector_length(path: str, entry: os.DirEntry) -> int | None:
@@ -517,11 +571,22 @@ def read_kdb_row_range(
             row_count,
         )
 
+        nested = _typed_nested_columns(column_defs, physical_columns)
         for offset, size in _chunk_slices(row_count, _ROW_CHUNK_SIZE):
+            _check_nested_rows(
+                kx, partition_path, columns, physical_columns, nested, row_offset + offset, size
+            )
             vectors = kx.q(_READ_ROWS_Q, columns, int(row_offset + offset), int(size))
-            values_by_name = _column_values(physical_columns, vectors, expected_rows=size)
+            values_by_name = _column_values(
+                physical_columns,
+                vectors,
+                expected_rows=size,
+                row_vector_columns=_array_columns(nested),
+            )
             for column in symbol_columns:
-                values_by_name[column] = [_symbol_text(value) for value in values_by_name[column]]
+                values_by_name[column] = TypedValues(
+                    _symbol_text(value) for value in values_by_name[column]
+                )
             yield from iter_records(
                 values_by_name,
                 row_count=size,
@@ -551,9 +616,8 @@ def _check_column_types(
         if want and not _q_type_matches(want, q_type):
             raise RuntimeError(
                 f"Table partition {partition_path} column {name!r} has q type "
-                f"{_q_type_name(q_type)}, but the inferred schema has {want!r}. A column "
-                "must keep its type across dates; rewrite the partition with the schema "
-                "type, or set start_date after this date to skip it."
+                f"{_q_type_name(q_type)}, but the inferred schema has {want!r}. "
+                f"{_TYPE_CHANGE_ADVICE}"
             )
 
 
@@ -563,8 +627,65 @@ def _q_type_matches(type_char: str, q_type: int) -> bool:
     number = _Q_TYPE_NUMBERS.get(type_char)
     if number is not None:
         return q_type == number
-    # Uppercase and blank meta characters describe nested columns.
+    element = _Q_TYPE_NUMBERS.get(type_char.lower())
+    if element is not None:
+        # A mapped list of type-``element`` lists, or a general list whose rows
+        # are checked one by one (``_check_nested_rows``).
+        return q_type in (0, 77, 77 + element)
+    # A blank meta character describes a mixed general list.
     return q_type == 0 or q_type >= 77
+
+
+def _typed_nested_columns(column_defs: List[dict], physical_columns: list[str]) -> dict[str, str]:
+    """Return ``{name: meta type}`` for read nested columns with one element type."""
+    nested = {}
+    for column in column_defs:
+        type_char = str(column.get("q_type") or "")
+        if (
+            column["name"] in physical_columns
+            and len(type_char) == 1
+            and type_char.isupper()
+            and type_char.lower() in _Q_TYPE_NUMBERS
+        ):
+            nested[column["name"]] = type_char
+    return nested
+
+
+def _array_columns(nested: dict[str, str]) -> set[str]:
+    """Return the typed nested columns read as arrays.
+
+    A ``C`` column holds one q string per row and stays text.
+    """
+    return {name for name, type_char in nested.items() if type_char != "C"}
+
+
+def _check_nested_rows(
+    kx,
+    partition_path: str,
+    columns,
+    physical_columns: list[str],
+    nested: dict[str, str],
+    row_offset: int,
+    row_count: int,
+) -> None:
+    """Fail when a row of a typed nested column holds another q type.
+
+    The column-level type of a nested column does not show its element type,
+    so a ``J`` column whose rows became floats would otherwise be coerced.
+    """
+    for name, type_char in nested.items():
+        column = columns[physical_columns.index(name)]
+        found = set(
+            _int_list(kx.q(_NESTED_ROW_TYPES_Q, column, int(row_offset), int(row_count)))
+        )
+        want = _Q_TYPE_NUMBERS[type_char.lower()]
+        other = sorted(found - {want})
+        if other:
+            raise RuntimeError(
+                f"Table partition {partition_path} column {name!r} has rows of q type "
+                f"{', '.join(_q_type_name(t) for t in other)}, but the inferred schema "
+                f"has {type_char!r} (lists of {_q_type_name(want)}). {_TYPE_CHANGE_ADVICE}"
+            )
 
 
 def _q_type_name(q_type: int) -> str:
@@ -614,9 +735,16 @@ def _check_symbol_indexes(
 
 
 def _column_values(
-    columns: list[str], vectors, expected_rows: int | None = None
+    columns: list[str],
+    vectors,
+    expected_rows: int | None = None,
+    row_vector_columns: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, list]:
-    """Return one list of plain Python values per column, in ``columns`` order."""
+    """Return one list of plain Python values per column, in ``columns`` order.
+
+    Columns in ``row_vector_columns`` are typed nested columns: each row is a
+    q vector and converts like a simple column, to a list.
+    """
     if vectors is None:
         items = []
     else:
@@ -636,7 +764,12 @@ def _column_values(
             f"KDB returned {len(items)} column vectors for {len(columns)} requested columns."
         )
     values_by_name = {
-        column_name: _vector_to_values(vector) for column_name, vector in zip(columns, items)
+        column_name: (
+            _row_vector_values(vector)
+            if column_name in row_vector_columns
+            else _vector_to_values(vector)
+        )
+        for column_name, vector in zip(columns, items)
     }
     lengths = {name: len(values) for name, values in values_by_name.items()}
     expected = {expected_rows} if expected_rows is not None else set()
@@ -664,9 +797,9 @@ def _raw_integer_values(vector):
     if values is vector:
         return None
     if isinstance(values, (bytes, bytearray)):
-        return list(values)
+        return TypedValues(values)
     null = _Q_INTEGER_NULLS.get(q_type)
-    return [None if value == null else int(value) for value in values]
+    return TypedValues(None if value == null else int(value) for value in values)
 
 
 def _raw_temporal_values(vector):
@@ -685,14 +818,14 @@ def _raw_temporal_values(vector):
         return None
     if q_type == 12:
         null = _Q_INTEGER_NULLS[7]
-        return [
+        return TypedValues(
             None if value == null else _Q_EPOCH + timedelta(microseconds=int(value) // 1000)
             for value in values
-        ]
-    return [
+        )
+    return TypedValues(
         _Q_EPOCH + timedelta(days=float(value)) if math.isfinite(value) else None
         for value in values
-    ]
+    )
 
 
 def _vector_to_values(vector):
@@ -720,6 +853,20 @@ def _vector_to_values(vector):
         return [_plain_python_value(values)]
 
 
+def _row_vector_values(vector) -> list:
+    """Convert a nested column one row vector at a time; each row becomes a list."""
+    try:
+        rows = list(vector)
+    except TypeError:
+        rows = list(to_python(vector))
+    result = []
+    for row in rows:
+        values = _vector_to_values(row)
+        # An empty or single-element row can come back as an atom.
+        result.append(values if isinstance(values, list) else [values])
+    return result
+
+
 def _simple_column_converter(q_type):
     """Return the list conversion for a q vector type whose ``.py()`` is already plain."""
     if q_type in (1, 8, 9, 11) or (q_type is not None and 20 <= q_type <= 76):
@@ -731,7 +878,7 @@ def _simple_column_converter(q_type):
 
 
 def _guid_texts(values: list) -> list:
-    return [None if value is None else str(value) for value in values]
+    return TypedValues(None if value is None else str(value) for value in values)
 
 
 def _plain_python_value(value):

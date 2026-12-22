@@ -1,4 +1,10 @@
-"""KDB-X / PyKX runtime setup from files in the connection's license Volume."""
+"""KDB-X / PyKX runtime setup from files in the connection's license Volume.
+
+This module installs packages and runs subprocesses at read time because the
+framework cannot yet give a connector a native runtime. It is a stopgap for
+kx_kdb only; other connectors should not copy it. The README section "Exit
+condition for the installer path" lists when each part is removed (#361, #378).
+"""
 
 from __future__ import annotations
 
@@ -76,6 +82,9 @@ UNSUPPORTED_BOOTSTRAP_OPTIONS = (
 _RUNTIME_LOCK = ProcessLocalLock()
 _PREPARED_RUNTIME_KEYS: set[str] = ProcessLocalSet()
 _RUNTIME_HOMES: dict[str, Path] = ProcessLocalDict()
+# Runtime key of the PyKX module loaded in this process: embedded q starts once
+# per process, with the license and KDB-X build it found at import.
+_LOADED_RUNTIME: dict[str, str] = ProcessLocalDict()
 _RUNTIME_ROOT_ENV = "KDBX_RUNTIME_ROOT"
 _INSTALL_MARKER = ".kdbx-installed"
 _PYKX_MARKER = ".pykx-installed"
@@ -396,7 +405,19 @@ def prepare_pykx(config: PyKxRuntimeConfig):
     """Install KDB-X if configured, set the license environment, and import PyKX."""
     runtime_key = _runtime_key(config)
     with _RUNTIME_LOCK:
+        loaded_key = _LOADED_RUNTIME.get("key")
+        if loaded_key is not None and loaded_key != runtime_key and "pykx" in sys.modules:
+            # Checked before the environment changes: QLIC, QHOME and PATH must
+            # keep describing the runtime that is already loaded.
+            raise RuntimeError(
+                "PyKX is already loaded in this Python process with another KX license "
+                "or KDB-X build. One process runs one KDB-X runtime, so all KX KDB "
+                "connections used by one pipeline must share license_volume_path, "
+                "the license file and the offline bundle."
+            )
         if runtime_key not in _PREPARED_RUNTIME_KEYS:
+            if not config.license_b64:
+                _require_license_in_directory(config.license_directory)
             home = (
                 _runtime_home(config) if config.uses_offline_bundle or config.license_b64 else None
             )
@@ -406,7 +427,28 @@ def prepare_pykx(config: PyKxRuntimeConfig):
             _PREPARED_RUNTIME_KEYS.add(runtime_key)
         install_home = _runtime_home(config) if config.uses_offline_bundle else None
         with _home_during_import(install_home):
-            return _import_pykx(config)
+            module = _import_pykx(config)
+        _LOADED_RUNTIME.setdefault("key", runtime_key)
+        return module
+
+
+def _require_license_in_directory(license_directory: str) -> None:
+    """Fail early when ``QLIC`` would point at a directory without a KX license.
+
+    Without it, PyKX fails later with a q license error that names no option.
+    """
+    directory = Path(_fuse_path(license_directory))
+    for file_name in _LICENSE_FILE_NAMES:
+        try:
+            if (directory / file_name).is_file():
+                return
+        except OSError:
+            continue
+    raise RuntimeError(
+        f"No KX license file ({', '.join(_LICENSE_FILE_NAMES)}) was found in "
+        f"license_volume_path {license_directory!r}. Put the license in that directory, "
+        "or set kdbx_license_file_path to the license file in the same Volume."
+    )
 
 
 @contextlib.contextmanager
@@ -440,13 +482,20 @@ def _import_pykx(config: PyKxRuntimeConfig):
         if exc.name != "pykx":
             raise
         if not config.pykx_wheel_directory:
+            volume_note = (
+                f" license_volume_path {config.license_directory!r} is not inside a Unity "
+                "Catalog Volume (/Volumes/<catalog>/<schema>/<volume>/...), so no "
+                f"'{PYKX_WHEEL_DIRECTORY_NAME}' directory was looked for; move it into one."
+                if _license_volume_root(config.license_directory) is None
+                else ""
+            )
             raise RuntimeError(
                 f"PyKX is not installed in this Python process ({sys.executable}). The "
                 f"connector wheel depends on {PYKX_REQUIREMENT!r}. Managed-ingestion "
                 "analysis workers run the connector without the pipeline environment; "
                 f"for them, stage the wheels of {_wheel_requirement_names()} in a "
                 f"'{PYKX_WHEEL_DIRECTORY_NAME}' directory next to the license directory "
-                "in the license_volume_path Volume."
+                f"in the license_volume_path Volume.{volume_note}"
             ) from exc
     _install_pykx_wheels(config, _runtime_home(config))
     importlib.invalidate_caches()
@@ -658,7 +707,17 @@ def _once_per_node(home: Path, marker_name: str, label: str, install, installed=
             return
         marker.unlink(missing_ok=True)
         started = time.perf_counter()
-        install()
+        try:
+            install()
+        except Exception as exc:
+            logger.error(
+                "%s event=install_failed home=%s duration_ms=%s error=%s",
+                label,
+                home,
+                round((time.perf_counter() - started) * 1000),
+                type(exc).__name__,
+            )
+            raise
         marker.write_text("installed\n", encoding="utf-8")
         logger.info(
             "%s event=install home=%s duration_ms=%s",
@@ -717,7 +776,9 @@ def _run_installer(
     cwd: str,
 ) -> None:
     # Without `-y` the script falls into interactive mode and hangs on its
-    # first prompt. install_kdb.sh accepts the license only as an argument.
+    # first prompt. With `-y`, install_kdb.sh takes the license only from
+    # --b64lic/--k4b64lic and validates it; it reads stdin only in interactive
+    # mode, together with menu answers (KDB-X 5.0 bundle).
     args = ["bash", str(installer_path), "--offline", "-y", *_installer_license_args(config)]
     label = "install_kdb.sh --offline"
     install = _run_subprocess(
@@ -748,6 +809,9 @@ def _run_subprocess(
     # install_kdb.sh prompts for missing optional bundle components even
     # with -y; an inherited open stdin would block it until the timeout.
     kwargs.setdefault("stdin", subprocess.DEVNULL)
+    # The only two callers: pip installs the hash-pinned PyKX wheels for a
+    # process without PyKX (#361), and install_kdb.sh installs KDB-X from the
+    # offline bundle. Both are bootstrap steps that go away with #361 and #378.
     try:
         return subprocess.run(
             args,
@@ -852,10 +916,14 @@ def _verify_local_bundle(config: PyKxRuntimeConfig, local_path: Path) -> None:
             f"Offline KDB-X bundle {config.offline_bundle_path!r} has no pinned "
             f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}; it is not installed."
         )
-    if _file_sha256(local_path) != config.offline_bundle_sha256:
+    actual = _file_sha256(local_path)
+    if actual != config.offline_bundle_sha256:
         raise RuntimeError(
             f"Offline KDB-X bundle {config.offline_bundle_path!r} does not match "
-            f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}."
+            f"{KDBX_OFFLINE_BUNDLE_SHA256_OPTION}: its copy on this node has SHA-256 "
+            f"{actual} and {local_path.stat().st_size} bytes, expected "
+            f"{config.offline_bundle_sha256}. A copy that is still being uploaded, or a "
+            "different bundle, gives this error."
         )
 
 

@@ -42,6 +42,7 @@ def _reset_runtime_state(monkeypatch, tmp_path):
     """Keep module caches and process environment from leaking between tests."""
     runtime_mod._PREPARED_RUNTIME_KEYS.clear()
     runtime_mod._RUNTIME_HOMES.clear()
+    runtime_mod._LOADED_RUNTIME.clear()
     monkeypatch.setenv(runtime_mod._RUNTIME_ROOT_ENV, str(tmp_path / "runtime-root"))
     monkeypatch.setattr(runtime_mod, "_VOLUMES_MOUNT", PurePosixPath(tmp_path / "Volumes"))
     for name in ("HOME", "QLIC", "QHOME", "PYKX_LICENSED", "PATH", "PYTHONPATH"):
@@ -52,6 +53,7 @@ def _reset_runtime_state(monkeypatch, tmp_path):
     yield
     runtime_mod._PREPARED_RUNTIME_KEYS.clear()
     runtime_mod._RUNTIME_HOMES.clear()
+    runtime_mod._LOADED_RUNTIME.clear()
 
 
 class _SubprocessRecorder:
@@ -72,10 +74,12 @@ def _volume_root(tmp_path) -> Path:
     return tmp_path / "Volumes" / "main" / "kx" / "files"
 
 
-def _volume(tmp_path) -> Path:
-    """Return a license directory inside the test's UC Volume."""
+def _volume(tmp_path, *, license_file: str = "") -> Path:
+    """Return a license directory inside the test's UC Volume, with ``license_file``."""
     keys = _volume_root(tmp_path) / "keys"
     keys.mkdir(parents=True, exist_ok=True)
+    if license_file:
+        (keys / license_file).write_bytes(b"license")
     return keys
 
 
@@ -349,7 +353,7 @@ def _stub_import(monkeypatch, *, missing: bool = False):
 def test_preinstalled_runtime_imports_pykx_without_installing(monkeypatch, tmp_path):
     fake_pykx, imports = _stub_import(monkeypatch)
     monkeypatch.setattr(runtime_mod, "_install_once", lambda *_: pytest.fail("no install"))
-    keys = _volume(tmp_path)
+    keys = _volume(tmp_path, license_file="kc.lic")
 
     result = runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys)))
 
@@ -418,7 +422,8 @@ def test_preinstalled_runtime_keeps_home(monkeypatch, tmp_path):
     _stub_import(monkeypatch)
     monkeypatch.setenv("HOME", "/home/user")
 
-    runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(_volume(tmp_path))))
+    keys = _volume(tmp_path, license_file="kc.lic")
+    runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys)))
 
     assert os.environ["HOME"] == "/home/user"
 
@@ -427,8 +432,46 @@ def test_missing_pykx_names_the_pipeline_requirement(monkeypatch, tmp_path):
     _stub_import(monkeypatch, missing=True)
     monkeypatch.setattr(runtime_mod.subprocess, "run", _SubprocessRecorder([]))
 
+    keys = _volume(tmp_path, license_file="k4.lic")
     with pytest.raises(RuntimeError, match=PYKX_REQUIREMENT.replace(".", r"\.")):
+        runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys)))
+
+
+def test_a_license_directory_without_a_license_fails_before_pykx_starts(monkeypatch, tmp_path):
+    _, imports = _stub_import(monkeypatch)
+    monkeypatch.delenv("QLIC", raising=False)
+
+    with pytest.raises(RuntimeError, match="No KX license file .* license_volume_path"):
         runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(_volume(tmp_path))))
+    assert imports == []
+    assert "QLIC" not in os.environ
+
+
+def test_missing_pykx_outside_a_volume_says_the_license_path_must_be_in_one(monkeypatch, tmp_path):
+    _stub_import(monkeypatch, missing=True)
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "kc.lic").write_bytes(b"license")
+
+    with pytest.raises(RuntimeError, match="is not inside a Unity Catalog Volume"):
+        runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys)))
+
+
+def test_a_second_runtime_in_the_same_process_raises(monkeypatch, tmp_path):
+    fake_pykx, _ = _stub_import(monkeypatch)
+    keys = _volume(tmp_path, license_file="kc.lic")
+    runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys)))
+    monkeypatch.setitem(sys.modules, "pykx", fake_pykx)
+    qlic = os.environ["QLIC"]
+    other = _volume_root(tmp_path) / "other"
+    other.mkdir()
+    (other / "kc.lic").write_bytes(b"another license")
+
+    with pytest.raises(RuntimeError, match="already loaded in this Python process"):
+        runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(other)))
+    assert os.environ["QLIC"] == qlic
+    # The same runtime keeps working.
+    assert runtime_mod.prepare_pykx(PyKxRuntimeConfig(license_directory=str(keys))) is fake_pykx
 
 
 def test_without_staged_wheels_a_missing_pykx_raises_and_installs_nothing(monkeypatch, tmp_path):
@@ -460,7 +503,8 @@ def test_pykx_wheels_are_found_next_to_the_license_directory_inside_the_volume(t
 def _stub_import_missing_until_installed(monkeypatch):
     fake_pykx = types.SimpleNamespace(__name__="pykx")
     monkeypatch.delitem(sys.modules, "pykx", raising=False)
-    monkeypatch.setattr(sys, "path", list(sys.path))
+    # Drop a real install's directory, so the test also runs where PyKX was installed.
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if not entry.endswith("pykx_pkgs")])
 
     def _import_module(name):
         if not any(entry.endswith("pykx_pkgs") for entry in sys.path):
@@ -550,6 +594,9 @@ def test_staged_pykx_wheels_install_once_per_node_without_an_index(monkeypatch, 
     assert env["PIP_CONFIG_FILE"] == os.devnull
     # The same allow-list as install_kdb.sh, so nothing else reaches pip.
     assert set(env) <= runtime_mod._INSTALLER_ENV_ALLOWLIST | {"HOME", "TERM", "PIP_CONFIG_FILE"}
+    # Named, so the test fails if one of them is ever added to the allow-list.
+    for name in ("PIP_INDEX_URL", "PIP_FIND_LINKS", "PYTHONPATH", "PYTHONHOME", "KDB_LICENSE_B64"):
+        assert name not in env
     assert env["HOME"] == str(home)
     assert _LICENSE_B64 not in env.values()
     assert "--no-cache-dir" in args
@@ -926,8 +973,25 @@ def test_a_bundle_replaced_after_its_digest_was_pinned_is_rejected(tmp_path):
     workdir = tmp_path / "work"
     workdir.mkdir()
 
-    with pytest.raises(RuntimeError, match="does not match kdbx_offline_bundle_sha256"):
+    with pytest.raises(RuntimeError, match="does not match kdbx_offline_bundle_sha256") as err:
         runtime_mod._localize_offline_bundle(config, workdir)
+    actual = hashlib.sha256(b"replaced bundle").hexdigest()
+    assert f"SHA-256 {actual} and 15 bytes, expected {config.offline_bundle_sha256}" in str(
+        err.value
+    )
+
+
+def test_a_failed_install_is_logged(monkeypatch, tmp_path, caplog):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+
+    def install():
+        raise RuntimeError("boom")
+
+    with caplog.at_level("ERROR"), pytest.raises(RuntimeError, match="boom"):
+        runtime_mod._once_per_node(home, ".marker", "KDB_X_INSTALL", install)
+    assert "KDB_X_INSTALL event=install_failed" in caplog.text
+    assert not (home / ".marker").exists()
 
 
 def test_bundle_sha256_is_verified(tmp_path):

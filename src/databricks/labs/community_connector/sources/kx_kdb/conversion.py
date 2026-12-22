@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import date, datetime, timezone
 from datetime import time as time_of_day
@@ -11,6 +12,14 @@ from typing import Callable, Iterator, List
 # pandas missing-value singletons; matched by type name so the connector does
 # not import pandas. PyKX's ``.pd()`` fallback can return them.
 _PANDAS_NULL_TYPES = frozenset({"NaTType", "NAType"})
+
+
+class TypedValues(list):
+    """Column values that are already in their Spark type, with nulls as None.
+
+    The exact raw paths (integers, timestamps, booleans, symbols, GUIDs) build
+    these, so ``iter_records`` does not convert each value a second time.
+    """
 
 
 def iter_records(
@@ -26,12 +35,17 @@ def iter_records(
     Each column is converted once with the coercer for its schema type. The
     ``date`` column and columns absent from ``values_by_name`` are filled in.
     """
-    spark_types = {column["name"]: column.get("spark_type", "") for column in column_defs}
+    defs = {column["name"]: column for column in column_defs}
     columns = []
     for column_name in column_names:
         if column_name in values_by_name:
-            coerce = column_coercer(spark_types.get(column_name, ""))
-            columns.append([coerce(value) for value in values_by_name[column_name]])
+            values = values_by_name[column_name]
+            if isinstance(values, TypedValues):
+                columns.append(values)
+                continue
+            column_def = defs.get(column_name, {})
+            coerce = column_coercer(column_def.get("spark_type", ""), column_def.get("q_type"))
+            columns.append([coerce(value) for value in values])
         elif column_name == "date":
             columns.append([date_partition] * row_count)
         else:
@@ -40,11 +54,18 @@ def iter_records(
         yield dict(zip(column_names, row))
 
 
-def column_coercer(spark_type: str) -> Callable[[object], object]:
-    """Return the function that converts one plain Python value to ``spark_type``."""
-    normalized_type = str(spark_type or "").lower()
+def column_coercer(spark_type: str, q_type: str | None = None) -> Callable[[object], object]:
+    """Return the function that converts one plain Python value to ``spark_type``.
+
+    ``ArrayType(X)`` converts each element with the coercer of ``X``. A string
+    column whose q type is blank (a mixed general list) is written as JSON.
+    """
+    text = str(spark_type or "")
+    if text.startswith("ArrayType(") and text.endswith(")"):
+        return _array_coercer(column_coercer(text[len("ArrayType(") : -1]))
+    normalized_type = text.lower()
     if "string" in normalized_type:
-        return _to_text
+        return _to_json_text if q_type == "" else _to_text
     if "timestamp" in normalized_type:
         return _to_timestamp
     if "boolean" in normalized_type:
@@ -74,6 +95,44 @@ def is_pandas_null(value) -> bool:
 
 def _to_plain(value):
     return None if is_null(value) else value
+
+
+def _array_coercer(element: Callable[[object], object]) -> Callable[[object], object]:
+    def coerce(value):
+        if value is None:
+            return None
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, (list, tuple)):
+            raise ValueError(f"Expected a list for an array column, got {type(value).__name__}.")
+        return [element(item) for item in value]
+
+    return coerce
+
+
+def _to_json_text(value):
+    """Return ``value`` as JSON text; q nulls and float infinities become null."""
+    if value is None:
+        return None
+    return json.dumps(_json_safe(value), allow_nan=False, ensure_ascii=False)
+
+
+def _json_safe(value):
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if is_null(value):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    if isinstance(value, datetime):
+        return _as_utc(value).isoformat()
+    if isinstance(value, (date, time_of_day)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (str, bool, int, float)):
+        return value
+    return str(value)
 
 
 def _to_text(value):

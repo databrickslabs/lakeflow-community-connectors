@@ -167,10 +167,12 @@ def test_row_read_projects_row_indices_into_the_per_column_lambda():
     # q lambdas do not close over outer locals; an unprojected inner lambda
     # returns projections instead of column values.
     assert "idx: off + til m" in sym_reader._READ_ROWS_Q
-    assert "{[idx; c]" in sym_reader._READ_ROWS_Q
-    assert "[idx] each columns" in sym_reader._READ_ROWS_Q
-    assert "16h=type v; `long$v" in sym_reader._READ_ROWS_Q
-    assert "(type v) in 13 14 17 18 19h" in sym_reader._READ_ROWS_Q
+    assert "{[idx; conv; c]" in sym_reader._READ_ROWS_Q
+    assert "[idx; conv] each columns" in sym_reader._READ_ROWS_Q
+    assert "16h=type x; `long$x" in sym_reader._READ_ROWS_Q
+    assert "(type x) in 13 14 17 18 19h" in sym_reader._READ_ROWS_Q
+    # Rows of a nested column get the same conversion, one row at a time.
+    assert "$[0h=type v; conv each v; conv v]" in sym_reader._READ_ROWS_Q
 
 
 def test_q_string_and_char_columns_decode_to_text():
@@ -364,12 +366,12 @@ def test_spec_allowlist_contains_only_table_options():
     assert set(spec["external_options_allowlist"].split(",")) == {
         "start_date",
         "end_date",
-        "ingestion_mode",
         "max_dates_per_batch",
         "max_tasks_per_batch",
         "max_rows_per_task",
         "min_partition_age_minutes",
         "missing_columns",
+        "missing_tables",
     }
 
 
@@ -425,6 +427,34 @@ def test_table_options_naming_a_connection_option_fail_table_setup(tmp_path, opt
 
     with pytest.raises(ValueError, match=rf"connection options \['{option}'\]"):
         connector.read_table_metadata("trades", {"end_date": "2024.01.01", option: "x"})
+
+
+@pytest.mark.parametrize("option", ["hdb_root_path", "KDBX_OFFLINE_BUNDLE_PATH"])
+def test_the_framework_metadata_read_rejects_connection_keys_in_table_options(tmp_path, option):
+    from pyspark.sql.datasource import InputPartition
+
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (
+        METADATA_TABLE,
+        TABLE_CONFIGS,
+        TABLE_NAME,
+        TABLE_NAME_LIST,
+        LakeflowBatchReader,
+    )
+
+    connection = _merged_options(tmp_path)
+    reader = LakeflowBatchReader(
+        {
+            **connection,
+            TABLE_NAME: METADATA_TABLE,
+            TABLE_NAME_LIST: json.dumps(["trades"]),
+            TABLE_CONFIGS: json.dumps({"trades": {option: "/Volumes/x/y/z/other"}}),
+        },
+        schema=None,
+        lakeflow_connect=KxKdbLakeflowConnect(connection),
+    )
+
+    with pytest.raises(ValueError, match=rf"connection options \['{option}'\]"):
+        list(reader.read(InputPartition(None)))
 
 
 def test_table_options_without_connection_options_pass_table_setup(tmp_path):

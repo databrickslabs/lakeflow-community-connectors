@@ -41,6 +41,26 @@ Q_META_TYPE_TO_SPARK = {
     "g": "StringType",
     "C": "StringType",
 }
+# A nested column whose rows are q strings (meta type C) stays one string per
+# row. Other typed nested columns (meta J, F, P, ...) become arrays of the
+# element's scalar type. A mixed general list (blank meta type) has no single
+# element type, so each row is stored as JSON text.
+_ARRAY_TYPE_PREFIX = "ArrayType("
+
+
+def nested_element_type(type_char: str) -> str | None:
+    """Return the Spark element type of a typed nested q column, or None."""
+    if len(type_char) != 1 or not type_char.isupper() or type_char == "C":
+        return None
+    return Q_META_TYPE_TO_SPARK.get(type_char.lower())
+
+
+def array_element_type(spark_type: str) -> str | None:
+    """Return ``X`` for a ``ArrayType(X)`` column type, or None."""
+    text = str(spark_type or "")
+    if text.startswith(_ARRAY_TYPE_PREFIX) and text.endswith(")"):
+        return text[len(_ARRAY_TYPE_PREFIX) : -1]
+    return None
 
 
 def _unique_column_defs(columns: List[dict]) -> List[dict]:
@@ -86,7 +106,11 @@ def _clean_type_char(type_char) -> str:
 
 
 def _map_meta_type_char(type_char) -> str:
-    return Q_META_TYPE_TO_SPARK.get(_clean_type_char(type_char), "StringType")
+    clean = _clean_type_char(type_char)
+    element = nested_element_type(clean)
+    if element is not None:
+        return f"{_ARRAY_TYPE_PREFIX}{element})"
+    return Q_META_TYPE_TO_SPARK.get(clean, "StringType")
 
 
 def infer_schema_from_partition(
@@ -161,6 +185,7 @@ def _with_date_column(columns: List[dict]) -> List[dict]:
 def columns_to_spark_schema(columns: List[dict]):
     """Convert a list of column definitions to a StructType."""
     from pyspark.sql.types import (
+        ArrayType,
         BooleanType,
         DoubleType,
         FloatType,
@@ -182,15 +207,15 @@ def columns_to_spark_schema(columns: List[dict]):
         "TimestampType": TimestampType(),
     }
 
+    def spark_type(name: str):
+        element = array_element_type(name)
+        if element is not None:
+            return ArrayType(type_map.get(element, StringType()), containsNull=True)
+        return type_map.get(name, StringType())
+
     fields = []
     # The columns come from infer_schema_from_partition, which already checked
     # that their names are unique.
     for column in columns:
-        fields.append(
-            StructField(
-                column["name"],
-                type_map.get(column["spark_type"], StringType()),
-                nullable=True,
-            )
-        )
+        fields.append(StructField(column["name"], spark_type(column["spark_type"]), nullable=True))
     return StructType(fields)

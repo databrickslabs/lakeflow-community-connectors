@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import date
+from typing import Sequence
 
 from databricks.labs.community_connector.sources.kx_kdb.process_local import ProcessLocal
 
@@ -159,7 +160,7 @@ class _DiscoveryCache(ProcessLocal):
             table_names: set[str] = set()
             for date_partition in date_partitions:
                 for child_name in _scan_child_directories(
-                    hdb_child_path(root.root_path, date_partition)
+                    hdb_child_path(root.root_path, date_partition), missing_ok=True
                 ):
                     table_names.add(child_name.lower())
             tables = tuple(sorted(table_names))
@@ -198,8 +199,11 @@ def hdb_child_path(root_path: str, *parts: str) -> str:
     return result
 
 
-def normalize_partition_date(raw_value: str | None) -> str | None:
-    """Normalize supported date formats to KDB's YYYY.MM.DD partition format."""
+def normalize_partition_date(raw_value: str | None, option: str = "") -> str | None:
+    """Normalize supported date formats to KDB's YYYY.MM.DD partition format.
+
+    ``option`` names the table option the value came from, for the error.
+    """
     if raw_value is None:
         return None
     value = str(raw_value).strip()
@@ -207,8 +211,10 @@ def normalize_partition_date(raw_value: str | None) -> str | None:
         return None
     parsed = _parse_date(value)
     if parsed is None:
+        source = f"{option} " if option else ""
         raise ValueError(
-            f"Invalid KDB partition date {value!r}; expected YYYY.MM.DD, YYYY-MM-DD, or YYYY/MM/DD."
+            f"Invalid {source}KDB partition date {value!r}; expected YYYY.MM.DD, "
+            "YYYY-MM-DD, or YYYY/MM/DD."
         )
     return parsed
 
@@ -262,7 +268,19 @@ def _scan_date_partitions(root_path: str) -> list[str]:
     return sorted(date_partitions)
 
 
-def _scan_child_directories(parent_path: str) -> list[str]:
+def _listed_date_missing(date_path: str) -> FileNotFoundError:
+    return FileNotFoundError(
+        f"HDB date partition {date_path} was listed but no longer exists. Date "
+        "directories must not be removed or renamed while the connector reads the HDB."
+    )
+
+
+def _scan_child_directories(parent_path: str, *, missing_ok: bool = False) -> list[str]:
+    """Return the subdirectory names of a listed date directory.
+
+    A date that disappears after it was listed raises, so it cannot be taken
+    for a date without tables; ``missing_ok`` is for table discovery only.
+    """
     children = []
     try:
         with os.scandir(parent_path) as scanned:
@@ -271,7 +289,9 @@ def _scan_child_directories(parent_path: str) -> list[str]:
                 if entry.is_dir(follow_symlinks=False):
                     children.append(entry.name)
     except (FileNotFoundError, NotADirectoryError):
-        return []
+        if missing_ok:
+            return []
+        raise _listed_date_missing(parent_path) from None
     return children
 
 
@@ -284,6 +304,7 @@ def scan_partition_table(
 ) -> dict[str, os.DirEntry] | None:
     """Return the entries of one splayed table partition, or None if it is absent.
 
+    The date directory itself must still exist: it was listed during discovery.
     Every entry, including ``.d`` and nested-column companion files such as
     ``col#``, must be a real file or directory rather than a symbolic link.
     """
@@ -293,7 +314,7 @@ def scan_partition_table(
         with os.scandir(date_path) as scanned:
             table_entry = next((entry for entry in scanned if entry.name == table_name), None)
     except (FileNotFoundError, NotADirectoryError):
-        return None
+        raise _listed_date_missing(date_path) from None
     if table_entry is None:
         return None
     _reject_symlink(table_entry, "table directory")
@@ -316,8 +337,13 @@ def _find_table_boundaries(
 
     With ``known`` (an earlier discovery of the same table), dates up to its
     newest date are not listed again: HDB dates are immutable, so only later
-    dates can add a newer partition.
+    dates can add a newer partition. If a date that ``known`` relies on is no
+    longer listed, the table is discovered again from scratch.
     """
+    if known is not None and not {known.first_partition, known.latest_partition}.issubset(
+        date_partitions
+    ):
+        known = None
     if known is not None:
         actual_name, first_partition = known.actual_name, known.first_partition
         floor = known.latest_partition
@@ -386,12 +412,16 @@ def latest_table_partition(root_path: str, table_name: str) -> str:
     return _DISCOVERY_CACHE.table(root_path, table_name).latest_partition
 
 
-def partition_last_modified(entries: dict[str, os.DirEntry]) -> float:
-    """Return the newest modification time, in epoch seconds, of a partition's files."""
-    return max(
-        (entry.stat(follow_symlinks=False).st_mtime for entry in entries.values()),
-        default=0.0,
-    )
+def partition_last_modified(
+    entries: dict[str, os.DirEntry], names: Sequence[str] | None = None
+) -> float:
+    """Return the newest modification time, in epoch seconds, of a partition's files.
+
+    With ``names``, only those entries are checked: each ``stat`` over a UC
+    Volume FUSE mount costs tens of milliseconds.
+    """
+    selected = entries.values() if names is None else (entries[n] for n in names if n in entries)
+    return max((entry.stat(follow_symlinks=False).st_mtime for entry in selected), default=0.0)
 
 
 def discover_table_partitions(
@@ -403,7 +433,8 @@ def discover_table_partitions(
     """Return every date from the table's first to its newest directory.
 
     Interior dates are included even when they have no table directory, which
-    is how a sparse table looks on disk; callers treat those dates as empty.
+    is how a sparse table looks on disk; callers fail on those dates unless the
+    table option ``missing_tables`` is ``skip``.
     """
     normalized_start = normalize_partition_date(start_date)
     normalized_end = normalize_partition_date(end_date)

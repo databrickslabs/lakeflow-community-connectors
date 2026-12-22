@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
@@ -19,6 +20,7 @@ from databricks.labs.community_connector.interface import (
 from databricks.labs.community_connector.sources.kx_kdb.filesystem import (
     discover_table_partitions,
     discover_tables,
+    hdb_child_path,
     latest_table_partition,
     normalize_partition_date,
     partition_last_modified,
@@ -53,6 +55,7 @@ DEFAULT_MAX_ROWS_PER_TASK = 1_000_000
 # Each date probe is a few FUSE round trips; threads overlap them.
 _PROBE_THREADS = 16
 _MISSING_COLUMN_POLICIES = ("fail", "null")
+_MISSING_TABLE_POLICIES = ("fail", "skip")
 # An incomplete newest date whose files have not changed for this long is
 # logged as a warning: its writer has probably stopped.
 _STALE_DATE_SECONDS = 24 * 60 * 60
@@ -93,7 +96,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # The runtime config is built on the driver and travels with the
         # serialized connector object to executors.
         self.runtime_config = build_runtime_config(self.options)
-        self.discovery_sample_dates = self._int_option("discovery_sample_dates", 0)
+        self.discovery_sample_dates = self._non_negative_int_option("discovery_sample_dates", 0)
         self._schema_cache: dict[str, StructType] = {}
         self._column_cache: dict[str, list[dict]] = {}
         self._table_dir_cache: dict[str, str] = {}
@@ -113,9 +116,9 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return self._schema_cache[cache_key]
 
     def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
-        connection_keys = sorted(
-            set(table_options).intersection((*_CONNECTION_OPTIONS, *UNSUPPORTED_BOOTSTRAP_OPTIONS))
-        )
+        # Options are case-insensitive (pyspark.sql.datasource), so compare in lower case.
+        reserved = {key.lower() for key in (*_CONNECTION_OPTIONS, *UNSUPPORTED_BOOTSTRAP_OPTIONS)}
+        connection_keys = sorted(key for key in table_options if str(key).lower() in reserved)
         if connection_keys:
             raise ValueError(
                 f"Table {table_name!r} sets connection options {connection_keys} in its "
@@ -183,12 +186,15 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         max_rows = self._max_rows_per_task(table_options)
         min_age = self._min_partition_age_seconds(table_options)
         allow_missing = self._allow_missing_columns(table_options)
+        skip_missing_tables = self._skip_missing_tables(table_options)
         newest = latest_table_partition(self.hdb_root_path, table_name)
         shapes = self._partition_shapes(table_name, selected, newest, min_age, allow_missing)
         descriptors: list[dict] = []
         total_rows = 0
         for partition in selected:
-            shape = shapes[partition]
+            shape = _require_table_directory(
+                table_name, partition, shapes[partition], skip_missing_tables
+            )
             if not shape.complete:
                 raise RuntimeError(
                     f"KX KDB table {table_name!r} date {partition} is in this batch but "
@@ -277,6 +283,7 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         max_rows = self._max_rows_per_task(table_options)
         min_age = self._min_partition_age_seconds(table_options)
         allow_missing = self._allow_missing_columns(table_options)
+        skip_missing_tables = self._skip_missing_tables(table_options)
 
         if capped:
             candidates = candidates[:max_dates]
@@ -285,7 +292,9 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         admitted: list[str] = []
         tasks = 0
         for partition in candidates:
-            shape = shapes[partition]
+            shape = _require_table_directory(
+                table_name, partition, shapes[partition], skip_missing_tables
+            )
             if not shape.complete:
                 if partition == newest or shape.recent:
                     self._log_waiting_date(table_name, partition, shape)
@@ -298,6 +307,10 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                         shape.reason,
                     )
                     break
+                if not shape.present:
+                    raise RuntimeError(
+                        f"KX KDB table {table_name!r} date {partition} {shape.reason}."
+                    )
                 raise RuntimeError(
                     f"KX KDB table {table_name!r} date {partition} is incomplete: "
                     f"{shape.reason}. Only the newest date of a table may still be "
@@ -346,11 +359,14 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         """Log a date the batch waits for, as a warning once its files are a day old."""
         idle_seconds = 0.0
         if not shape.recent:
-            entries = scan_partition_table(
-                self.hdb_root_path, partition, self._actual_table_name(table_name)
-            )
+            actual_name = self._actual_table_name(table_name)
+            entries = scan_partition_table(self.hdb_root_path, partition, actual_name)
             if entries:
                 idle_seconds = time.time() - partition_last_modified(entries)
+            elif entries is not None:
+                # A writer that stopped right after mkdir leaves no files to date.
+                table_path = hdb_child_path(self.hdb_root_path, partition, actual_name)
+                idle_seconds = time.time() - os.stat(table_path).st_mtime
         if idle_seconds >= _STALE_DATE_SECONDS:
             logger.warning(
                 "KX KDB table=%s date %s is still incomplete and its files have not "
@@ -501,11 +517,17 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             raise ValueError(f"KX KDB connector requires {key!r} to be an absolute filesystem path")
         return value
 
-    def _int_option(self, key: str, default: int) -> int:
-        value = str(self.options.get(key, "")).strip()
-        if not value:
+    def _non_negative_int_option(self, key: str, default: int) -> int:
+        raw = str(self.options.get(key, "")).strip()
+        if not raw:
             return default
-        return int(value)
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"{key} must be a non-negative integer, got {raw!r}") from None
+        if value < 0:
+            raise ValueError(f"{key} must be a non-negative integer, got {raw!r}")
+        return value
 
     @staticmethod
     def _positive_int_option(table_options: dict[str, str], key: str, default: int) -> int:
@@ -547,15 +569,16 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             raise ValueError(f"Unsupported missing_columns {policy!r}. Expected 'fail' or 'null'.")
         return policy == "null"
 
-    def _validate_table_options(self, table_options: dict[str, str]) -> None:
-        self._ingestion_mode(table_options)
-        self._allow_missing_columns(table_options)
+    @staticmethod
+    def _skip_missing_tables(table_options: dict[str, str]) -> bool:
+        policy = str(table_options.get("missing_tables", "fail")).strip().lower() or "fail"
+        if policy not in _MISSING_TABLE_POLICIES:
+            raise ValueError(f"Unsupported missing_tables {policy!r}. Expected 'fail' or 'skip'.")
+        return policy == "skip"
 
-    def _ingestion_mode(self, table_options: dict[str, str]) -> str:
-        mode = str(table_options.get("ingestion_mode", "append")).strip().lower()
-        if mode != "append":
-            raise ValueError(f"Unsupported ingestion_mode {mode!r}. KX KDB supports append only.")
-        return mode
+    def _validate_table_options(self, table_options: dict[str, str]) -> None:
+        self._allow_missing_columns(table_options)
+        self._skip_missing_tables(table_options)
 
     def _actual_table_name(self, table_name: str) -> str:
         cache_key = table_name.lower()
@@ -571,8 +594,8 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return discover_table_partitions(
             root_path=self.hdb_root_path,
             table_name=table_name,
-            start_date=normalize_partition_date(table_options.get("start_date")),
-            end_date=normalize_partition_date(table_options.get("end_date")),
+            start_date=normalize_partition_date(table_options.get("start_date"), "start_date"),
+            end_date=normalize_partition_date(table_options.get("end_date"), "end_date"),
         )
 
     def _column_defs(self, table_name: str, table_options: dict[str, str]) -> list[dict]:
@@ -605,6 +628,28 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         self._column_cache[cache_key] = columns
         return columns
+
+
+def _require_table_directory(
+    table_name: str, date_partition: str, shape: PartitionShape, skip_missing_tables: bool
+) -> PartitionShape:
+    """Treat a date without the table directory as incomplete unless skipping is on.
+
+    Discovery lists every date between a table's first and newest directory,
+    so such a date is never the newest. Admitting it as empty would move the
+    offset past it, and a directory that lands later would never be read.
+    """
+    if shape.present or skip_missing_tables:
+        return shape
+    return PartitionShape(
+        present=False,
+        complete=False,
+        reason=(
+            f"has no {table_name!r} table directory. If this table is not written on "
+            "some dates, set the table option missing_tables to 'skip'; a skipped date "
+            "is not read later"
+        ),
+    )
 
 
 def _row_ranges(date_partition: str, total_rows: int, max_rows_per_task: int) -> list[dict]:

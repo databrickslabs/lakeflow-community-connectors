@@ -8,6 +8,7 @@ from decimal import Decimal
 import pytest
 
 from databricks.labs.community_connector.sources.kx_kdb.conversion import (
+    TypedValues,
     column_coercer,
     is_null,
     iter_records,
@@ -220,3 +221,51 @@ def test_to_python_raw_mode_only_uses_raw_py():
 
     failing = _PyKxLike(py_fails=True, pd_value=[1.0])
     assert to_python(failing, raw=True) is failing
+
+
+def test_array_columns_convert_each_element_with_the_element_type():
+    to_doubles = column_coercer("ArrayType(DoubleType)")
+    to_longs = column_coercer("ArrayType(LongType)")
+
+    assert to_doubles([1.5, float("nan"), float("inf")]) == [1.5, None, float("inf")]
+    assert to_doubles(None) is None
+    assert to_longs([1, None, 2**62]) == [1, None, 2**62]
+    with pytest.raises(ValueError, match="Expected a list"):
+        to_longs("[1, 2]")
+
+
+def test_array_timestamps_are_utc():
+    to_timestamps = column_coercer("ArrayType(TimestampType)")
+
+    assert to_timestamps([datetime(2024, 1, 1, 9, 30), None]) == [
+        datetime(2024, 1, 1, 9, 30, tzinfo=timezone.utc),
+        None,
+    ]
+
+
+def test_mixed_list_columns_are_written_as_json():
+    to_json = column_coercer("StringType", "")
+
+    assert to_json([1, float("nan"), "a", b"xy", None]) == '[1, null, "a", "xy", null]'
+    assert to_json([float("inf"), date(2024, 1, 2)]) == '[null, "2024-01-02"]'
+    assert to_json(None) is None
+    # Other string columns keep plain text.
+    assert column_coercer("StringType", "s")("AAPL") == "AAPL"
+
+
+def test_typed_values_are_not_converted_a_second_time(monkeypatch):
+    from databricks.labs.community_connector.sources.kx_kdb import conversion
+
+    monkeypatch.setattr(conversion, "column_coercer", lambda *_: pytest.fail("converted twice"))
+
+    records = list(
+        iter_records(
+            {"size": TypedValues([1, None])},
+            row_count=2,
+            date_partition="2024.01.01",
+            column_names=["date", "size"],
+            column_defs=[{"name": "size", "spark_type": "LongType", "q_type": "j"}],
+        )
+    )
+
+    assert [record["size"] for record in records] == [1, None]

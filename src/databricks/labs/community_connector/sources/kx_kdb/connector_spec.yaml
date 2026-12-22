@@ -15,16 +15,19 @@ connection:
       type: string
       required: true
       description: >
-        Directory that holds the KX license (kc.lic or k4.lic), for example
-        /Volumes/<catalog>/<schema>/<volume>/keys/. Every other bootstrap file
-        must be in the same Unity Catalog Volume. A Python process that cannot
+        Directory in a Unity Catalog Volume that holds the KX license (kc.lic,
+        k4.lic, or kx.lic, which is read as a kc license), for example /Volumes/<catalog>/<schema>/<volume>/keys/.
+        Every other bootstrap file must be in the same Volume, and a path
+        outside a Volume finds none of them. A Python process that cannot
         import PyKX (such as the managed-ingestion schema worker) installs the
         pykx, toml and dill wheels from a `pykx` directory inside this
         directory or next to it, for example
-        /Volumes/<catalog>/<schema>/<volume>/pykx/. Without an offline bundle,
-        `QLIC` points at this directory and KDB-X must already be in the
-        pipeline environment. On Databricks, customers must provide a
-        commercial KX license whose terms permit third-party-cloud use.
+        /Volumes/<catalog>/<schema>/<volume>/pykx/. Where `QLIC` points:
+        with an offline bundle or kdbx_license_file_path, at an owner-only
+        local copy of the license; otherwise at this directory, and KDB-X
+        must already be in the pipeline environment. On Databricks, customers
+        must provide a commercial KX license whose terms permit
+        third-party-cloud use.
 
     - name: kdbx_license_file_path
       type: string
@@ -67,7 +70,7 @@ connection:
       type: integer
       required: false
       description: >
-        Optional limit for table discovery. Set to 0 or omit to scan all date
-        partitions when listing tables.
+        Optional limit for table discovery: the number of the oldest date
+        partitions scanned when listing tables. Set to 0 or omit to scan all.
 
-external_options_allowlist: "start_date,end_date,ingestion_mode,max_dates_per_batch,max_tasks_per_batch,max_rows_per_task,min_partition_age_minutes,missing_columns"
+external_options_allowlist: "start_date,end_date,max_dates_per_batch,max_tasks_per_batch,max_rows_per_task,min_partition_age_minutes,missing_columns,missing_tables"
