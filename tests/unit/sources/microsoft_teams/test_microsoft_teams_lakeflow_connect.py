@@ -33,6 +33,19 @@ class TestResolveCdcBatch:
         assert list(records) == []
         assert next_offset == offset
 
+    def test_dropping_records_logs_a_warning(self, caplog):
+        offset = {"cursor": self.CURSOR}
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            MicrosoftTeamsLakeflowConnect._resolve_cdc_batch(["m1", "m2"], offset, dict(offset))
+        assert "2 record(s)" in caplog.text
+        assert self.CURSOR in caplog.text
+
+    def test_empty_stalled_read_does_not_warn(self, caplog):
+        offset = {"cursor": self.CURSOR}
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            MicrosoftTeamsLakeflowConnect._resolve_cdc_batch([], offset, dict(offset))
+        assert caplog.text == ""
+
     def test_advancing_read_keeps_its_records(self):
         records, next_offset = MicrosoftTeamsLakeflowConnect._resolve_cdc_batch(
             ["m1", "m2"],

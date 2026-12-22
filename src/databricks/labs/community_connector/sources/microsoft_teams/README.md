@@ -721,7 +721,7 @@ The `lookback_seconds` parameter determines how far back from the current checkp
 
 | Pipeline Frequency | Minimum `lookback_seconds` | Recommended Value  | Example                        |
 |--------------------|----------------------------|--------------------|--------------------------------|
-| Every 5 minutes    | `300` (5 min)              | `600` (10 min)     | Continuous/real-time ingestion |
+| Every 5 minutes    | `300` (5 min)              | `600` (10 min)     | Frequent triggered runs        |
 | Every 15 minutes   | `900` (15 min)             | `1800` (30 min)    | Frequent updates               |
 | Hourly             | `3600` (1 hour)            | `7200` (2 hours)   | Regular business hours sync    |
 | Every 6 hours      | `21600` (6 hours)          | `43200` (12 hours) | Periodic updates               |
@@ -738,7 +738,7 @@ The `lookback_seconds` parameter determines how far back from the current checkp
 **Example Configurations:**
 
 ```python
-# Continuous sync (every 5-10 minutes)
+# Frequent triggered runs (every 5-10 minutes)
 "lookback_seconds": "600"  # 10-minute lookback
 
 # Hourly sync
@@ -840,7 +840,7 @@ If you need reaction data for specific use cases:
 ### Schedule Appropriately
 
 - **Snapshot tables** (teams, channels, members): Daily or weekly refresh (infrequent changes)
-- **CDC tables** (messages, message_replies): Hourly or continuous (for near real-time)
+- **CDC tables** (messages, message_replies): Triggered runs, for example hourly. Don't run them as a continuous stream. A trigger reads records up to the time it starts, and the next trigger reads anything newer, so in a long-running query new records wait until it restarts. The connector logs a warning when a batch is returned empty for this reason.
 
 ---
 

@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Any
@@ -26,6 +27,7 @@ from databricks.labs.community_connector.sources.microsoft_teams.microsoft_teams
     resolve_team_channel_pairs,
 )
 
+logger = logging.getLogger(__name__)
 
 # Fields that need JSON serialization in team records
 _TEAM_SETTINGS_FIELDS = [
@@ -238,6 +240,14 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         is never emptied, so it can still end at an unchanged offset.
         """
         stalled = bool(start_offset) and next_offset == start_offset
+        if stalled and records:
+            logger.warning(
+                "Teams CDC read returned %d record(s) but the offset did not advance "
+                "(cursor %s); the batch is returned empty. Records newer than the "
+                "connector's start time are read by the next triggered run, so run "
+                "this table on a schedule and not as a continuous stream.",
+                len(records), next_offset.get("cursor"),
+            )
         return (iter([]) if stalled else iter(records)), next_offset
 
     # ================================================================
