@@ -461,10 +461,16 @@ SEEN_IDS_WARN_THRESHOLD = 1_000
 EVENTS_DEFAULT_LOOKBACK_SECONDS = 3600
 
 # The cursor-walk tables (profiles, lists, flows, segments, templates)
-# are CDC (merged on ``id``).  After a read reaches the init time, the
-# next instance re-reads this many seconds before the cursor, for an
-# update stamped before that read but visible only after it.
-CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS = 300
+# and ``campaigns`` are CDC (merged on ``id``).  After a read reaches the
+# init time, the next one re-reads this many seconds before the cursor,
+# for an update stamped before that read but visible to the API only
+# after it.  One default for all of them; ``events`` has its own above.
+LATE_UPDATE_DEFAULT_LOOKBACK_SECONDS = 300
+
+# Upper bound on ``lookback_seconds`` for the cursor-walk tables: every
+# caught-up run re-reads that range, so a larger value would re-read most
+# of the table each time.
+CURSOR_WALK_MAX_LOOKBACK_SECONDS = 7 * 86400
 
 # ``events`` reads (both paths): window size, and the most windows one
 # microbatch covers, counted after the lookback (the next microbatch
@@ -484,12 +490,6 @@ EVENTS_MAX_BATCH_WINDOWS = 10_000
 # the window that reaches ``max_records_per_batch``.
 CAMPAIGNS_WINDOW_SECONDS = 30 * 86400
 CAMPAIGNS_MAX_WINDOWS_PER_BATCH = 12
-
-# ``campaigns`` is a CDC table (merged on ``id``).  After a read reaches
-# the init time, the next one re-reads this many seconds before the
-# cursor, so an update stamped just before the init time but visible to
-# the API only after its window was read is still picked up.
-CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS = 300
 
 # Channel values the connector fans-out over for ``campaigns``.  The
 # Klaviyo API requires a ``messages.channel`` filter on every campaigns

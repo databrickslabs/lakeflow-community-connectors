@@ -338,6 +338,8 @@ def test_dropped_body_is_retried(monkeypatch):
         ("profiles", "page_size", "abc"),
         ("events", "window_seconds", "1d"),
         ("events", "lookback_seconds", "-5"),
+        ("profiles", "lookback_seconds", "-5"),
+        ("profiles", "lookback_seconds", str(7 * 86400 + 1)),
     ],
 )
 def test_bad_option_raises_naming_it(monkeypatch, table, key, value):
@@ -1150,9 +1152,12 @@ def test_cursor_walk_rereads_the_lookback_after_a_drained_read(monkeypatch, tabl
     # Act: the next run (a new instance, later init time).
     rows, _ = _drain(_later_connector(), table, {}, offset)
 
-    # Assert: the late row inside the lookback is read; re-read rows merge on id.
+    # Assert: the late row inside the lookback is read, and so is ``a``,
+    # exactly 300 s before the cursor (pins the default); re-read rows
+    # merge on id.
     ids = {r["id"] for r in rows}
     assert "late" in ids
+    assert "a" in ids
     assert "old" not in ids
 
 
@@ -1211,6 +1216,66 @@ def test_cursor_walk_lookback_is_skipped_while_a_backfill_is_capped(monkeypatch)
     # Assert: no row repeats during the capped backfill.
     ids = [r["id"] for r in rows]
     assert ids == [f"p{i}" for i in range(5)]
+
+
+def test_cursor_walk_lookback_of_seven_days_is_allowed(monkeypatch):
+    # Arrange
+    monkeypatch.setattr(kmod, "paginate_get", FakePages([], "updated"))
+
+    # Act / Assert: the bound itself is accepted.
+    _connector().read_table("profiles", {}, {"lookback_seconds": str(7 * 86400)})
+
+
+def test_an_empty_lookback_read_keeps_the_saved_position(monkeypatch):
+    # Arrange: drain two rows, then the source shows nothing at all.
+    recs = [_record("a", "updated", _stamp(5)), _record("b", "updated", _stamp(10))]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    _, saved = _drain(_connector(), "profiles", {})
+    pages.records = []
+
+    # Act: the next run reads the lookback and finds no rows.
+    records, offset = _later_connector().read_table("profiles", saved, {})
+
+    # Assert: the cursor and the ids at it are the saved ones, never the
+    # lookback start (which would move the offset back on every run), and
+    # ``until`` is this run's init time, so the same run converges.
+    assert not list(records)
+    assert offset["cursor"] == saved["cursor"]
+    assert offset["seen_ids"] == saved["seen_ids"]
+    assert offset["until"] == LATER_INIT_TS
+    assert offset["drained"] is True
+
+
+def test_a_lookback_with_more_rows_than_the_batch_limit_reads_every_id(monkeypatch):
+    # Arrange: five drained rows a minute apart, then a late row inside
+    # the 300 s lookback.  The lookback window then holds six rows, more
+    # than the batch limit of 1.
+    recs = [_record(f"p{i}", "updated", _stamp(i)) for i in range(5)]
+    pages = FakePages(recs, "updated")
+    monkeypatch.setattr(kmod, "paginate_get", pages)
+    _, offset = _drain(_connector(), "profiles", {})
+    assert offset["drained"] is True
+    pages.records = sorted(
+        recs + [_record("late", "updated", _stamp(3, 500_000))],
+        key=lambda r: r["attributes"]["updated"],
+    )
+
+    # Act: one row per batch, each on a new instance of the next run.
+    rows, converged = [], False
+    for _ in range(20):
+        records, nxt = _later_connector().read_table(
+            "profiles", offset, {"max_records_per_batch": "1"}
+        )
+        rows.extend(records)
+        if nxt == offset:
+            converged = True
+            break
+        offset = nxt
+
+    # Assert: every id is read (repeats merge on id), and the offset converges.
+    assert converged
+    assert {r["id"] for r in rows} == {f"p{i}" for i in range(5)} | {"late"}
 
 
 def test_events_latest_offset_and_read_table_agree_on_an_empty_account(monkeypatch):

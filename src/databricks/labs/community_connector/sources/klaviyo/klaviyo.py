@@ -53,17 +53,17 @@ from databricks.labs.community_connector.interface import (
 from databricks.labs.community_connector.sparkpds.lakeflow_datasource import read_whole_table
 from databricks.labs.community_connector.sources.klaviyo.klaviyo_schemas import (
     campaign_channels,
-    CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS,
     CAMPAIGNS_MAX_WINDOWS_PER_BATCH,
     CAMPAIGNS_WINDOW_SECONDS,
     CURSOR_FIELD,
-    CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS,
+    CURSOR_WALK_MAX_LOOKBACK_SECONDS,
     DEFAULT_MAX_RECORDS_PER_BATCH,
     EVENTS_DEFAULT_LOOKBACK_SECONDS,
     EVENTS_DEFAULT_WINDOW_SECONDS,
     EVENTS_MAX_BATCH_WINDOWS,
     EVENTS_MAX_WINDOWS_PER_BATCH,
     GREATER_THAN_ONLY_TABLES,
+    LATE_UPDATE_DEFAULT_LOOKBACK_SECONDS,
     MAX_PAGE_SIZE,
     SEEN_IDS_WARN_THRESHOLD,
     SUPPORTED_TABLES,
@@ -222,12 +222,36 @@ def _cursor_state(state: dict | None) -> tuple[str | None, frozenset[str]]:
     return state.get("cursor"), frozenset(state.get("seen_ids") or [])
 
 
+def _lookback_start(
+    cursor: str | None, drained: bool, lookback: int, floor: str | None = None
+) -> str | None:
+    """Where a read after ``cursor`` starts: the one lookback rule for every cdc table.
+
+    After a read that reached the init time (``drained``), the next one
+    starts ``lookback`` seconds before the cursor (re-read rows merge on
+    ``id``), but never before ``floor``.  Otherwise it starts at the
+    cursor.
+    """
+    if not (cursor and drained and lookback > 0):
+        return cursor
+    start = _subtract_seconds(cursor, lookback)
+    if floor and _parse_iso(start) < _parse_iso(floor):
+        return floor
+    return start
+
+
 def _lookback_state(state: dict, lookback: int) -> dict:
     """The walk state to read from: ``lookback`` seconds back when drained."""
     cursor = state.get("cursor")
-    if not (state.get("drained") and lookback > 0 and cursor):
+    start = _lookback_start(cursor, bool(state.get("drained")), lookback)
+    if start == cursor:
         return state
-    return {"cursor": _subtract_seconds(cursor, lookback)}
+    return {"cursor": start}
+
+
+def _parse_lookback(table_options: dict[str, str], default: int) -> int:
+    """``lookback_seconds`` (0 turns it off); a bad value raises naming it."""
+    return parse_int_option(table_options, "lookback_seconds", default, allow_zero=True)
 
 
 def _next_cursor_state(new_rows: list[dict], cursor_field: str, state: dict | None) -> dict:
@@ -270,10 +294,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                                 (default 10,000); events and campaigns
                                 stop after the window that reaches it.
         page_size             — page size (clamped to the endpoint max).
-        lookback_seconds      — events / campaigns re-read window after
-                                a read reaches the init time (default
-                                3600 for events, 300 for campaigns;
-                                0 turns it off).
+        lookback_seconds      — re-read window for every cdc table
+                                (profiles, lists, flows, segments,
+                                templates, campaigns, events) after a
+                                read reaches the init time (default 3600
+                                for events, 300 for the others; 0 turns
+                                it off).
         window_seconds        — events partition window (default 86400).
         start_timestamp       — events backfill start (default: the
                                 account's oldest event).
@@ -571,12 +597,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         time), so a read converges without repeating rows.  A capped
         backfill (not drained) has no lookback.
         """
-        lookback = parse_int_option(
-            table_options,
-            "lookback_seconds",
-            CURSOR_WALK_DEFAULT_LOOKBACK_SECONDS,
-            allow_zero=True,
-        )
+        lookback = _parse_lookback(table_options, LATE_UPDATE_DEFAULT_LOOKBACK_SECONDS)
+        if lookback > CURSOR_WALK_MAX_LOOKBACK_SECONDS:
+            raise ValueError(
+                f"Table option 'lookback_seconds' ({lookback}) must be at most "
+                f"{CURSOR_WALK_MAX_LOOKBACK_SECONDS} seconds (7 days) for {table_name}"
+            )
         until = start_offset.get("until")
         if start_offset.get("drained") and until and _parse_iso(until) >= _parse_iso(self._init_ts):
             return iter([]), start_offset
@@ -604,6 +630,12 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 k: v for k, v in start_offset.items() if k in ("cursor", "seen_ids")
             }
         if drained and end_offset:
+            # ``until`` is this instance's init time.  A replay of this
+            # batch on a new instance (after a restart) re-reads the
+            # lookback and so cannot land exactly on this offset; the
+            # framework then logs a replay warning
+            # (``lakeflow_datasource.py``).  That is expected: the repeated
+            # rows merge on ``id``.
             end_offset = {**end_offset, "drained": True, "until": self._init_ts}
         return iter(rows), end_offset
 
@@ -621,9 +653,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return _json_encode_columns(flat, ("event_properties",))
 
     def _events_lookback(self, table_options: dict[str, str]) -> int:
-        return parse_int_option(
-            table_options, "lookback_seconds", EVENTS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
-        )
+        return _parse_lookback(table_options, EVENTS_DEFAULT_LOOKBACK_SECONDS)
 
     def _validate_events_options(self, table_options: dict[str, str]) -> None:
         """Parse every events option up front, so a bad value fails on any read.
@@ -686,14 +716,13 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         cursor = (start_offset or {}).get("cursor")
         if not cursor:
             return self._events_first_start(table_options)
-        if (start_offset or {}).get("drained"):
-            start = _subtract_seconds(cursor, self._events_lookback(table_options))
-            # Never re-read before the start the user set.
-            floor = self._events_start_timestamp(table_options)
-            if floor and _parse_iso(start) < _parse_iso(floor):
-                return floor
-            return start
-        return cursor
+        # Never re-read before the start the user set.
+        return _lookback_start(
+            cursor,
+            bool((start_offset or {}).get("drained")),
+            self._events_lookback(table_options),
+            floor=self._events_start_timestamp(table_options),
+        )
 
     def _events_end_offset(self, table_options: dict[str, str], start_offset: dict | None) -> dict:
         """End offset of the next events batch, shared by both read paths.
@@ -880,9 +909,7 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     @staticmethod
     def _campaigns_lookback(table_options: dict[str, str]) -> int:
-        return parse_int_option(
-            table_options, "lookback_seconds", CAMPAIGNS_DEFAULT_LOOKBACK_SECONDS, allow_zero=True
-        )
+        return _parse_lookback(table_options, LATE_UPDATE_DEFAULT_LOOKBACK_SECONDS)
 
     def _campaigns_read_start(
         self, table_options: dict[str, str], start_offset: dict | None
@@ -896,9 +923,11 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         cursor = (start_offset or {}).get("cursor")
         if not cursor:
             return self._oldest_campaign_updated_at()
-        if (start_offset or {}).get("drained"):
-            return _subtract_seconds(cursor, self._campaigns_lookback(table_options))
-        return cursor
+        return _lookback_start(
+            cursor,
+            bool((start_offset or {}).get("drained")),
+            self._campaigns_lookback(table_options),
+        )
 
     def _campaigns_end_offset(
         self, table_options: dict[str, str], start_offset: dict | None

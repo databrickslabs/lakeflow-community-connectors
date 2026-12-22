@@ -928,7 +928,7 @@ filter=greater-than(updated,2024-01-15T00:00:00Z)
 sort=updated
 ```
 
-**Note:** Like `lists`, the `updated` operator is `greater-than` only (no `greater-or-equal`). The connector asks for one second below the cursor and skips ids already emitted at the cursor timestamp; there is no lookback.
+**Note:** Like `lists`, the `updated` operator is `greater-than` only (no `greater-or-equal`). The connector asks for one second below the cursor and skips ids already emitted at the cursor timestamp. After a caught-up read, the next run re-reads `lookback_seconds` before the cursor (see the `lookback_seconds` option).
 
 #### Response Shape
 
