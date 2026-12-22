@@ -77,7 +77,9 @@ endpoints:
         records_key: value
         extras:
           '@odata.nextLink': null
-          '@odata.deltaLink': null
+          # A delta link the connector can save in its offset and follow on the
+          # next read; without it, a delta read has no offset to advance.
+          '@odata.deltaLink': https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/delta?$deltatoken=simulated
 
   - path: /v1.0/teams/{team_id}/channels/{channel_id}/messages/{message_id}/replies
     method: GET

@@ -10,6 +10,8 @@ class TestMicrosoftTeamsConnector(LakeflowConnectTests):
     simulator_source = "microsoft_teams"
     # Known: `messages` returns records without advancing the offset, which would
     # abort a managed incremental pipeline (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE).
+    # The simulator returns a delta link, so the failure left is the real one: a
+    # delta read that gets records back with the same link it started from.
     # Pending owner confirmation/fix; tracked in #307. Remove when fixed.
     # `message_replies` is no longer exempt: `_resolve_cdc_batch` fixed it.
     offset_advance_exempt_tables = frozenset({"messages"})
@@ -104,9 +106,61 @@ class TestLegacyReadersStalledReread:
         records = [{"id": "m1"}, {"id": "m2"}]
         batch, offset = self._read(monkeypatch, reader, start, records, self.LATER)
         assert batch == records
-        assert offset != start
+        assert offset == {"cursor": self.LATER}
 
     @pytest.mark.parametrize("reader", ["_read_messages_legacy", "_read_message_replies_legacy"])
     def test_first_read_without_an_offset_keeps_its_records(self, monkeypatch, reader):
         batch, _ = self._read(monkeypatch, reader, {}, [{"id": "m1"}], self.CURSOR)
         assert batch == [{"id": "m1"}]
+
+
+class _FakeGraphClient:
+    """Stands in for the Graph client: serves one page of replies per call."""
+
+    base_url = "https://graph.test/v1.0"
+
+    def __init__(self, replies):
+        self.replies = replies
+
+    def make_request(self, url, params=None):
+        return {"value": [dict(r) for r in self.replies]}
+
+
+class TestMessageRepliesStalledRereadThroughTheClient:
+    """The real reader, filter and offset clamp, with only the Graph client mocked.
+
+    A reply older than the cursor but inside ``lookback_seconds`` is returned by
+    the re-read, and does not move the cursor. The batch is returned empty and
+    the offset is kept. The next read that has a newer reply returns the held-back
+    reply too, so the delay does not lose it.
+    """
+
+    CURSOR = "2026-07-24T07:59:48.941Z"
+    MINUS_60S = "2026-07-24T07:58:48.941Z"
+    MINUS_600S = "2026-07-24T07:49:48.941Z"
+    LATER = "2026-07-24T08:30:00.000Z"
+
+    def _read(self, monkeypatch, start_offset, replies):
+        connector = MicrosoftTeamsLakeflowConnect.__new__(MicrosoftTeamsLakeflowConnect)
+        connector._init_time = "2099-01-01T00:00:00Z"
+        connector._client = _FakeGraphClient(replies)
+        monkeypatch.setattr(teams_module, "resolve_team_channel_pairs", lambda *a, **k: [("t", "c")])
+        monkeypatch.setattr(teams_module, "_resolve_message_triples", lambda *a, **k: [("t", "c", "m")])
+        batch, offset = connector._read_message_replies_legacy(start_offset, {})
+        return list(batch), offset
+
+    def test_stalled_reread_is_empty_and_a_later_read_returns_the_held_back_reply(self, monkeypatch):
+        start = {"cursor": self.CURSOR}
+        old = [
+            {"id": "r-60", "lastModifiedDateTime": self.MINUS_60S},
+            {"id": "r-600", "lastModifiedDateTime": self.MINUS_600S},
+        ]
+
+        batch, offset = self._read(monkeypatch, start, old)
+        assert batch == []
+        assert offset == start
+
+        newer = old + [{"id": "r-new", "lastModifiedDateTime": self.LATER}]
+        batch, offset = self._read(monkeypatch, start, newer)
+        assert sorted(r["id"] for r in batch) == ["r-60", "r-new"]
+        assert offset == {"cursor": self.LATER}
