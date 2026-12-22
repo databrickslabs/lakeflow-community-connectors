@@ -76,7 +76,7 @@ Every document is identified by `_id`, unique within one index only. It is retur
 - **Highest cursor value** (for non-date cursors): `POST /{target}/_search` with `{"size": 1, "_source": false, "sort": [{"<cursor>": {"order": "desc"}}], "query": {"exists": {"field": "<cursor>"}}}`.
 - **Partial results:** by default a search returns HTTP 200 with hits from the healthy shards when some shards fail (`_shards.failed > 0`). The URL parameter `allow_partial_search_results=false` makes it fail instead; it is not accepted in the request body (`parsing_exception`, verified on 8.19).
 - **Limits:** `size` at most 10,000 per request (`index.max_result_window` does not apply to `search_after`). Sorting on `text` fails (no doc values); sorting on `_id` is disabled by default in 8.x.
-- **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429/5xx up to 5 times with exponential backoff (`backoff_factor` 2: about 60 s in total), honoring `Retry-After` up to a cap.
+- **Rate limits:** none at the API level; overloaded clusters answer `429` (`es_rejected_execution_exception`) or `503`. The connector retries 429, 500, 502, 503 and 504 responses and connection or read errors up to 5 times with exponential backoff (`backoff_factor` 2: about 60 s in total), honoring `Retry-After` up to 60 s, and logs each retry as a warning.
 
 ## **Field Type Mapping**
 
@@ -89,7 +89,7 @@ Reference: [Field data types](https://www.elastic.co/docs/reference/elasticsearc
 | `unsigned_long` | `DecimalType(20, 0)` | Exceeds signed long. |
 | `double`, `float`, `half_float`, `scaled_float`, `rank_feature` | `DoubleType` | |
 | `boolean` | `BooleanType` | |
-| `date`, `date_nanos` | `TimestampType` | `_source` holds the client's input, parsed with the mapping's `\|\|`-separated formats in order (default `strict_date_optional_time\|\|epoch_millis`). No offset means UTC. Custom formats (`dd/MM/yyyy`) → `StringType` with the raw value. |
+| `date`, `date_nanos` | `TimestampType` | `_source` holds the client's input, parsed with the mapping's `\|\|`-separated formats in order (default `strict_date_optional_time\|\|epoch_millis`). No offset means UTC. Only ISO-8601-style built-in formats and `epoch_millis` / `epoch_second` are parsed (list in the README); custom formats (`dd/MM/yyyy`) and other built-in formats (`basic_date_time`, `ordinal_date`, ...) → `StringType` with the raw value. |
 | `binary` | `BinaryType` | Base64 in `_source`. |
 | object | `StructType` | |
 | `nested` | `ArrayType(StructType)` | |

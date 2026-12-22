@@ -1,6 +1,7 @@
 """HTTP client and authentication for the Elasticsearch connector."""
 
 import base64
+import logging
 from typing import Any
 
 import requests
@@ -13,12 +14,25 @@ RETRIABLE_STATUS_CODES = (429, 500, 502, 503, 504)
 MAX_RETRY_AFTER_SECONDS = 60.0
 
 
+logger = logging.getLogger(__name__)
+
+
 class _CappedRetry(Retry):
-    """``Retry`` that waits at most ``MAX_RETRY_AFTER_SECONDS`` for a ``Retry-After``."""
+    """``Retry`` that waits at most ``MAX_RETRY_AFTER_SECONDS`` for a ``Retry-After``
+    and logs every retry, so a cluster under load shows up in the pipeline log."""
 
     def get_retry_after(self, response: Any) -> float | None:
         seconds = super().get_retry_after(response)
         return None if seconds is None else min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+    def increment(self, method=None, url=None, response=None, error=None, *args, **kwargs):
+        retry = super().increment(method, url, response, error, *args, **kwargs)
+        cause = f"HTTP {response.status}" if response is not None else type(error).__name__
+        logger.warning(
+            "Retrying Elasticsearch %s %s after %s (%d retries left)",
+            method, (url or "").split("?")[0], cause, retry.total or 0,
+        )
+        return retry
 
 
 class ElasticsearchAuth:
@@ -169,7 +183,13 @@ class ElasticsearchClient:
                 f"{_error_reason(resp)}{auth_hint(resp.status_code, self._auth)}",
                 response=resp,
             )
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Elasticsearch {method} {path} returned HTTP {resp.status_code} with a body "
+                "that is not JSON"
+            ) from exc
 
     def get(self, path: str, params: dict | None = None) -> Any:
         return self.request("GET", path, params=params)
@@ -200,9 +220,10 @@ def auth_hint(status_code: int, auth: ElasticsearchAuth) -> str:
 def _error_reason(resp: requests.Response) -> str:
     """Extract Elasticsearch's ``error.reason`` without echoing request data."""
     try:
-        err = resp.json().get("error")
+        body = resp.json()
     except ValueError:
         return resp.reason or ""
+    err = body.get("error") if isinstance(body, dict) else None
     if isinstance(err, dict):
         return f"{err.get('type', '')}: {err.get('reason', '')}".strip(": ")
     return str(err or resp.reason or "")

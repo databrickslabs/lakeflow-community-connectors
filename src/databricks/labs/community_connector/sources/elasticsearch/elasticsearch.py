@@ -28,10 +28,11 @@ already re-read its lookback window is kept on the instance instead.
 """
 
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from pyspark.sql.types import StringType, StructField, StructType
 
@@ -114,7 +115,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             raise ValueError(
                 "endpoint must be an https:// URL; credentials are never sent over plain HTTP"
             )
-        verify_ssl = str(options.get("verify_ssl", "true")).strip().lower() != "false"
+        verify_ssl = _bool_option(options, "verify_ssl", True)
         self._client = ElasticsearchClient(
             endpoint=endpoint, auth=build_auth(options), verify_ssl=verify_ssl
         )
@@ -163,7 +164,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
 
     def _index_properties(self, table_name: str) -> dict:
         if table_name not in self._properties:
-            resp = self._client.get(f"/{table_name}/_mapping")
+            resp = self._client.get(f"/{_path(table_name)}/_mapping")
             self._properties[table_name] = properties_from_mapping_response(table_name, resp)
         return self._properties[table_name]
 
@@ -570,7 +571,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
             value: Any = self._init_time_ms * (_UNITS_PER_SECOND[field_type] // 1000)
         else:
             resp = self._client.post(
-                f"/{table_name}/_search",
+                f"/{_path(table_name)}/_search",
                 params={"allow_partial_search_results": "false"},
                 body={
                     "size": 1,
@@ -591,7 +592,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         """Whether a document has a cursor value after ``cursor``, up to the read limit."""
         field_type = self._field_type(table_name, cursor_field)
         resp = self._client.post(
-            f"/{table_name}/_search",
+            f"/{_path(table_name)}/_search",
             params={"allow_partial_search_results": "false"},
             body={
                 "size": 1,
@@ -633,7 +634,7 @@ class ElasticsearchLakeflowConnect(LakeflowConnect):
         return _hits(resp, table_name)
 
     def _open_pit(self, table_name: str, keep_alive: str) -> str:
-        resp = self._client.post(f"/{table_name}/_pit", params={"keep_alive": keep_alive})
+        resp = self._client.post(f"/{_path(table_name)}/_pit", params={"keep_alive": keep_alive})
         pit_id = resp.get("id")
         if not pit_id:
             raise RuntimeError(f"Elasticsearch returned no point-in-time id for '{table_name}'")
@@ -833,4 +834,29 @@ def _page_size(table_options: dict[str, str]) -> int:
 
 
 def _keep_alive(table_options: dict[str, str]) -> str:
-    return str(table_options.get("pit_keep_alive") or DEFAULT_PIT_KEEP_ALIVE).strip()
+    value = str(table_options.get("pit_keep_alive") or DEFAULT_PIT_KEEP_ALIVE).strip()
+    if not _TIME_VALUE.fullmatch(value):
+        raise ValueError(
+            "Table option 'pit_keep_alive' must be a positive Elasticsearch time value "
+            f"such as '30s', '1m' or '5m', got '{table_options.get('pit_keep_alive')}'"
+        )
+    return value
+
+
+# Elasticsearch time units (REST API conventions, "Time units").
+_TIME_VALUE = re.compile(r"[1-9]\d*(d|h|m|s|ms|micros|nanos)")
+
+
+def _bool_option(options: dict[str, str], key: str, default: bool) -> bool:
+    raw = options.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    text = str(raw).strip().lower()
+    if text not in ("true", "false"):
+        raise ValueError(f"Option '{key}' must be 'true' or 'false', got '{raw}'")
+    return text == "true"
+
+
+def _path(table_name: str) -> str:
+    """Table name as one URL path segment (``%`` and other reserved characters escaped)."""
+    return quote(table_name, safe="")

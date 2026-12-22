@@ -47,7 +47,7 @@ from pyspark.sql.types import (
     VariantVal,
 )
 from requests.adapters import HTTPAdapter, Retry
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import base64
 import binascii
 import logging
@@ -680,12 +680,25 @@ def register_lakeflow_source(spark):
     MAX_RETRY_AFTER_SECONDS = 60.0
 
 
+    logger = logging.getLogger(__name__)
+
+
     class _CappedRetry(Retry):
-        """``Retry`` that waits at most ``MAX_RETRY_AFTER_SECONDS`` for a ``Retry-After``."""
+        """``Retry`` that waits at most ``MAX_RETRY_AFTER_SECONDS`` for a ``Retry-After``
+        and logs every retry, so a cluster under load shows up in the pipeline log."""
 
         def get_retry_after(self, response: Any) -> float | None:
             seconds = super().get_retry_after(response)
             return None if seconds is None else min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+        def increment(self, method=None, url=None, response=None, error=None, *args, **kwargs):
+            retry = super().increment(method, url, response, error, *args, **kwargs)
+            cause = f"HTTP {response.status}" if response is not None else type(error).__name__
+            logger.warning(
+                "Retrying Elasticsearch %s %s after %s (%d retries left)",
+                method, (url or "").split("?")[0], cause, retry.total or 0,
+            )
+            return retry
 
 
     class ElasticsearchAuth:
@@ -836,7 +849,13 @@ def register_lakeflow_source(spark):
                     f"{_error_reason(resp)}{auth_hint(resp.status_code, self._auth)}",
                     response=resp,
                 )
-            return resp.json()
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Elasticsearch {method} {path} returned HTTP {resp.status_code} with a body "
+                    "that is not JSON"
+                ) from exc
 
         def get(self, path: str, params: dict | None = None) -> Any:
             return self.request("GET", path, params=params)
@@ -867,9 +886,10 @@ def register_lakeflow_source(spark):
     def _error_reason(resp: requests.Response) -> str:
         """Extract Elasticsearch's ``error.reason`` without echoing request data."""
         try:
-            err = resp.json().get("error")
+            body = resp.json()
         except ValueError:
             return resp.reason or ""
+        err = body.get("error") if isinstance(body, dict) else None
         if isinstance(err, dict):
             return f"{err.get('type', '')}: {err.get('reason', '')}".strip(": ")
         return str(err or resp.reason or "")
@@ -1022,6 +1042,22 @@ def register_lakeflow_source(spark):
     def properties_to_struct(
         properties: dict, arrays: frozenset = frozenset(), path: str = ""
     ) -> StructType:
+        """Struct of the mapped fields; fails on names that differ only in case.
+
+        Elasticsearch field names are case-sensitive, Spark and Delta column
+        names are not: ``Host`` and ``host`` would fail the write.
+        """
+        seen: dict[str, str] = {}
+        for name, field in properties.items():
+            if not isinstance(field, dict) or field.get("type") in _SKIPPED_TYPES:
+                continue
+            other = seen.setdefault(name.lower(), name)
+            if other != name:
+                raise ValueError(
+                    f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
+                    "in case; Delta column names are case-insensitive, so they can't both be "
+                    "ingested. Rename one in Elasticsearch, or read another index."
+                )
         return StructType(
             [
                 StructField(name, field_to_spark_type(field, _child_path(path, name), arrays), True)
@@ -1166,11 +1202,12 @@ def register_lakeflow_source(spark):
 
 
     def _first(value: Any) -> Any:
-        while isinstance(value, list):
-            if not value:
-                return None
-            value = value[0]
-        return value
+        """First value as Elasticsearch indexes an array: nested arrays are
+        flattened, and ``null``, ``[]`` and ``{}`` hold no value."""
+        for item in _flatten(value):
+            if item is not None and item != {}:
+                return item
+        return None
 
 
     def _flatten(value: Any) -> list:
@@ -1184,7 +1221,7 @@ def register_lakeflow_source(spark):
 
 
     def _json(value: Any) -> str:
-        return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str)
+        return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str, ensure_ascii=False)
 
 
     def _to_string(value: Any) -> Any:
@@ -1227,8 +1264,9 @@ def register_lakeflow_source(spark):
             f"T{hour:02d}:{minute:02d}:{second:02d}.{frac}{tz}"
         )
         try:
-            datetime.fromisoformat(out)
-        except ValueError:
+            # in UTC too, as Spark stores it: 9999-12-31T23:00-05:00 is year 10000
+            datetime.fromisoformat(out).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             return None  # out of range, e.g. 2024-13-45 kept by ignore_malformed
         return out
 
@@ -1288,8 +1326,8 @@ def register_lakeflow_source(spark):
 
     def _lat_lon(lat: Any, lon: Any) -> dict | None:
         lat_f, lon_f = _to_float(lat), _to_float(lon)
-        if lat_f is None or lon_f is None:
-            return None
+        if lat_f is None or lon_f is None or abs(lat_f) > 90 or abs(lon_f) > 180:
+            return None  # Elasticsearch rejects coordinates out of range
         return {"lat": lat_f, "lon": lon_f}
 
 
@@ -1333,8 +1371,8 @@ def register_lakeflow_source(spark):
 
 
     def _to_float(value: Any) -> float | None:
-        if isinstance(value, bool) or value is None:
-            return None
+        if isinstance(value, bool) or value is None or (isinstance(value, str) and "_" in value):
+            return None  # Python reads "1_000" as 1000; Elasticsearch rejects it
         try:
             result = float(value.strip() if isinstance(value, str) else value)
         except (TypeError, ValueError, OverflowError):  # OverflowError: float(10**400)
@@ -1345,7 +1383,7 @@ def register_lakeflow_source(spark):
     def _to_int(value: Any) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool):
             return value
-        if isinstance(value, str):
+        if isinstance(value, str) and "_" not in value:
             try:
                 return int(value.strip())
             except ValueError:
@@ -1542,7 +1580,7 @@ def register_lakeflow_source(spark):
                 raise ValueError(
                     "endpoint must be an https:// URL; credentials are never sent over plain HTTP"
                 )
-            verify_ssl = str(options.get("verify_ssl", "true")).strip().lower() != "false"
+            verify_ssl = _bool_option(options, "verify_ssl", True)
             self._client = ElasticsearchClient(
                 endpoint=endpoint, auth=build_auth(options), verify_ssl=verify_ssl
             )
@@ -1591,7 +1629,7 @@ def register_lakeflow_source(spark):
 
         def _index_properties(self, table_name: str) -> dict:
             if table_name not in self._properties:
-                resp = self._client.get(f"/{table_name}/_mapping")
+                resp = self._client.get(f"/{_path(table_name)}/_mapping")
                 self._properties[table_name] = properties_from_mapping_response(table_name, resp)
             return self._properties[table_name]
 
@@ -1998,7 +2036,7 @@ def register_lakeflow_source(spark):
                 value: Any = self._init_time_ms * (_UNITS_PER_SECOND[field_type] // 1000)
             else:
                 resp = self._client.post(
-                    f"/{table_name}/_search",
+                    f"/{_path(table_name)}/_search",
                     params={"allow_partial_search_results": "false"},
                     body={
                         "size": 1,
@@ -2019,7 +2057,7 @@ def register_lakeflow_source(spark):
             """Whether a document has a cursor value after ``cursor``, up to the read limit."""
             field_type = self._field_type(table_name, cursor_field)
             resp = self._client.post(
-                f"/{table_name}/_search",
+                f"/{_path(table_name)}/_search",
                 params={"allow_partial_search_results": "false"},
                 body={
                     "size": 1,
@@ -2061,7 +2099,7 @@ def register_lakeflow_source(spark):
             return _hits(resp, table_name)
 
         def _open_pit(self, table_name: str, keep_alive: str) -> str:
-            resp = self._client.post(f"/{table_name}/_pit", params={"keep_alive": keep_alive})
+            resp = self._client.post(f"/{_path(table_name)}/_pit", params={"keep_alive": keep_alive})
             pit_id = resp.get("id")
             if not pit_id:
                 raise RuntimeError(f"Elasticsearch returned no point-in-time id for '{table_name}'")
@@ -2261,7 +2299,32 @@ def register_lakeflow_source(spark):
 
 
     def _keep_alive(table_options: dict[str, str]) -> str:
-        return str(table_options.get("pit_keep_alive") or DEFAULT_PIT_KEEP_ALIVE).strip()
+        value = str(table_options.get("pit_keep_alive") or DEFAULT_PIT_KEEP_ALIVE).strip()
+        if not _TIME_VALUE.fullmatch(value):
+            raise ValueError(
+                "Table option 'pit_keep_alive' must be a positive Elasticsearch time value "
+                f"such as '30s', '1m' or '5m', got '{table_options.get('pit_keep_alive')}'"
+            )
+        return value
+
+
+    # Elasticsearch time units (REST API conventions, "Time units").
+    _TIME_VALUE = re.compile(r"[1-9]\d*(d|h|m|s|ms|micros|nanos)")
+
+
+    def _bool_option(options: dict[str, str], key: str, default: bool) -> bool:
+        raw = options.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        text = str(raw).strip().lower()
+        if text not in ("true", "false"):
+            raise ValueError(f"Option '{key}' must be 'true' or 'false', got '{raw}'")
+        return text == "true"
+
+
+    def _path(table_name: str) -> str:
+        """Table name as one URL path segment (``%`` and other reserved characters escaped)."""
+        return quote(table_name, safe="")
 
 
     ########################################################

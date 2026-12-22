@@ -941,12 +941,18 @@ def test_http_errors_from_request_name_the_cause(monkeypatch, status, error, rea
 
 @pytest.mark.parametrize(
     "value, expected",
-    [(None, True), ("true", True), ("false", False), (" FALSE ", False), ("0", True), ("no", True)],
+    [(None, True), ("", True), ("true", True), ("false", False), (" FALSE ", False)],
 )
 def test_verify_ssl_is_on_unless_set_to_false(value, expected):
     options = dict(_CONFIG) if value is None else {**_CONFIG, "verify_ssl": value}
     client = ElasticsearchLakeflowConnect(options)._client  # pylint: disable=protected-access
     assert client._verify_ssl is expected  # pylint: disable=protected-access
+
+
+@pytest.mark.parametrize("value", ["0", "no", "off", "yes"])
+def test_verify_ssl_rejects_values_other_than_true_or_false(value):
+    with pytest.raises(ValueError, match="'verify_ssl' must be 'true' or 'false'"):
+        ElasticsearchLakeflowConnect({**_CONFIG, "verify_ssl": value})
 
 
 # --------------------------------------------------------------------------- #
@@ -1148,3 +1154,104 @@ def test_window_that_fills_the_batch_exactly_still_moves_the_offset():
         assert offset["window_pos"] == final["cursor"]
         records, _ = connector.read_table("lcc_orders", offset, options)
         assert [r["_id"] for r in records] == ["new-y"]
+
+
+# --------------------------------------------------------------------------- #
+# Pre-merge audit
+# --------------------------------------------------------------------------- #
+
+
+def test_arrays_skip_null_and_empty_values_like_elasticsearch():
+    date = {"type": "date"}
+    properties = {"d": date, "n": {"type": "long"}, "o": {"properties": {"a": {"type": "long"}}}}
+    doc = normalize_document(
+        {"d": [None, "2024-01-01T00:00:00Z"], "n": [[], 5], "o": [{}, {"a": 1}]}, properties
+    )
+    assert doc == {"d": normalize_date("2024-01-01T00:00:00Z", date), "n": 5, "o": {"a": 1}}
+
+
+def test_json_strings_keep_non_ascii_text():
+    properties = {"k": {"type": "keyword"}, "f": {"type": "flattened"}}
+    doc = normalize_document({"k": ["café", "x"], "f": {"name": "Zürich"}}, properties)
+    assert doc == {"k": '["café","x"]', "f": '{"name":"Zürich"}'}
+
+
+@pytest.mark.parametrize("value", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:30:00+01:00"])
+def test_dates_that_leave_years_1_to_9999_in_utc_become_null(value):
+    assert normalize_date(value, {"type": "date"}) is None
+
+
+def test_geo_points_out_of_range_become_null():
+    properties = {"g": {"type": "geo_point"}}
+    for value in ({"lat": 95, "lon": 10}, [200, 10], "91,0"):
+        assert normalize_document({"g": value}, properties) == {"g": None}
+    assert normalize_document({"g": [180, -90]}, properties) == {"g": {"lat": -90.0, "lon": 180.0}}
+
+
+def test_digit_separators_are_not_numbers():
+    properties = {"n": {"type": "long"}, "f": {"type": "double"}}
+    assert normalize_document({"n": "1_000", "f": "1_0.5"}, properties) == {"n": None, "f": None}
+
+
+def test_field_names_that_differ_only_in_case_fail_clearly():
+    with pytest.raises(ValueError, match="'Host' and 'host' differ only in case"):
+        properties_to_struct({"Host": {"type": "keyword"}, "host": {"type": "keyword"}})
+    with pytest.raises(ValueError, match="'event.ID' and 'event.id'"):
+        properties_to_struct(
+            {"event": {"properties": {"ID": {"type": "keyword"}, "id": {"type": "long"}}}}
+        )
+
+
+@pytest.mark.parametrize("value", ["soon", "-5m", "0s", "5 m", "1y"])
+def test_invalid_pit_keep_alive_is_rejected(connector, value):
+    with pytest.raises(ValueError, match="'pit_keep_alive' must be a positive Elasticsearch time"):
+        records, _ = connector.read_table("lcc_orders", {}, {"pit_keep_alive": value})
+        list(records)
+
+
+def test_table_names_are_escaped_in_request_paths(monkeypatch):
+    client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
+    urls = []
+
+    def fake_request(method, url, **kwargs):  # pylint: disable=unused-argument
+        urls.append(url)
+        resp = requests.Response()
+        resp.status_code, resp._content = 200, b"{}"  # pylint: disable=protected-access
+        return resp
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    connector = ElasticsearchLakeflowConnect(_CONFIG)
+    connector._client = client  # pylint: disable=protected-access
+    with pytest.raises(ValueError):  # an empty mapping response; only the URL matters here
+        connector._index_properties("x%31")  # pylint: disable=protected-access
+    assert urls[0].endswith("/x%2531/_mapping")
+
+
+@pytest.mark.parametrize(
+    "status, body, message",
+    [
+        (200, b"<html>proxy</html>", "returned HTTP 200 with a body that is not JSON"),
+        (502, b'["bad gateway"]', "failed with HTTP 502"),
+        (500, b'"oops"', "failed with HTTP 500"),
+    ],
+)
+def test_odd_response_bodies_fail_with_the_endpoint(monkeypatch, status, body, message):
+    client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
+
+    def fake_request(method, url, **kwargs):  # pylint: disable=unused-argument
+        resp = requests.Response()
+        resp.status_code, resp._content = status, body  # pylint: disable=protected-access
+        return resp
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    with pytest.raises((RuntimeError, requests.HTTPError), match=message) as err:
+        client.get("/x/_mapping")
+    assert "GET /x/_mapping" in str(err.value)
+
+
+def test_retries_are_logged(caplog):
+    client = ElasticsearchLakeflowConnect(_CONFIG)._client  # pylint: disable=protected-access
+    retry = next(iter(client.session.adapters.values())).max_retries
+    with caplog.at_level(logging.WARNING):
+        retry.increment("POST", "/x/_search?keep_alive=1m", response=HTTPResponse(status=429))
+    assert "Retrying Elasticsearch POST /x/_search after HTTP 429 (4 retries left)" in caplog.text

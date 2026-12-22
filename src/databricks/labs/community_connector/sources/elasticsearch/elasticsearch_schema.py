@@ -172,6 +172,22 @@ def field_to_spark_type(
 def properties_to_struct(
     properties: dict, arrays: frozenset = frozenset(), path: str = ""
 ) -> StructType:
+    """Struct of the mapped fields; fails on names that differ only in case.
+
+    Elasticsearch field names are case-sensitive, Spark and Delta column
+    names are not: ``Host`` and ``host`` would fail the write.
+    """
+    seen: dict[str, str] = {}
+    for name, field in properties.items():
+        if not isinstance(field, dict) or field.get("type") in _SKIPPED_TYPES:
+            continue
+        other = seen.setdefault(name.lower(), name)
+        if other != name:
+            raise ValueError(
+                f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
+                "in case; Delta column names are case-insensitive, so they can't both be "
+                "ingested. Rename one in Elasticsearch, or read another index."
+            )
     return StructType(
         [
             StructField(name, field_to_spark_type(field, _child_path(path, name), arrays), True)
@@ -316,11 +332,12 @@ def properties_from_mapping_response(name: str, response: Any) -> dict:
 
 
 def _first(value: Any) -> Any:
-    while isinstance(value, list):
-        if not value:
-            return None
-        value = value[0]
-    return value
+    """First value as Elasticsearch indexes an array: nested arrays are
+    flattened, and ``null``, ``[]`` and ``{}`` hold no value."""
+    for item in _flatten(value):
+        if item is not None and item != {}:
+            return item
+    return None
 
 
 def _flatten(value: Any) -> list:
@@ -334,7 +351,7 @@ def _flatten(value: Any) -> list:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str)
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str, ensure_ascii=False)
 
 
 def _to_string(value: Any) -> Any:
@@ -377,8 +394,9 @@ def _iso_to_canonical(text: str) -> str | None:
         f"T{hour:02d}:{minute:02d}:{second:02d}.{frac}{tz}"
     )
     try:
-        datetime.fromisoformat(out)
-    except ValueError:
+        # in UTC too, as Spark stores it: 9999-12-31T23:00-05:00 is year 10000
+        datetime.fromisoformat(out).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None  # out of range, e.g. 2024-13-45 kept by ignore_malformed
     return out
 
@@ -438,8 +456,8 @@ def _is_coordinate_pair(value: Any) -> bool:
 
 def _lat_lon(lat: Any, lon: Any) -> dict | None:
     lat_f, lon_f = _to_float(lat), _to_float(lon)
-    if lat_f is None or lon_f is None:
-        return None
+    if lat_f is None or lon_f is None or abs(lat_f) > 90 or abs(lon_f) > 180:
+        return None  # Elasticsearch rejects coordinates out of range
     return {"lat": lat_f, "lon": lon_f}
 
 
@@ -483,8 +501,8 @@ def _geo_points(value: Any) -> list:
 
 
 def _to_float(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
+    if isinstance(value, bool) or value is None or (isinstance(value, str) and "_" in value):
+        return None  # Python reads "1_000" as 1000; Elasticsearch rejects it
     try:
         result = float(value.strip() if isinstance(value, str) else value)
     except (TypeError, ValueError, OverflowError):  # OverflowError: float(10**400)
@@ -495,7 +513,7 @@ def _to_float(value: Any) -> float | None:
 def _to_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
-    if isinstance(value, str):
+    if isinstance(value, str) and "_" not in value:
         try:
             return int(value.strip())
         except ValueError:
