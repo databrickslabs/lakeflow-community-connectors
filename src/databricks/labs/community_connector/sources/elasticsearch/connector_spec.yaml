@@ -70,8 +70,9 @@ connection:
       type: boolean
       required: false
       description: >
-        Set to false to skip TLS certificate verification, for example for a
-        cluster with a self-signed certificate. Defaults to true.
+        true or false; any other value is an error. Set to false to skip TLS
+        certificate verification, for example for a cluster with a self-signed
+        certificate. Defaults to true.
 
 # ============================================================================
 # External Options Allowlist

@@ -32,12 +32,11 @@ from pyspark.sql.types import (
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 DATE_TYPES = frozenset({"date", "date_nanos"})
-NUMERIC_TYPES = frozenset(
-    {
-        "long", "integer", "short", "byte", "unsigned_long",
-        "double", "float", "half_float", "scaled_float",
-    }
-)
+# Signed integer and floating-point field types, narrowest first: the order
+# backing-index widening uses, and the source of every numeric type set.
+INTEGER_TYPES = ("byte", "short", "integer", "long")
+FLOAT_TYPES = ("half_float", "float", "scaled_float", "double")
+NUMERIC_TYPES = frozenset(INTEGER_TYPES + FLOAT_TYPES + ("unsigned_long",))
 # Field types a cursor can sort on (doc values, totally ordered).
 SORTABLE_CURSOR_TYPES = DATE_TYPES | NUMERIC_TYPES | frozenset({"keyword"})
 
@@ -123,8 +122,8 @@ def _is_array_field(field: dict, path: str, arrays: frozenset) -> bool:
 
 # token_count is not here: its _source value is the analyzed text, and only the
 # index holds the token count, so the column is a string.
-_INT_TYPES = frozenset({"long", "integer", "short", "byte", "unsigned_long"})
-_FLOAT_TYPES = frozenset({"double", "float", "half_float", "scaled_float", "rank_feature"})
+_INT_TYPES = frozenset(INTEGER_TYPES + ("unsigned_long",))
+_FLOAT_TYPES = frozenset(FLOAT_TYPES + ("rank_feature",))
 
 
 def _kind(field: dict) -> str:
@@ -177,17 +176,14 @@ def properties_to_struct(
     Elasticsearch field names are case-sensitive, Spark and Delta column
     names are not: ``Host`` and ``host`` would fail the write.
     """
-    seen: dict[str, str] = {}
-    for name, field in properties.items():
-        if not isinstance(field, dict) or field.get("type") in _SKIPPED_TYPES:
-            continue
-        other = seen.setdefault(name.lower(), name)
-        if other != name:
-            raise ValueError(
-                f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
-                "in case; Delta column names are case-insensitive, so they can't both be "
-                "ingested. Rename one in Elasticsearch, or read another index."
-            )
+    check_case_conflicts(
+        [
+            name
+            for name, field in properties.items()
+            if isinstance(field, dict) and field.get("type") not in _SKIPPED_TYPES
+        ],
+        path,
+    )
     return StructType(
         [
             StructField(name, field_to_spark_type(field, _child_path(path, name), arrays), True)
@@ -195,6 +191,19 @@ def properties_to_struct(
             if isinstance(field, dict) and field.get("type") not in _SKIPPED_TYPES
         ]
     )
+
+
+def check_case_conflicts(names: list[str], path: str = "") -> None:
+    """Fail on column names that differ only in case (``Host`` and ``host``)."""
+    seen: dict[str, str] = {}
+    for name in names:
+        other = seen.setdefault(name.lower(), name)
+        if other != name:
+            raise ValueError(
+                f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
+                "in case; Delta column names are case-insensitive, so they can't both be "
+                "ingested. Rename one in Elasticsearch, or read another index."
+            )
 
 
 def resolve_path(
@@ -226,25 +235,18 @@ def _resolve(current: dict, parts: list[str], multi_fields: bool) -> list | None
     return None
 
 
-def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
-    """Mappings along a dotted field path (see :func:`resolve_path`)."""
-    resolved = resolve_path(properties, path, multi_fields)
-    return None if resolved is None else [field for _, field in resolved]
-
-
 def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
-    """Mapping of a dotted field path (see :func:`field_chain`)."""
-    chain = field_chain(properties, path, multi_fields)
-    return chain[-1] if chain else None
+    """Mapping of a dotted field path (see :func:`resolve_path`)."""
+    resolved = resolve_path(properties, path, multi_fields)
+    return resolved[-1][1] if resolved else None
 
 
 # Field types that widen to one type when backing indices disagree, e.g. after
 # a data stream rollover. The widened type is the last member of the first
 # family both types belong to.
-_INTEGER_FAMILY = ("byte", "short", "integer", "long")
 _WIDENING_FAMILIES = (
-    _INTEGER_FAMILY,
-    _INTEGER_FAMILY + ("half_float", "float", "scaled_float", "double"),
+    INTEGER_TYPES,
+    INTEGER_TYPES + FLOAT_TYPES,
     ("date", "date_nanos"),
 )
 

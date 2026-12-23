@@ -902,12 +902,11 @@ def register_lakeflow_source(spark):
     _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
     DATE_TYPES = frozenset({"date", "date_nanos"})
-    NUMERIC_TYPES = frozenset(
-        {
-            "long", "integer", "short", "byte", "unsigned_long",
-            "double", "float", "half_float", "scaled_float",
-        }
-    )
+    # Signed integer and floating-point field types, narrowest first: the order
+    # backing-index widening uses, and the source of every numeric type set.
+    INTEGER_TYPES = ("byte", "short", "integer", "long")
+    FLOAT_TYPES = ("half_float", "float", "scaled_float", "double")
+    NUMERIC_TYPES = frozenset(INTEGER_TYPES + FLOAT_TYPES + ("unsigned_long",))
     # Field types a cursor can sort on (doc values, totally ordered).
     SORTABLE_CURSOR_TYPES = DATE_TYPES | NUMERIC_TYPES | frozenset({"keyword"})
 
@@ -993,8 +992,8 @@ def register_lakeflow_source(spark):
 
     # token_count is not here: its _source value is the analyzed text, and only the
     # index holds the token count, so the column is a string.
-    _INT_TYPES = frozenset({"long", "integer", "short", "byte", "unsigned_long"})
-    _FLOAT_TYPES = frozenset({"double", "float", "half_float", "scaled_float", "rank_feature"})
+    _INT_TYPES = frozenset(INTEGER_TYPES + ("unsigned_long",))
+    _FLOAT_TYPES = frozenset(FLOAT_TYPES + ("rank_feature",))
 
 
     def _kind(field: dict) -> str:
@@ -1047,17 +1046,14 @@ def register_lakeflow_source(spark):
         Elasticsearch field names are case-sensitive, Spark and Delta column
         names are not: ``Host`` and ``host`` would fail the write.
         """
-        seen: dict[str, str] = {}
-        for name, field in properties.items():
-            if not isinstance(field, dict) or field.get("type") in _SKIPPED_TYPES:
-                continue
-            other = seen.setdefault(name.lower(), name)
-            if other != name:
-                raise ValueError(
-                    f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
-                    "in case; Delta column names are case-insensitive, so they can't both be "
-                    "ingested. Rename one in Elasticsearch, or read another index."
-                )
+        check_case_conflicts(
+            [
+                name
+                for name, field in properties.items()
+                if isinstance(field, dict) and field.get("type") not in _SKIPPED_TYPES
+            ],
+            path,
+        )
         return StructType(
             [
                 StructField(name, field_to_spark_type(field, _child_path(path, name), arrays), True)
@@ -1065,6 +1061,19 @@ def register_lakeflow_source(spark):
                 if isinstance(field, dict) and field.get("type") not in _SKIPPED_TYPES
             ]
         )
+
+
+    def check_case_conflicts(names: list[str], path: str = "") -> None:
+        """Fail on column names that differ only in case (``Host`` and ``host``)."""
+        seen: dict[str, str] = {}
+        for name in names:
+            other = seen.setdefault(name.lower(), name)
+            if other != name:
+                raise ValueError(
+                    f"Fields '{_child_path(path, other)}' and '{_child_path(path, name)}' differ only "
+                    "in case; Delta column names are case-insensitive, so they can't both be "
+                    "ingested. Rename one in Elasticsearch, or read another index."
+                )
 
 
     def resolve_path(
@@ -1096,25 +1105,18 @@ def register_lakeflow_source(spark):
         return None
 
 
-    def field_chain(properties: dict, path: str, multi_fields: bool = True) -> list[dict] | None:
-        """Mappings along a dotted field path (see :func:`resolve_path`)."""
-        resolved = resolve_path(properties, path, multi_fields)
-        return None if resolved is None else [field for _, field in resolved]
-
-
     def find_field(properties: dict, path: str, multi_fields: bool = True) -> dict | None:
-        """Mapping of a dotted field path (see :func:`field_chain`)."""
-        chain = field_chain(properties, path, multi_fields)
-        return chain[-1] if chain else None
+        """Mapping of a dotted field path (see :func:`resolve_path`)."""
+        resolved = resolve_path(properties, path, multi_fields)
+        return resolved[-1][1] if resolved else None
 
 
     # Field types that widen to one type when backing indices disagree, e.g. after
     # a data stream rollover. The widened type is the last member of the first
     # family both types belong to.
-    _INTEGER_FAMILY = ("byte", "short", "integer", "long")
     _WIDENING_FAMILIES = (
-        _INTEGER_FAMILY,
-        _INTEGER_FAMILY + ("half_float", "float", "scaled_float", "double"),
+        INTEGER_TYPES,
+        INTEGER_TYPES + FLOAT_TYPES,
         ("date", "date_nanos"),
     )
 
@@ -1543,8 +1545,8 @@ def register_lakeflow_source(spark):
     _SORT_NUMERIC_TYPE = {
         "date": "date",
         "date_nanos": "date_nanos",
-        **{t: "long" for t in ("byte", "short", "integer", "long")},
-        **{t: "double" for t in ("half_float", "float", "scaled_float", "double")},
+        **dict.fromkeys(INTEGER_TYPES, "long"),
+        **dict.fromkeys(FLOAT_TYPES, "double"),
     }
 
     _INDEX_FIELD = StructField("_index", StringType(), False)
@@ -1596,6 +1598,9 @@ def register_lakeflow_source(spark):
             # Tables this instance has read incrementally: the lookback re-read
             # happens on the first read of each table only.
             self._lookback_done: set[str] = set()
+            # Tables whose current lookback window this instance re-reads from its
+            # start; only such an instance may clear ``window_from``.
+            self._own_windows: set[str] = set()
 
         # ------------------------------------------------------------------ #
         # Discovery and schema
@@ -1660,7 +1665,10 @@ def register_lakeflow_source(spark):
             if _needs_cursor_column(cursor_field):
                 leaf = find_field(properties, cursor_field, multi_fields=False)
                 fields.append(StructField(CURSOR_COLUMN, field_to_spark_type(leaf), True))
-            return StructType(fields + [_INDEX_FIELD, _ID_FIELD])
+            fields += [_INDEX_FIELD, _ID_FIELD]
+            # mapped fields such as `_ID` clash with the columns the connector adds
+            check_case_conflicts([f.name for f in fields])
+            return StructType(fields)
 
         def _field_type(self, table_name: str, field: str | None) -> str | None:
             """Mapping type of a (cursor) field, ``None`` if unmapped."""
@@ -1879,7 +1887,9 @@ def register_lakeflow_source(spark):
             window then wait for the first update that moves the cursor, which
             re-reads the window. The window is paged like any other batch:
             ``window_pos`` in the offset is the position inside the window,
-            ``lookback_for`` the cursor the window belongs to.
+            ``lookback_for`` the cursor the window belongs to. An update that
+            stops inside the window leaves ``window_from``, so the next window
+            re-read also covers the part that update had read.
             """
             first_read = table_name not in self._lookback_done
             self._lookback_done.add(table_name)
@@ -1921,6 +1931,13 @@ def register_lakeflow_source(spark):
                 )
                 return iter([]), stored_offset
             lower, lookback_for = _resume_point(start_offset, lookback)
+            window_from = start_offset.get("window_from")
+            if lookback_for is not None and lookback and start_offset.get("window_pos") is None:
+                # this update re-reads a window from its start, owed range included
+                self._own_windows.add(table_name)
+                window_from = lower
+            elif first_read:
+                self._own_windows.discard(table_name)
 
             started = time.monotonic()
             records, last_cursor, stopped_at_limit = self._collect_batch(
@@ -1943,8 +1960,18 @@ def register_lakeflow_source(spark):
                 # change the offset, so the next read resumes after the window.
                 if stopped_at_limit and last_cursor <= lookback_for:
                     end_offset["window_pos"] = last_cursor
+                elif table_name in self._own_windows:
+                    # this update read the whole window from its start
+                    window_from = None
+                    self._own_windows.discard(table_name)
+            if window_from is not None:
+                end_offset["window_from"] = window_from
             if end_offset == start_offset:
                 # Re-read records can't travel on an unchanged offset.
+                logger.info(
+                    "Dropping %d re-read documents of '%s': the offset %s would not change",
+                    len(records), table_name, start_offset,
+                )
                 return iter([]), stored_offset
             logger.info(
                 "Read %d documents from '%s' (%s after %s up to %s) in %.1fs",
@@ -2035,41 +2062,41 @@ def register_lakeflow_source(spark):
             if field_type in _UNITS_PER_SECOND:
                 value: Any = self._init_time_ms * (_UNITS_PER_SECOND[field_type] // 1000)
             else:
-                resp = self._client.post(
-                    f"/{_path(table_name)}/_search",
-                    params={"allow_partial_search_results": "false"},
-                    body={
-                        "size": 1,
-                        "_source": False,
-                        "track_total_hits": False,
-                        "sort": [_cursor_sort(cursor_field, field_type, "desc")],
-                        "query": {"exists": {"field": cursor_field}},
-                    },
-                )
-                hits = _hits(resp, table_name)
-                value = hits[0]["sort"][0] if hits else None
+                value = self._edge_cursor(table_name, cursor_field, "desc")
             self._high_watermarks[key] = value
             return value
+
+        def _edge_cursor(
+            self, table_name: str, cursor_field: str, order: str, search_after: Any = None
+        ) -> Any:
+            """Sort value of the first document in ``order`` (after ``search_after``), or None.
+
+            Same rules as the batch reads: no partial results, and only documents
+            that have the cursor field.
+            """
+            body: dict[str, Any] = {
+                "size": 1,
+                "_source": False,
+                "track_total_hits": False,
+                "sort": [_cursor_sort(cursor_field, self._field_type(table_name, cursor_field), order)],
+                "query": {"exists": {"field": cursor_field}},
+            }
+            if search_after is not None:
+                body["search_after"] = [search_after]
+            resp = self._client.post(
+                f"/{_path(table_name)}/_search",
+                params={"allow_partial_search_results": "false"},
+                body=body,
+            )
+            hits = _hits(resp, table_name)
+            return hits[0]["sort"][0] if hits else None
 
         def _has_documents_after(
             self, table_name: str, cursor_field: str, cursor: Any, high_watermark: Any
         ) -> bool:
             """Whether a document has a cursor value after ``cursor``, up to the read limit."""
-            field_type = self._field_type(table_name, cursor_field)
-            resp = self._client.post(
-                f"/{_path(table_name)}/_search",
-                params={"allow_partial_search_results": "false"},
-                body={
-                    "size": 1,
-                    "_source": False,
-                    "track_total_hits": False,
-                    "sort": [_cursor_sort(cursor_field, field_type, "asc")],
-                    "query": {"exists": {"field": cursor_field}},
-                    "search_after": [cursor],
-                },
-            )
-            hits = _hits(resp, table_name)
-            return bool(hits) and hits[0]["sort"][0] <= high_watermark
+            value = self._edge_cursor(table_name, cursor_field, "asc", search_after=cursor)
+            return value is not None and value <= high_watermark
 
         def _search_page(
             self,
@@ -2193,12 +2220,15 @@ def register_lakeflow_source(spark):
         if start_offset.get("window_pos") is not None:
             return start_offset["window_pos"], start_offset.get("lookback_for", cursor)
         if lookback:
-            return cursor - lookback, cursor
+            # an earlier window that no update re-read in full starts at window_from
+            window_from = start_offset.get("window_from")
+            lower = cursor - lookback
+            return (lower if window_from is None else min(lower, window_from)), cursor
         return cursor, None
 
 
     # Offset keys that hold cursor sort values.
-    _CURSOR_VALUE_KEYS = ("cursor", "lookback_for", "window_pos")
+    _CURSOR_VALUE_KEYS = ("cursor", "lookback_for", "window_pos", "window_from")
 
 
     def _offset_in_units(
