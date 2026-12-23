@@ -1,0 +1,66 @@
+# Netlify REST API (v1) endpoints exercised by the connector.
+#
+# Common patterns:
+#   * Responses are bare JSON arrays. List endpoints accept page/per_page
+#     (per_page max 100); the connector pages until a short page.
+#   * There is no server-side change filter: incremental tables filter on the
+#     cursor client-side, so no filter params are declared.
+#   * Child endpoints take {site_id} in the path; the simulator does not
+#     filter on path params, so each corpus is served for every site.
+#   * strict_params rejects any query param the connector should not send.
+#   * synthesize_future_records seeds post-now() cursors so the connector's
+#     init-time short-circuit is exercised by the termination test.
+
+endpoints:
+  - path: "/api/v1/accounts"
+    method: GET
+    corpus: accounts
+    strict_params: true
+    response:
+      pagination_style: none
+
+  - path: "/api/v1/sites"
+    method: GET
+    corpus: sites
+    strict_params: true
+    response:
+      pagination_style: page_number
+    params:
+      page:     {role: page}
+      per_page: {role: per_page, default: 100, max: 100}
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+
+  - path: "/api/v1/sites/{site_id}/deploys"
+    method: GET
+    corpus: deploys
+    strict_params: true
+    response:
+      pagination_style: page_number
+    params:
+      page:     {role: page}
+      per_page: {role: per_page, default: 100, max: 100}
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+
+  - path: "/api/v1/sites/{site_id}/forms"
+    method: GET
+    corpus: forms
+    strict_params: true
+    response:
+      pagination_style: none
+
+  - path: "/api/v1/sites/{site_id}/submissions"
+    method: GET
+    corpus: submissions
+    strict_params: true
+    response:
+      pagination_style: page_number
+    params:
+      page:     {role: page}
+      per_page: {role: per_page, default: 100, max: 100}
+    synthesize_future_records:
+      cursor_field: created_at
+      count: 3
