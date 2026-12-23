@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/campaigns/",
+      "count": 75,
+      "param_shapes": [
+        [
+          "filter",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/events/",
+      "count": 52,
+      "param_shapes": [
+        [
+          "filter",
+          "page[size]",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/flows/",
+      "count": 4,
+      "param_shapes": [
+        [
+          "page[size]",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/lists/",
+      "count": 4,
+      "param_shapes": [
+        [
+          "page[size]",
+          "sort"
+        ],
+        [
+          "filter",
+          "page[size]",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/metrics/",
+      "count": 4,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/profiles/",
+      "count": 4,
+      "param_shapes": [
+        [
+          "page[size]",
+          "sort"
+        ],
+        [
+          "filter",
+          "page[size]",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/segments/",
+      "count": 4,
+      "param_shapes": [
+        [
+          "page[size]",
+          "sort"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://a.klaviyo.com/api/templates/",
+      "count": 4,
+      "param_shapes": [
+        [
+          "page[size]",
+          "sort"
+        ]
+      ]
+    }
+  ]
+}
