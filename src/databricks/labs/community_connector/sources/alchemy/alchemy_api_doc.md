@@ -106,7 +106,7 @@ For the full chain list: https://dashboard.alchemy.com/chains
 
 ### NFT API v3
 
-Uses the network as the **URL subdomain**: `https://{network}.g.alchemy.com/nft/v3/{apiKey}/...`
+Uses the network as the **URL subdomain**: `https://{network}.g.alchemy.com/nft/v3/...`. The connector sends the key as an `Authorization: Bearer {apiKey}` header, so NFT URLs carry no key. Alchemy also documents a key-in-path form, `https://{network}.g.alchemy.com/nft/v3/{apiKey}/...`, which the connector does not use.
 
 Supported networks for NFT v3: `eth-mainnet`, `polygon-mainnet`, `arb-mainnet`, `opt-mainnet`, `base-mainnet`, and other EVM chains. NFT v3 does **not** support Solana.
 

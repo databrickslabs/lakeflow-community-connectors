@@ -1816,6 +1816,7 @@ def register_lakeflow_source(spark):
 
             if start_offset is None and end_offset is None:
                 # Batch mode: cover the full user-supplied range.
+                _require_start_before_end_time(table_options)
                 start = self._resolve_start_time(table_options)
                 end = _earlier_of(self._resolve_end_time(table_options), self._init_ts)
                 include_start = True
@@ -1884,7 +1885,7 @@ def register_lakeflow_source(spark):
             }
             records: list[dict] = []
             for page in self._paginate_portfolio(self._portfolio_url(table_name), body, table_name):
-                for token in page.get("tokens", []):
+                for token in _required(page, "tokens", table_name):
                     rec = dict(token)
                     # Stamp the queried wallet on the row (Alchemy echoes it
                     # but the connector is the source of truth for the PK).
@@ -1905,7 +1906,7 @@ def register_lakeflow_source(spark):
             url = self._portfolio_url("nft_collections_by_wallet")
             records: list[dict] = []
             for page in self._paginate_portfolio(url, body, "nft_collections_by_wallet"):
-                for entry in page.get("contracts", []):
+                for entry in _required(page, "contracts", "nft_collections_by_wallet"):
                     rec = dict(entry)
                     rec["address"] = rec.get("address") or wallet
                     contract = normalise_contract(rec.get("contract"))
@@ -1987,6 +1988,7 @@ def register_lakeflow_source(spark):
             rows: list[dict] = []
             skipped = 0
             page_key: str | None = None
+            used_keys: set[str] = set()
             try:
                 while True:
                     # Ask only for the rows still allowed, so a capped batch does
@@ -2018,12 +2020,14 @@ def register_lakeflow_source(spark):
                     next_key = page.get("pageKey")
                     if not next_key:
                         return rows
-                    if not transfers and next_key == page_key:
-                        # An empty page that hands back the same key would loop
-                        # forever; stop instead of re-sending one request.
+                    if page_key:
+                        used_keys.add(page_key)
+                    if next_key in used_keys:
+                        # A key already sent would re-read its page (repeating
+                        # rows) or loop forever; stop instead of re-requesting it.
                         raise RuntimeError(
-                            "wallet_transfers: Alchemy returned an empty page with the "
-                            "pageKey it was sent; stopping instead of re-requesting it"
+                            "wallet_transfers: Alchemy returned a pageKey that was already "
+                            "used; stopping instead of re-requesting it"
                         )
                     # An empty page can still carry a pageKey while Alchemy scans
                     # a range with no matches, so keep paging until it is unset.

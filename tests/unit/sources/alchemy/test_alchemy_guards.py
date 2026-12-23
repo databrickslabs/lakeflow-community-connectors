@@ -300,6 +300,11 @@ def test_a_floor_price_body_with_one_block_is_read(monkeypatch):
         ("token_prices_by_address", {"addresses": "eth-mainnet:0xabc"}, {"data": None}),
         ("nfts_by_wallet", {"wallet_address": WALLET}, {"ownedNfts": None, "pageKey": None}),
         ("tokens_by_wallet", {"wallet_address": WALLET}, {"data": None}),
+        ("tokens_by_wallet", {"wallet_address": WALLET}, {"data": {"pageKey": None}}),
+        ("token_balances_by_wallet", {"wallet_address": WALLET}, {"data": {"pageKey": None}}),
+        ("tokens_by_wallet", {"wallet_address": WALLET}, {"data": {"tokens": None}}),
+        ("nft_collections_by_wallet", {"wallet_address": WALLET}, {"data": {}}),
+        ("nft_collections_by_wallet", {"wallet_address": WALLET}, {"data": {"contracts": None}}),
     ],
 )
 def test_a_null_required_value_raises_naming_the_table(monkeypatch, table, options, body):
@@ -391,9 +396,11 @@ def test_a_future_end_time_without_start_time_reads_the_last_window(monkeypatch)
     connector = _make_connector()
     offset = connector.latest_offset(TABLE, options, {})
     assert offset.get("cursor") == INIT_TS
+    # The default start is one ``1d`` window (365 days) before the init time.
+    assert offset.get("start") == "2025-05-20T00:00:00+00:00"
     partitions = connector.get_partitions(TABLE, options, {}, offset)
     assert partitions
-    assert partitions[0]["start"] < INIT_TS
+    assert partitions[0]["start"] == "2025-05-20T00:00:00+00:00"
     assert partitions[-1]["end"] == INIT_TS
 
 
@@ -413,3 +420,79 @@ def test_a_bad_nfts_page_size_raises_when_read_table_is_called(monkeypatch):
             "nfts_by_wallet", {}, {"wallet_address": WALLET, "page_size": "abc"}
         )
     assert not api.calls
+
+
+@pytest.mark.parametrize(
+    "table, data",
+    [
+        ("tokens_by_wallet", {"tokens": [], "pageKey": None}),
+        ("token_balances_by_wallet", {"tokens": [], "pageKey": None}),
+        ("nft_collections_by_wallet", {"contracts": [], "pageKey": None}),
+    ],
+)
+def test_a_present_empty_portfolio_list_is_an_empty_wallet(monkeypatch, table, data):
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi([{"data": data}]))
+    records, _ = _make_connector().read_table(table, {}, {"wallet_address": WALLET})
+    assert not list(records)
+
+
+def test_a_batch_historical_read_with_start_time_after_end_time_raises():
+    options = {
+        "symbol": "ETH",
+        "interval": "1d",
+        "start_time": "2026-05-12T00:00:00+00:00",
+        "end_time": "2026-05-10T00:00:00+00:00",
+    }
+    with pytest.raises(ValueError, match="start_time must be before end_time"):
+        _make_connector().get_partitions(TABLE, options, None, None)
+
+
+def test_a_transfers_page_key_used_before_raises_even_on_a_page_with_rows(monkeypatch):
+    pages = [
+        {"transfers": [_transfer(1)], "pageKey": "p2"},
+        {"transfers": [_transfer(2)], "pageKey": "p3"},
+        {"transfers": [_transfer(3)], "pageKey": "p2"},
+    ]
+    monkeypatch.setattr(alchemy_module, "api_call", RecordingApi(pages))
+    with pytest.raises(RuntimeError, match="pageKey"):
+        _make_connector().read_table("wallet_transfers", {}, {"wallet_address": WALLET})
+
+
+def test_a_point_past_the_first_window_end_is_read_once_over_two_windows(monkeypatch):
+    # Alchemy may return a point past the requested end; it must land in the
+    # window that owns it, not in both.
+    points = {
+        "2026-05-10T00:00:00+00:00": "1",
+        "2026-05-11T00:00:00+00:00": "2",
+        "2026-05-12T00:00:00+00:00": "3",
+        "2026-05-13T00:00:00+00:00": "4",
+    }
+
+    def fake_fetch(_self, _options, *, start_time, end_time):
+        del end_time
+        return [
+            {"symbol": "ETH", "timestamp": stamp, "value": value}
+            for stamp, value in points.items()
+            if stamp >= start_time
+        ]
+
+    monkeypatch.setattr(
+        alchemy_module.AlchemyLakeflowConnect, "_fetch_token_prices_historical", fake_fetch
+    )
+    options = {
+        "symbol": "ETH",
+        "interval": "1d",
+        "partition_days": "1",
+        "start_time": "2026-05-10T00:00:00+00:00",
+        "end_time": "2026-05-12T00:00:00+00:00",
+    }
+    connector = _make_connector()
+    partitions = connector.get_partitions(TABLE, options, None, None)
+    assert len(partitions) == 2
+    stamps = [
+        row["timestamp"]
+        for part in partitions
+        for row in connector.read_partition(TABLE, part, options)
+    ]
+    assert sorted(stamps) == sorted(set(stamps))
+    assert "2026-05-11T00:00:00+00:00" in stamps

@@ -752,7 +752,7 @@ def test_latest_offset_rejects_a_table_that_is_not_partitioned():
 
 
 # --------------------------------------------------------------------------- #
-# Code review: network slug, NFT contract key, transfer start_time, direction
+# Network slug, NFT contract key, transfer start_time, direction
 # --------------------------------------------------------------------------- #
 
 
