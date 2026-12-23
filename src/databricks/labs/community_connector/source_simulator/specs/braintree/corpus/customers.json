@@ -1,0 +1,101 @@
+[
+  {
+    "id": "charlie--pk0",
+    "legacyId": "zulu-777",
+    "company": "uniform-548",
+    "createdAt": "2024-01-12T10:45:51Z",
+    "customFields": [
+      {
+        "name": "golf-228",
+        "value": "lima-411"
+      }
+    ],
+    "defaultPaymentMethod": {
+      "id": "golf-404"
+    },
+    "email": "mike-223",
+    "firstName": "november-619",
+    "lastName": "oscar-837",
+    "phoneNumber": "sierra-221",
+    "fax": "delta-316",
+    "website": "november-441"
+  },
+  {
+    "id": "sierra-1-pk1",
+    "legacyId": "uniform-455",
+    "company": "india-552",
+    "createdAt": "2024-01-23T19:34:13Z",
+    "customFields": [],
+    "defaultPaymentMethod": {
+      "id": "xray-208"
+    },
+    "email": "alpha-859",
+    "firstName": "oscar-892",
+    "lastName": "papa-869",
+    "phoneNumber": "whiskey-495",
+    "fax": "quebec-697",
+    "website": "delta-780"
+  },
+  {
+    "id": "echo-879-pk2",
+    "legacyId": "yankee-830",
+    "company": "papa-347",
+    "createdAt": "2024-01-08T12:32:32Z",
+    "customFields": [
+      {
+        "name": "whiskey-571",
+        "value": "papa-527"
+      }
+    ],
+    "defaultPaymentMethod": {
+      "id": "victor-375"
+    },
+    "email": "foxtrot-477",
+    "firstName": "romeo-152",
+    "lastName": "alpha-825",
+    "phoneNumber": "sierra-393",
+    "fax": "mike-826",
+    "website": "zulu-140"
+  },
+  {
+    "id": "november-pk3",
+    "legacyId": "papa-680",
+    "company": "zulu-577",
+    "createdAt": "2024-01-13T07:08:46Z",
+    "customFields": [
+      {
+        "name": "mike-916",
+        "value": "xray-542"
+      },
+      {
+        "name": "foxtrot-949",
+        "value": "alpha-115"
+      }
+    ],
+    "defaultPaymentMethod": {
+      "id": "xray-736"
+    },
+    "email": "golf-246",
+    "firstName": "alpha-661",
+    "lastName": "zulu-362",
+    "phoneNumber": "xray-145",
+    "fax": "hotel-240",
+    "website": "quebec-493"
+  },
+  {
+    "id": "xray-539-pk4",
+    "legacyId": "yankee-977",
+    "company": "tango-140",
+    "createdAt": "2024-01-13T03:57:04Z",
+    "customFields": [],
+    "defaultPaymentMethod": {
+      "id": "charlie-818"
+    },
+    "email": "romeo-457",
+    "firstName": "lima-492",
+    "lastName": "alpha-384",
+    "phoneNumber": "charlie-711",
+    "fax": "india-127",
+    "website": "sierra-478"
+  }
+]
