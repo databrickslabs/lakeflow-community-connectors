@@ -416,6 +416,45 @@ def test_completed_offset_replay_does_not_precede_initial_start():
     assert state.next_date == date(2026, 8, 1)
 
 
+def test_completed_offset_older_than_initial_lookback_resumes_from_replay_start():
+    # Last loaded day 14 months back, default 12-month initial lookback: the
+    # rolling first-load floor (2025-08-23) must not cut the replay.
+    opts = _parse_read_options({})
+
+    state = _resolve_read_state({"high_watermark": "2025-06-20"}, opts, date(2026, 8, 23))
+
+    assert state.next_date == date(2025, 5, 22)
+    assert state.high_watermark == date(2025, 6, 20)
+
+
+def test_completed_checkpoint_older_than_lookback_reads_every_missed_day(monkeypatch):
+    connector = _connector()
+    connector._upper_bounds["ad_report_daily"] = date(2026, 8, 23)
+    extracted_dates = []
+    monkeypatch.setattr(
+        connector,
+        "_execute_daily_report",
+        lambda _table, report_date, _options, _telemetry, _upper: (
+            extracted_dates.append(report_date) or []
+        ),
+    )
+    options = {"initial_lookback_months": "1", "lookback_window_days": "2"}
+
+    offset = {"high_watermark": "2026-06-20", "upper_bound": "2026-06-20"}
+    for _ in range(100):
+        _, end = connector.read_table("ad_report_daily", offset, options)
+        if end == offset:
+            break
+        offset = end
+
+    expected, day = [], date(2026, 6, 19)
+    while day <= date(2026, 8, 23):
+        expected.append(day)
+        day += timedelta(days=1)
+    assert extracted_dates == expected
+    assert offset == {"high_watermark": "2026-08-23", "upper_bound": "2026-08-23"}
+
+
 def test_in_progress_offset_resumes_without_reapplying_lookback():
     offset = {
         "high_watermark": "2026-08-20",

@@ -240,9 +240,14 @@ def _resolve_read_state(
     if keys in ({"high_watermark"}, {"high_watermark", "upper_bound"}):
         high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
         replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
+        # The initial_lookback_months floor moves forward every day, so applying it
+        # here would skip the days after a long pause. Only a fixed, user-chosen
+        # sync_start_date limits a replay.
+        if options.sync_start_date is not None:
+            replay_start = max(options.sync_start_date, replay_start)
         return ReadState(
             high_watermark=high_watermark,
-            next_date=max(initial_start, replay_start),
+            next_date=replay_start,
             upper_bound=effective_upper_bound,
             initial_start=initial_start,
         )
