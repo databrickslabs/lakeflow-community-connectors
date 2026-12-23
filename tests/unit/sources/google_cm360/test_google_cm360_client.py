@@ -90,6 +90,14 @@ def test_download_decodes_utf8_and_strips_bom_without_charset(monkeypatch):
     assert client.download_file("1", "2") == "Report Name,Café\n"
 
 
+def test_download_of_non_utf8_file_raises_data_error_without_content(monkeypatch):
+    body = "Report Name,Caf\xe9\n".encode("latin-1")
+    client = fake_client(monkeypatch, [fake_response(200, body, "text/csv")])
+    with pytest.raises(module.Cm360DataError, match="report_id=1 file_id=2") as raised:
+        client.download_file("1", "2")
+    assert "Caf" not in str(raised.value)
+
+
 def test_retry_status_keys_are_the_retried_status_codes():
     assert module._RETRY_STATUS_KEYS == ("403", "429", "500", "502", "503", "504")
 

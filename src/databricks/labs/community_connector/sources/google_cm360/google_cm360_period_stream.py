@@ -199,7 +199,8 @@ class PeriodReachStreamMixin(SupportsPartitionedStream):
                             f"CM360 period cutoff {manifest['cutoff']} is unfinished "
                             f"({start['position']} of {len(groups)} groups); keep "
                             f"sync_end_date={manifest['cutoff']} until it finishes, or set "
-                            "abandon_unfinished_cutoff=true to drop it"
+                            "abandon_unfinished_cutoff=true together with a later "
+                            "sync_end_date to drop it"
                         )
                     return self._plan_next_group(start, len(groups))
                 # Opt-in: drop the unfinished cutoff and start the later one. `previous`

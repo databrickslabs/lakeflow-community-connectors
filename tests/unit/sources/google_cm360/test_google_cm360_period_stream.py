@@ -890,6 +890,7 @@ def test_opt_in_abandons_an_unfinished_cutoff_for_a_later_one(change, caplog):
 
 @pytest.mark.parametrize("change,message", [
     ({}, "cutoff 2026-10-13 is unfinished"),
+    ({}, "abandon_unfinished_cutoff=true together with a later sync_end_date"),
     ({"abandon_unfinished_cutoff": "false"}, "cutoff 2026-10-13 is unfinished"),
     ({**ABANDON, "sync_end_date": "2026-10-12"}, "cutoff 2026-10-13 is unfinished"),
     ({**ABANDON, "sync_end_date": "2026-10-13", "advertiser_ids": '["8"]'},

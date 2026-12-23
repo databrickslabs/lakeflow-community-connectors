@@ -588,7 +588,12 @@ class Cm360Client:
             params={"alt": "media"},
             telemetry=telemetry,
         )
-        return response.content.decode("utf-8-sig")
+        try:
+            return response.content.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise Cm360DataError(
+                f"CM360 report file is not valid UTF-8 report_id={report_id} file_id={file_id}"
+            ) from error
 
     def list_reports(self, *, telemetry: RequestTelemetry | None = None) -> list[dict]:
         """Return every report this profile owns, following all pages."""
