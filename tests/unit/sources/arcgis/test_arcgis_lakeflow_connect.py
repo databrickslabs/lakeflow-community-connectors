@@ -14,8 +14,10 @@ Two layers:
   where / orderByFields semantics.
 """
 
+import http.server
 import json
 import re
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -565,8 +567,51 @@ def test_lookback_window_is_read_in_batches():
             break
         offset = new
     assert len([b for b in batches if b]) >= 3
-    assert max(len(b) for b in batches) < batch + page
+    assert max(len(b) for b in batches) <= batch
     assert sorted(oid for b in batches for oid in b) == list(range(1, 31))
+
+
+def _batch_sizes(connector, table, options):
+    offset, sizes = {}, []
+    for _ in range(50):
+        records, new = connector.read_table(table, offset, options)
+        sizes.append(len(list(records)))
+        if new == offset:
+            return sizes
+        offset = new
+    raise AssertionError(f"{table} did not converge")
+
+
+@responses.activate
+@pytest.mark.parametrize("edit_tracking", [True, False], ids=["cdc", "append"])
+def test_every_batch_stays_within_max_records_per_batch(edit_tracking):
+    rows = _rows(10, edit_ms=None)
+    for i, row in enumerate(rows):
+        row["attributes"]["EditDate"] = 1700000000000 + i * 5_000 if edit_tracking else None
+    _fake_service(rows, _layer_info(maxrec=2000, edit_tracking=edit_tracking))
+    sizes = _batch_sizes(ArcgisLakeflowConnect({"service_url": HOST_URL}), "layer_0_assets",
+                         {"max_records_per_batch": "3"})
+    assert sum(sizes) == 10
+    assert max(sizes) <= 3
+
+
+@responses.activate
+def test_start_date_still_bounds_reads_after_the_first_run():
+    """The drained checkpoint trails the run start by a minute, so it can fall
+    before ``start_date``; rows edited before ``start_date`` stay unread."""
+    first_run = ArcgisLakeflowConnect({"service_url": HOST_URL})
+    start_date = first_run._init_time - 30_000
+    rows = [
+        {"attributes": {"OBJECTID": 1, "Name": "before", "EditDate": start_date - 15_000}, "geometry": None},
+        {"attributes": {"OBJECTID": 2, "Name": "after", "EditDate": start_date + 10_000}, "geometry": None},
+    ]
+    _fake_service(rows, _layer_info())
+    options = {"start_date": str(start_date)}
+    got, offsets = _drain(first_run, "layer_0_assets", options)
+    again, _ = _drain(ArcgisLakeflowConnect({"service_url": HOST_URL}), "layer_0_assets", options,
+                      start=offsets[-1])
+    assert [r["OBJECTID"] for r in got] == [2]
+    assert [r["OBJECTID"] for r in again] == [2]
 
 
 @responses.activate
@@ -798,6 +843,47 @@ def test_adapter_and_error_body_retries_share_one_budget(monkeypatch):
     with pytest.raises(RuntimeError, match="503 busy"):
         connector.list_tables()
     assert len(gets) == 3
+
+
+def test_error_body_backoff_is_capped_at_a_minute(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    with responses.RequestsMock() as mock:
+        mock.add(responses.GET, HOST_URL, json={"error": {"code": 503, "message": "busy"}})
+        with pytest.raises(RuntimeError, match="503 busy"):
+            ArcgisLakeflowConnect({"service_url": HOST_URL, "max_retries": "8"}).list_tables()
+    assert len(sleeps) == 8 and max(sleeps) == 60
+
+
+def test_max_retries_is_one_limit_across_error_bodies_and_http_errors(monkeypatch):
+    """A real local server, so urllib3's own retries run: two HTTP 200 error
+    bodies spend the whole budget, and the HTTP 503 after them is not retried."""
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    replies = [(200, b'{"error": {"code": 503, "message": "busy"}}')] * 2 + [(503, b"down")] * 5
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            status, body = replies[min(len(seen), len(replies) - 1)]
+            seen.append(status)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/arcgis/rest/services/Assets/FeatureServer"
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            ArcgisLakeflowConnect({"service_url": url, "max_retries": "2"}).list_tables()
+    finally:
+        server.shutdown()
+    assert seen == [200, 200, 503]
 
 
 def test_transport_retry_warning_names_the_url_and_wait(monkeypatch, caplog):

@@ -367,9 +367,10 @@ class ArcgisLakeflowConnect(LakeflowConnect):
             respect_retry_after_header=True,
             raise_on_status=False,
         )
-        adapter = HTTPAdapter(max_retries=retry)
+        self._retry = retry
+        self._adapter = HTTPAdapter(max_retries=retry)
         for scheme in ("https", "http"):
-            self._session.mount(f"{scheme}://", adapter)
+            self._session.mount(f"{scheme}://", self._adapter)
 
         # Upper bounds fixed for the life of this instance (one trigger).
         self._init_time = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -572,10 +573,15 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         """
         edit, oid = layer.edit_field, layer.oid_field
         cap = f"{edit} < {_sql_timestamp(self._init_time)}"
+        scope = f"({settings.where})"
+        if settings.start_date_ms is not None:
+            # A checkpoint can sit before start_date (the drained checkpoint
+            # trails the run start), so the bound goes on every query.
+            scope += f" AND {edit} >= {_sql_timestamp(settings.start_date_ms)}"
         while not (len(records) >= settings.max_records_per_batch and pos.key() != floor.key()):
             if pos.oid is not None:
                 where = (
-                    f"({settings.where}) AND {edit} >= {_sql_timestamp(pos.edit_ms)}"
+                    f"{scope} AND {edit} >= {_sql_timestamp(pos.edit_ms)}"
                     f" AND {edit} < {_sql_timestamp(pos.edit_ms + _BUCKET_MS)}"
                     f" AND {oid} > {pos.oid} AND {cap}"
                 )
@@ -603,7 +609,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
                 else f"{edit} IS NOT NULL"
             )
             features, more = self._query_page(
-                layer, settings, f"({settings.where}) AND {lower} AND {cap}",
+                layer, settings, f"{scope} AND {lower} AND {cap}",
                 f"{edit} ASC, {oid} ASC", settings.max_records_per_batch - len(records),
             )
             if not features:
@@ -716,6 +722,7 @@ class ArcgisLakeflowConnect(LakeflowConnect):
         query = {"f": "json", **(params or {})}
         retries_left, attempt = self._max_retries, 0
         while True:
+            self._adapter.max_retries = self._retry.new(total=retries_left)
             try:
                 response = self._session.get(
                     url, params=query, timeout=self._timeout, allow_redirects=False

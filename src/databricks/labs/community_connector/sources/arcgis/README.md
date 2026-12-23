@@ -113,7 +113,7 @@ Set these in `table_configuration`. Values may be strings or JSON literals (`fal
 | `out_sr` | native | Output spatial reference WKID, e.g. `4326` for WGS84 lon/lat |
 | `page_size` | layer's `maxRecordCount` | Rows per request. Capped at the layer's `maxRecordCount`. When the layer does not declare one, the default is 1000 and a larger `page_size` is sent as is |
 | `max_records_per_batch` | `5000` | Rows per micro-batch. Each request asks only for the rows the batch still has room for |
-| `start_date` | none | `cdc` only: first run reads edits at or after this time. Epoch milliseconds or ISO-8601 (`2024-01-01`, UTC if no offset). Anything else is an error |
+| `start_date` | none | `cdc` only: read only edits at or after this time, on every run. Epoch milliseconds or ISO-8601 (`2024-01-01`, UTC if no offset). Anything else is an error |
 | `start_objectid` | `0` | `append` only: first run reads rows with a higher `OBJECTID` |
 | `lookback_ms` | `0` | `cdc` only: each run first re-reads this many milliseconds before the checkpoint, in batches of `max_records_per_batch`. With `0`, an edit that a service stamps with a time before the checkpoint (offline sync that keeps client edit times) is not read until a full refresh. Set it to cover the longest offline period on such services |
 
