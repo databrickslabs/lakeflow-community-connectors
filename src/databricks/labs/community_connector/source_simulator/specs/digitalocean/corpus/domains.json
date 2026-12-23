@@ -1,0 +1,27 @@
+[
+  {
+    "name": "juliet-8-pk0",
+    "ttl": 48378,
+    "zone_file": "delta-793"
+  },
+  {
+    "name": "lima-328-pk1",
+    "ttl": 60948,
+    "zone_file": "papa-268"
+  },
+  {
+    "name": "hotel-62-pk2",
+    "ttl": 97248,
+    "zone_file": "zulu-540"
+  },
+  {
+    "name": "romeo-23-pk3",
+    "ttl": 75276,
+    "zone_file": "hotel-597"
+  },
+  {
+    "name": "papa-198-pk4",
+    "ttl": 94591,
+    "zone_file": "yankee-129"
+  }
+]
