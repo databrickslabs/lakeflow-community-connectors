@@ -1,0 +1,224 @@
+[
+  {
+    "id": "echo-564-pk0",
+    "name": "delta-629",
+    "description": "alpha-633",
+    "type": "papa-217",
+    "tags": [],
+    "groups": [
+      "november-309",
+      "uniform-385"
+    ],
+    "monitor_ids": [
+      91138
+    ],
+    "monitor_tags": [],
+    "query": {
+      "numerator": "echo-418",
+      "denominator": "tango-687"
+    },
+    "sli_specification": "quebec-740",
+    "thresholds": [
+      {
+        "timeframe": "uniform-322",
+        "target": 941.17,
+        "target_display": "victor-668",
+        "warning": 962.04,
+        "warning_display": "papa-690"
+      },
+      {
+        "timeframe": "xray-530",
+        "target": 158.87,
+        "target_display": "bravo-513",
+        "warning": 813.97,
+        "warning_display": "mike-503"
+      }
+    ],
+    "timeframe": "delta-512",
+    "target_threshold": 120.97,
+    "warning_threshold": 578.83,
+    "created_at": 38418,
+    "modified_at": 86236,
+    "creator": {
+      "email": "juliet-484",
+      "handle": "golf-101",
+      "name": "whiskey-641"
+    }
+  },
+  {
+    "id": "papa-728-pk1",
+    "name": "uniform-675",
+    "description": "kilo-960",
+    "type": "uniform-499",
+    "tags": [
+      "alpha-400"
+    ],
+    "groups": [],
+    "monitor_ids": [
+      79679,
+      43470
+    ],
+    "monitor_tags": [],
+    "query": {
+      "numerator": "foxtrot-420",
+      "denominator": "victor-369"
+    },
+    "sli_specification": "quebec-824",
+    "thresholds": [
+      {
+        "timeframe": "november-353",
+        "target": 943.74,
+        "target_display": "whiskey-237",
+        "warning": 102.64,
+        "warning_display": "echo-762"
+      },
+      {
+        "timeframe": "bravo-549",
+        "target": 659.83,
+        "target_display": "uniform-482",
+        "warning": 3.01,
+        "warning_display": "whiskey-381"
+      }
+    ],
+    "timeframe": "delta-365",
+    "target_threshold": 564.24,
+    "warning_threshold": 809.76,
+    "created_at": 59864,
+    "modified_at": 30259,
+    "creator": {
+      "email": "oscar-287",
+      "handle": "juliet-780",
+      "name": "sierra-403"
+    }
+  },
+  {
+    "id": "zulu-181-pk2",
+    "name": "golf-371",
+    "description": "golf-365",
+    "type": "charlie-277",
+    "tags": [
+      "lima-137",
+      "romeo-801"
+    ],
+    "groups": [
+      "yankee-626",
+      "zulu-779"
+    ],
+    "monitor_ids": [
+      15662,
+      96352
+    ],
+    "monitor_tags": [
+      "oscar-711"
+    ],
+    "query": {
+      "numerator": "golf-881",
+      "denominator": "november-959"
+    },
+    "sli_specification": "hotel-235",
+    "thresholds": [],
+    "timeframe": "uniform-673",
+    "target_threshold": 992.37,
+    "warning_threshold": 632.28,
+    "created_at": 68613,
+    "modified_at": 71801,
+    "creator": {
+      "email": "india-218",
+      "handle": "romeo-419",
+      "name": "tango-408"
+    }
+  },
+  {
+    "id": "echo-775-pk3",
+    "name": "india-819",
+    "description": "india-168",
+    "type": "zulu-687",
+    "tags": [
+      "kilo-700"
+    ],
+    "groups": [
+      "romeo-811"
+    ],
+    "monitor_ids": [
+      27073,
+      96818
+    ],
+    "monitor_tags": [],
+    "query": {
+      "numerator": "delta-273",
+      "denominator": "foxtrot-752"
+    },
+    "sli_specification": "sierra-191",
+    "thresholds": [
+      {
+        "timeframe": "zulu-399",
+        "target": 869.65,
+        "target_display": "alpha-502",
+        "warning": 888.14,
+        "warning_display": "charlie-298"
+      },
+      {
+        "timeframe": "romeo-889",
+        "target": 230.25,
+        "target_display": "kilo-384",
+        "warning": 139.55,
+        "warning_display": "foxtrot-411"
+      }
+    ],
+    "timeframe": "yankee-813",
+    "target_threshold": 496.73,
+    "warning_threshold": 635.56,
+    "created_at": 9980,
+    "modified_at": 99638,
+    "creator": {
+      "email": "alpha-430",
+      "handle": "bravo-498",
+      "name": "juliet-304"
+    }
+  },
+  {
+    "id": "oscar-64-pk4",
+    "name": "lima-838",
+    "description": "uniform-342",
+    "type": "oscar-691",
+    "tags": [],
+    "groups": [
+      "papa-391"
+    ],
+    "monitor_ids": [
+      55238
+    ],
+    "monitor_tags": [],
+    "query": {
+      "numerator": "echo-239",
+      "denominator": "oscar-645"
+    },
+    "sli_specification": "victor-308",
+    "thresholds": [
+      {
+        "timeframe": "zulu-947",
+        "target": 490.05,
+        "target_display": "lima-681",
+        "warning": 964.96,
+        "warning_display": "delta-870"
+      },
+      {
+        "timeframe": "xray-403",
+        "target": 465.33,
+        "target_display": "november-891",
+        "warning": 348.18,
+        "warning_display": "delta-214"
+      }
+    ],
+    "timeframe": "romeo-883",
+    "target_threshold": 596.01,
+    "warning_threshold": 35.21,
+    "created_at": 9118,
+    "modified_at": 13745,
+    "creator": {
+      "email": "papa-222",
+      "handle": "kilo-139",
+      "name": "oscar-965"
+    }
+  }
+]
