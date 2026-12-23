@@ -470,10 +470,20 @@ class OsipiLakeflowConnect(LakeflowConnect):
         self, start_offset: dict, table_options: Dict[str, str]
     ) -> Tuple[Iterator[dict], dict]:
         """Read recorded time-series values."""
-        tag_webids = self._resolve_tag_webids(table_options)
         start_str, end_str = compute_time_range(
             start_offset, table_options, apply_window_seconds=True, init_time=self._init_time
         )
+
+        # Same zero-width/inverted-window guard as _read_interpolated. PI's default
+        # boundaryType=Inside returns recorded values that sit exactly on the window
+        # edges, so once caught up (start == end) a tag with a value on that second
+        # would come back with an unchanged offset and trip
+        # SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE. Runs before tag resolution,
+        # so a caught-up batch sends no request at all (not even a points listing).
+        if parse_ts(start_str) >= parse_ts(end_str):
+            return iter(()), dict(start_offset or {"offset": end_str})
+
+        tag_webids = self._resolve_tag_webids(table_options)
         max_count = int(table_options.get("maxCount", 1000))
         ingest_ts = utcnow()
 
