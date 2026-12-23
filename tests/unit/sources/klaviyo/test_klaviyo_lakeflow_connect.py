@@ -9,10 +9,12 @@ Live-mode runs against the real Klaviyo API via env vars:
 "api_revision":...}' pytest tests/unit/sources/klaviyo/``
 """
 
+import time
 from datetime import datetime
 
 from databricks.labs.community_connector.sources.klaviyo.klaviyo import (
     KlaviyoLakeflowConnect,
+    _parse_iso,
 )
 from tests.unit.sources.test_partition_suite import SupportsPartitionedStreamTests
 from tests.unit.sources.test_suite import LakeflowConnectTests
@@ -39,17 +41,26 @@ class TestKlaviyoConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
     def test_cursor_walk_lookback_read_on_a_new_instance(self):
         """A drained offset read by a later run sends the filter and converges."""
         checked = 0
+        drained = {}
         for table in self.CURSOR_WALK_TABLES:
             opts = self._opts(table)
             offset = self._drain_on(self.connector, table, offset={}, opts=opts)
-            if not offset.get("drained"):
-                continue  # empty table, or a backfill longer than this test drains
+            if offset.get("drained"):
+                drained[table] = (opts, offset)
+        # The init time has whole seconds: a later run must start in a later
+        # second, or it returns the drained offset without reading.
+        time.sleep(1)
+        for table, (opts, offset) in drained.items():
             later = self.connector_class(self.config)
             end = self._drain_on(later, table, offset=offset, opts=opts)
+            assert end["until"] == later._init_ts, (  # pylint: disable=protected-access
+                f"[{table}] the later run did not read"
+            )
             assert _when(end["cursor"]) >= _when(offset["cursor"]), (
                 f"[{table}] the lookback moved the cursor back: {offset} -> {end}"
             )
             checked += 1
+        # Tables that did not drain (empty in the test account) are skipped.
         assert checked, "no cursor-walk table drained; check the test account or table config"
 
     def _drain_on(self, connector, table, offset, opts):
@@ -64,4 +75,4 @@ class TestKlaviyoConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
 
 
 def _when(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return _parse_iso(value)

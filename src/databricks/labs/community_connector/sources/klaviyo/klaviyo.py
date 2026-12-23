@@ -652,13 +652,11 @@ class KlaviyoLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             ),
         )
         saved = {k: v for k, v in start_offset.items() if k in ("cursor", "seen_ids")}
-        if not rows:
-            # Nothing new: keep the saved position, never the lookback start.
-            end_offset = saved
-        elif drained:
+        if drained:
             # A re-read that reached the init time never ends behind the
-            # saved cursor.  A capped one may: the next batch walks on
-            # from there (no lookback) and passes it again.
+            # saved cursor (an empty re-read ends at the lookback start, so
+            # this keeps the saved position).  A capped one may: the next
+            # batch walks on from there (no lookback) and passes it again.
             end_offset = _not_behind(end_offset, saved)
         if drained and end_offset:
             # ``until`` is this instance's init time.  A replay of this
