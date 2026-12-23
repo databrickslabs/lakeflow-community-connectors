@@ -1,0 +1,2606 @@
+[
+ {
+  "_id": "o1",
+  "_source": {
+   "order_id": "ORD-00001",
+   "status": "new",
+   "title": "Order 1 for testing",
+   "quantity": 2,
+   "amount": 820.63,
+   "big_counter": 18446744073709551001,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.1.7",
+   "signature": "c2lnLTE=",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 1
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -104.7452,
+     -21.1401
+    ]
+   },
+   "created_at": 1793404800000,
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 1",
+    "email": "c1@example.com",
+    "location": [
+     -104.7452,
+     -21.1401
+    ],
+    "address": {
+     "city": "Berlin",
+     "zip": "10001"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-1",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-2",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o2",
+  "_source": {
+   "order_id": "ORD-00002",
+   "status": "paid",
+   "title": "Order 2 for testing",
+   "quantity": 1,
+   "amount": 86.78,
+   "big_counter": 18446744073709551002,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.2.14",
+   "signature": "c2lnLTI=",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 2
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -132.6003,
+     -16.1173
+    ]
+   },
+   "created_at": "2026-10-31T00:00:00+00:00",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 2",
+    "email": "c2@example.com",
+    "location": "-16.1173,-132.6003",
+    "address": {
+     "city": "Munich",
+     "zip": "10002"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-2",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-3",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-4",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o3",
+  "_source": {
+   "order_id": "ORD-00003",
+   "status": "cancelled",
+   "title": "Order 3 for testing",
+   "quantity": 1,
+   "amount": 826.2,
+   "big_counter": 18446744073709551003,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.3.21",
+   "signature": "c2lnLTM=",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 3
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -122.7861,
+     -51.6173
+    ]
+   },
+   "created_at": 1793404800000,
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 3",
+    "email": "c3@example.com",
+    "location": "POINT (-122.7861 -51.6173)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10003"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-3",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o4",
+  "_source": {
+   "order_id": "ORD-00004",
+   "status": "new",
+   "title": "Order 4 for testing",
+   "quantity": 7,
+   "amount": 50.49,
+   "big_counter": 18446744073709551004,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.4.28",
+   "signature": "c2lnLTQ=",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 4
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     39.1878,
+     53.694
+    ]
+   },
+   "created_at": "2026-10-31T00:00:00+00:00",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 4",
+    "email": "c4@example.com",
+    "location": {
+     "lat": 53.694,
+     "lon": 39.1878
+    },
+    "address": {
+     "city": "Berlin",
+     "zip": "10004"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-4",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-5",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o5",
+  "_source": {
+   "order_id": "ORD-00005",
+   "status": "shipped",
+   "title": "Order 5 for testing",
+   "quantity": 7,
+   "amount": 144.97,
+   "big_counter": 18446744073709551005,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.5.35",
+   "signature": "c2lnLTU=",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 5
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     107.5405,
+     -54.4101
+    ]
+   },
+   "created_at": 1793404800000,
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 5",
+    "email": "c5@example.com",
+    "location": [
+     107.5405,
+     -54.4101
+    ],
+    "address": {
+     "city": "Berlin",
+     "zip": "10005"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-5",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-6",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-7",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o7",
+  "_source": {
+   "order_id": "ORD-00007",
+   "status": "new",
+   "title": "Order 7 for testing",
+   "quantity": 1,
+   "amount": 618.77,
+   "big_counter": 18446744073709551007,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.7.49",
+   "signature": "c2lnLTc=",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 7
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -120.7708,
+     -37.4555
+    ]
+   },
+   "created_at": 1793404800000,
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 7",
+    "email": "c7@example.com",
+    "location": "POINT (-120.7708 -37.4555)",
+    "address": {
+     "city": "Munich",
+     "zip": "10007"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-7",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-8",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o6",
+  "_source": {
+   "order_id": "ORD-00006",
+   "status": "paid",
+   "title": "Order 6 for testing",
+   "quantity": 2,
+   "amount": 581.44,
+   "big_counter": 18446744073709551006,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.6.42",
+   "signature": "c2lnLTY=",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 6
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     18.0772,
+     8.5096
+    ]
+   },
+   "created_at": "2026-10-31T00:00:00+00:00",
+   "updated_at": "2026-11-01T00:00:00Z",
+   "customer": {
+    "name": "Customer 6",
+    "email": "c6@example.com",
+    "location": "8.5096,18.0772",
+    "address": {
+     "city": "Hamburg",
+     "zip": "10006"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-6",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o8",
+  "_source": {
+   "order_id": "ORD-00008",
+   "status": "shipped",
+   "title": "Order 8 for testing",
+   "quantity": 8,
+   "amount": 585.39,
+   "big_counter": 18446744073709551008,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.8.56",
+   "signature": "c2lnLTg=",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 8
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -21.7223,
+     21.648
+    ]
+   },
+   "created_at": "2026-10-31T00:01:00+00:00",
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 8",
+    "email": "c8@example.com",
+    "location": {
+     "lat": 21.648,
+     "lon": -21.7223
+    },
+    "address": {
+     "city": "Munich",
+     "zip": "10008"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-8",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-9",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-10",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o10",
+  "_source": {
+   "order_id": "ORD-00010",
+   "status": "cancelled",
+   "title": "Order 10 for testing",
+   "quantity": 5,
+   "amount": 608.74,
+   "big_counter": 18446744073709551010,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.10.70",
+   "signature": "c2lnLTEw",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 10
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     112.5412,
+     3.0236
+    ]
+   },
+   "created_at": "2026-10-31T00:01:00+00:00",
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 10",
+    "email": "c10@example.com",
+    "location": "3.0236,112.5412",
+    "address": {
+     "zip": "10010"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-10",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-11",
+     "qty": 2,
+     "price": 19.98
+    }
+   ],
+   "customer.address.city": "Berlin"
+  }
+ },
+ {
+  "_id": "o14",
+  "_source": {
+   "order_id": "ORD-00014",
+   "status": "shipped",
+   "title": "Order 14 for testing",
+   "quantity": 8,
+   "amount": 285.03,
+   "big_counter": 18446744073709551014,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.14.98",
+   "signature": "c2lnLTE0",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 14
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -130.5,
+     23.645
+    ]
+   },
+   "created_at": "2026-10-31T00:01:00+00:00",
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 14",
+    "email": "c14@example.com",
+    "location": "23.645,-130.5",
+    "address": {
+     "city": "Munich",
+     "zip": "10014"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-14",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-15",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-16",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o9",
+  "_source": {
+   "order_id": "ORD-00009",
+   "status": "paid",
+   "title": "Order 9 for testing",
+   "quantity": 4,
+   "amount": 82.69,
+   "big_counter": 18446744073709551009,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.9.63",
+   "signature": "c2lnLTk=",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 9
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -75.472,
+     -16.6101
+    ]
+   },
+   "created_at": 1793404860000,
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 9",
+    "email": "c9@example.com",
+    "location": [
+     -75.472,
+     -16.6101
+    ],
+    "address": {
+     "city": "Munich",
+     "zip": "10009"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-9",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o11",
+  "_source": {
+   "order_id": "ORD-00011",
+   "status": "shipped",
+   "title": "Order 11 for testing",
+   "quantity": 3,
+   "amount": 932.4,
+   "big_counter": 18446744073709551011,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.11.77",
+   "signature": "c2lnLTEx",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 11
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -24.5632,
+     -45.8321
+    ]
+   },
+   "created_at": 1793404860000,
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 11",
+    "email": "c11@example.com",
+    "location": "POINT (-24.5632 -45.8321)",
+    "address": {
+     "city": "Munich",
+     "zip": "10011"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-11",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-12",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-13",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o12",
+  "_source": {
+   "order_id": "ORD-00012",
+   "status": "shipped",
+   "title": "Order 12 for testing",
+   "quantity": 6,
+   "amount": 694.9,
+   "big_counter": 18446744073709551012,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.12.84",
+   "signature": "c2lnLTEy",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 12
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     50.4648,
+     -55.2951
+    ]
+   },
+   "created_at": "2026-10-31T00:01:00+00:00",
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 12",
+    "email": "c12@example.com",
+    "location": {
+     "lat": -55.2951,
+     "lon": 50.4648
+    },
+    "address": {
+     "city": "Hamburg",
+     "zip": "10012"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-12",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o13",
+  "_source": {
+   "order_id": "ORD-00013",
+   "status": "new",
+   "title": "Order 13 for testing",
+   "quantity": 2,
+   "amount": 943.79,
+   "big_counter": 18446744073709551013,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.13.91",
+   "signature": "c2lnLTEz",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 13
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     89.0676,
+     -0.399
+    ]
+   },
+   "created_at": 1793404860000,
+   "updated_at": "2026-11-01T00:01:00Z",
+   "customer": {
+    "name": "Customer 13",
+    "email": "c13@example.com",
+    "location": [
+     89.0676,
+     -0.399
+    ],
+    "address": {
+     "city": "Munich",
+     "zip": "10013"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-13",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-14",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o15",
+  "_source": {
+   "order_id": "ORD-00015",
+   "status": "cancelled",
+   "title": "Order 15 for testing",
+   "quantity": 6,
+   "amount": 168.71,
+   "big_counter": 18446744073709551015,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.15.105",
+   "signature": "c2lnLTE1",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 15
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -45.8984,
+     46.4448
+    ]
+   },
+   "created_at": 1793404920000,
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 15",
+    "email": "c15@example.com",
+    "location": "POINT (-45.8984 46.4448)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10015"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-15",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o20",
+  "_source": {
+   "order_id": "ORD-00020",
+   "status": "new",
+   "title": "Order 20 for testing",
+   "quantity": 8,
+   "amount": 830.43,
+   "big_counter": 18446744073709551020,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.20.140",
+   "signature": "c2lnLTIw",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 20
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     47.555,
+     -41.8442
+    ]
+   },
+   "created_at": "2026-10-31T00:02:00+00:00",
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 3",
+    "email": "c3@example.com",
+    "location": {
+     "lat": -41.8442,
+     "lon": 47.555
+    },
+    "address": {
+     "zip": "10020"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-20",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-21",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-22",
+     "qty": 3,
+     "price": 29.97
+    }
+   ],
+   "customer.address.city": "Berlin"
+  }
+ },
+ {
+  "_id": "o16",
+  "_source": {
+   "order_id": "ORD-00016",
+   "status": "shipped",
+   "title": "Order 16 for testing",
+   "quantity": 3,
+   "amount": 737.89,
+   "big_counter": 18446744073709551016,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.16.112",
+   "signature": "c2lnLTE2",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 16
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -84.5377,
+     -0.7568
+    ]
+   },
+   "created_at": "2026-10-31T00:02:00+00:00",
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 16",
+    "email": "c16@example.com",
+    "location": {
+     "lat": -0.7568,
+     "lon": -84.5377
+    },
+    "address": {
+     "city": "Munich",
+     "zip": "10016"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-16",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-17",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o17",
+  "_source": {
+   "order_id": "ORD-00017",
+   "status": "new",
+   "title": "Order 17 for testing",
+   "quantity": 3,
+   "amount": 449.29,
+   "big_counter": 18446744073709551017,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.17.119",
+   "signature": "c2lnLTE3",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 17
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     111.4266,
+     -13.086
+    ]
+   },
+   "created_at": 1793404920000,
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 0",
+    "email": "c0@example.com",
+    "location": [
+     111.4266,
+     -13.086
+    ],
+    "address": {
+     "city": "Hamburg",
+     "zip": "10017"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-17",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-18",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-19",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o18",
+  "_source": {
+   "order_id": "ORD-00018",
+   "status": "cancelled",
+   "title": "Order 18 for testing",
+   "quantity": 9,
+   "amount": 278.86,
+   "big_counter": 18446744073709551018,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.18.126",
+   "signature": "c2lnLTE4",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 18
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -108.9222,
+     -26.6593
+    ]
+   },
+   "created_at": "2026-10-31T00:02:00+00:00",
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 1",
+    "email": "c1@example.com",
+    "location": "-26.6593,-108.9222",
+    "address": {
+     "city": "Munich",
+     "zip": "10018"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-18",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o19",
+  "_source": {
+   "order_id": "ORD-00019",
+   "status": "cancelled",
+   "title": "Order 19 for testing",
+   "quantity": 4,
+   "amount": 151.62,
+   "big_counter": 18446744073709551019,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.19.133",
+   "signature": "c2lnLTE5",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 19
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     54.8169,
+     58.376
+    ]
+   },
+   "created_at": 1793404920000,
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 2",
+    "email": "c2@example.com",
+    "location": "POINT (54.8169 58.376)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10019"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-19",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-20",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o21",
+  "_source": {
+   "order_id": "ORD-00021",
+   "status": "cancelled",
+   "title": "Order 21 for testing",
+   "quantity": 9,
+   "amount": 369.52,
+   "big_counter": 18446744073709551021,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.21.147",
+   "signature": "c2lnLTIx",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 21
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -148.7719,
+     -28.4704
+    ]
+   },
+   "created_at": 1793404920000,
+   "updated_at": "2026-11-01T00:02:00Z",
+   "customer": {
+    "name": "Customer 4",
+    "email": "c4@example.com",
+    "location": [
+     -148.7719,
+     -28.4704
+    ],
+    "address": {
+     "city": "Hamburg",
+     "zip": "10021"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-21",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o24",
+  "_source": {
+   "order_id": "ORD-00024",
+   "status": "paid",
+   "title": "Order 24 for testing",
+   "quantity": 8,
+   "amount": 162.98,
+   "big_counter": 18446744073709551024,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.24.168",
+   "signature": "c2lnLTI0",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 24
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -92.8171,
+     -11.9469
+    ]
+   },
+   "created_at": "2026-10-31T00:03:00+00:00",
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 7",
+    "email": "c7@example.com",
+    "location": {
+     "lat": -11.9469,
+     "lon": -92.8171
+    },
+    "address": {
+     "city": "Munich",
+     "zip": "10024"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-24",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o26",
+  "_source": {
+   "order_id": "ORD-00026",
+   "status": "paid",
+   "title": "Order 26 for testing",
+   "quantity": 7,
+   "amount": 149.25,
+   "big_counter": 18446744073709551026,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.26.182",
+   "signature": "c2lnLTI2",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 26
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -128.9053,
+     13.6485
+    ]
+   },
+   "created_at": "2026-10-31T00:03:00+00:00",
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 9",
+    "email": "c9@example.com",
+    "location": "13.6485,-128.9053",
+    "address": {
+     "city": "Munich",
+     "zip": "10026"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-26",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-27",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-28",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o22",
+  "_source": {
+   "order_id": "ORD-00022",
+   "status": "new",
+   "title": "Order 22 for testing",
+   "quantity": 8,
+   "amount": 898.73,
+   "big_counter": 18446744073709551022,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.22.154",
+   "signature": "c2lnLTIy",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 22
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -112.3525,
+     -21.7666
+    ]
+   },
+   "created_at": "2026-10-31T00:03:00+00:00",
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 5",
+    "email": "c5@example.com",
+    "location": "-21.7666,-112.3525",
+    "address": {
+     "city": "Hamburg",
+     "zip": "10022"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-22",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-23",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o23",
+  "_source": {
+   "order_id": "ORD-00023",
+   "status": "cancelled",
+   "title": "Order 23 for testing",
+   "quantity": 7,
+   "amount": 104.33,
+   "big_counter": 18446744073709551023,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.23.161",
+   "signature": "c2lnLTIz",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 23
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -32.2863,
+     35.7448
+    ]
+   },
+   "created_at": 1793404980000,
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 6",
+    "email": "c6@example.com",
+    "location": "POINT (-32.2863 35.7448)",
+    "address": {
+     "city": "Hamburg",
+     "zip": "10023"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-23",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-24",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-25",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o25",
+  "_source": {
+   "order_id": "ORD-00025",
+   "status": "paid",
+   "title": "Order 25 for testing",
+   "quantity": 9,
+   "amount": 102.26,
+   "big_counter": 18446744073709551025,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.25.175",
+   "signature": "c2lnLTI1",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 25
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -119.2861,
+     12.0873
+    ]
+   },
+   "created_at": 1793404980000,
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 8",
+    "email": "c8@example.com",
+    "location": [
+     -119.2861,
+     12.0873
+    ],
+    "address": {
+     "city": "Munich",
+     "zip": "10025"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-25",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-26",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o27",
+  "_source": {
+   "order_id": "ORD-00027",
+   "status": "cancelled",
+   "title": "Order 27 for testing",
+   "quantity": 2,
+   "amount": 116.12,
+   "big_counter": 18446744073709551027,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.27.189",
+   "signature": "c2lnLTI3",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 27
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     30.6838,
+     54.6562
+    ]
+   },
+   "created_at": 1793404980000,
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 10",
+    "email": "c10@example.com",
+    "location": "POINT (30.6838 54.6562)",
+    "address": {
+     "city": "Munich",
+     "zip": "10027"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-27",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o28",
+  "_source": {
+   "order_id": "ORD-00028",
+   "status": "cancelled",
+   "title": "Order 28 for testing",
+   "quantity": 5,
+   "amount": 86.71,
+   "big_counter": 18446744073709551028,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.28.196",
+   "signature": "c2lnLTI4",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 28
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -10.2032,
+     59.1723
+    ]
+   },
+   "created_at": "2026-10-31T00:03:00+00:00",
+   "updated_at": "2026-11-01T00:03:00Z",
+   "customer": {
+    "name": "Customer 11",
+    "email": "c11@example.com",
+    "location": {
+     "lat": 59.1723,
+     "lon": -10.2032
+    },
+    "address": {
+     "city": "Berlin",
+     "zip": "10028"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-28",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-29",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o30",
+  "_source": {
+   "order_id": "ORD-00030",
+   "status": "paid",
+   "title": "Order 30 for testing",
+   "quantity": 9,
+   "amount": 913.32,
+   "big_counter": 18446744073709551030,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.30.210",
+   "signature": "c2lnLTMw",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 30
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     8.4772,
+     54.1183
+    ]
+   },
+   "created_at": "2026-10-31T00:04:00+00:00",
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 13",
+    "email": "c13@example.com",
+    "location": "54.1183,8.4772",
+    "address": {
+     "zip": "10030"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-30",
+     "qty": 1,
+     "price": 9.99
+    }
+   ],
+   "customer.address.city": "Hamburg"
+  }
+ },
+ {
+  "_id": "o29",
+  "_source": {
+   "order_id": "ORD-00029",
+   "status": "cancelled",
+   "title": "Order 29 for testing",
+   "quantity": 3,
+   "amount": 516.3,
+   "big_counter": 18446744073709551029,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.29.203",
+   "signature": "c2lnLTI5",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 29
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     72.1054,
+     29.9609
+    ]
+   },
+   "created_at": 1793405040000,
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 12",
+    "email": "c12@example.com",
+    "location": [
+     72.1054,
+     29.9609
+    ],
+    "address": {
+     "city": "Berlin",
+     "zip": "10029"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-29",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-30",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-31",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o31",
+  "_source": {
+   "order_id": "ORD-00031",
+   "status": "new",
+   "title": "Order 31 for testing",
+   "quantity": 5,
+   "amount": 518.36,
+   "big_counter": 18446744073709551031,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.31.217",
+   "signature": "c2lnLTMx",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 31
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     42.8751,
+     -24.2292
+    ]
+   },
+   "created_at": 1793405040000,
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 14",
+    "email": "c14@example.com",
+    "location": "POINT (42.8751 -24.2292)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10031"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-31",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-32",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o32",
+  "_source": {
+   "order_id": "ORD-00032",
+   "status": "shipped",
+   "title": "Order 32 for testing",
+   "quantity": 4,
+   "amount": 613.0,
+   "big_counter": 18446744073709551032,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.32.224",
+   "signature": "c2lnLTMy",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 32
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -83.1622,
+     -17.3165
+    ]
+   },
+   "created_at": "2026-10-31T00:04:00+00:00",
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 15",
+    "email": "c15@example.com",
+    "location": {
+     "lat": -17.3165,
+     "lon": -83.1622
+    },
+    "address": {
+     "city": "Berlin",
+     "zip": "10032"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-32",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-33",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-34",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o33",
+  "_source": {
+   "order_id": "ORD-00033",
+   "status": "paid",
+   "title": "Order 33 for testing",
+   "quantity": 4,
+   "amount": 517.6,
+   "big_counter": 18446744073709551033,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.33.231",
+   "signature": "c2lnLTMz",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 33
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     95.4999,
+     36.7294
+    ]
+   },
+   "created_at": 1793405040000,
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 16",
+    "email": "c16@example.com",
+    "location": [
+     95.4999,
+     36.7294
+    ],
+    "address": {
+     "city": "Munich",
+     "zip": "10033"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-33",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o34",
+  "_source": {
+   "order_id": "ORD-00034",
+   "status": "shipped",
+   "title": "Order 34 for testing",
+   "quantity": 8,
+   "amount": 259.66,
+   "big_counter": 18446744073709551034,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.34.238",
+   "signature": "c2lnLTM0",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 34
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     146.8811,
+     27.7205
+    ]
+   },
+   "created_at": "2026-10-31T00:04:00+00:00",
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 0",
+    "email": "c0@example.com",
+    "location": "27.7205,146.8811",
+    "address": {
+     "city": "Hamburg",
+     "zip": "10034"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-34",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-35",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o35",
+  "_source": {
+   "order_id": "ORD-00035",
+   "status": "shipped",
+   "title": "Order 35 for testing",
+   "quantity": 6,
+   "amount": 81.38,
+   "big_counter": 18446744073709551035,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.35.245",
+   "signature": "c2lnLTM1",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 35
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -46.7157,
+     12.6167
+    ]
+   },
+   "created_at": 1793405040000,
+   "updated_at": "2026-11-01T00:04:00Z",
+   "customer": {
+    "name": "Customer 1",
+    "email": "c1@example.com",
+    "location": "POINT (-46.7157 12.6167)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10035"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-35",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-36",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-37",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o36",
+  "_source": {
+   "order_id": "ORD-00036",
+   "status": "paid",
+   "title": "Order 36 for testing",
+   "quantity": 8,
+   "amount": 623.82,
+   "big_counter": 18446744073709551036,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.36.252",
+   "signature": "c2lnLTM2",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 36
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -90.9882,
+     -32.7785
+    ]
+   },
+   "created_at": "2026-10-31T00:05:00+00:00",
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 2",
+    "email": "c2@example.com",
+    "location": {
+     "lat": -32.7785,
+     "lon": -90.9882
+    },
+    "address": {
+     "city": "Hamburg",
+     "zip": "10036"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-36",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o37",
+  "_source": {
+   "order_id": "ORD-00037",
+   "status": "shipped",
+   "title": "Order 37 for testing",
+   "quantity": 2,
+   "amount": 833.98,
+   "big_counter": 18446744073709551037,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.37.4",
+   "signature": "c2lnLTM3",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 37
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -6.158,
+     40.8523
+    ]
+   },
+   "created_at": 1793405100000,
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 3",
+    "email": "c3@example.com",
+    "location": [
+     -6.158,
+     40.8523
+    ],
+    "address": {
+     "city": "Berlin",
+     "zip": "10037"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-37",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-38",
+     "qty": 2,
+     "price": 19.98
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o39",
+  "_source": {
+   "order_id": "ORD-00039",
+   "status": "cancelled",
+   "title": "Order 39 for testing",
+   "quantity": 8,
+   "amount": 401.58,
+   "big_counter": 18446744073709551039,
+   "is_gift": true,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.39.18",
+   "signature": "c2lnLTM5",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "4"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 39
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -50.2448,
+     34.6963
+    ]
+   },
+   "created_at": 1793405100000,
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 5",
+    "email": "c5@example.com",
+    "location": "POINT (-50.2448 34.6963)",
+    "address": {
+     "city": "Berlin",
+     "zip": "10039"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-39",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o40",
+  "_source": {
+   "order_id": "ORD-00040",
+   "status": "paid",
+   "title": "Order 40 for testing",
+   "quantity": 1,
+   "amount": 151.85,
+   "big_counter": 18446744073709551040,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.40.25",
+   "signature": "c2lnLTQw",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "0"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 40
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -98.9989,
+     26.9758
+    ]
+   },
+   "created_at": "2026-10-31T00:05:00+00:00",
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 6",
+    "email": "c6@example.com",
+    "location": {
+     "lat": 26.9758,
+     "lon": -98.9989
+    },
+    "address": {
+     "zip": "10040"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-0",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-1",
+     "qty": 2,
+     "price": 19.98
+    }
+   ],
+   "customer.address.city": "Munich"
+  }
+ },
+ {
+  "_id": "o41",
+  "_source": {
+   "order_id": "ORD-00041",
+   "status": "cancelled",
+   "title": "Order 41 for testing",
+   "quantity": 6,
+   "amount": 156.6,
+   "big_counter": 18446744073709551041,
+   "is_gift": false,
+   "tags": [
+    "a",
+    "b"
+   ],
+   "client_ip": "10.0.41.32",
+   "signature": "c2lnLTQx",
+   "attributes": {
+    "channel": "web",
+    "campaign": {
+     "id": "1"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 41
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -106.1477,
+     36.7802
+    ]
+   },
+   "created_at": 1793405100000,
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 7",
+    "email": "c7@example.com",
+    "location": [
+     -106.1477,
+     36.7802
+    ],
+    "address": {
+     "city": "Hamburg",
+     "zip": "10041"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-1",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-2",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-3",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o42",
+  "_source": {
+   "order_id": "ORD-00042",
+   "status": "new",
+   "title": "Order 42 for testing",
+   "quantity": 9,
+   "amount": 749.0,
+   "big_counter": 18446744073709551042,
+   "is_gift": true,
+   "tags": "single",
+   "client_ip": "10.0.42.39",
+   "signature": "c2lnLTQy",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "2"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 42
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     -145.7271,
+     -44.2819
+    ]
+   },
+   "created_at": "2026-10-31T00:05:00+00:00",
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 8",
+    "email": "c8@example.com",
+    "location": "-44.2819,-145.7271",
+    "address": {
+     "city": "Berlin",
+     "zip": "10042"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-2",
+     "qty": 1,
+     "price": 9.99
+    }
+   ]
+  }
+ },
+ {
+  "_id": "o38",
+  "_source": {
+   "order_id": "ORD-00038",
+   "status": "paid",
+   "title": "Order 38 for testing",
+   "quantity": 8,
+   "amount": 888.23,
+   "big_counter": 18446744073709551038,
+   "is_gift": false,
+   "tags": "single",
+   "client_ip": "10.0.38.11",
+   "signature": "c2lnLTM4",
+   "attributes": {
+    "channel": "app",
+    "campaign": {
+     "id": "3"
+    }
+   },
+   "raw_payload": {
+    "anything": [
+     1,
+     {
+      "x": 38
+     }
+    ]
+   },
+   "area": {
+    "type": "Point",
+    "coordinates": [
+     84.6909,
+     49.1733
+    ]
+   },
+   "created_at": "2026-10-31T00:05:00+00:00",
+   "updated_at": "2026-11-01T00:05:00Z",
+   "customer": {
+    "name": "Customer 4",
+    "email": "c4@example.com",
+    "location": "49.1733,84.6909",
+    "address": {
+     "city": "Munich",
+     "zip": "10038"
+    }
+   },
+   "items": [
+    {
+     "sku": "SKU-38",
+     "qty": 1,
+     "price": 9.99
+    },
+    {
+     "sku": "SKU-39",
+     "qty": 2,
+     "price": 19.98
+    },
+    {
+     "sku": "SKU-0",
+     "qty": 3,
+     "price": 29.97
+    }
+   ]
+  }
+ }
+]
