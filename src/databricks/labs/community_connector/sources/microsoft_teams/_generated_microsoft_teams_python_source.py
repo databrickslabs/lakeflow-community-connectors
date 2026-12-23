@@ -1026,11 +1026,12 @@ def register_lakeflow_source(spark):
                         )
 
                     elif response.status_code == 429:
-                        retry_after = min(
-                            int(response.headers.get("Retry-After", 60)),
-                            MAX_RETRY_AFTER_SECONDS,
-                        )
-                        time.sleep(retry_after)
+                        try:
+                            retry_after = int(response.headers.get("Retry-After", 60))
+                        except ValueError:
+                            # The HTTP-date form of Retry-After is not parsed.
+                            retry_after = 60
+                        time.sleep(max(0, min(retry_after, MAX_RETRY_AFTER_SECONDS)))
                         continue
 
                     elif response.status_code in [500, 502, 503]:
@@ -1474,6 +1475,7 @@ def register_lakeflow_source(spark):
         @staticmethod
         def _resolve_cdc_batch(
             records: list, start_offset: dict | None, next_offset: dict,
+            init_time: str | None = None,
         ) -> tuple[Iterator[dict], dict]:
             """Build the (records, offset) result of a legacy CDC read.
 
@@ -1490,7 +1492,16 @@ def register_lakeflow_source(spark):
             is never emptied, so it can still end at an unchanged offset.
             """
             stalled = bool(start_offset) and next_offset == start_offset
-            if stalled and records:
+            if stalled and records and init_time and next_offset.get("cursor") == init_time:
+                logger.warning(
+                    "Teams CDC read found %d record(s) newer than the connector's start "
+                    "time %s. The cursor is held at the start time, so the batch is "
+                    "returned empty and these records are read by the next triggered "
+                    "run. Schedule these tables as triggered runs and not as a "
+                    "continuous stream.",
+                    len(records), init_time,
+                )
+            elif stalled and records:
                 logger.warning(
                     "Teams CDC read found %d record(s) at or before the checkpoint cursor %s "
                     "and the offset did not advance, so the batch is returned empty. This "
@@ -1804,7 +1815,9 @@ def register_lakeflow_source(spark):
             next_offset = self._compute_next_offset(
                 next_cursor, cursor, start_offset, records,
             )
-            return self._resolve_cdc_batch(records, start_offset, next_offset)
+            return self._resolve_cdc_batch(
+                records, start_offset, next_offset, self._init_time,
+            )
 
         def _fetch_channel_messages(
             self, team_id, channel_id, fetch_params,
@@ -2053,7 +2066,9 @@ def register_lakeflow_source(spark):
             next_offset = self._compute_next_offset(
                 next_cursor, cursor, start_offset, records,
             )
-            return self._resolve_cdc_batch(records, start_offset, next_offset)
+            return self._resolve_cdc_batch(
+                records, start_offset, next_offset, self._init_time,
+            )
 
         def _fetch_replies_for_message(
             self, team_id, channel_id, message_id, fetch_params,

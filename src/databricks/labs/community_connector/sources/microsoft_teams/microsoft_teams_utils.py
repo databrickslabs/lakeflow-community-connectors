@@ -123,11 +123,12 @@ class MicrosoftGraphClient:
                     )
 
                 elif response.status_code == 429:
-                    retry_after = min(
-                        int(response.headers.get("Retry-After", 60)),
-                        MAX_RETRY_AFTER_SECONDS,
-                    )
-                    time.sleep(retry_after)
+                    try:
+                        retry_after = int(response.headers.get("Retry-After", 60))
+                    except ValueError:
+                        # The HTTP-date form of Retry-After is not parsed.
+                        retry_after = 60
+                    time.sleep(max(0, min(retry_after, MAX_RETRY_AFTER_SECONDS)))
                     continue
 
                 elif response.status_code in [500, 502, 503]:

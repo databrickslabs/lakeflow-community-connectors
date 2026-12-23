@@ -10,8 +10,10 @@ class TestMicrosoftTeamsConnector(LakeflowConnectTests):
     simulator_source = "microsoft_teams"
     # Known: `messages` returns records without advancing the offset, which would
     # abort a managed incremental pipeline (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE).
-    # The simulator returns a delta link, so the failure left is the real one: a
-    # delta read that gets records back with the same link it started from.
+    # The simulator returns one fixed delta link for every channel and ignores the
+    # link the connector saved, so reads 2 and 3 return the same records at the
+    # same offset. Graph changes the link on every response, so this may come from
+    # the fixture and not from the delta reader. Not confirmed against Graph.
     # Pending owner confirmation/fix; tracked in #307. Remove when fixed.
     # `message_replies` is no longer exempt: `_resolve_cdc_batch` fixed it.
     offset_advance_exempt_tables = frozenset({"messages"})
@@ -110,8 +112,9 @@ class TestLegacyReadersStalledReread:
 
     @pytest.mark.parametrize("reader", ["_read_messages_legacy", "_read_message_replies_legacy"])
     def test_first_read_without_an_offset_keeps_its_records(self, monkeypatch, reader):
-        batch, _ = self._read(monkeypatch, reader, {}, [{"id": "m1"}], self.CURSOR)
+        batch, offset = self._read(monkeypatch, reader, {}, [{"id": "m1"}], None)
         assert batch == [{"id": "m1"}]
+        assert offset == {}
 
 
 class _FakeGraphClient:
@@ -140,9 +143,9 @@ class TestMessageRepliesStalledRereadThroughTheClient:
     MINUS_600S = "2026-07-24T07:49:48.941Z"
     LATER = "2026-07-24T08:30:00.000Z"
 
-    def _read(self, monkeypatch, start_offset, replies):
+    def _read(self, monkeypatch, start_offset, replies, init_time="2099-01-01T00:00:00Z"):
         connector = MicrosoftTeamsLakeflowConnect.__new__(MicrosoftTeamsLakeflowConnect)
-        connector._init_time = "2099-01-01T00:00:00Z"
+        connector._init_time = init_time
         connector._client = _FakeGraphClient(replies)
         monkeypatch.setattr(teams_module, "resolve_team_channel_pairs", lambda *a, **k: [("t", "c")])
         monkeypatch.setattr(teams_module, "_resolve_message_triples", lambda *a, **k: [("t", "c", "m")])
@@ -164,6 +167,23 @@ class TestMessageRepliesStalledRereadThroughTheClient:
         batch, offset = self._read(monkeypatch, start, newer)
         assert sorted(r["id"] for r in batch) == ["r-60", "r-new"]
         assert offset == {"cursor": self.LATER}
+
+    def test_init_time_cap_holds_the_batch_until_a_later_run(self, monkeypatch, caplog):
+        cursor = "2026-07-24T08:00:00Z"
+        reply = [{"id": "r-new", "lastModifiedDateTime": "2026-07-24T08:30:00Z"}]
+        start = {"cursor": cursor}
+
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            batch, offset = self._read(monkeypatch, start, reply, init_time=cursor)
+        assert batch == []
+        assert offset == start
+        assert "start time" in caplog.text
+
+        batch, offset = self._read(
+            monkeypatch, start, reply, init_time="2026-07-24T09:00:00Z",
+        )
+        assert [r["id"] for r in batch] == ["r-new"]
+        assert offset == {"cursor": "2026-07-24T08:30:00Z"}
 
 
 class _Response:
@@ -214,3 +234,26 @@ class TestRetryAfterCap:
         )
         client.make_request("https://graph.test/x")
         assert sleeps == [7]
+
+    def test_http_date_retry_after_uses_the_default(self, monkeypatch):
+        sleeps = []
+        client, _ = self._client(
+            monkeypatch,
+            [
+                _Response(429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+                _Response(200, body={"value": []}),
+            ],
+            sleeps,
+        )
+        client.make_request("https://graph.test/x")
+        assert sleeps == [60]
+
+    def test_negative_retry_after_does_not_sleep_a_negative_time(self, monkeypatch):
+        sleeps = []
+        client, _ = self._client(
+            monkeypatch,
+            [_Response(429, {"Retry-After": "-5"}), _Response(200, body={"value": []})],
+            sleeps,
+        )
+        client.make_request("https://graph.test/x")
+        assert sleeps == [0]
