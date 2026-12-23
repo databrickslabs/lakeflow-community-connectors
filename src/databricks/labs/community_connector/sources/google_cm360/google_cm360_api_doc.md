@@ -145,8 +145,9 @@ because there is no delete feed.
 `transport_errors`, `response_status_counts`, `retry_status_counts` and
 `daily_reports_completed` (reports whose cleanup succeeded). Counters persist
 across in-progress reads and reset on a new read from a completed checkpoint.
-An instrumented daily checkpoint cannot be resumed with the option disabled.
-Enabling it on an uninstrumented checkpoint is supported. Counters contain no
+The option can be turned on or off at any time: turning it off drops the
+counters from the next checkpoint and keeps the read position, and turning it
+on starts counting from zero. Counters contain no
 identifiers, credentials, rows or response bodies and are not sent to a separate
 service. No destination columns change. Period snapshots ignore the option and
 never emit request telemetry.
@@ -205,9 +206,14 @@ dates are ISO DATE; file revisions are UTC TIMESTAMP; reach is STRING.
 Reject non-integral counts, invalid identifiers, duplicate keys, localized
 decimal commas and malformed framing. No silent metric substitution.
 
-HTTP timeout is 30 seconds. HTTP 429 and selected 5xx responses have at most
-five attempts with capped 30-second delays; File polling is bounded to 60
-calls. Transport exceptions fail the read. CSV and parsed rows are held in
+HTTP timeout is 30 seconds. Every request has at most five attempts. Retried:
+HTTP 429, 500, 502, 503 and 504; HTTP 403 only when the error reason is
+`rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded` (any other 403
+fails at once); connection errors and timeouts only for GET and DELETE. POST is
+never retried after a connection error, so a create or run call cannot make a
+second report. The delay is `Retry-After` when sent, otherwise exponential, and
+never above 30 seconds. File polling is bounded to 60 calls. A report file that
+is not valid UTF-8 fails with `Cm360DataError`. CSV and parsed rows are held in
 memory; the batch target does not split a large day or snapshot. Quota limits
 and metric availability depend on the source account.
 

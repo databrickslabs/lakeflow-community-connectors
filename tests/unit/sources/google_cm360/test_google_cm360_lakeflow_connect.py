@@ -275,6 +275,16 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         assert "report_id=" in caplog.text
 
     def test_daily_read_never_returns_a_day_after_the_upper_bound(self):
+        """Covers the termination cap, which is a date, not an `_init_time`.
+
+        CM360 rows have no per-record timestamp to compare with a start time.
+        Instead, each connector instance fixes yesterday in the reporting time
+        zone once (`_upper_bounds`, google_cm360.py `read_table`) and never
+        reads a later day. Once a table reaches that day, the finished offset is
+        kept in `_terminal_offsets`; a read with that offset returns no rows and
+        the same offset, so the stream stops. This test fixes the upper bound and
+        asserts the next day never appears and the offsets converge.
+        """
         self._simulator_state().clear()
         connector = self.connector_class(self.config)
         connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}

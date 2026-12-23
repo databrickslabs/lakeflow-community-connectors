@@ -1,8 +1,8 @@
 # Lakeflow Google Campaign Manager 360 Community Connector
 
-This connector ingests Campaign Manager 360 (CM360) performance and reach reports into Databricks. It exposes four fixed report tables through the CM360 Reporting API v5. It does not ingest individual ad events or provide complete coverage of the CM360 API.
+This connector ingests Campaign Manager 360 (CM360) performance and reach reports into Databricks. It exposes five fixed report tables through the CM360 Reporting API v5. It does not ingest individual ad events or provide complete coverage of the CM360 API.
 
-> Development status: this contribution has offline simulator coverage. Authenticated source validation and an end-to-end Databricks pipeline run are still required before production use. See [contribution instructions](../../../../../../CONTRIBUTING.md).
+> Development status: all five tables were loaded by a managed ingestion pipeline against a live CM360 account (wheel at commit 0a5622b); period reach matched the same account's production pipeline. Offset fields and the old-report cleanup added after that run are covered by simulator tests only. There are no record-mode cassettes. See [contribution instructions](../../../../../../CONTRIBUTING.md).
 
 ## Prerequisites
 
@@ -137,7 +137,7 @@ With the same or an earlier `sync_end_date` the option changes nothing: the unfi
 
 ### Incremental Reads and Deletes
 
-Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days to capture reporting revisions. The replay runs only when a new day has completed since the last finished read; until then an update reads nothing for that table. Each batch reads one day, including days with no rows. `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
+Daily tables initially read 12 calendar months through yesterday by default, then replay the latest 30 inclusive days to capture reporting revisions. The replay runs only when a new day has completed since the last finished read; until then an update reads nothing for that table. After a pause of any length, a finished table resumes `lookback_window_days` before the last day it loaded, so no day is skipped; `initial_lookback_months` applies only to the first load, and only an explicit `sync_start_date` limits a replay. Each batch reads one day, including days with no rows. The connector does not read the framework's `max_records_per_batch`: a CM360 report is one file for one whole day with no paging, so a day is the smallest batch it can return (see `daily_row_warning_threshold` for memory sizing). `report_file_last_modified_at`, converted from the CM360 File resource's epoch-millisecond timestamp, orders upserts. The checkpoint tracks dates separately from that timestamp.
 
 Daily tables do not emit delete records. If a previously reported aggregate row disappears from CM360, an upsert replay does not remove the old destination row. `reach_report_period` uses snapshot ingestion, which lets the framework reconcile rows absent from a subsequent complete snapshot. `reach_report_period_incremental` does not emit deletes.
 
