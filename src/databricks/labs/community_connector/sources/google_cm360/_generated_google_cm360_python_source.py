@@ -799,7 +799,8 @@ def register_lakeflow_source(spark):
                                 f"CM360 period cutoff {manifest['cutoff']} is unfinished "
                                 f"({start['position']} of {len(groups)} groups); keep "
                                 f"sync_end_date={manifest['cutoff']} until it finishes, or set "
-                                "abandon_unfinished_cutoff=true to drop it"
+                                "abandon_unfinished_cutoff=true together with a later "
+                                "sync_end_date to drop it"
                             )
                         return self._plan_next_group(start, len(groups))
                     # Opt-in: drop the unfinished cutoff and start the later one. `previous`
@@ -1756,7 +1757,12 @@ def register_lakeflow_source(spark):
                 params={"alt": "media"},
                 telemetry=telemetry,
             )
-            return response.content.decode("utf-8-sig")
+            try:
+                return response.content.decode("utf-8-sig")
+            except UnicodeDecodeError as error:
+                raise Cm360DataError(
+                    f"CM360 report file is not valid UTF-8 report_id={report_id} file_id={file_id}"
+                ) from error
 
         def list_reports(self, *, telemetry: RequestTelemetry | None = None) -> list[dict]:
             """Return every report this profile owns, following all pages."""
@@ -2587,9 +2593,14 @@ def register_lakeflow_source(spark):
         if keys in ({"high_watermark"}, {"high_watermark", "upper_bound"}):
             high_watermark = _parse_iso_date(start_offset["high_watermark"], "offset high_watermark")
             replay_start = high_watermark - timedelta(days=options.lookback_window_days - 1)
+            # The initial_lookback_months floor moves forward every day, so applying it
+            # here would skip the days after a long pause. Only a fixed, user-chosen
+            # sync_start_date limits a replay.
+            if options.sync_start_date is not None:
+                replay_start = max(options.sync_start_date, replay_start)
             return ReadState(
                 high_watermark=high_watermark,
-                next_date=max(initial_start, replay_start),
+                next_date=replay_start,
                 upper_bound=effective_upper_bound,
                 initial_start=initial_start,
             )
