@@ -1,0 +1,67 @@
+[
+  {
+    "id": 1000,
+    "survey_id": 64922,
+    "ticket_id": 19537,
+    "user_id": 79797,
+    "agent_id": 30651,
+    "group_id": 53161,
+    "feedback": "charlie-727",
+    "ratings": {},
+    "created_at": "2024-01-17T17:42:15Z",
+    "updated_at": "2024-01-01T00:00:00Z"
+  },
+  {
+    "id": 1001,
+    "survey_id": 34898,
+    "ticket_id": 78410,
+    "user_id": 81145,
+    "agent_id": 35953,
+    "group_id": 97314,
+    "feedback": "delta-596",
+    "ratings": {},
+    "created_at": "2024-01-09T08:25:58Z",
+    "updated_at": "2024-01-01T01:00:00Z"
+  },
+  {
+    "id": 1002,
+    "survey_id": 41417,
+    "ticket_id": 66259,
+    "user_id": 56972,
+    "agent_id": 40300,
+    "group_id": 20040,
+    "feedback": "charlie-961",
+    "ratings": {
+      "key_0": 71192
+    },
+    "created_at": "2024-01-29T05:28:12Z",
+    "updated_at": "2024-01-01T02:00:00Z"
+  },
+  {
+    "id": 1003,
+    "survey_id": 34475,
+    "ticket_id": 1623,
+    "user_id": 35974,
+    "agent_id": 5140,
+    "group_id": 16572,
+    "feedback": "bravo-864",
+    "ratings": {
+      "key_0": 54599,
+      "key_1": 60093
+    },
+    "created_at": "2024-01-22T18:10:36Z",
+    "updated_at": "2024-01-01T03:00:00Z"
+  },
+  {
+    "id": 1004,
+    "survey_id": 578,
+    "ticket_id": 96376,
+    "user_id": 87785,
+    "agent_id": 66144,
+    "group_id": 8901,
+    "feedback": "kilo-636",
+    "ratings": {},
+    "created_at": "2024-01-09T15:26:37Z",
+    "updated_at": "2024-01-01T04:00:00Z"
+  }
+]
