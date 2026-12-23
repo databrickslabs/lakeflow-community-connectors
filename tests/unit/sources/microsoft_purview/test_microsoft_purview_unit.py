@@ -551,7 +551,310 @@ class TestIncrementalEngine:
             conn._incremental_from_iter(iter(arrival), {}, transform=lambda r: r)
         )
         assert {r["id"] for r in records} == {"a", "nocursor"}
-        assert end_offset == {"cursor": "2026-02-01T00:00:00+00:00"}
+        assert end_offset == {
+            "cursor": "2026-02-01T00:00:00+00:00",
+            "uncursored_rows": {"nocursor": mp._fingerprint(_rec("nocursor", None))},
+        }
+
+    def test_purview_7_digit_timestamps_advance_the_offset(self):
+        """Purview emits 100-ns precision with a trailing 'Z'. Python 3.10's
+        fromisoformat rejects 7 fractional digits; if parsing failed, every
+        cursor would be uncomparable and the batch would never advance."""
+        conn = _connector()
+        arrival = [
+            _rec("a", "2026-09-22T20:32:33.4438881Z"),
+            _rec("b", "2026-09-22T20:32:33.4438882Z"),
+        ]
+        records, end_offset = _drain(
+            conn._incremental_from_iter(iter(arrival), {}, transform=lambda r: r)
+        )
+        assert {r["id"] for r in records} == {"a", "b"}
+        assert end_offset == {"cursor": "2026-09-22T20:32:33.4438882Z"}
+
+    def test_mixed_iso_spellings_compare_as_timestamps(self):
+        """The cursor ('Z') and _init_ts ('+00:00', with a fraction) differ in
+        spelling. As strings, '...:33Z' > '...:33.5+00:00' ('Z' sorts after '.'),
+        so a string compare would wrongly treat a record from before the cap as
+        after it and skip it. Parsed, it is earlier and must be emitted."""
+        conn = _connector()
+        conn._init_ts = "2026-09-22T20:32:33.500000+00:00"
+        arrival = [
+            _rec("before_cap", "2026-09-22T20:32:33Z"),
+            _rec("after_cap", "2026-09-22T20:32:34.0000001Z"),
+        ]
+        assert "2026-09-22T20:32:33Z" > conn._init_ts  # the string-compare trap
+        records, end_offset = _drain(
+            conn._incremental_from_iter(iter(arrival), {}, transform=lambda r: r)
+        )
+        assert [r["id"] for r in records] == ["before_cap"]
+        assert end_offset == {"cursor": "2026-09-22T20:32:33Z"}
+
+    def test_saved_cursor_below_init_time_is_not_treated_as_caught_up(self):
+        """The early return when caught up compares the saved cursor with init
+        time. As strings, '...:33Z' > '...:33.500000+00:00', so a string compare
+        would return early and miss a record from between the two. Parsed,
+        the saved cursor is earlier, so the record at '...:33.2Z' is emitted."""
+        conn = _connector()
+        conn._init_ts = "2026-09-22T20:32:33.500000+00:00"
+        since = "2026-09-22T20:32:33Z"
+        assert since > conn._init_ts  # the string-compare trap
+        records, end_offset = _drain(
+            conn._incremental_from_iter(
+                iter([_rec("between", "2026-09-22T20:32:33.2Z")]),
+                {"cursor": since},
+                transform=lambda r: r,
+            )
+        )
+        assert [r["id"] for r in records] == ["between"]
+        assert end_offset == {"cursor": "2026-09-22T20:32:33.2Z"}
+
+    def test_boundary_with_z_spelling_is_skipped(self):
+        """A resumed run must skip the boundary record even when the saved
+        cursor and the record use Purview's own 'Z' spelling."""
+        conn = _connector()
+        since = "2026-09-22T20:32:33.4438881Z"
+        arrival = [_rec("edge", since), _rec("new", "2026-09-22T20:32:33.4438882Z")]
+        records, end_offset = _drain(
+            conn._incremental_from_iter(
+                iter(arrival), {"cursor": since}, transform=lambda r: r
+            )
+        )
+        assert [r["id"] for r in records] == ["new"]
+        assert end_offset == {"cursor": "2026-09-22T20:32:33.4438882Z"}
+
+    def test_batch_without_parseable_cursor_fails_the_read(self):
+        """A non-empty batch must advance the offset. If no record in the read
+        has a usable cursor (a Purview format change), the offset can't move;
+        rather than drop the rows or return them against an unchanged offset
+        (Spark's obscure SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE), the read
+        fails with an error that names the table and an example value."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("nocursor", None), _rec("garbage", "not-a-timestamp")]
+        with pytest.raises(RuntimeError, match=r"Microsoft Purview terms: 2 record\(s\) have no "
+                                               r"parseable systemData.lastModifiedAt \(e.g. missing\)"):
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r,
+                                        label="terms")
+
+    def test_odd_row_on_a_quiet_table_lands_once_then_converges(self, caplog):
+        """Everything else is already ingested and nothing changes: the row
+        without a parseable cursor still lands, once. Its id is recorded in the
+        offset, so the batch advances (Spark requires it), and the next read
+        skips it and converges instead of failing or re-emitting it."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+
+        def arrival():
+            return iter([_rec("old", "2026-04-01T00:00:00Z"), _rec("nocursor", None)])
+
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            records, off1 = _drain(
+                conn._incremental_from_iter(arrival(), start, transform=lambda r: r,
+                                            label="terms")
+            )
+        assert [r["id"] for r in records] == ["nocursor"]
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z", "uncursored_rows": {
+            "nocursor": mp._fingerprint(_rec("nocursor", None), mp.TABLE_SCHEMAS["terms"])}}
+        assert "terms: emitting 1 record(s) with no parseable" in caplog.text
+        assert "(e.g. missing)" in caplog.text
+
+        again, off2 = _drain(
+            conn._incremental_from_iter(arrival(), off1, transform=lambda r: r, label="terms")
+        )
+        assert again == []
+        assert off2 == off1  # converged
+
+    def test_odd_rows_ride_along_once_with_a_batch_that_advances(self):
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("nocursor", None), _rec("new", "2026-05-02T00:00:00Z")]
+        records, off1 = _drain(
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
+        )
+        assert sorted(r["id"] for r in records) == ["new", "nocursor"]
+        fp = mp._fingerprint(_rec("nocursor", None))
+        assert off1 == {"cursor": "2026-05-02T00:00:00Z", "uncursored_rows": {"nocursor": fp}}
+
+        # A later advancing batch keeps the recorded ids and doesn't re-emit them.
+        later = [_rec("nocursor", None), _rec("newer", "2026-05-03T00:00:00Z")]
+        records2, off2 = _drain(
+            conn._incremental_from_iter(iter(later), off1, transform=lambda r: r)
+        )
+        assert [r["id"] for r in records2] == ["newer"]
+        assert off2 == {"cursor": "2026-05-03T00:00:00Z", "uncursored_rows": {"nocursor": fp}}
+
+    def test_edited_cursorless_row_is_emitted_again(self):
+        """A tracked row whose content changes, with its cursor still unusable,
+        is emitted again so the edit reaches the table."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        before = {"id": "odd", "name": "v1", "systemData": {"lastModifiedAt": "not-a-date"}}
+        after = {"id": "odd", "name": "v2", "systemData": {"lastModifiedAt": "not-a-date"}}
+        _, off1 = _drain(conn._incremental_from_iter(iter([old, before]), start,
+                                                     transform=lambda r: r))
+        records, off2 = _drain(conn._incremental_from_iter(iter([old, after]), off1,
+                                                           transform=lambda r: r))
+        assert [r["name"] for r in records] == ["v2"]
+        assert off2["uncursored_rows"] == {"odd": mp._fingerprint(after)}
+
+    def test_tracked_rows_are_pruned_to_this_read(self):
+        """A row that's gone, or now has a parseable cursor, drops out of the
+        offset, so the map never outgrows the rows that currently lack one."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z",
+                 "uncursored_rows": {"gone": "x", "fixed": "y"}}
+        arrival = [_rec("fixed", "2026-04-01T00:00:00Z")]  # now has an old cursor
+        records, off1 = _drain(conn._incremental_from_iter(iter(arrival), start,
+                                                           transform=lambda r: r))
+        assert records == []
+        assert off1 == {"cursor": "2026-05-01T00:00:00Z"}  # pruned, so it changed
+        again, off2 = _drain(conn._incremental_from_iter(iter(arrival), off1,
+                                                         transform=lambda r: r))
+        assert again == [] and off2 == off1  # then converges
+
+    @pytest.mark.parametrize("rows", [
+        [{"id": "dup", "name": "a"}, {"id": "dup", "name": "b"}],  # same id, different content
+        [{"name": "a"}, {"name": "b"}],  # no id: both key as "None"
+        [{"id": "dup", "name": "a"}, {"id": "dup", "name": "a"}],  # one row on two pages
+    ])
+    def test_duplicate_cursorless_rows_in_one_read_settle(self, rows):
+        """Two cursor-less copies of one id must not replace each other's
+        fingerprint, or each read would re-emit one without moving the offset
+        and Spark would fail every trigger. The first copy wins."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        offset, emitted = start, []
+        for _ in range(3):
+            records, end = _drain(conn._incremental_from_iter(
+                iter([old] + [dict(r) for r in rows]), offset, transform=lambda r: r))
+            assert not (records and end == offset), "non-empty batch did not advance"
+            emitted.append(len(records))
+            offset = end
+        assert emitted == [1, 0, 0]  # lands once, then converges
+
+    def test_transient_duplicate_lands_the_fresh_copy_on_the_next_read(self, caplog):
+        """A row edited while a read pages can be listed twice in that read. The
+        first copy lands (with a warning); the next read lists it once, its
+        fingerprint differs, and the fresh content lands."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = _rec("old", "2026-04-01T00:00:00Z")
+        stale = {"id": "x", "name": "stale", "systemData": {}}
+        fresh = {"id": "x", "name": "fresh", "systemData": {}}
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            first, off1 = _drain(conn._incremental_from_iter(
+                iter([old, stale, fresh]), start, transform=lambda r: r))
+        assert [r["name"] for r in first] == ["stale"]
+        assert "listed twice in one read" in caplog.text
+        second, _ = _drain(conn._incremental_from_iter(
+            iter([old, fresh]), off1, transform=lambda r: r))
+        assert [r["name"] for r in second] == ["fresh"]
+
+    def test_real_shaper_etag_change_does_not_re_emit(self):
+        """data_products shaped rows still carry ``etag``, which the table
+        doesn't store; the fingerprint covers schema fields only."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        old = {"id": "old", "systemData": {"lastModifiedAt": "2026-04-01T00:00:00Z"}}
+
+        def product(etag):
+            return {"id": "odd", "name": "P", "etag": etag, "systemData": {}}
+
+        shape = conn._shape_data_product
+        first, off1 = _drain(conn._incremental_from_iter(
+            iter([old, product("1")]), start, transform=shape, label="data_products"))
+        assert [r["id"] for r in first] == ["odd"]
+        again, off2 = _drain(conn._incremental_from_iter(
+            iter([old, product("2")]), off1, transform=shape, label="data_products"))
+        assert again == [] and off2 == off1
+
+    def test_cursorless_row_without_an_id_warns(self, caplog):
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        with caplog.at_level("WARNING", logger=mp.__name__):
+            conn._incremental_from_iter(
+                iter([_rec("old", "2026-04-01T00:00:00Z"), {"name": "no id"}]), start,
+                transform=lambda r: r)
+        assert "also has no id" in caplog.text
+
+    def test_field_not_ingested_does_not_re_emit_a_cursorless_row(self):
+        """The fingerprint is taken on the shaped record, so a raw field that
+        changes on every request but isn't ingested can't re-emit the row."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+
+        def shape(r):
+            return {k: v for k, v in r.items() if k != "etag"}
+
+        _, off1 = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), {"id": "odd", "etag": "1"}]), start,
+            transform=shape))
+        again, off2 = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), {"id": "odd", "etag": "2"}]), off1,
+            transform=shape))
+        assert again == [] and off2 == off1
+
+    def test_pruning_keeps_rows_still_cursorless(self):
+        conn = _connector()
+        odd = _rec("odd", None)
+        start = {"cursor": "2026-05-01T00:00:00Z",
+                 "uncursored_rows": {"gone": "x", "odd": mp._fingerprint(odd)}}
+        records, end_offset = _drain(conn._incremental_from_iter(
+            iter([_rec("old", "2026-04-01T00:00:00Z"), odd]), start, transform=lambda r: r))
+        assert records == []  # "odd" is unchanged, so it isn't re-emitted
+        assert end_offset == {"cursor": "2026-05-01T00:00:00Z",
+                              "uncursored_rows": {"odd": mp._fingerprint(odd)}}
+
+    def test_offset_saved_by_1_0_2_resumes_unchanged(self):
+        """Offsets saved before this change have only ``cursor``."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        records, end_offset = _drain(conn._incremental_from_iter(
+            iter([_rec("new", "2026-05-02T00:00:00Z")]), start, transform=lambda r: r))
+        assert [r["id"] for r in records] == ["new"]
+        assert end_offset == {"cursor": "2026-05-02T00:00:00Z"}
+
+    def test_old_records_without_progress_still_converge(self):
+        """No new records is not an error: the offset is echoed and the read converges."""
+        conn = _connector()
+        start = {"cursor": "2026-05-01T00:00:00Z"}
+        arrival = [_rec("old", "2026-04-01T00:00:00Z")]
+        records, end_offset = _drain(
+            conn._incremental_from_iter(iter(arrival), start, transform=lambda r: r)
+        )
+        assert records == []
+        assert end_offset == start
+
+
+class TestParseTs:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "2026-09-22T20:32:33.4438881Z",
+            "2026-09-22T20:32:33.443888Z",
+            "2026-09-22T20:32:33Z",
+            "2026-09-22T20:32:33.443888+00:00",
+        ],
+    )
+    def test_parses_purview_and_isoformat_spellings(self, value):
+        assert MicrosoftPurviewLakeflowConnect._parse_ts(value) is not None
+
+    def test_keeps_100ns_precision(self):
+        parse = MicrosoftPurviewLakeflowConnect._parse_ts
+        assert parse("2026-09-22T20:32:33.4438881Z") < parse("2026-09-22T20:32:33.4438882Z")
+
+    def test_equal_instants_in_different_spellings_compare_equal(self):
+        parse = MicrosoftPurviewLakeflowConnect._parse_ts
+        assert parse("2026-09-22T20:32:33.4438880Z") == parse(
+            "2026-09-22T20:32:33.443888+00:00"
+        )
+        assert parse("2026-09-22T22:32:33Z") == parse("2026-09-23T00:32:33+02:00")
+
+    @pytest.mark.parametrize("value", [None, "", "not-a-timestamp", 123])
+    def test_unparseable_returns_none(self, value):
+        assert MicrosoftPurviewLakeflowConnect._parse_ts(value) is None
 
 
 class TestRecordCursor:
