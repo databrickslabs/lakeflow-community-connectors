@@ -1189,6 +1189,8 @@ The response is a dynamic object where each key is a marketplace name (camelCase
 
 10. **`pageKey` placement**: Portfolio asset endpoints return `pageKey` inside `data`; `wallet_transfers` (`transfers/by-address`) returns it at the top level.
 
+    **Empty wallet**: the Portfolio endpoints still return their list keys for a wallet with no holdings. In a live check on 2026-12-23 (a freshly generated, unused address on `eth-mainnet`), `assets/nfts/contracts/by-address` returned `data` with `contracts: []`, `totalCount` and `pageKey: null`. `assets/tokens/by-address` and `assets/tokens/balances/by-address` returned `{"data": {"tokens": [<one entry>], "pageKey": null}}`, where the one entry is the native token with `tokenAddress: null` and a zero `tokenBalance`. So the connector treats a missing or `null` `tokens` / `contracts` as a short response and raises, rather than reading it as an empty wallet.
+
 11. **NFT `tokenId` format differs by API**: NFT v3 (`getNFTsForOwner`, `getNFTMetadata`) returns `tokenId` as a decimal string (every NFT v3 response in the 2026-12-22 live cassette did), while Transfers By Wallet returns `nfts.tokens[].tokenId` as hex with a `0x` prefix. The connector keeps each value as the API returns it and does not normalise it, so `nfts_by_wallet` and `nft_metadata` keys are decimal strings. To join `wallet_transfers` NFT tokens to them, convert the hex value to decimal first.
 
 12. **`getFloorPrice` 5-minute cache**: Polling more frequently than 5 minutes wastes CUs without returning fresher data.

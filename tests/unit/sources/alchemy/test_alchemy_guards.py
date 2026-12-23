@@ -305,6 +305,10 @@ def test_a_floor_price_body_with_one_block_is_read(monkeypatch):
         ("tokens_by_wallet", {"wallet_address": WALLET}, {"data": {"tokens": None}}),
         ("nft_collections_by_wallet", {"wallet_address": WALLET}, {"data": {}}),
         ("nft_collections_by_wallet", {"wallet_address": WALLET}, {"data": {"contracts": None}}),
+        ("nft_metadata", {"contract_address": "0xabc", "token_id": "1"}, {}),
+        ("nft_metadata", {"contract_address": "0xabc", "token_id": "1"}, {"tokenId": None}),
+        ("nft_contract_metadata", {"contract_address": "0xabc"}, {}),
+        ("nft_contract_metadata", {"contract_address": "0xabc"}, {"address": None}),
     ],
 )
 def test_a_null_required_value_raises_naming_the_table(monkeypatch, table, options, body):
@@ -312,6 +316,43 @@ def test_a_null_required_value_raises_naming_the_table(monkeypatch, table, optio
     with pytest.raises(RuntimeError, match=table):
         records, _ = _make_connector().read_table(table, {}, options)
         list(records)
+
+
+@pytest.mark.parametrize(
+    "table, key",
+    [
+        ("tokens_by_wallet", "tokens"),
+        ("token_balances_by_wallet", "tokens"),
+        ("nft_collections_by_wallet", "contracts"),
+    ],
+)
+def test_a_second_portfolio_page_with_rows_is_read(monkeypatch, table, key):
+    def entry(n):
+        if key == "tokens":
+            return {"address": WALLET, "network": "eth-mainnet", "tokenAddress": f"0x{n:040x}"}
+        return {"contract": {"address": f"0x{n:040x}"}}
+
+    pages = [
+        {"data": {key: [entry(1)], "pageKey": "p2"}},
+        {"data": {key: [entry(2), entry(3)], "pageKey": None}},
+    ]
+    api = RecordingApi(pages)
+    monkeypatch.setattr(alchemy_module, "api_call", api)
+    records, _ = _make_connector().read_table(table, {}, {"wallet_address": WALLET})
+    assert len(list(records)) == 3
+    assert len(api.calls) == 2
+
+
+@pytest.mark.parametrize("table", ["tokens_by_wallet", "nft_collections_by_wallet"])
+def test_a_portfolio_page_key_used_before_raises(monkeypatch, table):
+    key = "tokens" if table == "tokens_by_wallet" else "contracts"
+    pages = [{"data": {key: [], "pageKey": "p2"}} for _ in range(5)]
+    api = RecordingApi(pages)
+    monkeypatch.setattr(alchemy_module, "api_call", api)
+    with pytest.raises(RuntimeError, match="pageKey"):
+        records, _ = _make_connector().read_table(table, {}, {"wallet_address": WALLET})
+        list(records)
+    assert len(api.calls) == 2
 
 
 def test_a_null_historical_page_raises(monkeypatch):

@@ -317,7 +317,17 @@ def test_nft_metadata_without_contract_block_keeps_contract_address(monkeypatch)
 )
 def test_nft_v3_calls_send_the_key_in_a_header_not_the_url(monkeypatch, table, options):
     # Arrange
-    fake = RecordingApi([{"ownedNfts": [], "pageKey": None, "contract": {"address": "0xC"}}])
+    fake = RecordingApi(
+        [
+            {
+                "ownedNfts": [],
+                "pageKey": None,
+                "tokenId": "1",
+                "address": "0xC",
+                "contract": {"address": "0xC"},
+            }
+        ]
+    )
     monkeypatch.setattr(alchemy_module, "api_call", fake)
 
     # Act

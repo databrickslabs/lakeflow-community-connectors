@@ -2340,6 +2340,9 @@ def register_lakeflow_source(spark):
             body = api_call(
                 self._session, "GET", url, "nft_metadata", params=params, headers=self._nft_headers()
             )
+            # A 200 without ``tokenId`` would become a row of nulls that
+            # replaces the stored token in this snapshot table.
+            _required(body, "tokenId", "nft_metadata")
             rec = normalise_nft_record(dict(body))
             rec["network"] = network
             # A response without a ``contract`` block gets the requested
@@ -2366,6 +2369,9 @@ def register_lakeflow_source(spark):
                 params={"contractAddress": contract},
                 headers=self._nft_headers(),
             )
+            # A 200 without ``address`` would write nulls over the stored
+            # contract (the row's address falls back to the requested one).
+            _required(body, "address", "nft_contract_metadata")
             normalised = normalise_contract(dict(body)) or {}
             rec = {
                 "network": network,
@@ -2441,9 +2447,16 @@ def register_lakeflow_source(spark):
             body; stop when it comes back null.
             """
             next_key: str | None = None
+            used_keys: set[str] = set()
             while True:
                 request_body = dict(body)
                 if next_key:
+                    if next_key in used_keys:
+                        raise RuntimeError(
+                            f"Alchemy returned a pageKey for {label} that was already used; "
+                            "stopping instead of reading the same pages again"
+                        )
+                    used_keys.add(next_key)
                     request_body["pageKey"] = next_key
                 page = api_call(
                     self._session,
