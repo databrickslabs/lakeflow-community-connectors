@@ -1,0 +1,331 @@
+[
+  {
+    "id": "yankee-9-pk0",
+    "object": "bravo-529",
+    "name": "victor-295",
+    "item_family_id": "mike-905",
+    "item_id": "charlie-971",
+    "item_type": "xray-711",
+    "description": "papa-512",
+    "external_name": "bravo-266",
+    "invoice_notes": "victor-512",
+    "status": "delta-646",
+    "pricing_model": "india-874",
+    "price": 71309,
+    "price_in_decimal": "yankee-133",
+    "period": 70930,
+    "trial_period": 40140,
+    "billing_cycles": 97533,
+    "shipping_period": 87244,
+    "free_quantity": 27594,
+    "period_unit": "papa-597",
+    "trial_period_unit": "juliet-349",
+    "shipping_period_unit": "india-785",
+    "trial_end_action": "charlie-549",
+    "free_quantity_in_decimal": "romeo-325",
+    "currency_code": "sierra-803",
+    "is_taxable": false,
+    "show_description_in_invoices": false,
+    "show_description_in_quotes": false,
+    "channel": "echo-153",
+    "created_at": 49290,
+    "updated_at": 1704067200,
+    "archived_at": 83658,
+    "resource_version": 6633,
+    "accounting_detail": {
+      "sku": "juliet-317",
+      "accounting_code": "foxtrot-633",
+      "accounting_category1": "bravo-913",
+      "accounting_category2": "alpha-999",
+      "accounting_category3": "sierra-734",
+      "accounting_category4": "xray-574"
+    },
+    "tax_detail": {
+      "tax_profile_id": "delta-501",
+      "avalara_sale_type": "whiskey-648",
+      "avalara_transaction_type": "juliet-715",
+      "avalara_service_type": "alpha-416",
+      "avalara_tax_code": "hotel-367",
+      "taxjar_product_code": "hotel-620"
+    },
+    "metadata": "sierra-242",
+    "tiers": [
+      {
+        "starting_unit": 21937,
+        "ending_unit": 82623,
+        "price": 7623
+      },
+      {
+        "starting_unit": 66857,
+        "ending_unit": 39273,
+        "price": 63132
+      }
+    ],
+    "custom_fields": []
+  },
+  {
+    "id": "foxtrot--pk1",
+    "object": "yankee-643",
+    "name": "alpha-777",
+    "item_family_id": "november-277",
+    "item_id": "lima-938",
+    "item_type": "romeo-248",
+    "description": "oscar-670",
+    "external_name": "lima-153",
+    "invoice_notes": "juliet-454",
+    "status": "lima-651",
+    "pricing_model": "zulu-490",
+    "price": 17961,
+    "price_in_decimal": "foxtrot-524",
+    "period": 69402,
+    "trial_period": 83980,
+    "billing_cycles": 71391,
+    "shipping_period": 27196,
+    "free_quantity": 15650,
+    "period_unit": "zulu-189",
+    "trial_period_unit": "zulu-393",
+    "shipping_period_unit": "quebec-124",
+    "trial_end_action": "golf-843",
+    "free_quantity_in_decimal": "mike-547",
+    "currency_code": "hotel-931",
+    "is_taxable": true,
+    "show_description_in_invoices": false,
+    "show_description_in_quotes": true,
+    "channel": "romeo-294",
+    "created_at": 36230,
+    "updated_at": 1704070800,
+    "archived_at": 46955,
+    "resource_version": 38458,
+    "accounting_detail": {
+      "sku": "zulu-243",
+      "accounting_code": "golf-139",
+      "accounting_category1": "bravo-828",
+      "accounting_category2": "oscar-565",
+      "accounting_category3": "bravo-870",
+      "accounting_category4": "yankee-872"
+    },
+    "tax_detail": {
+      "tax_profile_id": "victor-409",
+      "avalara_sale_type": "charlie-968",
+      "avalara_transaction_type": "charlie-855",
+      "avalara_service_type": "golf-313",
+      "avalara_tax_code": "sierra-854",
+      "taxjar_product_code": "juliet-130"
+    },
+    "metadata": "lima-228",
+    "tiers": [
+      {
+        "starting_unit": 70417,
+        "ending_unit": 83569,
+        "price": 67104
+      },
+      {
+        "starting_unit": 23758,
+        "ending_unit": 52303,
+        "price": 10790
+      }
+    ],
+    "custom_fields": []
+  },
+  {
+    "id": "bravo-21-pk2",
+    "object": "hotel-693",
+    "name": "alpha-313",
+    "item_family_id": "charlie-594",
+    "item_id": "foxtrot-556",
+    "item_type": "xray-700",
+    "description": "echo-811",
+    "external_name": "xray-359",
+    "invoice_notes": "zulu-554",
+    "status": "november-290",
+    "pricing_model": "bravo-371",
+    "price": 37958,
+    "price_in_decimal": "oscar-668",
+    "period": 52796,
+    "trial_period": 2019,
+    "billing_cycles": 42241,
+    "shipping_period": 32817,
+    "free_quantity": 8985,
+    "period_unit": "romeo-829",
+    "trial_period_unit": "romeo-648",
+    "shipping_period_unit": "juliet-403",
+    "trial_end_action": "lima-377",
+    "free_quantity_in_decimal": "echo-174",
+    "currency_code": "whiskey-737",
+    "is_taxable": true,
+    "show_description_in_invoices": false,
+    "show_description_in_quotes": true,
+    "channel": "uniform-553",
+    "created_at": 41072,
+    "updated_at": 1704074400,
+    "archived_at": 32947,
+    "resource_version": 68125,
+    "accounting_detail": {
+      "sku": "charlie-683",
+      "accounting_code": "kilo-179",
+      "accounting_category1": "romeo-994",
+      "accounting_category2": "romeo-694",
+      "accounting_category3": "bravo-454",
+      "accounting_category4": "alpha-158"
+    },
+    "tax_detail": {
+      "tax_profile_id": "hotel-210",
+      "avalara_sale_type": "golf-400",
+      "avalara_transaction_type": "victor-225",
+      "avalara_service_type": "delta-447",
+      "avalara_tax_code": "yankee-606",
+      "taxjar_product_code": "bravo-845"
+    },
+    "metadata": "xray-889",
+    "tiers": [
+      {
+        "starting_unit": 96327,
+        "ending_unit": 55861,
+        "price": 89088
+      }
+    ],
+    "custom_fields": [
+      {
+        "name": "hotel-171",
+        "value": "sierra-727"
+      },
+      {
+        "name": "india-297",
+        "value": "mike-320"
+      }
+    ]
+  },
+  {
+    "id": "delta-81-pk3",
+    "object": "bravo-244",
+    "name": "zulu-107",
+    "item_family_id": "sierra-692",
+    "item_id": "tango-857",
+    "item_type": "alpha-805",
+    "description": "charlie-145",
+    "external_name": "kilo-192",
+    "invoice_notes": "bravo-997",
+    "status": "november-296",
+    "pricing_model": "echo-315",
+    "price": 73327,
+    "price_in_decimal": "whiskey-993",
+    "period": 85401,
+    "trial_period": 40142,
+    "billing_cycles": 65648,
+    "shipping_period": 22245,
+    "free_quantity": 51706,
+    "period_unit": "kilo-684",
+    "trial_period_unit": "bravo-247",
+    "shipping_period_unit": "xray-859",
+    "trial_end_action": "india-176",
+    "free_quantity_in_decimal": "kilo-811",
+    "currency_code": "hotel-610",
+    "is_taxable": true,
+    "show_description_in_invoices": false,
+    "show_description_in_quotes": false,
+    "channel": "lima-953",
+    "created_at": 14731,
+    "updated_at": 1704078000,
+    "archived_at": 69093,
+    "resource_version": 14328,
+    "accounting_detail": {
+      "sku": "echo-964",
+      "accounting_code": "yankee-547",
+      "accounting_category1": "zulu-959",
+      "accounting_category2": "golf-569",
+      "accounting_category3": "foxtrot-943",
+      "accounting_category4": "india-930"
+    },
+    "tax_detail": {
+      "tax_profile_id": "oscar-445",
+      "avalara_sale_type": "zulu-685",
+      "avalara_transaction_type": "bravo-243",
+      "avalara_service_type": "zulu-273",
+      "avalara_tax_code": "uniform-519",
+      "taxjar_product_code": "lima-757"
+    },
+    "metadata": "oscar-963",
+    "tiers": [
+      {
+        "starting_unit": 2843,
+        "ending_unit": 43715,
+        "price": 51905
+      },
+      {
+        "starting_unit": 69876,
+        "ending_unit": 57332,
+        "price": 40344
+      }
+    ],
+    "custom_fields": [
+      {
+        "name": "alpha-389",
+        "value": "alpha-732"
+      }
+    ]
+  },
+  {
+    "id": "golf-874-pk4",
+    "object": "hotel-200",
+    "name": "uniform-865",
+    "item_family_id": "papa-967",
+    "item_id": "zulu-533",
+    "item_type": "victor-664",
+    "description": "charlie-316",
+    "external_name": "echo-719",
+    "invoice_notes": "whiskey-867",
+    "status": "bravo-509",
+    "pricing_model": "delta-995",
+    "price": 72496,
+    "price_in_decimal": "sierra-284",
+    "period": 36977,
+    "trial_period": 26757,
+    "billing_cycles": 10040,
+    "shipping_period": 49800,
+    "free_quantity": 68806,
+    "period_unit": "charlie-459",
+    "trial_period_unit": "oscar-964",
+    "shipping_period_unit": "tango-188",
+    "trial_end_action": "lima-227",
+    "free_quantity_in_decimal": "victor-505",
+    "currency_code": "papa-592",
+    "is_taxable": false,
+    "show_description_in_invoices": false,
+    "show_description_in_quotes": true,
+    "channel": "zulu-688",
+    "created_at": 67362,
+    "updated_at": 1704081600,
+    "archived_at": 71288,
+    "resource_version": 34195,
+    "accounting_detail": {
+      "sku": "bravo-885",
+      "accounting_code": "romeo-527",
+      "accounting_category1": "echo-413",
+      "accounting_category2": "delta-226",
+      "accounting_category3": "foxtrot-642",
+      "accounting_category4": "echo-531"
+    },
+    "tax_detail": {
+      "tax_profile_id": "whiskey-293",
+      "avalara_sale_type": "charlie-123",
+      "avalara_transaction_type": "papa-996",
+      "avalara_service_type": "victor-894",
+      "avalara_tax_code": "november-933",
+      "taxjar_product_code": "zulu-570"
+    },
+    "metadata": "victor-498",
+    "tiers": [
+      {
+        "starting_unit": 89490,
+        "ending_unit": 25396,
+        "price": 35564
+      },
+      {
+        "starting_unit": 40746,
+        "ending_unit": 42955,
+        "price": 62795
+      }
+    ],
+    "custom_fields": []
+  }
+]
