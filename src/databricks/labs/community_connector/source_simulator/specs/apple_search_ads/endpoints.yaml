@@ -1,0 +1,85 @@
+# Apple Search Ads Campaign Management API v5.
+#
+# * Auth: POST https://appleid.apple.com/auth/oauth2/token (lazy, on first API call).
+# * Entity lists: GET with limit/offset, body ``{"data": [...], "pagination": {...}}``.
+#   Path params ({campaignId}, {adGroupId}) are not modelled by the simulator, so every
+#   parent returns the same child corpus; the connector de-duplicates by ``id``.
+# * Reports: POST with the filters in the JSON body, which the simulator ignores. The
+#   response is always the same rows (``data.reportingDataResponse.row``). Each
+#   granularity element carries a ``date``, and the connector keeps only the requested
+#   day, so every simulated day returns a different slice of the corpus. The dates must
+#   stay inside the connector's 90-day report history (MAX_REPORT_HISTORY_DAYS) for the
+#   rows to appear; refresh them when the report simulate tests stop returning rows.
+#   One page (< 1000 rows) terminates the connector's offset loop.
+#   No synthesize_future_records here: the cursor is granularity[].date, which the
+#   simulator cannot rewrite. The connector never requests days after its init date, and
+#   a unit test covers that cap.
+
+endpoints:
+  - path: "/auth/oauth2/token"
+    method: POST
+    corpus: token
+    response:
+      single_entity: true
+      pagination_style: none
+
+  - path: "/api/v5/campaigns"
+    method: GET
+    corpus: campaigns
+    response:
+      pagination_style: offset_limit
+      wrapper: {records_key: data, extras: {pagination: {}}, ignore_extra_keys: true}
+    params:
+      limit:  {role: limit, default: 1000, max: 1000}
+      offset: {role: offset}
+
+  - path: "/api/v5/campaigns/{campaignId}/adgroups"
+    method: GET
+    corpus: ad_groups
+    response:
+      pagination_style: offset_limit
+      wrapper: {records_key: data, extras: {pagination: {}}, ignore_extra_keys: true}
+    params:
+      limit:  {role: limit, default: 1000, max: 1000}
+      offset: {role: offset}
+
+  - path: "/api/v5/campaigns/{campaignId}/adgroups/{adGroupId}/targetingkeywords"
+    method: GET
+    corpus: keywords
+    response:
+      pagination_style: offset_limit
+      wrapper: {records_key: data, extras: {pagination: {}}, ignore_extra_keys: true}
+    params:
+      limit:  {role: limit, default: 1000, max: 1000}
+      offset: {role: offset}
+
+  - path: "/api/v5/campaigns/{campaignId}/adgroups/{adGroupId}/ads"
+    method: GET
+    corpus: ads
+    response:
+      pagination_style: offset_limit
+      wrapper: {records_key: data, extras: {pagination: {}}, ignore_extra_keys: true}
+    params:
+      limit:  {role: limit, default: 1000, max: 1000}
+      offset: {role: offset}
+
+  - path: "/api/v5/reports/campaigns"
+    method: POST
+    corpus: campaign_report_rows
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data.reportingDataResponse.row
+        extras: {}
+        ignore_extra_keys: true
+
+  - path: "/api/v5/reports/campaigns/{campaignId}/keywords"
+    method: POST
+    corpus: keyword_report_rows
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data.reportingDataResponse.row
+        extras: {}
+        ignore_extra_keys: true
+

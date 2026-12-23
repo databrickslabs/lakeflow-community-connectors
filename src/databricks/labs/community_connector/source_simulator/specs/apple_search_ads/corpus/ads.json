@@ -1,0 +1,89 @@
+[
+  {
+    "id": 1000,
+    "orgId": 4525,
+    "campaignId": 1042,
+    "adGroupId": 38094,
+    "creativeId": 95560,
+    "name": "foxtrot-556",
+    "creativeType": "juliet-927",
+    "status": "charlie-837",
+    "servingStatus": "zulu-352",
+    "servingStateReasons": [
+      "quebec-214",
+      "golf-642"
+    ],
+    "deleted": true,
+    "creationTime": "alpha-976",
+    "modificationTime": "papa-420"
+  },
+  {
+    "id": 1001,
+    "orgId": 13413,
+    "campaignId": 87873,
+    "adGroupId": 34807,
+    "creativeId": 23683,
+    "name": "alpha-767",
+    "creativeType": "delta-720",
+    "status": "romeo-462",
+    "servingStatus": "alpha-684",
+    "servingStateReasons": [
+      "tango-412",
+      "lima-467"
+    ],
+    "deleted": false,
+    "creationTime": "india-391",
+    "modificationTime": "hotel-408"
+  },
+  {
+    "id": 1002,
+    "orgId": 41916,
+    "campaignId": 11918,
+    "adGroupId": 56799,
+    "creativeId": 79424,
+    "name": "november-427",
+    "creativeType": "india-640",
+    "status": "foxtrot-617",
+    "servingStatus": "romeo-917",
+    "servingStateReasons": [
+      "sierra-414",
+      "romeo-712"
+    ],
+    "deleted": false,
+    "creationTime": "romeo-680",
+    "modificationTime": "kilo-148"
+  },
+  {
+    "id": 1003,
+    "orgId": 72760,
+    "campaignId": 78140,
+    "adGroupId": 54490,
+    "creativeId": 16643,
+    "name": "delta-467",
+    "creativeType": "foxtrot-842",
+    "status": "quebec-485",
+    "servingStatus": "juliet-829",
+    "servingStateReasons": [
+      "mike-338",
+      "uniform-140"
+    ],
+    "deleted": false,
+    "creationTime": "alpha-878",
+    "modificationTime": "uniform-497"
+  },
+  {
+    "id": 1004,
+    "orgId": 20492,
+    "campaignId": 35039,
+    "adGroupId": 8720,
+    "creativeId": 71636,
+    "name": "quebec-379",
+    "creativeType": "oscar-362",
+    "status": "november-606",
+    "servingStatus": "juliet-623",
+    "servingStateReasons": [],
+    "deleted": false,
+    "creationTime": "juliet-768",
+    "modificationTime": "mike-821"
+  }
+]

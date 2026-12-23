@@ -1,0 +1,77 @@
+[
+  {
+    "id": 1000,
+    "adGroupId": 1304,
+    "campaignId": 78016,
+    "text": "zulu-552",
+    "matchType": "yankee-419",
+    "bidAmount": {
+      "amount": "kilo-429",
+      "currency": "oscar-388"
+    },
+    "status": "charlie-354",
+    "creationTime": "zulu-388",
+    "modificationTime": "uniform-551",
+    "deleted": true
+  },
+  {
+    "id": 1001,
+    "adGroupId": 25357,
+    "campaignId": 32073,
+    "text": "oscar-220",
+    "matchType": "juliet-867",
+    "bidAmount": {
+      "amount": "echo-889",
+      "currency": "alpha-925"
+    },
+    "status": "xray-286",
+    "creationTime": "whiskey-447",
+    "modificationTime": "foxtrot-138",
+    "deleted": true
+  },
+  {
+    "id": 1002,
+    "adGroupId": 25395,
+    "campaignId": 93960,
+    "text": "papa-895",
+    "matchType": "papa-392",
+    "bidAmount": {
+      "amount": "xray-753",
+      "currency": "foxtrot-859"
+    },
+    "status": "uniform-159",
+    "creationTime": "victor-630",
+    "modificationTime": "echo-508",
+    "deleted": false
+  },
+  {
+    "id": 1003,
+    "adGroupId": 35872,
+    "campaignId": 14041,
+    "text": "golf-854",
+    "matchType": "papa-548",
+    "bidAmount": {
+      "amount": "xray-205",
+      "currency": "oscar-379"
+    },
+    "status": "tango-690",
+    "creationTime": "mike-903",
+    "modificationTime": "papa-363",
+    "deleted": true
+  },
+  {
+    "id": 1004,
+    "adGroupId": 30436,
+    "campaignId": 24780,
+    "text": "xray-715",
+    "matchType": "golf-477",
+    "bidAmount": {
+      "amount": "tango-244",
+      "currency": "charlie-971"
+    },
+    "status": "quebec-298",
+    "creationTime": "uniform-262",
+    "modificationTime": "sierra-243",
+    "deleted": true
+  }
+]
