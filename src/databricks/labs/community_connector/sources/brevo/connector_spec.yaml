@@ -1,0 +1,26 @@
+# Brevo Community Connector Spec
+display_name: Brevo
+connection:
+  parameters:
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Brevo API key (created at https://app.brevo.com/settings/keys/api),
+        sent in the 'api-key' request header.
+    - name: start_date
+      type: string
+      required: false
+      description: >
+        Optional ISO 8601 UTC timestamp (for example 2024-01-01T00:00:00Z) used
+        as the starting point of the first incremental sync of contacts,
+        email_campaigns and email_events. When omitted, contacts and
+        email_campaigns are read in full and email_events starts 30 days back.
+
+# Table options: window_days
+# (email_events, 1-90), max_records_per_batch (contacts, email_campaigns, email_events),
+# exclude_html_content (email_campaigns).
+external_options_allowlist: "window_days,max_records_per_batch,exclude_html_content"
+
+experimental: true
