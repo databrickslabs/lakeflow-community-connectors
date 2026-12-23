@@ -1,0 +1,222 @@
+[
+  {
+    "attributes": {
+      "OBJECTID": 103,
+      "TrailName": "Trail 1",
+      "LengthKm": 1.2,
+      "Surface": "Asphalt",
+      "OpenedOn": 1580464800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.01,
+          -37.8
+        ],
+        [
+          145.01999999999998,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 106,
+      "TrailName": "Trail 2",
+      "LengthKm": 2.4,
+      "Surface": "Boardwalk",
+      "OpenedOn": 1583092800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.02,
+          -37.8
+        ],
+        [
+          145.03,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 109,
+      "TrailName": "Trail 3",
+      "LengthKm": 3.6,
+      "Surface": "Dirt",
+      "OpenedOn": 1585720800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.03,
+          -37.8
+        ],
+        [
+          145.04,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 112,
+      "TrailName": "Trail 4",
+      "LengthKm": 4.8,
+      "Surface": "Gravel",
+      "OpenedOn": 1588348800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.04,
+          -37.8
+        ],
+        [
+          145.04999999999998,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 115,
+      "TrailName": "Trail 5",
+      "LengthKm": 6.0,
+      "Surface": "Asphalt",
+      "OpenedOn": 1590976800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.05,
+          -37.8
+        ],
+        [
+          145.06,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 118,
+      "TrailName": "Trail 6",
+      "LengthKm": 7.2,
+      "Surface": "Boardwalk",
+      "OpenedOn": 1593604800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.06,
+          -37.8
+        ],
+        [
+          145.07,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 121,
+      "TrailName": "Trail 7",
+      "LengthKm": 8.4,
+      "Surface": "Dirt",
+      "OpenedOn": 1596232800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.07,
+          -37.8
+        ],
+        [
+          145.07999999999998,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 124,
+      "TrailName": "Trail 8",
+      "LengthKm": 9.6,
+      "Surface": "Gravel",
+      "OpenedOn": 1598860800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.08,
+          -37.8
+        ],
+        [
+          145.09,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 127,
+      "TrailName": "Trail 9",
+      "LengthKm": 10.8,
+      "Surface": "Asphalt",
+      "OpenedOn": 1601488800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.09,
+          -37.8
+        ],
+        [
+          145.1,
+          -37.81
+        ]
+      ]
+    }
+  },
+  {
+    "attributes": {
+      "OBJECTID": 130,
+      "TrailName": "Trail 10",
+      "LengthKm": 12.0,
+      "Surface": "Boardwalk",
+      "OpenedOn": 1604116800000
+    },
+    "geometry": {
+      "type": "LineString",
+      "coordinates": [
+        [
+          145.1,
+          -37.8
+        ],
+        [
+          145.10999999999999,
+          -37.81
+        ]
+      ]
+    }
+  }
+]
