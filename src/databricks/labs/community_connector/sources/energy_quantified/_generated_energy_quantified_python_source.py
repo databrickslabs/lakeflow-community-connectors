@@ -1359,11 +1359,12 @@ def register_lakeflow_source(spark):
                 front = int(table_options["front"])
             except (TypeError, ValueError):
                 front = None
-        delivery = contract.get("delivery") or table_options.get("delivery")
+        queried_delivery = (table_options.get("delivery") or "").strip()
+        delivery = contract.get("delivery") or queried_delivery or None
         # The key follows how the contract was queried: a delivery query keeps
         # ``delivery:<date>`` even when the response also names a front, which
         # changes as the contract rolls.
-        if table_options.get("delivery"):
+        if queried_delivery:
             contract_key = _srmc_contract_key(None, delivery)
         else:
             contract_key = _srmc_contract_key(front, delivery)
@@ -3057,21 +3058,24 @@ def register_lakeflow_source(spark):
         ) -> list[dict]:
             curve_name = require_option(table_options, "curve_name", "srmc")
             period = require_option(table_options, "period", "srmc")
-            if "front" not in table_options and "delivery" not in table_options:
+            # A blank value counts as unset, as in ``require_option``.
+            front = (table_options.get("front") or "").strip()
+            delivery = (table_options.get("delivery") or "").strip()
+            if not front and not delivery:
                 raise ValueError(
                     "Table 'srmc' requires either table_options['front'] or table_options['delivery']"
                 )
-            if "front" in table_options and "delivery" in table_options:
+            if front and delivery:
                 raise ValueError(
                     "Table 'srmc' takes either table_options['front'] or table_options['delivery'], "
                     "not both: they select different contracts"
                 )
 
             params: dict[str, Any] = {"begin": begin, "end": end, "period": period}
-            if "front" in table_options:
-                params["front"] = table_options["front"]
-            if "delivery" in table_options:
-                params["delivery"] = table_options["delivery"]
+            if front:
+                params["front"] = front
+            if delivery:
+                params["delivery"] = delivery
             for opt_key, http_key in (
                 ("fill", "fill"),
                 ("unit", "unit"),

@@ -145,6 +145,24 @@ def test_periods_with_an_empty_range_raises_without_a_request(monkeypatch, extra
     assert not fake.calls
 
 
+def test_periods_from_today_with_forward_days_reads_one_request(monkeypatch):
+    # Arrange: a start of today is an empty range only without forward_days;
+    # the guard compares with the end of the read, not with today.
+    fake = FakePeriodsApi()
+    monkeypatch.setattr(eq_module, "api_get", fake)
+
+    # Act
+    records, _ = _make_connector().read_table(
+        "periods", {}, {"curve_name": CURVE, "start_date": INIT_DATE, "forward_days": "2"}
+    )
+    list(records)
+
+    # Assert
+    assert len(fake.calls) == 1
+    assert fake.calls[0][1]["begin"] == INIT_DATE
+    assert fake.calls[0][1]["end"] == "2026-05-22"
+
+
 def test_periods_with_a_blank_start_date_raises(monkeypatch):
     # Arrange: a blank value would otherwise fall back to the 30-day default.
     fake = FakePeriodsApi()

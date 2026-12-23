@@ -113,7 +113,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 
 | Option | Description |
 |--------|-------------|
-| `frequency` | Aggregate to a lower resolution: `H`, `P1D`, `P1W`, `P1M`, `P3M`, `P1Y`, …. With `P1W`, `P1M`, `P3M` or `P1Y`, the connector aligns every request to whole buckets (weeks from Monday; months, quarters and years from their first day): the first window and the lookback start move back to their bucket start, and windows never split a bucket, so a partial aggregate never replaces a full one. The first bucket can therefore start before `start_date`. Other frequencies coarser than a day (for example `P2W` or `P6M`) raise an error, because their bucket starts are not known; use `P1D` or finer and aggregate in Databricks. |
+| `frequency` | Aggregate to a lower resolution: `H`, `P1D`, `P1W`, `P1M`, `P3M`, `P1Y`, …. With `P1W`, `P1M`, `P3M` or `P1Y`, the connector aligns every request to whole buckets (weeks from Monday; months, quarters and years from their first day): the first window and the lookback start move back to their bucket start, and windows never split a bucket, so a partial aggregate never replaces a full one. The first bucket can therefore start before `start_date`. An `end_date` in the past is not moved: if it falls inside a bucket, that last bucket is stored as a partial aggregate and not read again, so set `end_date` on a bucket start (for example the first of a month with `P1M`). Other frequencies coarser than a day (for example `P2W` or `P6M`) raise an error, because their bucket starts are not known; use `P1D` or finer and aggregate in Databricks. |
 | `aggregation` | Aggregation method when `frequency` is set: `AVERAGE` (default), `MAX`, `MIN`. |
 | `hour_filter` | Hour-bucket filter (`BASE`, `PEAK`) — requires `frequency`. |
 | `threshold` | Max missing values allowed per aggregation frame. |
@@ -135,7 +135,7 @@ These are forwarded as `GET /metadata/curves/` query parameters. Repeatable filt
 |--------|------------|-------------|
 | `period` | `ohlc` (optional), `srmc` (required) | Contract period: `year`, `quarter`, `month`, `week`, `day`. |
 | `front` | `ohlc` (optional), `srmc` (required unless `delivery`) | Front contract number (1 = front, 2 = next, …). |
-| `delivery` | `ohlc` (optional), `srmc` (required unless `front`) | Specific delivery date. Mutually exclusive with `front` on `srmc`: setting both raises an error, because they select different contracts. |
+| `delivery` | `ohlc` (optional), `srmc` (required unless `front`) | Specific delivery date. Mutually exclusive with `front` on `srmc`: setting both raises an error, because they select different contracts. A blank value counts as unset. |
 | `unit` | `ohlc`, `srmc`, `periods` | Output unit conversion. |
 
 ### SRMC calculation factors (`srmc` only)

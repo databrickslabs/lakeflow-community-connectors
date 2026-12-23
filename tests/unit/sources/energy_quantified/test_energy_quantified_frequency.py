@@ -177,3 +177,27 @@ def test_a_timeseries_that_reaches_today_still_rereads_on_the_next_run():
 
     # Assert: a new run stamps its own run time, so the lookback is re-read.
     assert later != first and _entry(later)["cursor"] == INIT_DATE
+
+
+def test_a_monthly_read_cut_by_the_batch_limit_resumes_on_a_month_start(monkeypatch):
+    # Arrange: 30-day windows from mid-March snap to month starts; a batch
+    # limit of 1 cuts after the first whole window.
+    calls: list[tuple[str, str]] = []
+    _patch_timeseries(monkeypatch, calls)
+    options = {
+        "curve_name": CURVE,
+        "frequency": "P1M",
+        "start_date": "2026-03-15",
+        "partition_days": "30",
+        "max_records_per_batch": "1",
+    }
+    connector = _make_connector()
+
+    # Act
+    _, first = connector.read_table("timeseries", {}, options)
+    calls.clear()
+    connector.read_table("timeseries", first, options)
+
+    # Assert: the cut is on 2026-04-01 and the next read starts there.
+    assert _entry(first)["cursor"] == "2026-04-01"
+    assert calls[0][0] == "2026-04-01"

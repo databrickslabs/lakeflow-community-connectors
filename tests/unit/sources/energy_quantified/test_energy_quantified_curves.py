@@ -794,3 +794,45 @@ def test_srmc_with_both_front_and_delivery_raises_before_any_request(monkeypatch
     with pytest.raises(ValueError, match="front.*delivery"):
         _make_connector().read_table("srmc", {}, options)
     assert not requests_sent
+
+
+@pytest.mark.parametrize(
+    ("contract", "expected"),
+    [
+        ({"front": "", "delivery": "2026-07-01"}, {"delivery": "2026-07-01"}),
+        ({"front": "  ", "delivery": "2026-07-01"}, {"delivery": "2026-07-01"}),
+        ({"front": "1", "delivery": " "}, {"front": "1"}),
+    ],
+)
+def test_a_blank_srmc_contract_option_counts_as_unset(monkeypatch, contract, expected):
+    # Arrange
+    sent: list = []
+
+    def fake_api_get(_session, _url, _label, *, params=None, **_kwargs):
+        sent.append(dict(params or {}))
+        return {"data": []}
+
+    monkeypatch.setattr(eq_module, "api_get", fake_api_get)
+    options = {"curve_name": CURVE, "period": "month", "start_date": "2026-05-10", **contract}
+
+    # Act
+    records, _ = _make_connector().read_table("srmc", {}, options)
+    list(records)
+
+    # Assert: only the set option is sent, and "not both" does not fire.
+    assert sent
+    for params in sent:
+        assert {k: params.get(k) for k in ("front", "delivery") if k in params} == expected
+
+
+def test_a_blank_srmc_front_alone_raises_the_missing_contract_error(monkeypatch):
+    # Arrange
+    sent: list = []
+    monkeypatch.setattr(eq_module, "api_get", lambda *a, **_k: sent.append(a))
+    options = {"curve_name": CURVE, "period": "month", "front": "", "start_date": "2026-05-10"}
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="requires either"):
+        records, _ = _make_connector().read_table("srmc", {}, options)
+        list(records)
+    assert not sent

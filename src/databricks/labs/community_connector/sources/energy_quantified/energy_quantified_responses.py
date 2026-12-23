@@ -314,11 +314,12 @@ def explode_srmc_response(
             front = int(table_options["front"])
         except (TypeError, ValueError):
             front = None
-    delivery = contract.get("delivery") or table_options.get("delivery")
+    queried_delivery = (table_options.get("delivery") or "").strip()
+    delivery = contract.get("delivery") or queried_delivery or None
     # The key follows how the contract was queried: a delivery query keeps
     # ``delivery:<date>`` even when the response also names a front, which
     # changes as the contract rolls.
-    if table_options.get("delivery"):
+    if queried_delivery:
         contract_key = _srmc_contract_key(None, delivery)
     else:
         contract_key = _srmc_contract_key(front, delivery)

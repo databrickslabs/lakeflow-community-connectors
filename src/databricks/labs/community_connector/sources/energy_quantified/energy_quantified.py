@@ -1244,21 +1244,24 @@ class EnergyQuantifiedLakeflowConnect(LakeflowConnect, SupportsPartitionedStream
     ) -> list[dict]:
         curve_name = require_option(table_options, "curve_name", "srmc")
         period = require_option(table_options, "period", "srmc")
-        if "front" not in table_options and "delivery" not in table_options:
+        # A blank value counts as unset, as in ``require_option``.
+        front = (table_options.get("front") or "").strip()
+        delivery = (table_options.get("delivery") or "").strip()
+        if not front and not delivery:
             raise ValueError(
                 "Table 'srmc' requires either table_options['front'] or table_options['delivery']"
             )
-        if "front" in table_options and "delivery" in table_options:
+        if front and delivery:
             raise ValueError(
                 "Table 'srmc' takes either table_options['front'] or table_options['delivery'], "
                 "not both: they select different contracts"
             )
 
         params: dict[str, Any] = {"begin": begin, "end": end, "period": period}
-        if "front" in table_options:
-            params["front"] = table_options["front"]
-        if "delivery" in table_options:
-            params["delivery"] = table_options["delivery"]
+        if front:
+            params["front"] = front
+        if delivery:
+            params["delivery"] = delivery
         for opt_key, http_key in (
             ("fill", "fill"),
             ("unit", "unit"),
