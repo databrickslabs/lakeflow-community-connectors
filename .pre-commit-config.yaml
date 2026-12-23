@@ -23,7 +23,7 @@ repos:
 
   # Regenerate merged source files when shared or source connector code changes.
   # Triggers when any of these are modified:
-  #   - src/databricks/labs/community_connector/libs/utils.py
+  #   - src/databricks/labs/community_connector/libs/*.py (utils.py and the optional shared libs)
   #   - src/databricks/labs/community_connector/interface/lakeflow_connect.py
   #   - src/databricks/labs/community_connector/sparkpds/lakeflow_datasource.py
   #   - src/databricks/labs/community_connector/sources/**/*.py (excluding _generated_ files)
@@ -34,5 +34,5 @@ repos:
         entry: python3 tools/scripts/merge_python_source.py all
         language: system
         pass_filenames: false
-        files: ^src/databricks/labs/community_connector/(libs/utils\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py|sources/.+\.py)$
+        files: ^src/databricks/labs/community_connector/(libs/[^/]+\.py|interface/lakeflow_connect\.py|sparkpds/lakeflow_datasource\.py|sources/.+\.py)$
         exclude: _generated_

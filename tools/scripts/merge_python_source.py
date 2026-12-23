@@ -25,17 +25,159 @@ Usage:
 """
 
 import argparse
+import ast
 import fnmatch
 import json
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 # Get the project root directory
 SCRIPT_DIR = Path(__file__).parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
 EXCLUDE_CONFIG_PATH = SCRIPT_DIR / "merge_exclude_config.json"
+
+# Reusable framework helpers under libs/ that are inlined ONLY into sources that
+# import them (unlike libs/utils.py, which is always inlined). Lets connectors
+# share framework code despite SDP's no-import limitation, without bloating the
+# merged file of every source that doesn't use it. Each name maps to
+# src/databricks/labs/community_connector/libs/<name>.py.
+OPTIONAL_SHARED_LIBS = ("resumable",)
+
+# Framework files inlined into every merged source, relative to
+# src/databricks/labs/community_connector/. None of them may import an optional
+# shared lib (see _check_no_nested_shared_lib_imports).
+ALWAYS_INLINED_FRAMEWORK_FILES = (
+    "libs/utils.py",
+    "interface/lakeflow_connect.py",
+    "interface/supports_partition.py",
+    "interface/supports_namespaces.py",
+    "sparkpds/lakeflow_datasource.py",
+)
+
+
+_LIBS_PACKAGE = "databricks.labs.community_connector.libs"
+
+
+def _relative(path: Path) -> str:
+    """``path`` relative to the project root when it's under it, for messages."""
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+class SharedLibImportError(Exception):
+    """A shared-lib import the merge can't inline. The message names the file
+    and line, and merge_files adds the source."""
+
+
+def _labelled(files: Sequence[Union[str, Tuple[str, str]]]) -> List[Tuple[str, str]]:
+    """Accept plain contents or ``(label, content)`` pairs; label plain ones."""
+    return [f if isinstance(f, tuple) else ("<string>", f) for f in files]
+
+
+def _shared_lib_imports(files):
+    """Yield ``(lib, label, lineno, found)`` for each import of an optional
+    shared lib; ``found`` is None for the supported form, else the offending
+    statement."""
+    for label, content in _labelled(files):
+        tree = ast.parse(content)
+        # The leading import block (after an optional module docstring). The
+        # merge strips imports from there; one after other top-level code, or
+        # inside a function or block, would stay in the merged file and fail.
+        header: set = set()
+        for i, node in enumerate(tree.body):
+            is_docstring = (
+                i == 0 and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            )
+            if not (is_docstring or isinstance(node, (ast.Import, ast.ImportFrom))):
+                break
+            header.add(id(node))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for lib in OPTIONAL_SHARED_LIBS:
+                    if node.module == f"{_LIBS_PACKAGE}.{lib}":
+                        nested = None if id(node) in header else (
+                            f"from {_LIBS_PACKAGE}.{lib} import ... (not in the leading "
+                            "import block at the top of the file)"
+                        )
+                        yield lib, label, node.lineno, nested
+                    elif node.module == _LIBS_PACKAGE and any(
+                        alias.name == lib for alias in node.names
+                    ):
+                        yield lib, label, node.lineno, f"from {_LIBS_PACKAGE} import {lib}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for lib in OPTIONAL_SHARED_LIBS:
+                        if alias.name == f"{_LIBS_PACKAGE}.{lib}":
+                            yield lib, label, node.lineno, f"import {alias.name}"
+
+
+def get_referenced_shared_libs(
+    files: Sequence[Union[str, Tuple[str, str]]],
+) -> List[str]:
+    """Return the OPTIONAL_SHARED_LIBS that a source's files import.
+
+    Imports are found with ``ast``, so formatting can't hide one. The only
+    supported form is ``from databricks.labs.community_connector.libs.<name>
+    import ...``: the merge strips exactly that line and inlines the module,
+    so its names resolve in the merged file. Any other form that reaches an
+    optional shared lib (``from ...libs import <name>``, ``import
+    ...libs.<name>``) would leave a package import SDP can't load, so the merge
+    stops with an error naming the supported form.
+
+    ``files`` holds file contents, or ``(label, content)`` pairs so an error
+    can name the file. No shared lib imports another today, so a single pass
+    is enough. The result keeps OPTIONAL_SHARED_LIBS order.
+    """
+    for label, content in _labelled(files):
+        for node in ast.walk(ast.parse(content)):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                f"{_LIBS_PACKAGE}."
+            ):
+                name = node.module[len(_LIBS_PACKAGE) + 1:]
+                if "." not in name and name != "utils" and name not in OPTIONAL_SHARED_LIBS:
+                    raise SharedLibImportError(
+                        f"{label}:{node.lineno}: imports `{node.module}`, which isn't listed "
+                        "as a shared lib.\n"
+                        f"  Fix: add '{name}' to OPTIONAL_SHARED_LIBS in "
+                        "tools/scripts/merge_python_source.py so the merge can inline it."
+                    )
+    referenced = set()
+    for lib, label, lineno, found in _shared_lib_imports(files):
+        if found is not None:
+            raise SharedLibImportError(
+                f"{label}:{lineno}: unsupported import of shared lib '{lib}': `{found}`.\n"
+                f"  Fix: write `from {_LIBS_PACKAGE}.{lib} import <names>` with the other "
+                "imports at the top of the file, before any code, so the merge can "
+                "inline it; other forms leave a package import that SDP cannot load."
+            )
+        referenced.add(lib)
+    return [lib for lib in OPTIONAL_SHARED_LIBS if lib in referenced]
+
+
+def _check_no_nested_shared_lib_imports(
+    framework_files: Dict[str, str], shared_libs: Dict[str, str]
+) -> None:
+    """Stop the merge if an always-inlined framework file or a shared lib
+    itself imports an optional shared lib.
+
+    Shared libs are only detected in a source and its own library files, and
+    they're inlined in OPTIONAL_SHARED_LIBS order with no dependency walk. A
+    framework file or lib that imported one would leave its names undefined
+    in some merged sources, so fail here instead of at SDP runtime.
+    """
+    for lib, label, lineno, _ in _shared_lib_imports(
+        list({**framework_files, **shared_libs}.items())
+    ):
+        raise SharedLibImportError(
+            f"{label}:{lineno} imports the shared lib '{lib}'. Shared libs may only "
+            "be imported by connector sources; nested shared-lib imports aren't "
+            "supported by the merge yet."
+        )
 
 
 def load_exclude_config() -> Dict:
@@ -440,6 +582,11 @@ def deduplicate_imports(
         "from databricks.labs.community_connector.sparkpds.lakeflow_datasource import",
         "from databricks.labs.community_connector.sources.",
         "from databricks.labs.community_connector.interface",
+    ] + [
+        # Optional shared libs are inlined when a source imports them, so their
+        # imports must be stripped like the always-inlined libs.utils above.
+        f"from databricks.labs.community_connector.libs.{lib} import"
+        for lib in OPTIONAL_SHARED_LIBS
     ]
 
     # Track 'from X import Y' style imports to merge them
@@ -617,12 +764,13 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
     """
     # Define file paths
     src_base = PROJECT_ROOT / "src" / "databricks" / "labs" / "community_connector"
-    utils_path = src_base / "libs" / "utils.py"
-    interface_path = src_base / "interface" / "lakeflow_connect.py"
-    partition_path = src_base / "interface" / "supports_partition.py"
-    namespaces_path = src_base / "interface" / "supports_namespaces.py"
+    framework_paths = {rel: src_base / rel for rel in ALWAYS_INLINED_FRAMEWORK_FILES}
+    utils_path = framework_paths["libs/utils.py"]
+    interface_path = framework_paths["interface/lakeflow_connect.py"]
+    partition_path = framework_paths["interface/supports_partition.py"]
+    namespaces_path = framework_paths["interface/supports_namespaces.py"]
     source_path = src_base / "sources" / source_name / f"{source_name}.py"
-    lakeflow_source_path = src_base / "sparkpds" / "lakeflow_datasource.py"
+    lakeflow_source_path = framework_paths["sparkpds/lakeflow_datasource.py"]
 
     # If no output path specified, use default location in source directory
     if output_path is None:
@@ -635,17 +783,37 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
 
     try:
         # Read all files
-        utils_content = read_file_content(utils_path)
-        interface_content = read_file_content(interface_path)
-        partition_content = read_file_content(partition_path)
-        namespaces_content = read_file_content(namespaces_path)
+        framework_contents = {rel: read_file_content(path) for rel, path in framework_paths.items()}
+        utils_content = framework_contents["libs/utils.py"]
+        interface_content = framework_contents["interface/lakeflow_connect.py"]
+        partition_content = framework_contents["interface/supports_partition.py"]
+        namespaces_content = framework_contents["interface/supports_namespaces.py"]
         source_content = read_file_content(source_path)
-        lakeflow_source_content = read_file_content(lakeflow_source_path)
+        lakeflow_source_content = framework_contents["sparkpds/lakeflow_datasource.py"]
 
         # Read library files
         lib_contents = []
         for lib_file in lib_files:
             lib_contents.append((lib_file, read_file_content(lib_file)))
+
+        # Detect optional shared libs (libs/<name>.py) imported by the source or
+        # its library files. Only imported ones are inlined; each is read once.
+        all_shared_libs = {
+            name: read_file_content(src_base / "libs" / f"{name}.py")
+            for name in OPTIONAL_SHARED_LIBS
+        }
+        try:
+            shared_lib_names = get_referenced_shared_libs(
+                [(_relative(source_path), source_content)]
+                + [(_relative(Path(f)), c) for f, c in lib_contents]
+            )
+            _check_no_nested_shared_lib_imports(
+                framework_contents,
+                {f"libs/{name}.py": content for name, content in all_shared_libs.items()},
+            )
+        except SharedLibImportError as e:
+            raise SharedLibImportError(f"{source_name}: {e}") from None
+        shared_lib_contents = [(name, all_shared_libs[name]) for name in shared_lib_names]
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -679,6 +847,12 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
     for lib_file, content in lib_contents:
         lib_imports, lib_code = extract_imports_and_code(content)
         lib_imports_and_code.append((lib_file, lib_imports, lib_code))
+
+    # Extract imports and code from optional shared libs.
+    shared_lib_imports_and_code = []
+    for name, content in shared_lib_contents:
+        shared_imports, shared_code = extract_imports_and_code(content)
+        shared_lib_imports_and_code.append((name, shared_imports, shared_code))
 
     # Replace the LakeflowConnectImpl alias with the actual implementation class.
     # The placeholder line in lakeflow_datasource.py is:
@@ -720,6 +894,8 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
 
     # Deduplicate and organize all imports
     all_import_lists = [utils_imports, interface_imports, partition_imports, namespaces_imports]
+    for _, shared_imports, _ in shared_lib_imports_and_code:
+        all_import_lists.append(shared_imports)
     for _, lib_imports, _ in lib_imports_and_code:
         all_import_lists.append(lib_imports)
     all_import_lists.extend([source_imports, lakeflow_imports])
@@ -766,6 +942,23 @@ def merge_files(source_name: str, output_path: Optional[Path] = None) -> str:
             merged_lines.append("")
     merged_lines.append("")
     merged_lines.append("")
+
+    # Section 1b: optional shared libs (inlined only when the source imports
+    # them). Placed after utils.py so their top-level names are defined before
+    # the source code that references them.
+    for name, _, shared_code in shared_lib_imports_and_code:
+        rel_path = f"src/databricks/labs/community_connector/libs/{name}.py"
+        merged_lines.append("    " + "#" * 56)
+        merged_lines.append(f"    # {rel_path}")
+        merged_lines.append("    " + "#" * 56)
+        merged_lines.append("")
+        for line in shared_code.strip().split("\n"):
+            if line.strip():
+                merged_lines.append("    " + line)
+            else:
+                merged_lines.append("")
+        merged_lines.append("")
+        merged_lines.append("")
 
     # Section 2: src/databricks/labs/community_connector/interface/lakeflow_connect.py code
     merged_lines.append("    " + "#" * 56)
