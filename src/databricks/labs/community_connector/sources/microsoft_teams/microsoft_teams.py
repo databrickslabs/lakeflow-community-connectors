@@ -221,9 +221,9 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
 
         return {"cursor": next_cursor}
 
-    @staticmethod
+    @classmethod
     def _resolve_cdc_batch(
-        records: list, start_offset: dict | None, next_offset: dict,
+        cls, records: list, start_offset: dict | None, next_offset: dict,
         init_time: str | None = None,
     ) -> tuple[Iterator[dict], dict]:
         """Build the (records, offset) result of a legacy CDC read.
@@ -241,14 +241,24 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         is never emptied, so it can still end at an unchanged offset.
         """
         stalled = bool(start_offset) and next_offset == start_offset
-        if stalled and records and init_time and next_offset.get("cursor") == init_time:
+        init_dt = cls._parse_ts(init_time)
+        newer_than_init = (
+            sum(
+                1 for r in records
+                if (dt := cls._parse_ts(r.get("lastModifiedDateTime"))) is not None
+                and init_dt is not None and dt > init_dt
+            )
+            if stalled and init_dt is not None and next_offset.get("cursor") == init_time
+            else 0
+        )
+        if stalled and newer_than_init:
             logger.warning(
                 "Teams CDC read found %d record(s) newer than the connector's start "
-                "time %s. The cursor is held at the start time, so the batch is "
-                "returned empty and these records are read by the next triggered "
-                "run. Schedule these tables as triggered runs and not as a "
-                "continuous stream.",
-                len(records), init_time,
+                "time %s. The cursor is held at the start time, so this batch is "
+                "returned empty. A run that starts after these records reads them; "
+                "a long-running query reads them only after it restarts. Schedule "
+                "these tables as triggered runs and not as a continuous stream.",
+                newer_than_init, init_time,
             )
         elif stalled and records:
             logger.warning(
@@ -624,6 +634,9 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         except Exception as e:
             if "404" not in str(e) and "403" not in str(e):
                 raise
+            logger.warning(
+                "Skipping messages of team %s channel %s: %s", team_id, channel_id, e,
+            )
 
         return records, max_modified
 
@@ -810,6 +823,11 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
                     if ("404" not in str(e)
                             and "403" not in str(e)):
                         raise
+                    tid, cid, mid = futures[future]
+                    logger.warning(
+                        "Skipping replies of team %s channel %s message %s: %s",
+                        tid, cid, mid, e,
+                    )
 
         next_cursor = compute_next_cursor(max_modified, cursor)
         next_offset = self._compute_next_offset(
@@ -877,5 +895,9 @@ class MicrosoftTeamsLakeflowConnect(LakeflowConnect):
         except Exception as e:
             if "404" not in str(e):
                 raise
+            logger.warning(
+                "Skipping replies of team %s channel %s message %s: %s",
+                team_id, channel_id, message_id, e,
+            )
 
         return records, max_modified

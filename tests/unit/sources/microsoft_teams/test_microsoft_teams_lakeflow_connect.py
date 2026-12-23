@@ -117,6 +117,69 @@ class TestLegacyReadersStalledReread:
         assert offset == {}
 
 
+class TestEmptiedBatchWarning:
+    """The start-time warning counts only records newer than the start time."""
+
+    INIT = "2026-07-24T08:00:00Z"
+    OVERLAP = "2026-07-24T07:59:00Z"
+    NEWER = "2026-07-24T08:30:00Z"
+
+    def _resolve(self, records, caplog):
+        start = {"cursor": self.INIT}
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            batch, offset = MicrosoftTeamsLakeflowConnect._resolve_cdc_batch(
+                records, start, start, self.INIT,
+            )
+        assert list(batch) == []
+        assert offset == start
+        return caplog.text
+
+    def test_counts_only_records_newer_than_the_start_time(self, caplog):
+        records = [
+            {"id": "a", "lastModifiedDateTime": self.OVERLAP},
+            {"id": "b", "lastModifiedDateTime": self.NEWER},
+        ]
+        text = self._resolve(records, caplog)
+        assert "found 1 record(s) newer than the connector's start time" in text
+
+    def test_lookback_overlap_alone_uses_the_overlap_message(self, caplog):
+        text = self._resolve([{"id": "a", "lastModifiedDateTime": self.OVERLAP}], caplog)
+        assert "found 1 record(s) at or before the checkpoint cursor" in text
+        assert "found 1 record(s) newer than" not in text
+
+
+class TestSkippedScopesAreLogged:
+    """A 403 or 404 skips a channel or thread, and each skip names its ids."""
+
+    PARAMS = {"cursor": None, "top": 50, "max_pages": 1}
+
+    @staticmethod
+    def _connector(error):
+        class Denied:
+            base_url = "https://graph.test"
+
+            def make_request(self, *args, **kwargs):
+                raise RuntimeError(error)
+
+        connector = MicrosoftTeamsLakeflowConnect.__new__(MicrosoftTeamsLakeflowConnect)
+        connector._client = Denied()
+        return connector
+
+    def test_denied_channel_is_logged_with_its_ids(self, caplog):
+        connector = self._connector("HTTP 403 Forbidden for url")
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            records, _ = connector._fetch_channel_messages("t1", "c1", self.PARAMS)
+        assert records == []
+        assert "team t1 channel c1" in caplog.text
+
+    def test_missing_thread_is_logged_with_its_ids(self, caplog):
+        connector = self._connector("HTTP 404 Not Found for url")
+        with caplog.at_level("WARNING", logger=teams_module.__name__):
+            records, _ = connector._fetch_replies_for_message("t1", "c1", "m1", self.PARAMS)
+        assert records == []
+        assert "team t1 channel c1 message m1" in caplog.text
+
+
 class _FakeGraphClient:
     """Stands in for the Graph client: serves one page of replies per call."""
 
