@@ -1,0 +1,24 @@
+# Calendly Community Connector Spec
+display_name: Calendly
+connection:
+  parameters:
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Calendly Personal Access Token, sent as a bearer token. Create one under
+        Integrations & apps -> API & Webhooks in Calendly.
+
+    - name: organization
+      type: string
+      required: false
+      description: >
+        Organization URI (for example https://api.calendly.com/organizations/XXXX).
+        When omitted, the connector discovers it from GET /users/me. Organization-wide
+        listing requires the token's user to be an admin or owner.
+
+# Table options that must be passed through the UC connection.
+external_options_allowlist: "start_date,max_records_per_batch"
+
+experimental: true
