@@ -1,0 +1,34 @@
+[
+  {
+    "id": "5001",
+    "createdAt": "2024-01-05T00:00:00.000Z",
+    "updatedAt": "2024-02-05T00:00:00.000Z",
+    "archived": false,
+    "properties": {
+      "asset_name": "SIM-ASSET-01",
+      "asset_tier": "platinum",
+      "asset_value": "1000",
+      "hs_createdate": "2024-01-05T00:00:00.000Z",
+      "hs_lastmodifieddate": "2024-02-05T00:00:00.000Z",
+      "hs_object_id": "5001"
+    },
+    "contacts": [
+      "1000"
+    ]
+  },
+  {
+    "id": "5002",
+    "createdAt": "2024-01-06T00:00:00.000Z",
+    "updatedAt": "2024-02-06T00:00:00.000Z",
+    "archived": false,
+    "properties": {
+      "asset_name": "SIM-ASSET-02",
+      "asset_tier": "gold",
+      "asset_value": "2000",
+      "hs_createdate": "2024-01-06T00:00:00.000Z",
+      "hs_lastmodifieddate": "2024-02-06T00:00:00.000Z",
+      "hs_object_id": "5002"
+    },
+    "contacts": []
+  }
+]
