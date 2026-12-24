@@ -183,8 +183,17 @@ class PowerBiClient:
     def get(self, url: str, params: dict | None = None) -> dict:
         return self._request("GET", url, params=params)
 
-    def post(self, url: str, params: dict | None = None, json_body: dict | None = None) -> dict:
-        return self._request("POST", url, params=params, json_body=json_body)
+    def post(
+        self,
+        url: str,
+        params: dict | None = None,
+        json_body: dict | None = None,
+        max_response_bytes: int | None = None,
+    ) -> dict:
+        """POST; raise if the response body reaches ``max_response_bytes``."""
+        return self._request(
+            "POST", url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
+        )
 
     def _request(
         self,
@@ -192,6 +201,7 @@ class PowerBiClient:
         url: str,
         params: dict | None = None,
         json_body: dict | None = None,
+        max_response_bytes: int | None = None,
     ) -> dict:
         """Issue a request, honouring ``Retry-After`` and backing off on 5xx.
 
@@ -231,6 +241,12 @@ class PowerBiClient:
                 continue
 
             if 200 <= resp.status_code < 300:
+                if max_response_bytes is not None and len(resp.content) >= max_response_bytes:
+                    raise PowerBiApiError(
+                        f"{url} returned {len(resp.content)} bytes, which reaches the "
+                        f"{max_response_bytes} byte limit of the API, so the result is "
+                        f"probably cut off. Request less data."
+                    )
                 return _decode_json(resp)
 
             if resp.status_code == 401 and not reauthenticated:

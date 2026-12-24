@@ -62,6 +62,7 @@ from databricks.labs.community_connector.sources.power_bi_semantic_model.power_b
     DATASET_REFRESH_HISTORY,
     DATASET_TABLES,
     DATASETS,
+    DAX_MAX_RESPONSE_BYTES,
     DAX_MAX_ROWS,
     DAX_MAX_VALUES,
     DAX_QUERY_RESULT,
@@ -523,15 +524,7 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         if allow:
             rows = [row for row in rows if row.get("id") in allow]
 
-        deduped: list[dict] = []
-        seen: set[str] = set()
-        for row in rows:
-            workspace_id = row.get("id")
-            if not workspace_id or workspace_id in seen:
-                continue
-            seen.add(workspace_id)
-            deduped.append(row)
-        return deduped
+        return self._dedupe_by_id(rows)
 
     def _list_workspace_ids(self, table_options: dict[str, str]) -> list[str]:
         """Enumerate workspace IDs once per connector instance."""
@@ -550,7 +543,20 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
 
     def _fetch_datasets_admin(self, table_options: dict[str, str]) -> list[dict]:
         rows = self._paginate_list(f"{self._base_url}/admin/datasets", table_options)
-        return self._filter_datasets(rows, table_options)
+        return self._dedupe_by_id(self._filter_datasets(rows, table_options))
+
+    @staticmethod
+    def _dedupe_by_id(rows: list[dict]) -> list[dict]:
+        """Keep the first row per ``id``, the primary key; drop rows without one.
+
+        ``$skip`` paging can return a row twice when the tenant changes
+        between two pages.
+        """
+        by_id: dict[str, dict] = {}
+        for row in rows:
+            if row.get("id"):
+                by_id.setdefault(row["id"], row)
+        return list(by_id.values())
 
     def _datasets_for_workspaces(
         self, workspace_ids: list[str], table_options: dict[str, str]
@@ -561,7 +567,6 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         does, would delete its rows from this snapshot table.
         """
         rows: list[dict] = []
-        seen: set[str] = set()
         for workspace_id in workspace_ids:
             try:
                 fetched = self._fetch_datasets_for_workspace(workspace_id, table_options)
@@ -573,13 +578,8 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
                     f"drop it. {exc}",
                     status_code=exc.status_code,
                 ) from exc
-            for row in fetched:
-                dataset_id = row.get("id")
-                if dataset_id in seen:
-                    continue
-                seen.add(dataset_id)
-                rows.append(row)
-        return rows
+            rows.extend(fetched)
+        return self._dedupe_by_id(rows)
 
     def _fetch_datasets_for_workspace(
         self, workspace_id: str, table_options: dict[str, str]
@@ -1035,10 +1035,10 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
             body["impersonatedUserName"] = impersonated
 
         url = f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/executeQueries"
-        response = self._client.post(url, json_body=body)
+        response = self._client.post(url, json_body=body, max_response_bytes=DAX_MAX_RESPONSE_BYTES)
 
         rows = self._extract_dax_rows(response)
-        truncated = self._looks_truncated(rows)
+        self._raise_if_truncated(rows)
         column_specs = parse_dax_columns_option(table_options)
         query_hash = query_fingerprint(query)
         ingested_at = utc_now_iso()
@@ -1050,7 +1050,6 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
                 "query_hash": query_hash,
                 "row_index": index,
                 "row_json": json_encode(raw),
-                "truncated": truncated,
                 "ingestion_timestamp": ingested_at,
             }
             if column_specs:
@@ -1095,17 +1094,22 @@ class PowerBiSemanticModelLakeflowConnect(LakeflowConnect, SupportsPartitionedSt
         return rows
 
     @staticmethod
-    def _looks_truncated(rows: list[dict]) -> bool:
-        """Best-effort truncation detection.
+    def _raise_if_truncated(rows: list[dict]) -> None:
+        """Fail when the result reaches the API's row or value cap.
 
-        The API silently caps a result at 100,000 rows or 1,000,000 total values
-        (and 15 MB of response body) and reports it as a warning, not an error,
-        so a truncated result is indistinguishable from a complete one by shape
-        alone. Landing on either countable ceiling is treated as truncated.
+        The API documents an error object for this, which
+        ``_extract_dax_rows`` raises; this covers a capped response without
+        one. A complete result of exactly the cap looks the same and fails too.
+        Values are rows times columns, and one more row would have to fit.
         """
-        if len(rows) >= DAX_MAX_ROWS:
-            return True
-        return sum(len(row) for row in rows) >= DAX_MAX_VALUES
+        width = max((len(row) for row in rows), default=0)
+        if len(rows) >= DAX_MAX_ROWS or (len(rows) + 1) * width > DAX_MAX_VALUES:
+            raise PowerBiApiError(
+                f"The DAX query returned {len(rows)} rows of {width} columns, which "
+                f"reaches the executeQueries limit of {DAX_MAX_ROWS} rows or "
+                f"{DAX_MAX_VALUES} values, so the result is probably cut off. Filter or "
+                f"aggregate in the query, or split it over several tables."
+            )
 
     @staticmethod
     def _resolve_single_id(table_options: dict[str, str], singular: str, plural: str) -> str:

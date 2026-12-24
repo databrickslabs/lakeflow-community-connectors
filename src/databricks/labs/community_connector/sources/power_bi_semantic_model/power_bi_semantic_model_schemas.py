@@ -65,13 +65,13 @@ DEFAULT_WORKSPACES_PER_PARTITION = 10
 # dataset that reaches this many rows.
 DEFAULT_MAX_RECORDS_PER_BATCH = 1000
 
-# Documented hard caps on a single executeQueries response (100k rows / 1M
-# values / 15 MB body). The API *truncates* silently at these boundaries and
-# reports it as a warning rather than an error, so hitting them looks exactly
-# like a complete result — hence the heuristic `truncated` flag on every
-# emitted row.
+# Documented hard caps on a single executeQueries response. Past the row or
+# value cap the API returns the rows that fit plus an error object; past the
+# size cap it only documents that no more rows are written. A read that reaches
+# any of them fails, because a partial snapshot deletes rows from the target.
 DAX_MAX_ROWS = 100_000
 DAX_MAX_VALUES = 1_000_000
+DAX_MAX_RESPONSE_BYTES = 15_000_000
 
 # Generic HTTP behaviour.
 DEFAULT_TIMEOUT_SECONDS = 60
@@ -305,11 +305,6 @@ DAX_TRAILER_FIELDS = [
     # lossless copy when the map has stringified numerics/dates, and it is where
     # columns the user did not declare in ``dax_columns`` survive.
     StructField("row_json", StringType(), True),
-    # Heuristic, set when the response lands on one of the documented truncation
-    # boundaries.  The API truncates silently and reports it as a warning rather
-    # than an error, so a true here means "this result is very likely incomplete
-    # — narrow the query".
-    StructField("truncated", BooleanType(), True),
     StructField("ingestion_timestamp", TimestampType(), False),
 ]
 

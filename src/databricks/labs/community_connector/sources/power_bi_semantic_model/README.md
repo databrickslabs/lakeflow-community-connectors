@@ -151,7 +151,7 @@ The connector exposes a **static list** of seven tables. Table names are lowerca
 | `dataset_refresh_history` | Refresh runs (scheduled, on-demand, and API-triggered) per semantic model | `cdc` | `["dataset_id", "requestId"]` | `ingestion_timestamp` |
 | `dax_query_result` | Rows returned by **your own** DAX query against **one** semantic model. Empty unless configured. | `snapshot` | `["dataset_id", "query_hash", "row_index"]` | n/a |
 
-**Why five of six are snapshots.** None of the Power BI list endpoints expose a `lastModifiedDateTime` or delta-link mechanism, and the Scanner API always returns a full metadata tree. There is no way to ask "what changed since X", so each run re-lists everything. `dataset_refresh_history` is the exception: each refresh run is uniquely identified (`requestId`) and timestamped (`startTime`), so it is read incrementally. It is `cdc` rather than `append` because a run in progress (`status = Unknown`) changes later; each run reads again the refreshes that started within `refresh_lookback_hours` before the cursor and merges them on `(dataset_id, requestId)`, ordered by `ingestion_timestamp`.
+**Why six of seven are snapshots.** `dax_query_result` runs its query again in full each time. None of the Power BI list endpoints expose a `lastModifiedDateTime` or delta-link mechanism, and the Scanner API always returns a full metadata tree. There is no way to ask "what changed since X", so each run re-lists everything. `dataset_refresh_history` is the exception: each refresh run is uniquely identified (`requestId`) and timestamped (`startTime`), so it is read incrementally. It is `cdc` rather than `append` because a run in progress (`status = Unknown`) changes later; each run reads again the refreshes that started within `refresh_lookback_hours` before the cursor and merges them on `(dataset_id, requestId)`, ordered by `ingestion_timestamp`.
 
 **Delete detection.** No object supports `cdc_with_deletes`. Deleted workspaces and models are only detectable by diffing successive snapshots downstream. (The Admin `groups` endpoint does support `$filter=state eq 'Deleted'` to surface soft-deleted workspaces — pass it via the `workspace_filter` table option on `workspaces` if you need this — but it is not wired up as a distinct ingestion mode.)
 
@@ -289,14 +289,15 @@ Minimal `table_configuration`:
 
 - **Undeclared (fallback).** Omit `dax_columns` and the query's columns arrive in a `columns` `map<string,string>` keyed by their DAX names.
 
-In both modes each row also carries `workspace_id`, `dataset_id`, `query_hash`, `row_index`, `truncated`, `ingestion_timestamp`, and `row_json` — the untouched JSON object for the row, which is where undeclared columns survive and where the original numeric/date types can be recovered with `from_json`.
+In both modes each row also carries `workspace_id`, `dataset_id`, `query_hash`, `row_index`, `ingestion_timestamp`, and `row_json` — the untouched JSON object for the row, which is where undeclared columns survive and where the original numeric/date types can be recovered with `from_json`.
 
 `query_hash` is a fingerprint of the query text (whitespace-insensitive). Editing your query changes the hash, so revised results land as new rows rather than silently overwriting the old ones.
 
 **Constraints you must plan for** (all imposed by the API, not the connector):
 
 - **120 requests per minute, per user, tenant-wide** — not per model. This is roughly an order of magnitude tighter than the metadata endpoints. The connector spends exactly one request per micro-batch on this table and never parallelizes it, but if you configure many DAX tables in one pipeline you are budgeting against this shared ceiling yourself. `429`s are retried with the server's `Retry-After`.
-- **Silent truncation** at 100,000 rows, 1,000,000 total values, or 15 MB of response — whichever comes first. The API reports this as a warning, not an error, so a truncated result looks exactly like a complete one. The connector sets `truncated = true` when a response lands on one of the countable ceilings; treat that as "narrow the query", not as a warning you can ignore. Aggregate in DAX rather than pulling raw fact tables.
+- **Result size is capped** at 100,000 rows, 1,000,000 values (rows × columns) or 15 MB of response, whichever comes first. A query that reaches a cap **fails** rather than load a partial result, which would delete the missing rows from the target. A complete result of exactly the cap cannot be told apart and fails too. Filter, aggregate in DAX, or split the query over several tables (for example one per year).
+- **Add an `ORDER BY`.** `row_index` is part of the primary key and is the position of the row in the response. Without `ORDER BY`, DAX may return the rows in a different order each run, which shows up as changed rows, and as false history with `SCD_TYPE_2`.
 - **`EVALUATE` only.** No MDX, no DMV/`INFO` functions.
 - **Unsupported for models hosted in or live-connected to Azure Analysis Services**, and for RLS/SSO-enabled models under service-principal auth — use `impersonated_user_name` for the RLS case.
 - Requires the **"Dataset Execute Queries REST API"** tenant setting (Integration settings) in addition to the service-principal settings the other tables need.
@@ -326,7 +327,7 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
 
 Update the `pipeline_spec` in the main pipeline file (e.g. `ingest.py`) to reference your Unity Catalog connection and the tables to ingest.
 
-Minimal example — full tenant, all six tables:
+Minimal example — full tenant, all six metadata tables:
 
 ```json
 {
@@ -401,13 +402,13 @@ Scoped example — restrict to two workspaces and tune the fan-out:
 
 Run the pipeline using your standard Lakeflow / Databricks orchestration (e.g. a scheduled job or workflow).
 
-The five snapshot tables fully re-read on every run. `dataset_refresh_history` reads refresh runs whose `startTime` is newer than the stored cursor minus `refresh_lookback_hours`, and merges them on `(dataset_id, requestId)`; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model). The endpoint returns at most `top` entries and cannot be paged, so run the pipeline often enough that no model refreshes more than 1000 times between runs.
+The snapshot tables fully re-read on every run. `dataset_refresh_history` reads refresh runs whose `startTime` is newer than the stored cursor minus `refresh_lookback_hours`, and merges them on `(dataset_id, requestId)`; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model). The endpoint returns at most `top` entries and cannot be paged, so run the pipeline often enough that no model refreshes more than 1000 times between runs.
 
 #### Best Practices
 
 - **Start small.** Begin with `workspaces` and `datasets` scoped to one or two `workspace_ids`. Confirm rows land, then add the scanner tables, then refresh history.
 - **Scope with `workspace_ids` on large tenants.** This is the single most effective control on both runtime and API budget. The Admin list endpoints allow only **50 requests/hour**, which is tight.
-- **Schedule conservatively.** Metadata changes slowly; daily or twice-daily is usually plenty for the five snapshot tables. Refresh history can run more frequently if you are monitoring refresh failures, but each run costs one refreshes call per semantic model.
+- **Schedule conservatively.** Metadata changes slowly; daily or twice-daily is usually plenty for the snapshot tables. Refresh history can run more frequently if you are monitoring refresh failures, but each run costs one refreshes call per semantic model.
 - **Mind the rate limits.** Documented ceilings for the endpoints this connector uses:
 
   | Endpoint | Limit |
@@ -488,7 +489,7 @@ The connector retries these automatically. Persistent throttling means the sched
 
 ## Limitations
 
-**Row-level data is opt-in and hand-written, not discovered.** Six of the seven tables are metadata. Row data is available only through `dax_query_result`, and only for a DAX query you write yourself against one model you name explicitly — the connector never derives a query from a model's metadata, so there is no "ingest every table in every model" mode. The reasons are in [Reading row data with `dax_query_result`](#reading-row-data-with-dax_query_result): a 120 request/minute tenant-wide budget, silent truncation at 100,000 rows / 1,000,000 values / 15 MB, `EVALUATE`-only support, no support for Azure Analysis Services-hosted or RLS/SSO models under service-principal auth, and a separate tenant setting.
+**Row-level data is opt-in and hand-written, not discovered.** Six of the seven tables are metadata. Row data is available only through `dax_query_result`, and only for a DAX query you write yourself against one model you name explicitly — the connector never derives a query from a model's metadata, so there is no "ingest every table in every model" mode. The reasons are in [Reading row data with `dax_query_result`](#reading-row-data-with-dax_query_result): a 120 request/minute tenant-wide budget, a cap of 100,000 rows / 1,000,000 values / 15 MB per query, `EVALUATE`-only support, no support for Azure Analysis Services-hosted or RLS/SSO models under service-principal auth, and a separate tenant setting.
 
 **A DAX result's schema cannot be validated ahead of time.** Column names and types come from your query. Declare them with `dax_columns` to get typed Spark columns; otherwise they land in a `columns` `map<string,string>`. A name in `dax_columns` that the query never returns produces a null column rather than an error, so mistyped DAX column names fail quietly — check `row_json` on a sample row to see the keys the API actually returned.
 
@@ -498,7 +499,9 @@ The connector retries these automatically. Persistent throttling means the sched
 
 **Refresh history is bounded by what Power BI returns.** The refreshes endpoint returns the most recent entries only (`$top`, no paging), so a model that refreshes more often than that between two runs loses the older runs; the connector logs a warning on every run and holds that model's cursor when it sees this. A membership that is removed entirely is different from a denial: the workspace is no longer listed, so the connector cannot tell it was skipped. A run that is still `Unknown` after `refresh_lookback_hours` keeps that status until a full refresh of the table.
 
-**No incremental reads for metadata.** Five of six tables re-read fully on each run. This is an API constraint, not a connector choice — Power BI exposes no `lastModifiedDateTime`, delta link, or change feed on any of these endpoints.
+**No backfill for workspaces added later.** `dataset_refresh_history` keeps one cursor for the table. A model that becomes readable for the first time after the first run (a new workspace membership, or a wider `workspace_ids`) is read from that cursor minus `refresh_lookback_hours`, not from the start of its history. Run a full refresh of the table after adding workspaces, or raise `refresh_lookback_hours` for one run. Models that were denied while listed are not affected: their own cursor is held.
+
+**No incremental reads for metadata.** Five of the six metadata tables re-read fully on each run. This is an API constraint, not a connector choice — Power BI exposes no `lastModifiedDateTime`, delta link, or change feed on any of these endpoints.
 
 **No delete detection.** Deleted workspaces and models disappear from later snapshots but are not tombstoned. Diff successive snapshots downstream if you need this.
 

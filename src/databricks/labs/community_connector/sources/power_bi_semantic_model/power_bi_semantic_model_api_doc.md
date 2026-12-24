@@ -580,8 +580,9 @@ Body:
 
 - Requires the tenant setting **"Dataset Execute Queries REST API"** to be enabled.
 - **One query, one table result, per API call** — DAX queries requesting multiple
-  tables or exceeding row/value/size limits are truncated with a warning in the
-  response, not a hard error, so response size must still be checked.
+  tables or exceeding row/value/size limits are cut off: the API returns the
+  rows that fit with HTTP 200 plus an `error` object (on the response, the result or
+  the table). No error is documented for the size limit.
 - Hard limits: **100,000 rows** OR **1,000,000 total values** per query (whichever
   hits first), and **15 MB** of response data (current row completes, no further
   rows written past that).
@@ -619,7 +620,6 @@ response):
 | `query_hash` | string | First 16 hex chars of the SHA-256 of the whitespace-normalised `dax_query`; part of the primary key. |
 | `row_index` | long | Position of the row in the response; part of the primary key. |
 | `row_json` | string | The row object exactly as returned, JSON-encoded. |
-| `truncated` | boolean | `true` when the response reached 100,000 rows or 1,000,000 values, i.e. it was very likely truncated. |
 | `ingestion_timestamp` | timestamp | When the connector read the response. |
 
 ## **Field Type Mapping**
@@ -660,9 +660,12 @@ response):
   connector setup docs / troubleshooting.
 - **`executeQueries` is opt-in, never automatic** — it backs the `dax_query_result`
   table only when the pipeline supplies a `dax_query`; see the Read API section
-  above. Its result schema is user-config-dependent, and its truncation is silent
-  (a warning in the response body, not an error), so responses must be size-checked
-  rather than trusted.
+  above. Its result schema is user-config-dependent. A capped result fails the read,
+  whether or not the API reports an error, because the table is a snapshot.
+- **Newer API not used**: `POST .../executeDaxQueries` returns Apache Arrow, defaults to
+  1,000,000 rows (`resultSetRowCountLimit`) and can return only the schema
+  (`schemaOnly`). Its docs do not say what happens at the row limit. See
+  https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-dax-queries-in-group
 - **Refresh history "in-progress" rows need re-fetching**: a refresh entry can be
   read once with `status: "Unknown"` (still running) and only later, on a
   subsequent poll, show its terminal `Completed`/`Failed` status against the same

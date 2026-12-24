@@ -712,13 +712,13 @@ def register_lakeflow_source(spark):
     # dataset that reaches this many rows.
     DEFAULT_MAX_RECORDS_PER_BATCH = 1000
 
-    # Documented hard caps on a single executeQueries response (100k rows / 1M
-    # values / 15 MB body). The API *truncates* silently at these boundaries and
-    # reports it as a warning rather than an error, so hitting them looks exactly
-    # like a complete result — hence the heuristic `truncated` flag on every
-    # emitted row.
+    # Documented hard caps on a single executeQueries response. Past the row or
+    # value cap the API returns the rows that fit plus an error object; past the
+    # size cap it only documents that no more rows are written. A read that reaches
+    # any of them fails, because a partial snapshot deletes rows from the target.
     DAX_MAX_ROWS = 100_000
     DAX_MAX_VALUES = 1_000_000
+    DAX_MAX_RESPONSE_BYTES = 15_000_000
 
     # Generic HTTP behaviour.
     DEFAULT_TIMEOUT_SECONDS = 60
@@ -952,11 +952,6 @@ def register_lakeflow_source(spark):
         # lossless copy when the map has stringified numerics/dates, and it is where
         # columns the user did not declare in ``dax_columns`` survive.
         StructField("row_json", StringType(), True),
-        # Heuristic, set when the response lands on one of the documented truncation
-        # boundaries.  The API truncates silently and reports it as a warning rather
-        # than an error, so a true here means "this result is very likely incomplete
-        # — narrow the query".
-        StructField("truncated", BooleanType(), True),
         StructField("ingestion_timestamp", TimestampType(), False),
     ]
 
@@ -1233,8 +1228,17 @@ def register_lakeflow_source(spark):
         def get(self, url: str, params: dict | None = None) -> dict:
             return self._request("GET", url, params=params)
 
-        def post(self, url: str, params: dict | None = None, json_body: dict | None = None) -> dict:
-            return self._request("POST", url, params=params, json_body=json_body)
+        def post(
+            self,
+            url: str,
+            params: dict | None = None,
+            json_body: dict | None = None,
+            max_response_bytes: int | None = None,
+        ) -> dict:
+            """POST; raise if the response body reaches ``max_response_bytes``."""
+            return self._request(
+                "POST", url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
+            )
 
         def _request(
             self,
@@ -1242,6 +1246,7 @@ def register_lakeflow_source(spark):
             url: str,
             params: dict | None = None,
             json_body: dict | None = None,
+            max_response_bytes: int | None = None,
         ) -> dict:
             """Issue a request, honouring ``Retry-After`` and backing off on 5xx.
 
@@ -1281,6 +1286,12 @@ def register_lakeflow_source(spark):
                     continue
 
                 if 200 <= resp.status_code < 300:
+                    if max_response_bytes is not None and len(resp.content) >= max_response_bytes:
+                        raise PowerBiApiError(
+                            f"{url} returned {len(resp.content)} bytes, which reaches the "
+                            f"{max_response_bytes} byte limit of the API, so the result is "
+                            f"probably cut off. Request less data."
+                        )
                     return _decode_json(resp)
 
                 if resp.status_code == 401 and not reauthenticated:
@@ -1959,15 +1970,7 @@ def register_lakeflow_source(spark):
             if allow:
                 rows = [row for row in rows if row.get("id") in allow]
 
-            deduped: list[dict] = []
-            seen: set[str] = set()
-            for row in rows:
-                workspace_id = row.get("id")
-                if not workspace_id or workspace_id in seen:
-                    continue
-                seen.add(workspace_id)
-                deduped.append(row)
-            return deduped
+            return self._dedupe_by_id(rows)
 
         def _list_workspace_ids(self, table_options: dict[str, str]) -> list[str]:
             """Enumerate workspace IDs once per connector instance."""
@@ -1986,7 +1989,20 @@ def register_lakeflow_source(spark):
 
         def _fetch_datasets_admin(self, table_options: dict[str, str]) -> list[dict]:
             rows = self._paginate_list(f"{self._base_url}/admin/datasets", table_options)
-            return self._filter_datasets(rows, table_options)
+            return self._dedupe_by_id(self._filter_datasets(rows, table_options))
+
+        @staticmethod
+        def _dedupe_by_id(rows: list[dict]) -> list[dict]:
+            """Keep the first row per ``id``, the primary key; drop rows without one.
+
+            ``$skip`` paging can return a row twice when the tenant changes
+            between two pages.
+            """
+            by_id: dict[str, dict] = {}
+            for row in rows:
+                if row.get("id"):
+                    by_id.setdefault(row["id"], row)
+            return list(by_id.values())
 
         def _datasets_for_workspaces(
             self, workspace_ids: list[str], table_options: dict[str, str]
@@ -1997,7 +2013,6 @@ def register_lakeflow_source(spark):
             does, would delete its rows from this snapshot table.
             """
             rows: list[dict] = []
-            seen: set[str] = set()
             for workspace_id in workspace_ids:
                 try:
                     fetched = self._fetch_datasets_for_workspace(workspace_id, table_options)
@@ -2009,13 +2024,8 @@ def register_lakeflow_source(spark):
                         f"drop it. {exc}",
                         status_code=exc.status_code,
                     ) from exc
-                for row in fetched:
-                    dataset_id = row.get("id")
-                    if dataset_id in seen:
-                        continue
-                    seen.add(dataset_id)
-                    rows.append(row)
-            return rows
+                rows.extend(fetched)
+            return self._dedupe_by_id(rows)
 
         def _fetch_datasets_for_workspace(
             self, workspace_id: str, table_options: dict[str, str]
@@ -2471,10 +2481,10 @@ def register_lakeflow_source(spark):
                 body["impersonatedUserName"] = impersonated
 
             url = f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/executeQueries"
-            response = self._client.post(url, json_body=body)
+            response = self._client.post(url, json_body=body, max_response_bytes=DAX_MAX_RESPONSE_BYTES)
 
             rows = self._extract_dax_rows(response)
-            truncated = self._looks_truncated(rows)
+            self._raise_if_truncated(rows)
             column_specs = parse_dax_columns_option(table_options)
             query_hash = query_fingerprint(query)
             ingested_at = utc_now_iso()
@@ -2486,7 +2496,6 @@ def register_lakeflow_source(spark):
                     "query_hash": query_hash,
                     "row_index": index,
                     "row_json": json_encode(raw),
-                    "truncated": truncated,
                     "ingestion_timestamp": ingested_at,
                 }
                 if column_specs:
@@ -2531,17 +2540,22 @@ def register_lakeflow_source(spark):
             return rows
 
         @staticmethod
-        def _looks_truncated(rows: list[dict]) -> bool:
-            """Best-effort truncation detection.
+        def _raise_if_truncated(rows: list[dict]) -> None:
+            """Fail when the result reaches the API's row or value cap.
 
-            The API silently caps a result at 100,000 rows or 1,000,000 total values
-            (and 15 MB of response body) and reports it as a warning, not an error,
-            so a truncated result is indistinguishable from a complete one by shape
-            alone. Landing on either countable ceiling is treated as truncated.
+            The API documents an error object for this, which
+            ``_extract_dax_rows`` raises; this covers a capped response without
+            one. A complete result of exactly the cap looks the same and fails too.
+            Values are rows times columns, and one more row would have to fit.
             """
-            if len(rows) >= DAX_MAX_ROWS:
-                return True
-            return sum(len(row) for row in rows) >= DAX_MAX_VALUES
+            width = max((len(row) for row in rows), default=0)
+            if len(rows) >= DAX_MAX_ROWS or (len(rows) + 1) * width > DAX_MAX_VALUES:
+                raise PowerBiApiError(
+                    f"The DAX query returned {len(rows)} rows of {width} columns, which "
+                    f"reaches the executeQueries limit of {DAX_MAX_ROWS} rows or "
+                    f"{DAX_MAX_VALUES} values, so the result is probably cut off. Filter or "
+                    f"aggregate in the query, or split it over several tables."
+                )
 
         @staticmethod
         def _resolve_single_id(table_options: dict[str, str], singular: str, plural: str) -> str:

@@ -350,6 +350,19 @@ class TestPowerBiClientRequest:
             assert client._session is session  # pylint: disable=protected-access
             assert copy.get(self._MEMBER_URL) == {"value": []}
 
+    def test_response_reaching_max_bytes_raises(self):
+        ok = _http_response(200, {"results": []})
+        size = len(ok.content)
+        with (
+            patch(_POWER_BI_UTILS_POST, return_value=_token_response()),
+            patch(_POWER_BI_UTILS_REQUEST, return_value=ok),
+        ):
+            client = self._client()
+            url = self._MEMBER_URL
+            assert client.post(url, max_response_bytes=size + 1) == {"results": []}
+            with pytest.raises(PowerBiApiError, match="cut off"):
+                client.post(url, max_response_bytes=size)
+
     def test_network_errors_back_off_then_succeed(self):
         boom = requests.ConnectionError("reset")
         result, error, request, sleep, _ = self._run(
@@ -575,6 +588,18 @@ def test_datasets_without_admin_api_split_and_dedupe(connector, monkeypatch):
     rows = list(connector.read_partition(DATASETS, partitions[0], opts))
     ids = [r["id"] for r in rows]
     assert ids and len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize("table", [WORKSPACES, DATASETS])
+def test_admin_list_drops_rows_repeated_across_pages(connector, monkeypatch, table):
+    pages = {"0": ["a", "b"], "2": ["b", "c"], "4": []}
+
+    def fake(_url, params=None):
+        return {"value": [{"id": i, "workspaceId": "ws"} for i in pages[params["$skip"]]]}
+
+    monkeypatch.setattr(connector._client, "get", fake)  # pylint: disable=protected-access
+    records, _ = _read_all(connector, table, {"page_size": "2"})
+    assert [r["id"] for r in records] == ["a", "b", "c"]
 
 
 def test_datasets_denied_workspace_fails_and_is_named(connector, monkeypatch):
@@ -1121,7 +1146,6 @@ def test_dax_typed_mode_builds_declared_columns(connector):
         "query_hash",
         "row_index",
         "row_json",
-        "truncated",
         "ingestion_timestamp",
     ):
         assert name in by_name, f"{name} missing from the typed schema"
@@ -1192,7 +1216,6 @@ def test_dax_identity_and_trailer_columns_are_mode_independent(connector, option
         assert record["dataset_id"] == "ds-1"
         assert record["query_hash"] == query_fingerprint(_DAX_QUERY)
         assert record["row_index"] == index
-        assert record["truncated"] is False
         assert record["ingestion_timestamp"]
         # row_json is the lossless copy, kept in both modes — it is where
         # columns the user did not declare in dax_columns survive.
@@ -1389,6 +1412,42 @@ def test_dax_error_envelope_is_raised_not_swallowed(connector):
     ):
         with pytest.raises(PowerBiApiError):
             extract(envelope)
+
+
+@pytest.mark.parametrize(
+    "count, width, capped",
+    [
+        (99_999, 1, False),
+        (100_000, 1, True),
+        # 15 columns: only 66,666 whole rows fit in 1,000,000 values.
+        (66_665, 15, False),
+        (66_666, 15, True),
+        (0, 0, False),
+    ],
+)
+def test_dax_result_at_the_cap_raises(connector, count, width, capped):
+    """A partial result would delete the missing rows from the snapshot."""
+    row = {f"c{i}": 1 for i in range(width)}
+    rows = [row] * count
+    if capped:
+        with pytest.raises(PowerBiApiError, match="cut off"):
+            connector._raise_if_truncated(rows)  # pylint: disable=protected-access
+    else:
+        connector._raise_if_truncated(rows)  # pylint: disable=protected-access
+
+
+def test_dax_read_checks_both_caps(connector, monkeypatch):
+    """The read passes the size cap to the client and checks the row cap."""
+    seen: list[dict] = []
+
+    def fake(_url, **kwargs):
+        seen.append(kwargs)
+        return {"results": [{"tables": [{"rows": [{"[a]": 1}] * 100_000}]}]}
+
+    monkeypatch.setattr(connector._client, "post", fake)  # pylint: disable=protected-access
+    with pytest.raises(PowerBiApiError, match="cut off"):
+        _read_all(connector, DAX_QUERY_RESULT, _DAX_MAP_OPTIONS)
+    assert seen[0]["max_response_bytes"] == 15_000_000
 
 
 def test_dax_snapshot_emits_once_then_re_emits_on_a_new_instance(connector):
