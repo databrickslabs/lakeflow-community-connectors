@@ -1,0 +1,99 @@
+[
+  {
+    "id": "alpha-12-pk0",
+    "name": "kilo-759",
+    "ad_account_id": "sierra-371",
+    "status": "india-545",
+    "objective": "november-582",
+    "buy_model": "oscar-619",
+    "measurement_spec": "november-414",
+    "regulations": "uniform-967",
+    "creation_state": "quebec-335",
+    "created_at": "2024-01-18T12:34:18Z",
+    "updated_at": "2024-01-01T00:00:00Z",
+    "start_time": "2024-01-30T05:59:52Z",
+    "end_time": "2024-01-23T20:55:45Z",
+    "daily_budget_micro": 95936,
+    "lifetime_spend_cap_micro": 90943,
+    "delivery_status": []
+  },
+  {
+    "id": "kilo-669-pk1",
+    "name": "echo-482",
+    "ad_account_id": "xray-255",
+    "status": "india-223",
+    "objective": "uniform-143",
+    "buy_model": "xray-397",
+    "measurement_spec": "papa-422",
+    "regulations": "romeo-216",
+    "creation_state": "charlie-614",
+    "created_at": "2024-01-23T08:24:06Z",
+    "updated_at": "2024-01-01T01:00:00Z",
+    "start_time": "2024-01-13T19:54:46Z",
+    "end_time": "2024-01-18T04:38:24Z",
+    "daily_budget_micro": 57579,
+    "lifetime_spend_cap_micro": 2207,
+    "delivery_status": [
+      "charlie-608"
+    ]
+  },
+  {
+    "id": "oscar-47-pk2",
+    "name": "november-744",
+    "ad_account_id": "xray-714",
+    "status": "sierra-855",
+    "objective": "delta-129",
+    "buy_model": "uniform-417",
+    "measurement_spec": "romeo-104",
+    "regulations": "november-692",
+    "creation_state": "foxtrot-729",
+    "created_at": "2024-01-03T19:33:22Z",
+    "updated_at": "2024-01-01T02:00:00Z",
+    "start_time": "2024-01-04T17:45:42Z",
+    "end_time": "2024-01-26T06:18:13Z",
+    "daily_budget_micro": 14544,
+    "lifetime_spend_cap_micro": 62106,
+    "delivery_status": [
+      "romeo-861",
+      "kilo-608"
+    ]
+  },
+  {
+    "id": "echo-768-pk3",
+    "name": "sierra-507",
+    "ad_account_id": "uniform-121",
+    "status": "november-319",
+    "objective": "golf-144",
+    "buy_model": "tango-405",
+    "measurement_spec": "quebec-378",
+    "regulations": "bravo-952",
+    "creation_state": "bravo-809",
+    "created_at": "2024-01-10T23:28:57Z",
+    "updated_at": "2024-01-01T03:00:00Z",
+    "start_time": "2024-01-31T13:47:16Z",
+    "end_time": "2024-01-05T07:55:28Z",
+    "daily_budget_micro": 53388,
+    "lifetime_spend_cap_micro": 45839,
+    "delivery_status": []
+  },
+  {
+    "id": "foxtrot--pk4",
+    "name": "zulu-898",
+    "ad_account_id": "victor-513",
+    "status": "zulu-127",
+    "objective": "victor-511",
+    "buy_model": "bravo-101",
+    "measurement_spec": "sierra-261",
+    "regulations": "echo-799",
+    "creation_state": "kilo-315",
+    "created_at": "2024-01-07T23:38:38Z",
+    "updated_at": "2024-01-01T04:00:00Z",
+    "start_time": "2024-01-30T00:40:43Z",
+    "end_time": "2024-01-01T12:03:01Z",
+    "daily_budget_micro": 56136,
+    "lifetime_spend_cap_micro": 77695,
+    "delivery_status": [
+      "delta-421"
+    ]
+  }
+]

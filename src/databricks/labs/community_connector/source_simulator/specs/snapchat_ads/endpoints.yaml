@@ -1,0 +1,53 @@
+# Snap Marketing API (https://adsapi.snapchat.com/v1) endpoints used by the connector.
+#
+# Pagination is cursor based via paging.next_link; the simulator serves a single page
+# per call, so the handlers return no paging block.  Handlers add the per-element
+# {sub_request_status, <singular>} wrapper and scope child lists to the first parent.
+endpoints:
+  - path: /login/oauth2/access_token
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_token
+
+  - path: /v1/me/organizations
+    method: GET
+    corpus: organizations
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+
+  - path: /v1/organizations/{organization_id}/adaccounts
+    method: GET
+    corpus: ad_accounts
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+
+  - path: /v1/adaccounts/{ad_account_id}/campaigns
+    method: GET
+    corpus: campaigns
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+
+  - path: /v1/adaccounts/{ad_account_id}/adsquads
+    method: GET
+    corpus: ad_squads
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+
+  - path: /v1/adaccounts/{ad_account_id}/ads
+    method: GET
+    corpus: ads
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+
+  - path: /v1/adaccounts/{ad_account_id}/creatives
+    method: GET
+    corpus: creatives
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_entities
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+
+  - path: /v1/campaigns/{campaign_id}/stats
+    method: GET
+    corpus: campaign_stats_daily
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_stats
+
+  - path: /v1/ads/{ad_id}/stats
+    method: GET
+    corpus: ad_stats_daily
+    handler: databricks.labs.community_connector.source_simulator.specs.snapchat_ads.handlers.serve:serve_stats
