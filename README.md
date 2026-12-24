@@ -93,7 +93,7 @@ The skills below are the building blocks the commands above orchestrate. Invoke 
 | `/research-source-api for {source}` | Research the source system's READ APIs and produce the API doc |
 | `/authenticate-source for {source}` | Collect credentials via a browser form and write `dev_config.json` |
 | `/implement-connector for {source}` | Implement the connector against the `LakeflowConnect` interface |
-| `/test-and-fix-connector for {source}` | Run the connector's pytest suite and fix failures (simulate or record mode) |
+| `/test-and-fix-connector for {source}` | Run the connector's pytest suite and fix failures (simulate or live mode) |
 | `/create-connector-document for {source}` | Generate the public-facing connector documentation |
 | `/generate-connector-spec for {source}` | Finalize the connector spec YAML |
 | `/deploy-connector for {source}` | Build and deploy the connector as a pipeline |

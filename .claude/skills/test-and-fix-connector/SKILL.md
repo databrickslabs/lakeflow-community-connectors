@@ -55,7 +55,7 @@ Every test must fail when the code it covers is removed. Before you finish, brea
 
 ## SIMULATE MODE
 
-You're in this mode when the invocation says `mode=simulate`. Skip this whole section if you're in record mode.
+You're in this mode when the invocation says `mode=simulate`. Skip this whole section if you're in live mode (`mode=record`).
 
 ### S1. Confirm Inputs
 
@@ -88,7 +88,7 @@ write_corpus_from_schemas(
 "
 ```
 
-Records are shape-correct but synthetic. They're enough for shape-level tests; record mode replaces them with real data later.
+Records are shape-correct but synthetic. They're enough for shape-level tests; a live run replaces them with real data later.
 
 Five records per table only test shapes. For incremental tables, raise `records_per_table` above the page size and the `max_records_per_batch` you set in `table_configs` (for example, 10 or more), so that paging and the batch cut run (see "Make the Suite Reach Paging and the Batch Cut").
 
@@ -108,7 +108,7 @@ Failures in simulate mode could mean:
 - **Spec bug** — `endpoints.yaml` declares wrong `wrapper.records_key`, wrong `pagination_style`, missing param `role`, or missing endpoint.
 - **Corpus bug** — primary keys not unique, cursor field not monotonic. Usually re-bootstrap rather than hand-edit.
 
-Both sides are unvalidated until record mode runs. Use the test output and API doc to decide which is wrong. When in doubt, re-read the relevant `endpoints.yaml` against the connector's actual `_make_request` to find the asymmetry.
+Both sides are unvalidated until a live run. Use the test output and API doc to decide which is wrong. When in doubt, re-read the relevant `endpoints.yaml` against the connector's actual `_make_request` to find the asymmetry.
 
 Iterate until all tests pass. Then exit.
 
@@ -131,13 +131,14 @@ Verify these exist:
 
 ### R2. Run Live-Mode Tests
 
-Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. Ask the developer to confirm before such a run (or add `-k "not write and not delete"` to leave them out).
+Before you run, check whether the test class mixes in `LakeflowConnectWriteBackTests`. If it does, a live run also runs the write-back tests, which POST, PUT and DELETE records in the account in the config. The caller (`/validate-connector` or `/create-connector`) asks the developer and passes the decision in your prompt; follow it. If no decision was passed, skip the write tests with the `-k` below, which leaves out only the three tests that write (`not write and not delete` would also drop the read-only `test_read_table_deletes`). Drop the `-k` only when the prompt says the developer confirmed.
 
 ```bash
 source .venv/bin/activate
 CONNECTOR_TEST_MODE=live \
   CONNECTOR_TEST_CONFIG_PATH=~/secrets/{source_name}.json \
-  pytest tests/unit/sources/{source_name}/ -v
+  pytest tests/unit/sources/{source_name}/ -v \
+  -k "not write_to_source and not after_write and not delete_and_read"
 ```
 
 This:
@@ -147,7 +148,7 @@ This:
 3. Runs the **live validator**: every response is diffed against what the spec + corpus would produce; per-endpoint drift is reported next to the cassette as `<cassette>.validation.json`.
 4. Records a coverage report at `<cassette>.coverage.json` — endpoints listed in spec but never hit, or hit but absent from spec, surface as gaps.
 
-Both reports are committed; the raw cassette is not. Before committing them, check that no `sample_url` contains a key or a token: the validator stores full request URLs, so a connector that sends its key in the query string or path would leak it.
+Both reports are committed; the raw cassette is not. Before committing them, search both report files for the key value and any token. The reports store request URLs in several fields (`sample_url`, `endpoints[].url`, and error messages in `issues[]`), so a key sent in the query string or path can appear in any of them.
 
 ### R3. Re-seed the Corpus from the Cassette
 
@@ -175,7 +176,7 @@ Re-run in live mode (`CONNECTOR_TEST_MODE=live`) after each spec edit. The casse
 
 Optional, gitignored. If present, it's loaded by the test harness and passed as `table_options` per table.
 
-**CRITICAL when running in record mode:** tests often hit large-data accounts. Constrain query scope and admission control to keep record runs fast and deterministic:
+**CRITICAL in live mode:** tests often hit large-data accounts. Constrain query scope and admission control to keep live runs fast and deterministic:
 
 - Connector uses a sliding window (`window_seconds`, `window_hours`, etc.) → set to a tight value, e.g. 60s.
 - Connector exposes `max_records_per_batch` → set to a small value (e.g. 5) so the batch terminates quickly.
@@ -194,7 +195,7 @@ This must also be green before exiting.
 
 ---
 
-## Debugging Hangs and Slow Tests (record mode mostly)
+## Debugging Hangs and Slow Tests (live mode mostly)
 
 Tests that hang (no output, no error) are almost always an API call that never returns. Systematic approach:
 

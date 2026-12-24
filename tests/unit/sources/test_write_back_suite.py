@@ -22,7 +22,23 @@ To run only write-back tests against a live source::
 
     CONNECTOR_TEST_MODE=live \
       CONNECTOR_TEST_CONFIG_PATH=~/secrets/my_source.json \
-      pytest tests/unit/sources/my_source/ -v -k "write or delete or insertable or deletable"
+      pytest tests/unit/sources/my_source/ -v \
+      -k "write_to_source or after_write or delete_and_read or insertable or deletable"
+
+To run a live suite WITHOUT the tests that write (the default in the
+live-run docs: ``validate-connector``, ``create-connector``,
+``connector-tester`` and ``test-and-fix-connector``)::
+
+    pytest tests/unit/sources/my_source/ -v \
+      -k "not write_to_source and not after_write and not delete_and_read"
+
+This keeps the read-only ``test_read_table_deletes`` and the two listing
+tests. The expression matches the three mutating tests below by name
+(``test_write_to_source``, ``test_incremental_after_write``,
+``test_delete_and_read_deletes``). A new test here that writes to the
+source must either have a name that the expression already skips or
+come with an update to the expression in those docs; otherwise live runs
+that were meant to leave the account alone will run it.
 """
 
 from typing import Dict, List, Optional
@@ -39,6 +55,11 @@ class LakeflowConnectWriteBackTests:
         test_utils_class: A LakeflowConnectWriteTestUtils subclass that
             knows how to write to / delete from the source. Set this on
             the connector test subclass.
+
+    The live-run docs skip the mutating tests with
+    ``-k "not write_to_source and not after_write and not delete_and_read"``
+    (see the module docstring). Name any new mutating test so that
+    expression skips it, or update the expression in the docs.
     """
 
     test_utils_class = None
