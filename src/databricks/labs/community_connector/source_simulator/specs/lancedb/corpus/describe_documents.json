@@ -1,0 +1,61 @@
+{
+  "table": "documents",
+  "version": 7,
+  "schema": {
+    "fields": [
+      {
+        "name": "id",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": false
+      },
+      {
+        "name": "text",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "category",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "embedding",
+        "type": {
+          "type": "fixed_size_list",
+          "fields": [
+            {
+              "name": "item",
+              "type": {
+                "type": "float"
+              },
+              "nullable": true
+            }
+          ],
+          "length": 384
+        },
+        "nullable": true
+      },
+      {
+        "name": "updated_at",
+        "type": {
+          "type": "timestamp:us:UTC"
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 0,
+    "num_fragments": 2
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.1"
+  }
+}

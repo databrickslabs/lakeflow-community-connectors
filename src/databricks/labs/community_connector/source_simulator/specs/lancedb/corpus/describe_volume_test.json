@@ -1,0 +1,61 @@
+{
+  "table": "volume_test",
+  "version": 23,
+  "schema": {
+    "fields": [
+      {
+        "name": "id",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": false
+      },
+      {
+        "name": "text",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "category",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "embedding",
+        "type": {
+          "type": "fixed_size_list",
+          "fields": [
+            {
+              "name": "item",
+              "type": {
+                "type": "float"
+              },
+              "nullable": true
+            }
+          ],
+          "length": 64
+        },
+        "nullable": true
+      },
+      {
+        "name": "updated_at",
+        "type": {
+          "type": "timestamp:us:UTC"
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 1006,
+    "num_fragments": 21
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.2"
+  }
+}

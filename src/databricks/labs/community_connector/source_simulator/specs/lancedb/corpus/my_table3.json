@@ -1,0 +1,1802 @@
+[
+  {
+    "vector": [
+      0.8843,
+      9.1228
+    ],
+    "item": "foo",
+    "price": 0.7669,
+    "_rowid": 0
+  },
+  {
+    "vector": [
+      8.4651,
+      6.0661
+    ],
+    "item": "bar",
+    "price": 10.0255,
+    "_rowid": 1
+  },
+  {
+    "vector": [
+      8.1627,
+      1.0323
+    ],
+    "item": "foo",
+    "price": 7.3468,
+    "_rowid": 2
+  },
+  {
+    "vector": [
+      2.4867,
+      1.218
+    ],
+    "item": "bar",
+    "price": 18.8466,
+    "_rowid": 3
+  },
+  {
+    "vector": [
+      9.6093,
+      5.2076
+    ],
+    "item": "foo",
+    "price": 1.3484,
+    "_rowid": 4
+  },
+  {
+    "vector": [
+      5.5373,
+      4.1561
+    ],
+    "item": "bar",
+    "price": 12.5525,
+    "_rowid": 5
+  },
+  {
+    "vector": [
+      6.4262,
+      7.1024
+    ],
+    "item": "foo",
+    "price": 9.5396,
+    "_rowid": 6
+  },
+  {
+    "vector": [
+      6.5058,
+      5.8349
+    ],
+    "item": "bar",
+    "price": 1.7588,
+    "_rowid": 7
+  },
+  {
+    "vector": [
+      5.2126,
+      8.6919
+    ],
+    "item": "foo",
+    "price": 7.4584,
+    "_rowid": 8
+  },
+  {
+    "vector": [
+      4.9321,
+      4.7636
+    ],
+    "item": "bar",
+    "price": 2.9893,
+    "_rowid": 9
+  },
+  {
+    "vector": [
+      3.2148,
+      2.7446
+    ],
+    "item": "foo",
+    "price": 0.6805,
+    "_rowid": 10
+  },
+  {
+    "vector": [
+      4.7999,
+      9.492
+    ],
+    "item": "bar",
+    "price": 15.464,
+    "_rowid": 11
+  },
+  {
+    "vector": [
+      7.4531,
+      8.7972
+    ],
+    "item": "foo",
+    "price": 6.902,
+    "_rowid": 12
+  },
+  {
+    "vector": [
+      6.4148,
+      1.7998
+    ],
+    "item": "bar",
+    "price": 16.392,
+    "_rowid": 13
+  },
+  {
+    "vector": [
+      0.9131,
+      7.2032
+    ],
+    "item": "foo",
+    "price": 9.444,
+    "_rowid": 14
+  },
+  {
+    "vector": [
+      2.5808,
+      6.1328
+    ],
+    "item": "bar",
+    "price": 12.6835,
+    "_rowid": 15
+  },
+  {
+    "vector": [
+      5.1602,
+      2.7157
+    ],
+    "item": "foo",
+    "price": 4.5516,
+    "_rowid": 16
+  },
+  {
+    "vector": [
+      1.5763,
+      2.885
+    ],
+    "item": "bar",
+    "price": 16.5436,
+    "_rowid": 17
+  },
+  {
+    "vector": [
+      0.2788,
+      2.2161
+    ],
+    "item": "foo",
+    "price": 1.9445,
+    "_rowid": 18
+  },
+  {
+    "vector": [
+      1.1544,
+      1.3203
+    ],
+    "item": "bar",
+    "price": 15.3779,
+    "_rowid": 19
+  },
+  {
+    "vector": [
+      8.7972,
+      1.6612
+    ],
+    "item": "foo",
+    "price": 5.7145,
+    "_rowid": 20
+  },
+  {
+    "vector": [
+      5.1855,
+      9.3091
+    ],
+    "item": "bar",
+    "price": 17.4157,
+    "_rowid": 21
+  },
+  {
+    "vector": [
+      3.1718,
+      2.6018
+    ],
+    "item": "foo",
+    "price": 5.4987,
+    "_rowid": 22
+  },
+  {
+    "vector": [
+      3.1116,
+      7.6184
+    ],
+    "item": "bar",
+    "price": 8.1179,
+    "_rowid": 23
+  },
+  {
+    "vector": [
+      7.5082,
+      5.9747
+    ],
+    "item": "foo",
+    "price": 6.6321,
+    "_rowid": 24
+  },
+  {
+    "vector": [
+      9.5586,
+      1.6323
+    ],
+    "item": "bar",
+    "price": 5.7645,
+    "_rowid": 25
+  },
+  {
+    "vector": [
+      3.5393,
+      6.0552
+    ],
+    "item": "foo",
+    "price": 9.3994,
+    "_rowid": 26
+  },
+  {
+    "vector": [
+      7.9941,
+      3.0091
+    ],
+    "item": "bar",
+    "price": 18.2805,
+    "_rowid": 27
+  },
+  {
+    "vector": [
+      6.8664,
+      2.8307
+    ],
+    "item": "foo",
+    "price": 0.483,
+    "_rowid": 28
+  },
+  {
+    "vector": [
+      4.3976,
+      6.7032
+    ],
+    "item": "bar",
+    "price": 10.6918,
+    "_rowid": 29
+  },
+  {
+    "vector": [
+      1.8823,
+      7.9625
+    ],
+    "item": "foo",
+    "price": 4.3582,
+    "_rowid": 30
+  },
+  {
+    "vector": [
+      1.638,
+      9.1797
+    ],
+    "item": "bar",
+    "price": 15.023,
+    "_rowid": 31
+  },
+  {
+    "vector": [
+      6.376,
+      2.877
+    ],
+    "item": "foo",
+    "price": 3.9654,
+    "_rowid": 32
+  },
+  {
+    "vector": [
+      0.5892,
+      4.08
+    ],
+    "item": "bar",
+    "price": 12.6602,
+    "_rowid": 33
+  },
+  {
+    "vector": [
+      6.8578,
+      3.5632
+    ],
+    "item": "foo",
+    "price": 5.7036,
+    "_rowid": 34
+  },
+  {
+    "vector": [
+      1.1236,
+      0.879
+    ],
+    "item": "bar",
+    "price": 9.444,
+    "_rowid": 35
+  },
+  {
+    "vector": [
+      8.9864,
+      0.8278
+    ],
+    "item": "foo",
+    "price": 4.8587,
+    "_rowid": 36
+  },
+  {
+    "vector": [
+      3.2532,
+      7.2022
+    ],
+    "item": "bar",
+    "price": 2.6759,
+    "_rowid": 37
+  },
+  {
+    "vector": [
+      9.6956,
+      9.0876
+    ],
+    "item": "foo",
+    "price": 6.0932,
+    "_rowid": 38
+  },
+  {
+    "vector": [
+      9.7371,
+      8.5534
+    ],
+    "item": "bar",
+    "price": 13.4607,
+    "_rowid": 39
+  },
+  {
+    "vector": [
+      8.1086,
+      2.819
+    ],
+    "item": "foo",
+    "price": 7.1104,
+    "_rowid": 40
+  },
+  {
+    "vector": [
+      6.3427,
+      6.8396
+    ],
+    "item": "bar",
+    "price": 15.7037,
+    "_rowid": 41
+  },
+  {
+    "vector": [
+      4.6044,
+      7.0167
+    ],
+    "item": "foo",
+    "price": 6.3061,
+    "_rowid": 42
+  },
+  {
+    "vector": [
+      1.8144,
+      2.3762
+    ],
+    "item": "bar",
+    "price": 3.413,
+    "_rowid": 43
+  },
+  {
+    "vector": [
+      2.8545,
+      1.1285
+    ],
+    "item": "foo",
+    "price": 3.5083,
+    "_rowid": 44
+  },
+  {
+    "vector": [
+      0.5185,
+      7.5749
+    ],
+    "item": "bar",
+    "price": 8.5286,
+    "_rowid": 45
+  },
+  {
+    "vector": [
+      1.0986,
+      1.4383
+    ],
+    "item": "foo",
+    "price": 0.0001,
+    "_rowid": 46
+  },
+  {
+    "vector": [
+      1.9053,
+      3.8182
+    ],
+    "item": "bar",
+    "price": 14.971,
+    "_rowid": 47
+  },
+  {
+    "vector": [
+      2.6373,
+      7.1262
+    ],
+    "item": "foo",
+    "price": 4.5665,
+    "_rowid": 48
+  },
+  {
+    "vector": [
+      8.4647,
+      1.6281
+    ],
+    "item": "bar",
+    "price": 19.7706,
+    "_rowid": 49
+  },
+  {
+    "vector": [
+      2.9679,
+      7.6854
+    ],
+    "item": "foo",
+    "price": 1.1199,
+    "_rowid": 50
+  },
+  {
+    "vector": [
+      0.1266,
+      9.662
+    ],
+    "item": "bar",
+    "price": 10.3526,
+    "_rowid": 51
+  },
+  {
+    "vector": [
+      6.9971,
+      2.4347
+    ],
+    "item": "foo",
+    "price": 2.0804,
+    "_rowid": 52
+  },
+  {
+    "vector": [
+      8.8445,
+      3.8766
+    ],
+    "item": "bar",
+    "price": 3.6726,
+    "_rowid": 53
+  },
+  {
+    "vector": [
+      4.3331,
+      8.0439
+    ],
+    "item": "foo",
+    "price": 2.2025,
+    "_rowid": 54
+  },
+  {
+    "vector": [
+      6.5576,
+      3.7926
+    ],
+    "item": "bar",
+    "price": 2.3298,
+    "_rowid": 55
+  },
+  {
+    "vector": [
+      6.5638,
+      0.4017
+    ],
+    "item": "foo",
+    "price": 6.1475,
+    "_rowid": 56
+  },
+  {
+    "vector": [
+      8.849,
+      5.4796
+    ],
+    "item": "bar",
+    "price": 0.4373,
+    "_rowid": 57
+  },
+  {
+    "vector": [
+      4.1382,
+      5.81
+    ],
+    "item": "foo",
+    "price": 1.5643,
+    "_rowid": 58
+  },
+  {
+    "vector": [
+      8.9806,
+      7.8912
+    ],
+    "item": "bar",
+    "price": 6.3079,
+    "_rowid": 59
+  },
+  {
+    "vector": [
+      9.4898,
+      1.7483
+    ],
+    "item": "foo",
+    "price": 1.4146,
+    "_rowid": 60
+  },
+  {
+    "vector": [
+      8.836,
+      7.1065
+    ],
+    "item": "bar",
+    "price": 14.4825,
+    "_rowid": 61
+  },
+  {
+    "vector": [
+      3.7205,
+      5.6415
+    ],
+    "item": "foo",
+    "price": 2.0846,
+    "_rowid": 62
+  },
+  {
+    "vector": [
+      9.778,
+      4.1379
+    ],
+    "item": "bar",
+    "price": 13.7004,
+    "_rowid": 63
+  },
+  {
+    "vector": [
+      1.1892,
+      7.5924
+    ],
+    "item": "foo",
+    "price": 6.5539,
+    "_rowid": 64
+  },
+  {
+    "vector": [
+      0.1675,
+      2.2327
+    ],
+    "item": "bar",
+    "price": 17.7504,
+    "_rowid": 65
+  },
+  {
+    "vector": [
+      5.5744,
+      2.4233
+    ],
+    "item": "foo",
+    "price": 6.4848,
+    "_rowid": 66
+  },
+  {
+    "vector": [
+      8.8603,
+      9.6632
+    ],
+    "item": "bar",
+    "price": 1.1489,
+    "_rowid": 67
+  },
+  {
+    "vector": [
+      5.0081,
+      7.5026
+    ],
+    "item": "foo",
+    "price": 8.935,
+    "_rowid": 68
+  },
+  {
+    "vector": [
+      8.0538,
+      9.8225
+    ],
+    "item": "bar",
+    "price": 12.3301,
+    "_rowid": 69
+  },
+  {
+    "vector": [
+      2.4131,
+      4.109
+    ],
+    "item": "foo",
+    "price": 3.8929,
+    "_rowid": 70
+  },
+  {
+    "vector": [
+      4.1184,
+      0.5696
+    ],
+    "item": "bar",
+    "price": 16.4524,
+    "_rowid": 71
+  },
+  {
+    "vector": [
+      6.5061,
+      9.1321
+    ],
+    "item": "foo",
+    "price": 3.5768,
+    "_rowid": 72
+  },
+  {
+    "vector": [
+      5.658,
+      9.5708
+    ],
+    "item": "bar",
+    "price": 16.2191,
+    "_rowid": 73
+  },
+  {
+    "vector": [
+      2.2894,
+      5.4555
+    ],
+    "item": "foo",
+    "price": 6.6224,
+    "_rowid": 74
+  },
+  {
+    "vector": [
+      4.2889,
+      1.7384
+    ],
+    "item": "bar",
+    "price": 5.6324,
+    "_rowid": 75
+  },
+  {
+    "vector": [
+      8.5716,
+      3.1576
+    ],
+    "item": "foo",
+    "price": 1.5579,
+    "_rowid": 76
+  },
+  {
+    "vector": [
+      8.9783,
+      1.1944
+    ],
+    "item": "bar",
+    "price": 19.7016,
+    "_rowid": 77
+  },
+  {
+    "vector": [
+      8.8667,
+      6.8104
+    ],
+    "item": "foo",
+    "price": 2.117,
+    "_rowid": 78
+  },
+  {
+    "vector": [
+      2.6409,
+      1.3105
+    ],
+    "item": "bar",
+    "price": 18.5745,
+    "_rowid": 79
+  },
+  {
+    "vector": [
+      1.0706,
+      9.2633
+    ],
+    "item": "foo",
+    "price": 2.3986,
+    "_rowid": 80
+  },
+  {
+    "vector": [
+      2.9548,
+      0.2095
+    ],
+    "item": "bar",
+    "price": 14.6551,
+    "_rowid": 81
+  },
+  {
+    "vector": [
+      5.1671,
+      9.1772
+    ],
+    "item": "foo",
+    "price": 7.4989,
+    "_rowid": 82
+  },
+  {
+    "vector": [
+      3.1915,
+      7.8369
+    ],
+    "item": "bar",
+    "price": 15.0721,
+    "_rowid": 83
+  },
+  {
+    "vector": [
+      4.8611,
+      2.1375
+    ],
+    "item": "foo",
+    "price": 9.9506,
+    "_rowid": 84
+  },
+  {
+    "vector": [
+      1.9949,
+      7.8496
+    ],
+    "item": "bar",
+    "price": 2.579,
+    "_rowid": 85
+  },
+  {
+    "vector": [
+      9.391,
+      6.8754
+    ],
+    "item": "foo",
+    "price": 6.9553,
+    "_rowid": 86
+  },
+  {
+    "vector": [
+      2.917,
+      8.6565
+    ],
+    "item": "bar",
+    "price": 17.1741,
+    "_rowid": 87
+  },
+  {
+    "vector": [
+      2.0202,
+      7.7835
+    ],
+    "item": "foo",
+    "price": 9.3678,
+    "_rowid": 88
+  },
+  {
+    "vector": [
+      3.9607,
+      6.3545
+    ],
+    "item": "bar",
+    "price": 6.4298,
+    "_rowid": 89
+  },
+  {
+    "vector": [
+      3.6157,
+      5.7214
+    ],
+    "item": "foo",
+    "price": 1.4357,
+    "_rowid": 90
+  },
+  {
+    "vector": [
+      4.7516,
+      2.0576
+    ],
+    "item": "bar",
+    "price": 19.3092,
+    "_rowid": 91
+  },
+  {
+    "vector": [
+      7.4098,
+      8.716
+    ],
+    "item": "foo",
+    "price": 6.0858,
+    "_rowid": 92
+  },
+  {
+    "vector": [
+      8.1851,
+      5.8326
+    ],
+    "item": "bar",
+    "price": 11.5995,
+    "_rowid": 93
+  },
+  {
+    "vector": [
+      6.3779,
+      9.5571
+    ],
+    "item": "foo",
+    "price": 5.0434,
+    "_rowid": 94
+  },
+  {
+    "vector": [
+      0.8462,
+      7.2712
+    ],
+    "item": "bar",
+    "price": 0.4819,
+    "_rowid": 95
+  },
+  {
+    "vector": [
+      1.1294,
+      4.0927
+    ],
+    "item": "foo",
+    "price": 6.1279,
+    "_rowid": 96
+  },
+  {
+    "vector": [
+      6.3921,
+      3.5611
+    ],
+    "item": "bar",
+    "price": 2.7722,
+    "_rowid": 97
+  },
+  {
+    "vector": [
+      0.6726,
+      5.1101
+    ],
+    "item": "foo",
+    "price": 7.065,
+    "_rowid": 98
+  },
+  {
+    "vector": [
+      6.4914,
+      3.2684
+    ],
+    "item": "bar",
+    "price": 5.9985,
+    "_rowid": 99
+  },
+  {
+    "vector": [
+      6.9053,
+      9.3989
+    ],
+    "item": "foo",
+    "price": 0.7994,
+    "_rowid": 100
+  },
+  {
+    "vector": [
+      5.8731,
+      1.9358
+    ],
+    "item": "bar",
+    "price": 17.0165,
+    "_rowid": 101
+  },
+  {
+    "vector": [
+      9.4602,
+      7.0923
+    ],
+    "item": "foo",
+    "price": 7.8739,
+    "_rowid": 102
+  },
+  {
+    "vector": [
+      1.0758,
+      4.9648
+    ],
+    "item": "bar",
+    "price": 12.8802,
+    "_rowid": 103
+  },
+  {
+    "vector": [
+      7.7288,
+      4.5002
+    ],
+    "item": "foo",
+    "price": 7.9801,
+    "_rowid": 104
+  },
+  {
+    "vector": [
+      1.8271,
+      8.2047
+    ],
+    "item": "bar",
+    "price": 14.469,
+    "_rowid": 105
+  },
+  {
+    "vector": [
+      3.9581,
+      3.7232
+    ],
+    "item": "foo",
+    "price": 5.7607,
+    "_rowid": 106
+  },
+  {
+    "vector": [
+      6.1842,
+      2.5113
+    ],
+    "item": "bar",
+    "price": 1.1697,
+    "_rowid": 107
+  },
+  {
+    "vector": [
+      0.6533,
+      5.9584
+    ],
+    "item": "foo",
+    "price": 4.7097,
+    "_rowid": 108
+  },
+  {
+    "vector": [
+      3.9622,
+      6.8958
+    ],
+    "item": "bar",
+    "price": 5.1933,
+    "_rowid": 109
+  },
+  {
+    "vector": [
+      7.3149,
+      0.4851
+    ],
+    "item": "foo",
+    "price": 4.286,
+    "_rowid": 110
+  },
+  {
+    "vector": [
+      8.0241,
+      4.7065
+    ],
+    "item": "bar",
+    "price": 8.5381,
+    "_rowid": 111
+  },
+  {
+    "vector": [
+      7.7175,
+      1.27
+    ],
+    "item": "foo",
+    "price": 6.3412,
+    "_rowid": 112
+  },
+  {
+    "vector": [
+      9.8432,
+      5.5035
+    ],
+    "item": "bar",
+    "price": 8.803,
+    "_rowid": 113
+  },
+  {
+    "vector": [
+      4.32,
+      8.2812
+    ],
+    "item": "foo",
+    "price": 7.8409,
+    "_rowid": 114
+  },
+  {
+    "vector": [
+      8.2753,
+      6.4241
+    ],
+    "item": "bar",
+    "price": 3.3739,
+    "_rowid": 115
+  },
+  {
+    "vector": [
+      5.8155,
+      3.4715
+    ],
+    "item": "foo",
+    "price": 1.5781,
+    "_rowid": 116
+  },
+  {
+    "vector": [
+      4.1106,
+      0.9211
+    ],
+    "item": "bar",
+    "price": 5.3508,
+    "_rowid": 117
+  },
+  {
+    "vector": [
+      7.0408,
+      5.3699
+    ],
+    "item": "foo",
+    "price": 1.4535,
+    "_rowid": 118
+  },
+  {
+    "vector": [
+      6.1093,
+      7.8288
+    ],
+    "item": "bar",
+    "price": 15.4266,
+    "_rowid": 119
+  },
+  {
+    "vector": [
+      8.0385,
+      9.7412
+    ],
+    "item": "foo",
+    "price": 7.5285,
+    "_rowid": 120
+  },
+  {
+    "vector": [
+      3.4321,
+      6.822
+    ],
+    "item": "bar",
+    "price": 15.6546,
+    "_rowid": 121
+  },
+  {
+    "vector": [
+      2.109,
+      1.938
+    ],
+    "item": "foo",
+    "price": 9.0243,
+    "_rowid": 122
+  },
+  {
+    "vector": [
+      6.4081,
+      5.7901
+    ],
+    "item": "bar",
+    "price": 13.2996,
+    "_rowid": 123
+  },
+  {
+    "vector": [
+      9.3397,
+      8.1074
+    ],
+    "item": "foo",
+    "price": 7.2246,
+    "_rowid": 124
+  },
+  {
+    "vector": [
+      2.0221,
+      6.5514
+    ],
+    "item": "bar",
+    "price": 6.2698,
+    "_rowid": 125
+  },
+  {
+    "vector": [
+      9.8819,
+      3.0246
+    ],
+    "item": "foo",
+    "price": 9.4956,
+    "_rowid": 126
+  },
+  {
+    "vector": [
+      7.507,
+      9.6286
+    ],
+    "item": "bar",
+    "price": 3.9418,
+    "_rowid": 127
+  },
+  {
+    "vector": [
+      6.1926,
+      7.0158
+    ],
+    "item": "foo",
+    "price": 0.5829,
+    "_rowid": 128
+  },
+  {
+    "vector": [
+      1.5704,
+      5.8505
+    ],
+    "item": "bar",
+    "price": 4.4367,
+    "_rowid": 129
+  },
+  {
+    "vector": [
+      4.0987,
+      0.6084
+    ],
+    "item": "foo",
+    "price": 6.9267,
+    "_rowid": 130
+  },
+  {
+    "vector": [
+      6.2836,
+      3.8397
+    ],
+    "item": "bar",
+    "price": 1.4813,
+    "_rowid": 131
+  },
+  {
+    "vector": [
+      0.8132,
+      3.5394
+    ],
+    "item": "foo",
+    "price": 9.1816,
+    "_rowid": 132
+  },
+  {
+    "vector": [
+      7.9969,
+      1.3587
+    ],
+    "item": "bar",
+    "price": 12.15,
+    "_rowid": 133
+  },
+  {
+    "vector": [
+      5.643,
+      7.9003
+    ],
+    "item": "foo",
+    "price": 1.9775,
+    "_rowid": 134
+  },
+  {
+    "vector": [
+      5.8166,
+      9.6662
+    ],
+    "item": "bar",
+    "price": 3.887,
+    "_rowid": 135
+  },
+  {
+    "vector": [
+      8.5469,
+      9.0202
+    ],
+    "item": "foo",
+    "price": 7.3453,
+    "_rowid": 136
+  },
+  {
+    "vector": [
+      3.6812,
+      2.0094
+    ],
+    "item": "bar",
+    "price": 7.4651,
+    "_rowid": 137
+  },
+  {
+    "vector": [
+      5.9534,
+      1.0881
+    ],
+    "item": "foo",
+    "price": 1.8154,
+    "_rowid": 138
+  },
+  {
+    "vector": [
+      8.5746,
+      0.3631
+    ],
+    "item": "bar",
+    "price": 11.2145,
+    "_rowid": 139
+  },
+  {
+    "vector": [
+      6.3927,
+      1.1993
+    ],
+    "item": "foo",
+    "price": 5.0757,
+    "_rowid": 140
+  },
+  {
+    "vector": [
+      7.9736,
+      7.9525
+    ],
+    "item": "bar",
+    "price": 4.8014,
+    "_rowid": 141
+  },
+  {
+    "vector": [
+      4.5625,
+      4.6011
+    ],
+    "item": "foo",
+    "price": 9.1453,
+    "_rowid": 142
+  },
+  {
+    "vector": [
+      1.9809,
+      2.7592
+    ],
+    "item": "bar",
+    "price": 0.0541,
+    "_rowid": 143
+  },
+  {
+    "vector": [
+      9.7796,
+      4.9156
+    ],
+    "item": "foo",
+    "price": 1.3811,
+    "_rowid": 144
+  },
+  {
+    "vector": [
+      8.0248,
+      1.3058
+    ],
+    "item": "bar",
+    "price": 13.2381,
+    "_rowid": 145
+  },
+  {
+    "vector": [
+      2.0626,
+      9.7104
+    ],
+    "item": "foo",
+    "price": 6.4856,
+    "_rowid": 146
+  },
+  {
+    "vector": [
+      1.841,
+      1.833
+    ],
+    "item": "bar",
+    "price": 18.4084,
+    "_rowid": 147
+  },
+  {
+    "vector": [
+      8.6712,
+      6.1742
+    ],
+    "item": "foo",
+    "price": 6.0577,
+    "_rowid": 148
+  },
+  {
+    "vector": [
+      6.4038,
+      0.8607
+    ],
+    "item": "bar",
+    "price": 18.2774,
+    "_rowid": 149
+  },
+  {
+    "vector": [
+      1.2124,
+      0.3381
+    ],
+    "item": "foo",
+    "price": 6.13,
+    "_rowid": 150
+  },
+  {
+    "vector": [
+      8.2084,
+      9.747
+    ],
+    "item": "bar",
+    "price": 17.8753,
+    "_rowid": 151
+  },
+  {
+    "vector": [
+      5.3836,
+      6.6912
+    ],
+    "item": "foo",
+    "price": 8.7638,
+    "_rowid": 152
+  },
+  {
+    "vector": [
+      1.597,
+      7.3456
+    ],
+    "item": "bar",
+    "price": 19.4177,
+    "_rowid": 153
+  },
+  {
+    "vector": [
+      7.7826,
+      7.6536
+    ],
+    "item": "foo",
+    "price": 5.5268,
+    "_rowid": 154
+  },
+  {
+    "vector": [
+      4.7797,
+      3.2761
+    ],
+    "item": "bar",
+    "price": 15.0861,
+    "_rowid": 155
+  },
+  {
+    "vector": [
+      9.3914,
+      1.7043
+    ],
+    "item": "foo",
+    "price": 5.1933,
+    "_rowid": 156
+  },
+  {
+    "vector": [
+      3.1512,
+      4.3069
+    ],
+    "item": "bar",
+    "price": 0.4705,
+    "_rowid": 157
+  },
+  {
+    "vector": [
+      2.7784,
+      8.0892
+    ],
+    "item": "foo",
+    "price": 6.011,
+    "_rowid": 158
+  },
+  {
+    "vector": [
+      5.9286,
+      6.5438
+    ],
+    "item": "bar",
+    "price": 5.5178,
+    "_rowid": 159
+  },
+  {
+    "vector": [
+      7.1512,
+      7.5736
+    ],
+    "item": "foo",
+    "price": 5.7973,
+    "_rowid": 160
+  },
+  {
+    "vector": [
+      1.7928,
+      6.2806
+    ],
+    "item": "bar",
+    "price": 11.9655,
+    "_rowid": 161
+  },
+  {
+    "vector": [
+      1.8914,
+      4.6744
+    ],
+    "item": "foo",
+    "price": 2.6876,
+    "_rowid": 162
+  },
+  {
+    "vector": [
+      6.0896,
+      6.8841
+    ],
+    "item": "bar",
+    "price": 18.7681,
+    "_rowid": 163
+  },
+  {
+    "vector": [
+      1.6196,
+      2.9217
+    ],
+    "item": "foo",
+    "price": 8.3618,
+    "_rowid": 164
+  },
+  {
+    "vector": [
+      1.3839,
+      9.5765
+    ],
+    "item": "bar",
+    "price": 8.5469,
+    "_rowid": 165
+  },
+  {
+    "vector": [
+      0.7004,
+      0.3783
+    ],
+    "item": "foo",
+    "price": 6.9325,
+    "_rowid": 166
+  },
+  {
+    "vector": [
+      1.0885,
+      4.0347
+    ],
+    "item": "bar",
+    "price": 10.515,
+    "_rowid": 167
+  },
+  {
+    "vector": [
+      7.0495,
+      6.6083
+    ],
+    "item": "foo",
+    "price": 6.8818,
+    "_rowid": 168
+  },
+  {
+    "vector": [
+      9.6781,
+      2.7739
+    ],
+    "item": "bar",
+    "price": 17.0704,
+    "_rowid": 169
+  },
+  {
+    "vector": [
+      4.5077,
+      7.5981
+    ],
+    "item": "foo",
+    "price": 5.3918,
+    "_rowid": 170
+  },
+  {
+    "vector": [
+      0.2381,
+      7.3595
+    ],
+    "item": "bar",
+    "price": 0.2622,
+    "_rowid": 171
+  },
+  {
+    "vector": [
+      1.2675,
+      0.1348
+    ],
+    "item": "foo",
+    "price": 8.4599,
+    "_rowid": 172
+  },
+  {
+    "vector": [
+      1.6882,
+      9.1613
+    ],
+    "item": "bar",
+    "price": 4.5839,
+    "_rowid": 173
+  },
+  {
+    "vector": [
+      8.4469,
+      0.2179
+    ],
+    "item": "foo",
+    "price": 3.4176,
+    "_rowid": 174
+  },
+  {
+    "vector": [
+      0.6605,
+      8.9661
+    ],
+    "item": "bar",
+    "price": 11.7749,
+    "_rowid": 175
+  },
+  {
+    "vector": [
+      9.6394,
+      6.696
+    ],
+    "item": "foo",
+    "price": 4.1782,
+    "_rowid": 176
+  },
+  {
+    "vector": [
+      2.6593,
+      5.9077
+    ],
+    "item": "bar",
+    "price": 19.1152,
+    "_rowid": 177
+  },
+  {
+    "vector": [
+      3.431,
+      3.2644
+    ],
+    "item": "foo",
+    "price": 0.4226,
+    "_rowid": 178
+  },
+  {
+    "vector": [
+      3.3473,
+      6.9783
+    ],
+    "item": "bar",
+    "price": 4.9371,
+    "_rowid": 179
+  },
+  {
+    "vector": [
+      3.3737,
+      6.8691
+    ],
+    "item": "foo",
+    "price": 1.429,
+    "_rowid": 180
+  },
+  {
+    "vector": [
+      3.7057,
+      8.8715
+    ],
+    "item": "bar",
+    "price": 11.9805,
+    "_rowid": 181
+  },
+  {
+    "vector": [
+      7.9944,
+      1.3719
+    ],
+    "item": "foo",
+    "price": 8.4387,
+    "_rowid": 182
+  },
+  {
+    "vector": [
+      7.6728,
+      3.9708
+    ],
+    "item": "bar",
+    "price": 2.6139,
+    "_rowid": 183
+  },
+  {
+    "vector": [
+      1.8813,
+      8.9768
+    ],
+    "item": "foo",
+    "price": 4.0819,
+    "_rowid": 184
+  },
+  {
+    "vector": [
+      6.7585,
+      7.4214
+    ],
+    "item": "bar",
+    "price": 3.3621,
+    "_rowid": 185
+  },
+  {
+    "vector": [
+      3.0095,
+      2.5389
+    ],
+    "item": "foo",
+    "price": 3.0033,
+    "_rowid": 186
+  },
+  {
+    "vector": [
+      6.9227,
+      1.7156
+    ],
+    "item": "bar",
+    "price": 13.924,
+    "_rowid": 187
+  },
+  {
+    "vector": [
+      3.0048,
+      6.723
+    ],
+    "item": "foo",
+    "price": 1.3189,
+    "_rowid": 188
+  },
+  {
+    "vector": [
+      3.6662,
+      6.74
+    ],
+    "item": "bar",
+    "price": 17.426,
+    "_rowid": 189
+  },
+  {
+    "vector": [
+      6.7688,
+      7.375
+    ],
+    "item": "foo",
+    "price": 1.2025,
+    "_rowid": 190
+  },
+  {
+    "vector": [
+      1.9884,
+      3.9751
+    ],
+    "item": "bar",
+    "price": 2.206,
+    "_rowid": 191
+  },
+  {
+    "vector": [
+      3.6204,
+      4.4535
+    ],
+    "item": "foo",
+    "price": 6.7748,
+    "_rowid": 192
+  },
+  {
+    "vector": [
+      0.9209,
+      1.3254
+    ],
+    "item": "bar",
+    "price": 12.7689,
+    "_rowid": 193
+  },
+  {
+    "vector": [
+      0.9977,
+      2.1232
+    ],
+    "item": "foo",
+    "price": 9.9933,
+    "_rowid": 194
+  },
+  {
+    "vector": [
+      3.4987,
+      8.0581
+    ],
+    "item": "bar",
+    "price": 9.4591,
+    "_rowid": 195
+  },
+  {
+    "vector": [
+      6.8871,
+      7.7952
+    ],
+    "item": "foo",
+    "price": 8.1716,
+    "_rowid": 196
+  },
+  {
+    "vector": [
+      1.6985,
+      4.0113
+    ],
+    "item": "bar",
+    "price": 3.2817,
+    "_rowid": 197
+  },
+  {
+    "vector": [
+      6.9413,
+      3.0799
+    ],
+    "item": "foo",
+    "price": 7.9219,
+    "_rowid": 198
+  },
+  {
+    "vector": [
+      4.8929,
+      4.1199
+    ],
+    "item": "bar",
+    "price": 14.0065,
+    "_rowid": 199
+  }
+]
