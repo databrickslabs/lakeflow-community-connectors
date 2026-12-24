@@ -145,13 +145,12 @@ maps each REST resource to one Spark table as follows:
 
 | Object Name | Description | Primary Endpoint | Ingestion Type |
 |---|---|---|---|
-| `workspaces` | Workspaces ("groups") in the tenant — the container for semantic models | `GET /v1.0/myorg/admin/groups` (tenant-wide; falls back to `GET /v1.0/myorg/groups` for delegated/non-admin auth) | `snapshot` |
-| `datasets` | Semantic models (datasets), one row per dataset, across all workspaces | `GET /v1.0/myorg/admin/datasets` (tenant-wide; falls back to per-workspace `GET /v1.0/myorg/groups/{groupId}/datasets`) | `snapshot` |
+| `workspaces` | Workspaces ("groups") in the tenant — the container for semantic models | `GET /v1.0/myorg/admin/groups` (tenant-wide; `GET /v1.0/myorg/groups` with `use_admin_api=false`) | `snapshot` |
+| `datasets` | Semantic models (datasets), one row per dataset, across all workspaces | `GET /v1.0/myorg/admin/datasets` (tenant-wide; per-workspace `GET /v1.0/myorg/groups/{groupId}/datasets` with `use_admin_api=false`) | `snapshot` |
 | `dataset_tables` | Tables defined inside each semantic model (from the metadata scanner) | `POST /v1.0/myorg/admin/workspaces/getInfo` → `GET .../scanStatus/{scanId}` → `GET .../scanResult/{scanId}` | `snapshot` |
 | `dataset_columns` | Columns defined inside each semantic model table (from the metadata scanner) | same scanner workflow as above (nested under `datasets[].tables[].columns[]`) | `snapshot` |
 | `dataset_measures` | DAX measures defined inside each semantic model table (from the metadata scanner) | same scanner workflow as above (nested under `datasets[].tables[].measures[]`) | `snapshot` |
-| `dataset_relationships` | Relationships between tables within a semantic model (from the metadata scanner) | same scanner workflow as above (nested under `datasets[].relationships[]`) | `snapshot` |
-| `dataset_refresh_history` | Refresh run history for a semantic model (scheduled + on-demand + API-triggered) | `GET /v1.0/myorg/groups/{groupId}/datasets/{datasetId}/refreshes` | `append` |
+| `dataset_refresh_history` | Refresh run history for a semantic model (scheduled + on-demand + API-triggered) | `GET /v1.0/myorg/groups/{groupId}/datasets/{datasetId}/refreshes` | `cdc` |
 
 **Connector scope / how objects relate**:
 - `workspaces` is the top-level container. A workspace has zero or more `datasets`.
@@ -159,14 +158,12 @@ maps each REST resource to one Spark table as follows:
   no workspace membership required) or, if the service principal is not enabled for
   Admin APIs, per-workspace via the non-admin API (requires the service principal to
   be a workspace Member for every workspace it should see).
-- `dataset_tables`, `dataset_columns`, `dataset_measures`, and
-  `dataset_relationships` are **not** separate REST endpoints — Power BI has no
+- `dataset_tables`, `dataset_columns` and `dataset_measures` are **not** separate REST endpoints — Power BI has no
   `GET .../tables` or `GET .../columns` endpoint. They are all extracted from the
   single **Admin metadata scan** ("Scanner API") response
   (`admin/workspaces/scanResult/{scanId}`), which returns, per workspace, a nested
-  `datasets[]` array containing `tables[]`, each with `columns[]`, `measures[]`, and
-  the dataset-level `relationships[]`. The connector flattens this nested JSON into
-  four separate tabular objects, each carrying `workspace_id` and `dataset_id`
+  `datasets[]` array containing `tables[]`, each with `columns[]` and `measures[]`.
+  The connector flattens this nested JSON into three separate tabular objects, each carrying `workspace_id` and `dataset_id`
   (and `table_name` where applicable) as connector-derived foreign keys.
 - `dataset_refresh_history` is scoped to (`workspaceId`, `datasetId`) and is fetched
   per dataset directly (no scanner step needed) via the standard non-admin refreshes
@@ -183,7 +180,7 @@ maps each REST resource to one Spark table as follows:
 **Source endpoint (recommended, tenant-wide)**:
 `GET https://api.powerbi.com/v1.0/myorg/admin/groups?$top={n}&$expand=datasets`
 
-**Fallback (delegated / membership-scoped)**:
+**With `use_admin_api=false` (membership-scoped)**:
 `GET https://api.powerbi.com/v1.0/myorg/groups`
 
 **Key behavior**:
@@ -241,7 +238,7 @@ maps each REST resource to one Spark table as follows:
 **Source endpoint (recommended, tenant-wide)**:
 `GET https://api.powerbi.com/v1.0/myorg/admin/datasets?$top={n}&$skip={n}`
 
-**Fallback (delegated / membership-scoped, per workspace)**:
+**With `use_admin_api=false` (membership-scoped, per workspace)**:
 `GET https://api.powerbi.com/v1.0/myorg/groups/{groupId}/datasets`
 
 **Key behavior**:
@@ -302,7 +299,7 @@ maps each REST resource to one Spark table as follows:
 
 **Primary key**: `id` (unique per tenant; join key to `workspaces.id` is `workspaceId`)
 
-### `dataset_tables`, `dataset_columns`, `dataset_measures`, `dataset_relationships` (Metadata Scanner)
+### `dataset_tables`, `dataset_columns`, `dataset_measures` (Metadata Scanner)
 
 **Source endpoint** — a 3-call async workflow (the "Scanner API"):
 
@@ -342,7 +339,7 @@ maps each REST resource to one Spark table as follows:
   ≤100 and issue multiple scan requests (respecting the 16-simultaneous-request and
   500/hour caps).
 - No incremental cursor for schema; each connector run re-scans and re-derives a
-  full snapshot of tables/columns/measures/relationships.
+  full snapshot of tables/columns/measures.
 
 **Nested response shape** (relevant subset, per workspace → per dataset):
 
@@ -426,38 +423,10 @@ maps each REST resource to one Spark table as follows:
 | `formatString` | string or null | Display format string. |
 | `isHidden` | boolean or null | Whether hidden in the model. |
 
-**`dataset_relationships` schema (connector view)**:
-
-> The Microsoft Learn schema reference documents `relationships` as an array on the
-> dataset object, but (as of this research) does not publish a per-field table for
-> the relationship object shape the way it does for `Table`/`Column`/`Measure`.
-> `TBD:` exact field names for relationship cardinality/cross-filter-direction were
-> not found in the official reference; empirically (community write-ups) the object
-> commonly includes `name`, `fromTable`, `fromColumn`, `toTable`, `toColumn`,
-> `crossFilteringBehavior`, and `isActive`. **Verify against a live scan result
-> during implementation** and adjust column list accordingly — do not hard-code
-> the community-sourced field names below without confirming against a real
-> response.
-
-| Column Name | Type | Description |
-|---|---|---|
-| `workspace_id` | string (connector-derived) | Owning workspace ID. |
-| `dataset_id` | string (connector-derived) | Owning dataset ID. |
-| `name` | string or null | Relationship name/ID, if present. |
-| `fromTable` | string | `TBD:` unconfirmed field name — table on the "many"/from side. |
-| `fromColumn` | string | `TBD:` unconfirmed field name — column on the "many"/from side. |
-| `toTable` | string | `TBD:` unconfirmed field name — table on the "one"/to side. |
-| `toColumn` | string | `TBD:` unconfirmed field name — column on the "one"/to side. |
-| `isActive` | boolean or null | `TBD:` unconfirmed — whether the relationship is active. |
-| `crossFilteringBehavior` | string or null | `TBD:` unconfirmed — e.g. `OneDirection`, `BothDirections`. |
-
 **Primary keys**:
 - `dataset_tables`: (`dataset_id`, `name`)
 - `dataset_columns`: (`dataset_id`, `table_name`, `name`)
 - `dataset_measures`: (`dataset_id`, `table_name`, `name`)
-- `dataset_relationships`: no natural key confirmed; connector should synthesize one,
-  e.g. hash of (`dataset_id`, `fromTable`, `fromColumn`, `toTable`, `toColumn`), until
-  the real field names are verified.
 
 ### `dataset_refresh_history` object
 
@@ -469,7 +438,8 @@ maps each REST resource to one Spark table as follows:
   `$top` is the only query parameter — there is no `$skip` or continuation token, so
   entries older than the `$top` most recent cannot be requested. The connector
   retries once with `$top=1000` when the oldest returned entry is still newer than
-  its cursor, then logs a warning naming the dataset if the gap remains.
+  its cursor, then logs a warning naming the dataset and holds that
+  dataset's cursor if the gap remains.
 - OneDrive-triggered refreshes are excluded from the response.
 - Caller needs **write** access on the dataset (service principal as workspace
   Member or Admin satisfies this).
@@ -535,7 +505,6 @@ per-object above. Summary:
 | `dataset_tables` | (`dataset_id`, `name`) |
 | `dataset_columns` | (`dataset_id`, `table_name`, `name`) |
 | `dataset_measures` | (`dataset_id`, `table_name`, `name`) |
-| `dataset_relationships` | synthesized (see Known Quirks — unconfirmed native key) |
 | `dataset_refresh_history` | (`dataset_id`, `requestId`) |
 
 ## **Object's ingestion type**
@@ -547,7 +516,6 @@ per-object above. Summary:
 | `dataset_tables` | `snapshot` | Derived from a full metadata re-scan each run; no per-table change tracking exists in the API. |
 | `dataset_columns` | `snapshot` | Same as above — full re-scan. |
 | `dataset_measures` | `snapshot` | Same as above — full re-scan. |
-| `dataset_relationships` | `snapshot` | Same as above — full re-scan. |
 | `dataset_refresh_history` | `cdc` | Each refresh run is uniquely identified (`requestId`) and timestamped (`startTime`), but a run read while `Unknown` (in progress) changes later. The connector re-reads refreshes that started within `refresh_lookback_hours` (default 24) before the cursor and merges on `(dataset_id, requestId)`, sequenced by the connector-added `ingestion_timestamp` — see Known Quirks. |
 
 No object supports `cdc_with_deletes`, and only `dataset_refresh_history` is `cdc`:
@@ -566,11 +534,10 @@ rows. Retrieval patterns:
 1. **`workspaces` / `datasets`** — simple paginated `GET` list calls (OData
    `$top`/`$skip`, or, for the Admin API, mandatory `$top` with `$skip` to page past
    5000). No request body. Full snapshot each run.
-2. **`dataset_tables` / `dataset_columns` / `dataset_measures` /
-   `dataset_relationships`** — the 3-step async **Scanner API** workflow
+2. **`dataset_tables` / `dataset_columns` / `dataset_measures`** — the 3-step async **Scanner API** workflow
    (`POST getInfo` → poll `GET scanStatus` → `GET scanResult`), batched over ≤100
-   workspace IDs per call. This is the only way to retrieve table/column/measure/
-   relationship-level metadata; there is no synchronous equivalent.
+   workspace IDs per call. This is the only way to retrieve table/column/measure-level
+   metadata; there is no synchronous equivalent.
 3. **`dataset_refresh_history`** — simple `GET .../refreshes?$top=n` per dataset;
    iterate over all `(workspaceId, datasetId)` pairs discovered from `datasets`.
 
@@ -679,18 +646,13 @@ response):
   APIs" — document this as a setup prerequisite, not something the connector can
   self-serve.
 - **Async scanner workflow**: `dataset_tables`/`dataset_columns`/
-  `dataset_measures`/`dataset_relationships` require a 3-call poll loop
+  `dataset_measures` require a 3-call poll loop
   (`getInfo` → `scanStatus` → `scanResult`) rather than a single synchronous GET.
   The connector must implement polling with backoff and a reasonable timeout (the
   scan can take from seconds up to a few minutes for large workspaces).
-- **`relationships` field shape unconfirmed**: the official Microsoft Learn schema
-  reference lists `relationships: []` on the dataset object but — unlike `Table`,
-  `Column`, and `Measure` — does not publish a `Relationship` object definition with
-  field names. Implementers **must** trigger a real scan against a test tenant
-  during implementation to confirm the actual field names before finalizing the
-  `dataset_relationships` schema; the field names in this doc are a best-effort
-  placeholder based on common community write-ups, not verified against the
-  official reference.
+- **Relationships are not ingested**: Microsoft Learn lists `relationships: []` on the
+  scanned dataset object but publishes no field definitions for it, so the connector
+  has no table for them.
 - **Metadata-scanning tenant settings must be explicitly enabled** or
   `datasetSchema=true`/`datasetExpressions=true` silently return no schema data
   (with `schemaMayNotBeUpToDate`/`schemaRetrievalError` flags on the dataset row) —

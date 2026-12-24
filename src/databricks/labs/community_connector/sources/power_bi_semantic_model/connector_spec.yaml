@@ -96,8 +96,9 @@ connection:
       type: string
       required: false
       description: >
-        Base URL for the Power BI REST API. Override if using a custom
-        instance or a non-production cloud (e.g., a government cloud).
+        Base URL for the Power BI REST API. Sovereign and government clouds
+        are not supported: the Entra ID login host and token scope are those
+        of the commercial cloud.
         Default: https://api.powerbi.com/v1.0/myorg
 
     - name: timeout_seconds
@@ -111,11 +112,12 @@ connection:
       type: bool
       required: false
       description: >
-        Whether to prefer the tenant-wide /admin endpoints when reading
-        workspaces and datasets. If "false", falls back to the workspace
-        membership-scoped endpoints. Admin endpoints are more efficient
-        but require the service principal to be enabled for the Power BI
-        Admin APIs by a tenant admin.
+        Whether to read workspaces and datasets from the tenant-wide /admin
+        endpoints. If "false", reads the membership-scoped endpoints, which
+        return only workspaces the caller is a member of. Admin endpoints
+        are more efficient but require the service principal to be enabled
+        for the Power BI Admin APIs by a tenant admin; without that the
+        read fails.
         Default: true.
 
 # ============================================================================

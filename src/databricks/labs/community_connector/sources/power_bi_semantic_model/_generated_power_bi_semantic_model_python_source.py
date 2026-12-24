@@ -708,8 +708,8 @@ def register_lakeflow_source(spark):
     DEFAULT_REFRESH_LOOKBACK_HOURS = 24
     DEFAULT_DATASETS_PER_PARTITION = 20
     DEFAULT_WORKSPACES_PER_PARTITION = 10
-    # Only used by the single-driver ``read_table`` path; partitioned reads are
-    # bounded by ``datasets_per_partition`` instead.
+    # ``dataset_refresh_history`` streaming: a micro-batch stops at the first
+    # dataset that reaches this many rows.
     DEFAULT_MAX_RECORDS_PER_BATCH = 1000
 
     # Documented hard caps on a single executeQueries response (100k rows / 1M
@@ -727,10 +727,8 @@ def register_lakeflow_source(spark):
     RETRIABLE_STATUS_CODES = (429, 500, 502, 503, 504)
     # 401/403 (after one token refresh) is an access denial. On an ``/admin/*``
     # call it means the service principal has not been enabled for the Power BI
-    # Admin APIs, which triggers the membership-scoped fallback.
+    # Admin APIs, which fails the read.
     ACCESS_DENIED_STATUS_CODES = (401, 403)
-
-    EPOCH_ISO = "1970-01-01T00:00:00.000Z"
 
     # ---------------------------------------------------------------------------
     # Tables
@@ -1099,9 +1097,9 @@ def register_lakeflow_source(spark):
     class PowerBiAdminAccessDenied(PowerBiAccessDenied):
         """Raised when an ``/admin/*`` call is rejected with 401/403.
 
-        Signals that the service principal has not been enabled for the Power BI
-        Admin APIs, which is the connector's cue to fall back to the
-        membership-scoped (non-admin) endpoints.
+        Signals that the caller has not been enabled for the Power BI Admin APIs.
+        Never handled by reading the membership-scoped endpoints instead: that
+        would shrink a snapshot and delete rows from the target.
         """
 
 
@@ -1140,6 +1138,11 @@ def register_lakeflow_source(spark):
             self.login_base = login_base.rstrip("/")
             self._access_token: str | None = None
             self._token_expiry: datetime | None = None
+            self._session: requests.Session | None = None
+
+        def __getstate__(self) -> dict:
+            """Leave the session out; each process opens its own connections."""
+            return {**self.__dict__, "_session": None}
 
         # -- auth ------------------------------------------------------------
 
@@ -1249,6 +1252,8 @@ def register_lakeflow_source(spark):
             backoff = INITIAL_BACKOFF_SECONDS
             attempt = 0
             reauthenticated = False
+            if self._session is None:
+                self._session = requests.Session()
 
             while True:
                 attempt += 1
@@ -1258,7 +1263,7 @@ def register_lakeflow_source(spark):
                     "Content-Type": "application/json",
                 }
                 try:
-                    resp = requests.request(
+                    resp = self._session.request(
                         method,
                         url,
                         params=params,
@@ -1294,7 +1299,9 @@ def register_lakeflow_source(spark):
                         f"Verify that 'Allow service principals to use Power BI APIs' "
                         f"is enabled for this app and that it can access this resource; "
                         f"for /admin endpoints, that the Admin API tenant settings are "
-                        f"on. Response: {resp.text[:300]}",
+                        f"on. To read 'workspaces' and 'datasets' for member workspaces "
+                        f"only, set 'use_admin_api' to 'false'. "
+                        f"Response: {resp.text[:300]}",
                         status_code=resp.status_code,
                     )
 
@@ -1321,13 +1328,19 @@ def register_lakeflow_source(spark):
 
 
     def _decode_json(resp: Any) -> dict:
-        """Return the response body as a dict; ``{}`` for empty bodies."""
+        """Return the response body as a dict; ``{}`` for empty bodies.
+
+        Raises ``PowerBiApiError`` when a non-empty body is not JSON, so it is
+        never mistaken for an empty result.
+        """
         if not resp.content:
             return {}
         try:
             body = resp.json()
         except ValueError:
-            return {}
+            raise PowerBiApiError(
+                f"{resp.url} returned status {resp.status_code} with a body that is not JSON."
+            ) from None
         return body if isinstance(body, dict) else {"value": body}
 
 
@@ -1337,8 +1350,13 @@ def register_lakeflow_source(spark):
 
 
     def utc_now_iso() -> str:
+        """The current time in the canonical cursor representation."""
+        return to_iso(datetime.now(timezone.utc))
+
+
+    def to_iso(value: datetime) -> str:
         """``2026-08-16T12:34:56.789Z`` — the canonical cursor representation."""
-        return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
     def parse_iso(value: str | None) -> datetime | None:
@@ -1364,12 +1382,15 @@ def register_lakeflow_source(spark):
     def parse_int_option(
         table_options: dict, key: str, default: int, minimum: int = 1, maximum: int | None = None
     ) -> int:
-        """Read an int table option, clamping it into ``[minimum, maximum]``."""
+        """Read an int option, clamping it into ``[minimum, maximum]``.
+
+        Raises ``ValueError`` naming the option when the value is not an integer.
+        """
         raw = table_options.get(key)
         try:
             value = int(raw) if raw is not None and raw != "" else default
         except (TypeError, ValueError):
-            value = default
+            raise ValueError(f"Option '{key}' must be an integer, got {raw!r}.") from None
         value = max(minimum, value)
         if maximum is not None:
             value = min(maximum, value)
@@ -1557,8 +1578,8 @@ def register_lakeflow_source(spark):
             password        Power BI user's password (user method)
 
         Optional connection options:
-            use_admin_api   "true" (default) to prefer the tenant-wide ``/admin``
-                            endpoints; "false" forces the membership-scoped ones.
+            use_admin_api   "true" (default) to read the tenant-wide ``/admin``
+                            endpoints; "false" to read the membership-scoped ones.
             base_url        Override the API root (default
                             ``https://api.powerbi.com/v1.0/myorg``)
             timeout_seconds Per-request timeout (default 60)
@@ -1577,14 +1598,15 @@ def register_lakeflow_source(spark):
             workspaces_per_partition
                                     Workspaces per ``datasets`` partition when the
                                     membership-scoped endpoints are used (default 10).
-            datasets_per_partition  Datasets per refresh-history partition (default 20).
+            datasets_per_partition  Datasets per refresh-history partition on batch
+                                    reads (default 20).
             top                     ``$top`` on the refreshes endpoint (default 60).
             refresh_lookback_hours  Re-read refreshes that started this many hours
                                     before the cursor, to pick up final status
                                     (default 24).
-            max_records_per_batch   Caps a single non-partitioned ``read_table``
-                                    micro-batch for ``dataset_refresh_history``.
-                                    Has no effect on partitioned reads.
+            max_records_per_batch   ``dataset_refresh_history`` only: a micro-batch
+                                    stops at the first dataset that reaches this
+                                    many rows (default 1000).
             scan_poll_seconds       Initial scanner poll interval (default 3, min 1).
             scan_timeout_seconds    Scanner poll timeout (default 600).
 
@@ -1641,6 +1663,8 @@ def register_lakeflow_source(spark):
             # large tenants to skip the enumeration entirely.
             self._workspace_ids_cache: list[str] | None = None
             self._dataset_pairs_cache: list[list[str]] | None = None
+            # Workspaces skipped while building _dataset_pairs_cache.
+            self._denied_workspaces: list[str] = []
 
             # Snapshot tables carry no cursor, so their offset is always {} and the
             # framework can't tell "already emitted this trigger" from "resuming a
@@ -1672,7 +1696,10 @@ def register_lakeflow_source(spark):
         # ------------------------------------------------------------------
 
         def is_partitioned(self, table_name: str) -> bool:
-            return table_name in SUPPORTED_TABLES
+            # Refresh history needs an offset that reflects what was read, which
+            # only the simple stream reader (read_table) offers. Batch reads still
+            # go through get_partitions.
+            return table_name in SUPPORTED_TABLES and table_name != DATASET_REFRESH_HISTORY
 
         def latest_offset(
             self,
@@ -1749,9 +1776,8 @@ def register_lakeflow_source(spark):
             if table_name != DATASET_REFRESH_HISTORY:
                 raise ValueError(f"No partitioning defined for table {table_name!r}")
 
-            # dataset_refresh_history — fan out over (workspace, dataset) pairs and
-            # carry the (since, until] bounds so each executor filters identically.
-            # ``since`` already includes the lookback window.
+            # dataset_refresh_history, batch reads only (see is_partitioned): fan
+            # out over (workspace, dataset) pairs with no lower bound.
             batch = parse_int_option(
                 table_options,
                 "datasets_per_partition",
@@ -1762,7 +1788,6 @@ def register_lakeflow_source(spark):
                 {
                     "kind": _KIND_REFRESHES,
                     "pairs": chunk,
-                    "since": self._refresh_window_start(start_cursor, table_options),
                     "until": end_cursor,
                 }
                 for chunk in chunked(self._list_dataset_pairs(table_options), batch)
@@ -1796,7 +1821,6 @@ def register_lakeflow_source(spark):
             elif kind == _KIND_REFRESHES:
                 yield from self._fetch_refreshes_for_pairs(
                     partition.get("pairs") or [],
-                    partition.get("since"),
                     partition.get("until") or self._init_time,
                     table_options,
                 )
@@ -1831,60 +1855,86 @@ def register_lakeflow_source(spark):
         def _read_refresh_history(
             self, start_offset: dict | None, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
-            """Read refresh history on the driver, resumable mid fan-out.
+            """Read refresh history dataset by dataset, tracking incomplete ones.
 
             The API has no ``since`` filter, so the (since - lookback, until] bound
-            is applied client-side on ``startTime``.  Batches are bounded by
-            *datasets*, never by truncating a dataset's response, so a dataset is
-            never half-read.
+            is applied client-side on ``startTime``. Batches are bounded by
+            *datasets*, never by truncating a dataset's response.
+
+            Offset fields:
+                cursor  Every dataset not in ``held`` is read up to here.
+                held    ``{id: cursor}`` for datasets (or whole workspaces) that
+                        were denied or came back with a gap. They keep their old
+                        cursor, so nothing is lost once they are readable again,
+                        while the other datasets move on.
+                until, after
+                        Only set between the batches of one pass: the pass's upper
+                        bound and the last dataset ID read. Datasets are read in ID
+                        order, so a restart resumes correctly even if the listing
+                        has changed.
             """
-            start_offset = start_offset or {}
-            since = start_offset.get("cursor")
-            try:
-                index = int(start_offset.get("dataset_index", 0) or 0)
-            except (TypeError, ValueError):
-                index = 0
+            offset = start_offset or {}
+            cursor = offset.get("cursor")
+            after = offset.get("after")
+            until = offset.get("until") or self._init_time
+            held = dict(offset.get("held") or {})
 
-            until = self._init_time
-            if index == 0 and since and not self._cursor_lt(since, until):
-                return iter([]), start_offset
+            if after is None and cursor and not self._cursor_lt(cursor, until):
+                return iter([]), offset
 
-            pairs = self._list_dataset_pairs(table_options)
+            pairs = sorted(self._list_dataset_pairs(table_options), key=lambda pair: pair[1])
+            if not pairs:
+                logger.warning(
+                    "dataset_refresh_history found no readable dataset, so nothing was "
+                    "read and the cursor was not moved. Add the caller as a Member or "
+                    "Admin of the workspaces, and check 'workspace_ids' and 'dataset_ids'."
+                )
+                return iter([]), offset
+
+            if after is None:
+                # A held workspace that lists again hands its cursor to its datasets.
+                for workspace_id, dataset_id in pairs:
+                    if workspace_id in held:
+                        held.setdefault(dataset_id, held[workspace_id])
+                for workspace_id in {pair[0] for pair in pairs}:
+                    held.pop(workspace_id, None)
+            for workspace_id in self._denied_workspaces:
+                held.setdefault(workspace_id, cursor)
+
             max_records = parse_int_option(
                 table_options,
                 "max_records_per_batch",
                 DEFAULT_MAX_RECORDS_PER_BATCH,
                 minimum=1,
             )
-            window_start = self._refresh_window_start(since, table_options)
-
             records: list[dict] = []
-            cursor_index = min(index, len(pairs))
-            first_index = cursor_index
             denied = 0
-            while cursor_index < len(pairs) and len(records) < max_records:
-                workspace_id, dataset_id = pairs[cursor_index]
-                rows = self._fetch_refreshes_or_skip(
-                    workspace_id, dataset_id, window_start, until, table_options
+            finished = True
+            for workspace_id, dataset_id in pairs:
+                if after is not None and dataset_id <= after:
+                    continue
+                if len(records) >= max_records:
+                    finished = False
+                    break
+                since = held.get(dataset_id, cursor)
+                result = self._fetch_refreshes_or_skip(
+                    workspace_id, dataset_id, since, until, table_options
                 )
-                if rows is None:
-                    denied += 1
+                rows, complete = result if result is not None else ([], False)
+                denied += result is None
+                records.extend(rows)
+                if complete:
+                    held.pop(dataset_id, None)
                 else:
-                    records.extend(rows)
-                cursor_index += 1
-            self._raise_if_all_denied(denied, cursor_index - first_index)
+                    held[dataset_id] = since
+                after = dataset_id
+            self._raise_if_all_denied(denied, len(pairs))
 
-            if cursor_index >= len(pairs):
-                end_offset = {"cursor": until, "dataset_index": 0}
-            else:
-                # Mid fan-out: keep the same window and resume at the next dataset.
-                end_offset = {
-                    "cursor": since or EPOCH_ISO,
-                    "dataset_index": cursor_index,
-                }
-
-            if start_offset and end_offset == start_offset:
-                return iter([]), start_offset
+            end_offset: dict[str, Any] = {"cursor": until}
+            if not finished:
+                end_offset = {"cursor": cursor, "until": until, "after": after}
+            if held:
+                end_offset["held"] = held
             return iter(records), end_offset
 
         # ------------------------------------------------------------------
@@ -1894,23 +1944,17 @@ def register_lakeflow_source(spark):
         def _fetch_workspaces(self, table_options: dict[str, str]) -> list[dict]:
             allow = set(parse_csv_option(table_options, "workspace_ids"))
 
-            rows: list[dict] | None = None
+            params: dict[str, str] = {}
             if self._use_admin(table_options):
-                params: dict[str, str] = {}
+                # A denial here must fail the read: this is a snapshot table, so
+                # reading only member workspaces instead would delete the others.
+                url = f"{self._base_url}/admin/groups"
                 workspace_filter = table_options.get("workspace_filter")
                 if workspace_filter:
                     params["$filter"] = workspace_filter
-                url = f"{self._base_url}/admin/groups"
-                try:
-                    rows = self._paginate_list(url, table_options, params)
-                except PowerBiAdminAccessDenied as exc:
-                    # Service principal not enabled for the Admin APIs — fall back
-                    # to the workspaces it has been added to as a member.
-                    self._warn_admin_fallback(url, exc, "/groups")
-                    rows = None
-
-            if rows is None:
-                rows = self._paginate_list(f"{self._base_url}/groups", table_options)
+            else:
+                url = f"{self._base_url}/groups"
+            rows = self._paginate_list(url, table_options, params)
 
             if allow:
                 rows = [row for row in rows if row.get("id") in allow]
@@ -1941,24 +1985,31 @@ def register_lakeflow_source(spark):
         # ------------------------------------------------------------------
 
         def _fetch_datasets_admin(self, table_options: dict[str, str]) -> list[dict]:
-            url = f"{self._base_url}/admin/datasets"
-            try:
-                rows = self._paginate_list(url, table_options)
-            except PowerBiAdminAccessDenied as exc:
-                self._warn_admin_fallback(url, exc, "/groups/{id}/datasets")
-                return self._datasets_for_workspaces(
-                    self._list_workspace_ids(table_options), table_options
-                )
+            rows = self._paginate_list(f"{self._base_url}/admin/datasets", table_options)
             return self._filter_datasets(rows, table_options)
 
         def _datasets_for_workspaces(
             self, workspace_ids: list[str], table_options: dict[str, str]
         ) -> list[dict]:
-            """Read datasets workspace by workspace, keeping the first row per ``id``."""
+            """Read datasets workspace by workspace, keeping the first row per ``id``.
+
+            A denied workspace fails the read. Skipping it, as refresh history
+            does, would delete its rows from this snapshot table.
+            """
             rows: list[dict] = []
             seen: set[str] = set()
             for workspace_id in workspace_ids:
-                for row in self._fetch_datasets_for_workspace(workspace_id, table_options):
+                try:
+                    fetched = self._fetch_datasets_for_workspace(workspace_id, table_options)
+                except PowerBiAccessDenied as exc:
+                    raise PowerBiAccessDenied(
+                        f"Listing the datasets of workspace {workspace_id} was denied, and "
+                        f"skipping it would delete its rows from the target. Give the "
+                        f"caller access, or set 'workspace_ids' without this workspace to "
+                        f"drop it. {exc}",
+                        status_code=exc.status_code,
+                    ) from exc
+                for row in fetched:
                     dataset_id = row.get("id")
                     if dataset_id in seen:
                         continue
@@ -1966,24 +2017,11 @@ def register_lakeflow_source(spark):
                     rows.append(row)
             return rows
 
-        @staticmethod
-        def _warn_admin_fallback(url: str, exc: PowerBiAccessDenied, fallback: str) -> None:
-            logger.warning(
-                "Power BI Admin API call %s was denied with status %s; falling back to "
-                "the membership-scoped %s endpoint. Only workspaces the caller is a "
-                "member of will be read, so snapshot rows for other workspaces will be "
-                "removed from the target table.",
-                url,
-                exc.status_code,
-                fallback,
-            )
-
         def _fetch_datasets_for_workspace(
             self, workspace_id: str, table_options: dict[str, str]
         ) -> list[dict]:
-            body = self._client.get(f"{self._base_url}/groups/{workspace_id}/datasets")
             rows = []
-            for raw in body.get("value") or []:
+            for raw in self._get_list(f"{self._base_url}/groups/{workspace_id}/datasets"):
                 row = dict(raw)
                 # The non-admin endpoint does not echo the workspace back.
                 row.setdefault("workspaceId", workspace_id)
@@ -2014,7 +2052,8 @@ def register_lakeflow_source(spark):
             ``use_admin_api`` says: the refreshes endpoint needs workspace
             membership, so a dataset listed by ``/admin/datasets`` in a workspace
             the caller is not a member of could never be read. Workspaces that
-            deny the dataset listing are skipped with a warning.
+            deny the dataset listing are skipped with a warning and recorded in
+            ``_denied_workspaces``.
             """
             if self._dataset_pairs_cache is not None:
                 return list(self._dataset_pairs_cache)
@@ -2055,6 +2094,7 @@ def register_lakeflow_source(spark):
                     f"set 'workspace_ids' to the ones it can read."
                 )
 
+            self._denied_workspaces = denied
             self._dataset_pairs_cache = pairs
             return list(pairs)
 
@@ -2071,7 +2111,24 @@ def register_lakeflow_source(spark):
             if not workspace_ids:
                 return
             scan_result = self._run_scan(workspace_ids, table_options)
+            self._check_scan_result(scan_result)
             yield from self._flatten_scan_result(table_name, scan_result)
+
+        @staticmethod
+        def _check_scan_result(scan_result: dict) -> None:
+            """Reject a scan without schema data, which would empty the snapshot."""
+            workspaces = scan_result.get("workspaces")
+            if not isinstance(workspaces, list):
+                raise PowerBiApiError("The metadata scan result has no 'workspaces' list.")
+            datasets = [d for w in workspaces for d in w.get("datasets") or []]
+            if datasets and not any(isinstance(d.get("tables"), list) for d in datasets):
+                raise PowerBiApiError(
+                    f"The metadata scan returned {len(datasets)} datasets and none of them "
+                    f"has a 'tables' array. Enable both metadata scanning settings in the "
+                    f"Power BI Admin Portal (Admin API settings). If they are on, these "
+                    f"models have no scanned schema yet: refresh or republish one, or use "
+                    f"'workspace_ids' to leave these workspaces out."
+                )
 
         def _run_scan(self, workspace_ids: list[str], table_options: dict[str, str]) -> dict:
             """Drive the three-call async scanner workflow to completion.
@@ -2085,8 +2142,8 @@ def register_lakeflow_source(spark):
                 f"{self._base_url}/admin/workspaces/getInfo",
                 params={
                     # Both flags additionally require the tenant's metadata-scanning
-                    # settings to be enabled, otherwise the scan succeeds but the
-                    # schema arrays come back empty.
+                    # settings to be enabled, otherwise the scan succeeds but
+                    # carries no schema (see _check_scan_result).
                     "datasetSchema": "True",
                     "datasetExpressions": "True",
                 },
@@ -2209,7 +2266,7 @@ def register_lakeflow_source(spark):
             shaped = [
                 {"expression": entry.get("expression")}
                 for entry in source
-                if isinstance(entry, dict) and entry
+                if isinstance(entry, dict) and entry.get("expression")
             ]
             return shaped or None
 
@@ -2229,23 +2286,22 @@ def register_lakeflow_source(spark):
                 minimum=0,
             )
             start = since_dt - timedelta(hours=hours)
-            return start.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            return to_iso(start)
 
         def _fetch_refreshes_for_pairs(
             self,
             pairs: list,
-            since: str | None,
             until: str | None,
             table_options: dict[str, str],
         ) -> Iterator[dict]:
-            """Read refreshes for each pair, skipping datasets that deny access."""
+            """Batch read: every refresh of each pair, skipping denied datasets."""
             denied = 0
             for pair in pairs:
-                rows = self._fetch_refreshes_or_skip(pair[0], pair[1], since, until, table_options)
-                if rows is None:
+                result = self._fetch_refreshes_or_skip(pair[0], pair[1], None, until, table_options)
+                if result is None:
                     denied += 1
                     continue
-                yield from rows
+                yield from result[0]
             self._raise_if_all_denied(denied, len(pairs))
 
         def _fetch_refreshes_or_skip(
@@ -2255,7 +2311,7 @@ def register_lakeflow_source(spark):
             since: str | None,
             until: str | None,
             table_options: dict[str, str],
-        ) -> list[dict] | None:
+        ) -> tuple[list[dict], bool] | None:
             """``_fetch_refreshes``, or ``None`` (with a warning) when access is denied."""
             try:
                 return self._fetch_refreshes(workspace_id, dataset_id, since, until, table_options)
@@ -2287,41 +2343,43 @@ def register_lakeflow_source(spark):
             since: str | None,
             until: str | None,
             table_options: dict[str, str],
-        ) -> list[dict]:
-            """Fetch one dataset's refreshes and keep those in ``(since, until]``.
+        ) -> tuple[list[dict], bool]:
+            """Fetch one dataset's refreshes in ``(since - lookback, until]``.
 
             The endpoint takes ``$top`` only — no ``$skip`` — so it cannot be
-            paged. When the oldest entry returned is still after ``since``, the
+            paged. When the oldest entry returned is still inside the window, the
             request is repeated once with ``$top`` raised to ``MAX_REFRESH_TOP``.
-            If the gap remains, Power BI no longer holds those entries and a
-            warning names the dataset.
+
+            Returns the rows and whether they are complete. They are not when the
+            response is full and its oldest entry is after ``since``: older
+            refreshes exist that the API will not return. A response that is not
+            full holds everything Power BI has, so it counts as complete.
             """
             top = parse_int_option(
                 table_options, "top", DEFAULT_REFRESH_TOP, minimum=1, maximum=MAX_REFRESH_TOP
             )
             url = f"{self._base_url}/groups/{workspace_id}/datasets/{dataset_id}/refreshes"
-            since_dt = parse_iso(since)
+            since_dt = parse_iso(self._refresh_window_start(since, table_options))
             until_dt = parse_iso(until)
 
-            values = self._client.get(url, params={"$top": str(top)}).get("value") or []
-            gap = self._refresh_gap(values, since_dt)
-            if gap and len(values) >= top and top < MAX_REFRESH_TOP:
+            values = self._get_list(url, {"$top": str(top)})
+            if self._refresh_gap(values, since_dt) and top <= len(values) < MAX_REFRESH_TOP:
                 top = MAX_REFRESH_TOP
-                values = self._client.get(url, params={"$top": str(top)}).get("value") or []
-                gap = self._refresh_gap(values, since_dt)
-            if gap:
+                values = self._get_list(url, {"$top": str(top)})
+            gap = self._refresh_gap(values, parse_iso(since))
+            complete = not (gap and len(values) >= top)
+            if not complete:
                 logger.warning(
-                    "Refresh history for dataset %s in workspace %s may be incomplete: "
-                    "the oldest of the %d entries returned started at %s, after the "
-                    "stored cursor %s, and $top=%d returned no older ones. Refreshes in "
-                    "between are no longer available from Power BI. Run the pipeline "
-                    "more often to avoid this.",
+                    "Refresh history for dataset %s in workspace %s is incomplete: the "
+                    "oldest of the %d entries returned started at %s, after the stored "
+                    "cursor %s, and the API returns no older ones. The cursor of this "
+                    "dataset is held, so this warning repeats until the table is fully "
+                    "refreshed. Run the pipeline more often to avoid this.",
                     dataset_id,
                     workspace_id,
                     len(values),
                     gap,
                     since,
-                    top,
                 )
 
             rows = []
@@ -2343,7 +2401,7 @@ def register_lakeflow_source(spark):
                 row["refreshAttempts"] = self._shape_refresh_attempts(raw.get("refreshAttempts"))
                 row["ingestion_timestamp"] = until
                 rows.append(row)
-            return rows
+            return rows, complete
 
         @staticmethod
         def _refresh_gap(values: list[dict], since_dt: Any) -> str | None:
@@ -2455,8 +2513,11 @@ def register_lakeflow_source(spark):
             if error:
                 raise PowerBiApiError(f"executeQueries returned an error: {error}")
 
+            if not isinstance(response.get("results"), list):
+                raise PowerBiApiError("The executeQueries response has no 'results' list.")
+
             rows: list[dict] = []
-            for result in response.get("results") or []:
+            for result in response["results"]:
                 if not isinstance(result, dict):
                     continue
                 if result.get("error"):
@@ -2515,6 +2576,17 @@ def register_lakeflow_source(spark):
         # shared helpers
         # ------------------------------------------------------------------
 
+        def _get_list(self, url: str, params: dict[str, str] | None = None) -> list[dict]:
+            """GET a list endpoint, raising if the reply carries no ``value`` list.
+
+            Reading such a reply as an empty list would delete rows from a
+            snapshot table.
+            """
+            value = self._client.get(url, params=params).get("value")
+            if not isinstance(value, list):
+                raise PowerBiApiError(f"{url} returned a reply without a 'value' list.")
+            return value
+
         def _paginate_list(
             self,
             url: str,
@@ -2543,8 +2615,7 @@ def register_lakeflow_source(spark):
                 params = dict(extra_params or {})
                 params["$top"] = str(page_size)
                 params["$skip"] = str(skip)
-                body = self._client.get(url, params=params)
-                page = body.get("value") or []
+                page = self._get_list(url, params)
                 rows.extend(page)
                 if len(page) < page_size:
                     return rows

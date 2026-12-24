@@ -61,8 +61,8 @@ MAX_REFRESH_TOP = 1000
 DEFAULT_REFRESH_LOOKBACK_HOURS = 24
 DEFAULT_DATASETS_PER_PARTITION = 20
 DEFAULT_WORKSPACES_PER_PARTITION = 10
-# Only used by the single-driver ``read_table`` path; partitioned reads are
-# bounded by ``datasets_per_partition`` instead.
+# ``dataset_refresh_history`` streaming: a micro-batch stops at the first
+# dataset that reaches this many rows.
 DEFAULT_MAX_RECORDS_PER_BATCH = 1000
 
 # Documented hard caps on a single executeQueries response (100k rows / 1M
@@ -80,10 +80,8 @@ INITIAL_BACKOFF_SECONDS = 2
 RETRIABLE_STATUS_CODES = (429, 500, 502, 503, 504)
 # 401/403 (after one token refresh) is an access denial. On an ``/admin/*``
 # call it means the service principal has not been enabled for the Power BI
-# Admin APIs, which triggers the membership-scoped fallback.
+# Admin APIs, which fails the read.
 ACCESS_DENIED_STATUS_CODES = (401, 403)
-
-EPOCH_ISO = "1970-01-01T00:00:00.000Z"
 
 # ---------------------------------------------------------------------------
 # Tables

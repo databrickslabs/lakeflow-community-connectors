@@ -4,8 +4,8 @@
 #   1. POST https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token
 #      → Entra ID client-credentials exchange; stubbed by a handler.
 #   2. Tenant-wide Admin list endpoints (/admin/groups, /admin/datasets) —
-#      OData $top/$skip paging over a `value` array.  The connector falls back
-#      to the membership-scoped /groups forms on 401/403, so both are modelled.
+#      OData $top/$skip paging over a `value` array.  With use_admin_api=false
+#      the connector reads the membership-scoped /groups forms, so both are modelled.
 #   3. The async metadata Scanner API (getInfo → scanStatus → scanResult).
 #      Handler-backed: the handshake returns a scan ID and a status rather than
 #      records, and scanResult is one nested tree that feeds three flat tables.
@@ -39,8 +39,7 @@ endpoints:
       "$filter": {role: ignore}
       "$expand": {role: ignore}
 
-  # Membership-scoped fallback, used when the service principal has not been
-  # enabled for the Admin APIs.
+  # Membership-scoped variant, read when use_admin_api is false.
   - path: "/v1.0/myorg/groups"
     method: GET
     corpus: workspaces
@@ -67,7 +66,7 @@ endpoints:
       "$filter": {role: ignore}
       "$expand": {role: ignore}
 
-  # Per-workspace fallback. No documented paging — single page of `value`.
+  # Per-workspace variant (use_admin_api=false). No documented paging — single page of `value`.
   - path: "/v1.0/myorg/groups/{groupId}/datasets"
     method: GET
     corpus: datasets

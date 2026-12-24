@@ -1,9 +1,8 @@
 """HTTP/auth plumbing and small helpers for the Power BI connector.
 
-The client is deliberately built out of module-level ``requests`` calls and
-plain attributes (strings / datetimes) rather than a ``requests.Session`` so
-that the owning connector instance stays picklable — Spark ships the
-connector to executors for partitioned reads.
+Spark ships the connector to executors for partitioned reads, so the client
+must stay picklable: its ``requests.Session`` is created on first use and left
+out of the pickled state.
 """
 
 import hashlib
@@ -48,9 +47,9 @@ class PowerBiAccessDenied(PowerBiApiError):
 class PowerBiAdminAccessDenied(PowerBiAccessDenied):
     """Raised when an ``/admin/*`` call is rejected with 401/403.
 
-    Signals that the service principal has not been enabled for the Power BI
-    Admin APIs, which is the connector's cue to fall back to the
-    membership-scoped (non-admin) endpoints.
+    Signals that the caller has not been enabled for the Power BI Admin APIs.
+    Never handled by reading the membership-scoped endpoints instead: that
+    would shrink a snapshot and delete rows from the target.
     """
 
 
@@ -89,6 +88,11 @@ class PowerBiClient:
         self.login_base = login_base.rstrip("/")
         self._access_token: str | None = None
         self._token_expiry: datetime | None = None
+        self._session: requests.Session | None = None
+
+    def __getstate__(self) -> dict:
+        """Leave the session out; each process opens its own connections."""
+        return {**self.__dict__, "_session": None}
 
     # -- auth ------------------------------------------------------------
 
@@ -198,6 +202,8 @@ class PowerBiClient:
         backoff = INITIAL_BACKOFF_SECONDS
         attempt = 0
         reauthenticated = False
+        if self._session is None:
+            self._session = requests.Session()
 
         while True:
             attempt += 1
@@ -207,7 +213,7 @@ class PowerBiClient:
                 "Content-Type": "application/json",
             }
             try:
-                resp = requests.request(
+                resp = self._session.request(
                     method,
                     url,
                     params=params,
@@ -243,7 +249,9 @@ class PowerBiClient:
                     f"Verify that 'Allow service principals to use Power BI APIs' "
                     f"is enabled for this app and that it can access this resource; "
                     f"for /admin endpoints, that the Admin API tenant settings are "
-                    f"on. Response: {resp.text[:300]}",
+                    f"on. To read 'workspaces' and 'datasets' for member workspaces "
+                    f"only, set 'use_admin_api' to 'false'. "
+                    f"Response: {resp.text[:300]}",
                     status_code=resp.status_code,
                 )
 
@@ -270,13 +278,19 @@ def _retry_delay(resp: Any, backoff: float) -> float:
 
 
 def _decode_json(resp: Any) -> dict:
-    """Return the response body as a dict; ``{}`` for empty bodies."""
+    """Return the response body as a dict; ``{}`` for empty bodies.
+
+    Raises ``PowerBiApiError`` when a non-empty body is not JSON, so it is
+    never mistaken for an empty result.
+    """
     if not resp.content:
         return {}
     try:
         body = resp.json()
     except ValueError:
-        return {}
+        raise PowerBiApiError(
+            f"{resp.url} returned status {resp.status_code} with a body that is not JSON."
+        ) from None
     return body if isinstance(body, dict) else {"value": body}
 
 
@@ -286,8 +300,13 @@ def _decode_json(resp: Any) -> dict:
 
 
 def utc_now_iso() -> str:
+    """The current time in the canonical cursor representation."""
+    return to_iso(datetime.now(timezone.utc))
+
+
+def to_iso(value: datetime) -> str:
     """``2026-08-16T12:34:56.789Z`` — the canonical cursor representation."""
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def parse_iso(value: str | None) -> datetime | None:
@@ -313,12 +332,15 @@ def parse_iso(value: str | None) -> datetime | None:
 def parse_int_option(
     table_options: dict, key: str, default: int, minimum: int = 1, maximum: int | None = None
 ) -> int:
-    """Read an int table option, clamping it into ``[minimum, maximum]``."""
+    """Read an int option, clamping it into ``[minimum, maximum]``.
+
+    Raises ``ValueError`` naming the option when the value is not an integer.
+    """
     raw = table_options.get(key)
     try:
         value = int(raw) if raw is not None and raw != "" else default
     except (TypeError, ValueError):
-        value = default
+        raise ValueError(f"Option '{key}' must be an integer, got {raw!r}.") from None
     value = max(minimum, value)
     if maximum is not None:
         value = min(maximum, value)

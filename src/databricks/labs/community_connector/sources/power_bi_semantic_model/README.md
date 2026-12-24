@@ -24,7 +24,7 @@ Data is retrieved from three API surfaces:
 | Admin metadata scanner ("Scanner API") | `POST /admin/workspaces/getInfo` → `GET /admin/workspaces/scanStatus/{id}` → `GET /admin/workspaces/scanResult/{id}` | `dataset_tables`, `dataset_columns`, `dataset_measures` |
 | Workspace-scoped (non-admin) API | `GET /groups/{groupId}/datasets/{datasetId}/refreshes` | `dataset_refresh_history` |
 
-The connector implements partitioned reads. Because the Power BI REST API exposes no `since`/`until` range filters, there is no time axis to split on — instead the connector partitions along the fan-out the API forces on it: batches of workspace IDs for the scanner (max 100 per scan) and batches of `(workspace, dataset)` pairs for refresh history. These parallelize across executors.
+The connector implements partitioned reads. Because the Power BI REST API exposes no `since`/`until` range filters, there is no time axis to split on — instead the connector partitions along the fan-out the API forces on it: batches of workspace IDs for the scanner (max 100 per scan). These parallelize across executors. `dataset_refresh_history` is the exception: it streams on the driver, one call per semantic model, so that its cursor can be held for a model that could not be read.
 
 ## Prerequisites
 
@@ -50,7 +50,7 @@ Provide the following **connection-level** options when configuring the connecto
 | `username` | string | yes for `user` | Power BI user's UPN/email (the `user` / ROPC method). | `analyst@tenant.onmicrosoft.com` |
 | `password` | string | yes for `user` | That user's password. Store as a secret. | — |
 | `use_admin_api` | boolean | no | `true` (default) prefers the tenant-wide `/admin` endpoints; `false` forces the workspace-membership-scoped endpoints. See [Admin API vs. membership-scoped access](#admin-api-vs-membership-scoped-access). | `true` |
-| `base_url` | string | no | Override the API root. Defaults to `https://api.powerbi.com/v1.0/myorg`. Only needed for sovereign/government clouds. | `https://api.powerbigov.us/v1.0/myorg` |
+| `base_url` | string | no | Override the API root. Sovereign/government clouds are **not supported**: the Entra ID login host and token scope are those of the commercial cloud. | `https://api.powerbi.com/v1.0/myorg` |
 | `timeout_seconds` | integer | no | Per-request HTTP timeout in seconds. Defaults to `60`. | `120` |
 | `externalOptionsAllowList` | string | yes | Comma-separated list of table-specific option names allowed to pass through to the connector. This connector supports table-specific options, so this parameter must be set. | see below |
 
@@ -79,7 +79,7 @@ The `user` method does **not** need the tenant-admin "Allow service principals t
 
 ### Tenant Setup (Required Admin Actions)
 
-**These steps must be performed once by a Fabric/Power BI tenant administrator. The connector cannot perform or work around them.** Without them the connector will either fail with `401`/`403` or silently return empty schema tables.
+**These steps must be performed once by a Fabric/Power BI tenant administrator. The connector cannot perform or work around them.** Without them the connector will fail with `401`/`403` or with a metadata-scan error.
 
 1. **Create an Entra ID security group** (e.g. `pbi-api-service-principals`) and add the service principal from the previous section as a member. This is the recommended way to scope access rather than enabling it tenant-wide.
 
@@ -91,7 +91,7 @@ The `user` method does **not** need the tenant-admin "Allow service principals t
    - **"Enhance admin APIs responses with detailed metadata"**
    - **"Enhance admin APIs responses with DAX and mashup expressions"**
 
-   These are required for `dataset_tables`, `dataset_columns`, and `dataset_measures`. This is the most commonly missed step, and its failure mode is quiet rather than loud: the scan **succeeds**, but the schema arrays come back empty, so those three tables ingest **zero rows** (or rows with `null` `expression` values) with no error raised. If those tables look empty, check these two settings first.
+   These are required for `dataset_tables`, `dataset_columns`, and `dataset_measures`. This is the most commonly missed step. Without the first setting the scan succeeds but carries no schema; when no model in a scan has a `tables` array the read **fails** rather than empty the snapshot. Without the second, `expression` values are `null`.
 
    Also ensure **"Allow service principals to use read-only admin APIs"** is enabled and scoped to the same security group, so the `/admin` endpoints are reachable.
 
@@ -109,12 +109,12 @@ The connector defaults to the tenant-wide `/admin` endpoints (`use_admin_api = t
 
 | Table | Behavior on `401`/`403` from `/admin` |
 |---|---|
-| `workspaces` | Falls back automatically to `GET /groups` — returns only workspaces the service principal is a member of. A warning with the URL and status is logged. |
-| `datasets` | Falls back automatically to per-workspace `GET /groups/{groupId}/datasets`, with a logged warning. Note the non-admin endpoint returns a **reduced field set** (essentially `id` and `name`) unless the caller has write access on the dataset, and does not return `workspaceId` — the connector fills it in from the calling context. |
-| `dataset_tables`, `dataset_columns`, `dataset_measures` | **No fallback.** The Scanner API is Admin-only; the read fails with an error. These three tables hard-require Admin API access. |
-| `dataset_refresh_history` | Always uses the non-admin endpoints, whatever `use_admin_api` says: the (workspace, dataset) pairs come from `GET /groups` and `GET /groups/{groupId}/datasets`, so only workspaces the caller is a member of are read. A dataset or workspace that answers `401`/`403` is skipped with a warning; the read fails only when every dataset in a batch is denied. |
+| `workspaces` | **The read fails.** Set `use_admin_api = false` to read `GET /groups` instead, which returns only workspaces the caller is a member of. |
+| `datasets` | **The read fails.** Set `use_admin_api = false` to read `GET /groups/{groupId}/datasets` per workspace instead. The non-admin endpoint returns a **reduced field set** (essentially `id` and `name`) unless the caller has write access on the dataset, and does not return `workspaceId` — the connector fills it in from the calling context. |
+| `dataset_tables`, `dataset_columns`, `dataset_measures` | **The read fails.** The Scanner API is Admin-only, so these three tables hard-require Admin API access whatever `use_admin_api` says. |
+| `dataset_refresh_history` | Always uses the non-admin endpoints, whatever `use_admin_api` says: the (workspace, dataset) pairs come from `GET /groups` and `GET /groups/{groupId}/datasets`, so only workspaces the caller is a member of are read. A dataset or workspace that answers `401`/`403` is skipped with a warning and its cursor is held, so its refreshes are read once access is back; the read fails when every dataset is denied. |
 
-A `401` is first retried once with a new token, so an expired token never triggers a fallback. Because `workspaces` and `datasets` are snapshot tables, a fallback that returns fewer workspaces **removes the other workspaces' rows from the target table** on that run — watch the pipeline logs for the fallback warning.
+A `401` is first retried once with a new token, so an expired token is not mistaken for a denial. The connector never switches to the membership-scoped endpoints on its own: `workspaces` and `datasets` are snapshot tables, so reading fewer workspaces **removes the other workspaces' rows from the target table**. The same happens if you change `use_admin_api` to `false` on an existing pipeline.
 
 ### Create a Unity Catalog Connection
 
@@ -225,7 +225,7 @@ All are optional. Every option name used here must also appear in the connection
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `workspace_filter` | string | *(none)* | OData `$filter` passed to `/admin/groups`, e.g. `state eq 'Active'` to exclude soft-deleted workspaces. Ignored on the non-admin fallback path. |
+| `workspace_filter` | string | *(none)* | OData `$filter` passed to `/admin/groups`, e.g. `state eq 'Active'` to exclude soft-deleted workspaces. Ignored when `use_admin_api = false`. |
 
 **Admin list paging — `workspaces` and `datasets`:**
 
@@ -247,10 +247,10 @@ All are optional. Every option name used here must also appear in the connection
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `top` | integer | `60` | `$top` on the refreshes endpoint — how many most-recent refresh entries to request per dataset (maximum `1000`). The endpoint has no `$skip`, so when the oldest entry returned is still newer than the cursor the connector asks again with `$top=1000`; if that still leaves a gap, it logs a warning naming the dataset. |
+| `top` | integer | `60` | `$top` on the refreshes endpoint — how many most-recent refresh entries to request per dataset (maximum `1000`). The endpoint has no `$skip`, so when the oldest entry returned is still newer than the cursor the connector asks again with `$top=1000`; if that still leaves a gap, it logs a warning naming the dataset and holds that dataset's cursor. |
 | `refresh_lookback_hours` | integer | `24` | Refreshes that started up to this many hours before the cursor are read again, so runs that were in progress get their final status. `0` disables the lookback. |
-| `datasets_per_partition` | integer | `20` | `(workspace, dataset)` pairs per partition. |
-| `max_records_per_batch` | integer | `1000` | Caps a single micro-batch of the non-partitioned `read_table` path only. The pipeline reads every table of this connector through partitions, where this option has no effect; use `datasets_per_partition` to size partitions instead. |
+| `datasets_per_partition` | integer | `20` | `(workspace, dataset)` pairs per partition on batch reads. No effect in a pipeline, which streams this table. |
+| `max_records_per_batch` | integer | `1000` | A micro-batch stops at the first semantic model that reaches this many rows; the next one continues with the next model. |
 
 **`dax_query_result` only:**
 
@@ -401,7 +401,7 @@ Scoped example — restrict to two workspaces and tune the fan-out:
 
 Run the pipeline using your standard Lakeflow / Databricks orchestration (e.g. a scheduled job or workflow).
 
-The five snapshot tables fully re-read on every run. `dataset_refresh_history` reads refresh runs whose `startTime` is newer than the stored cursor minus `refresh_lookback_hours`, and merges them on `(dataset_id, requestId)`; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model). The endpoint returns at most `top` entries and cannot be paged, so run the pipeline often enough that no model refreshes more than `top` times between runs.
+The five snapshot tables fully re-read on every run. `dataset_refresh_history` reads refresh runs whose `startTime` is newer than the stored cursor minus `refresh_lookback_hours`, and merges them on `(dataset_id, requestId)`; on the very first run it backfills whatever the refreshes endpoint returns (bounded by `top`, default the 60 most recent entries per model). The endpoint returns at most `top` entries and cannot be paged, so run the pipeline often enough that no model refreshes more than 1000 times between runs.
 
 #### Best Practices
 
@@ -427,7 +427,7 @@ The five snapshot tables fully re-read on every run. `dataset_refresh_history` r
 
 **`dataset_tables` / `dataset_columns` / `dataset_measures` ingest zero rows, but the pipeline succeeds**
 
-The most common issue by far. The metadata-scanning tenant settings are not enabled, so the scan succeeds but returns no schema data. Have a tenant admin enable both **"Enhance admin APIs responses with detailed metadata"** and **"Enhance admin APIs responses with DAX and mashup expressions"** (Admin Portal → Tenant settings → Admin API settings), then wait ~15 minutes and re-run. See [Tenant Setup](#tenant-setup-required-admin-actions) step 3.
+The scan returned no tables for the models it covered. If no model in a scan has a `tables` array the read fails instead (see "The metadata scan returned …" below), so zero rows means the workspaces hold no models, or only models without tables. Check `workspace_ids`, and that the models have been refreshed or republished since metadata scanning was enabled.
 
 **`dataset_measures.expression` and `dataset_tables.source` are `null` while other columns populate**
 
@@ -444,19 +444,31 @@ The service principal is not enabled for the Power BI APIs, or not for the `/adm
 - **"Allow service principals to use read-only admin APIs"** is enabled for the `/admin` endpoints.
 - The Entra app registration has **no** Power BI API permissions configured in the Azure Portal API permissions blade — these break service-principal auth rather than help it.
 
-Note that `workspaces` and `datasets` fall back automatically to membership-scoped endpoints on `401`/`403`, so a partial failure where those two tables return a suspiciously small number of rows while the scanner tables error outright points at exactly this problem.
+To read only the workspaces the caller is a member of, without Admin access, set `use_admin_api = false` (`workspaces` and `datasets` only).
 
 **`dataset_refresh_history` logs "Skipping refresh history for dataset …", or fails with "denied for all … datasets"**
 
-Refresh history always uses the workspace-scoped endpoint, and the caller needs write permission on the dataset. Add the service principal as a **Member** or **Admin** of the affected workspaces — Admin API access does not cover this endpoint, and Viewer is not enough. Denied datasets are skipped; the read fails only when every dataset in a batch is denied.
+Refresh history always uses the workspace-scoped endpoint, and the caller needs write permission on the dataset. Add the service principal as a **Member** or **Admin** of the affected workspaces — Admin API access does not cover this endpoint, and Viewer is not enough. A denied dataset is skipped and keeps its own cursor, so later runs read its refreshes from where they stopped, as far back as Power BI still has them. The read fails when every dataset is denied.
 
-**`Refresh history for dataset … may be incomplete`**
+**`dataset_refresh_history found no readable dataset`**
 
-The model refreshed more often between two runs than the endpoint returns entries for, so some runs were never read. Run the pipeline more often.
+`GET /groups` returned no workspace, or none of the workspaces has a dataset that matches `dataset_ids`. The cursor does not move until one is readable. Add the service principal to the workspaces.
+
+**`Refresh history for dataset … is incomplete`**
+
+The model refreshed more often between two runs than the endpoint returns entries for, so some runs could not be read, and the API offers no way to request them. The connector keeps reading the entries it can get but holds that model's cursor, so the warning repeats on every run instead of the gap passing unnoticed. Run the pipeline more often to avoid it; a full refresh of the table clears the warning.
+
+**`The metadata scan returned … datasets and none of them has a 'tables' array`**
+
+The metadata scanning settings are off (see [Tenant Setup](#tenant-setup-required-admin-actions)), or no model in that batch of workspaces has been refreshed or republished since they were turned on. Refresh one of the models, or leave those workspaces out with `workspace_ids`.
+
+**`Listing the datasets of workspace … was denied`**
+
+With `use_admin_api = false`, one denied workspace fails the `datasets` read. It is not skipped, because `datasets` is a snapshot table and skipping would delete that workspace's rows. Give the caller access, or set `workspace_ids` to the workspaces you want to keep.
 
 **`datasets` rows only have `id` and `name` populated**
 
-You are on the non-admin fallback path with read-only access. Either enable Admin API access (preferred) or grant the service principal write access on the workspaces.
+You are reading with `use_admin_api = false` and read-only access. Either enable Admin API access (preferred) or grant the service principal write access on the workspaces.
 
 **`Metadata scan {id} did not complete within {n}s`**
 
@@ -484,7 +496,7 @@ The connector retries these automatically. Persistent throttling means the sched
 
 **No `reports`, `dashboards`, or `dataflows` tables.** These are separate Power BI artifact types with their own Admin endpoints (`GET /admin/reports`, `GET /admin/dashboards`, `GET /admin/dataflows`) and materially different schemas — they are not part of a semantic model. Deferred to keep this connector focused. Also deferred for the same reason: `datasources` / gateway bindings, `activity_events` (the audit log, which uses a completely different time-windowed, continuation-token API with its own 200/hour limit), `dataset_users` / `workspace_users` access-control lists, and `datamarts`.
 
-**Refresh history is bounded by what Power BI returns.** The refreshes endpoint returns the most recent entries only (`$top`, no paging), so a model that refreshes more often than that between two runs loses the older runs; the connector logs a warning when it sees this. A run that is still `Unknown` after `refresh_lookback_hours` keeps that status until a full refresh of the table.
+**Refresh history is bounded by what Power BI returns.** The refreshes endpoint returns the most recent entries only (`$top`, no paging), so a model that refreshes more often than that between two runs loses the older runs; the connector logs a warning on every run and holds that model's cursor when it sees this. A membership that is removed entirely is different from a denial: the workspace is no longer listed, so the connector cannot tell it was skipped. A run that is still `Unknown` after `refresh_lookback_hours` keeps that status until a full refresh of the table.
 
 **No incremental reads for metadata.** Five of six tables re-read fully on each run. This is an API constraint, not a connector choice — Power BI exposes no `lastModifiedDateTime`, delta link, or change feed on any of these endpoints.
 
