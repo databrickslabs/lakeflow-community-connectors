@@ -1,0 +1,14 @@
+{
+  "title": "Example News",
+  "link": "https://feeds.example.com/",
+  "description": "Headlines from the example newsroom.",
+  "language": "en-us",
+  "lastBuildDate": "Thu, 04 Jun 2026 09:00:00 GMT",
+  "generator": "Example CMS 4.2",
+  "ttl": 60,
+  "image": {
+    "url": "https://feeds.example.com/logo.png",
+    "title": "Example News",
+    "link": "https://feeds.example.com/"
+  }
+}

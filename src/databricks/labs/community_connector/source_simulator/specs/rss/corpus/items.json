@@ -1,0 +1,42 @@
+[
+  {
+    "guid": "urn:example:news:1001",
+    "title": "Quarterly results published",
+    "link": "https://feeds.example.com/news/1001",
+    "description": "Summary of the quarter.",
+    "content_encoded": "<p>Full <b>story</b> text.</p>",
+    "pub_date": "Mon, 01 Jun 2026 09:00:00 GMT",
+    "dc_modified": "2026-06-02T10:00:00+00:00",
+    "dc_creator": "Dana Reyes",
+    "categories": ["finance", "quarterly"],
+    "comments": "https://feeds.example.com/news/1001#comments",
+    "enclosures": [
+      {"url": "https://feeds.example.com/media/1001.mp3", "type": "audio/mpeg", "length": 2048000}
+    ],
+    "source": {"title": "Wire Desk", "url": "https://wire.example.org/rss"}
+  },
+  {
+    "guid": "urn:example:news:1002",
+    "title": "Office hours moved",
+    "link": "https://feeds.example.com/news/1002",
+    "description": "Hours change from Monday.",
+    "pub_date": "Tue, 02 Jun 2026 08:30:00 GMT",
+    "author": "news-desk@feeds.example.com",
+    "categories": ["notices"]
+  },
+  {
+    "title": "Maintenance window",
+    "link": "https://feeds.example.com/news/1003",
+    "description": "Service paused for upgrades.",
+    "pub_date": "Wed, 03 Jun 2026 12:00:00 GMT"
+  },
+  {
+    "guid": "urn:example:news:1004",
+    "title": "Podcast episode 4",
+    "description": "Episode notes.",
+    "pub_date": "Thu, 04 Jun 2026 07:15:00 GMT",
+    "enclosures": [
+      {"url": "https://feeds.example.com/media/ep4.mp3", "type": "audio/mpeg", "length": 5120000}
+    ]
+  }
+]
