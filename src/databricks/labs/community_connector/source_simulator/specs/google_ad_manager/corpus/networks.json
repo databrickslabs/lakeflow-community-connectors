@@ -1,0 +1,137 @@
+[
+  {
+    "name": "bravo-13-pk0",
+    "displayName": "alpha-670",
+    "networkCode": "november-102",
+    "propertyCode": "kilo-581",
+    "timeZone": "quebec-578",
+    "currencyCode": "alpha-965",
+    "secondaryCurrencyCodes": [
+      "papa-394",
+      "alpha-967"
+    ],
+    "effectiveRootAdUnit": "zulu-194",
+    "testNetwork": true,
+    "networkId": 77271
+  },
+  {
+    "name": "quebec-9-pk1",
+    "displayName": "india-460",
+    "networkCode": "mike-984",
+    "propertyCode": "quebec-322",
+    "timeZone": "delta-361",
+    "currencyCode": "echo-881",
+    "secondaryCurrencyCodes": [
+      "uniform-257"
+    ],
+    "effectiveRootAdUnit": "foxtrot-841",
+    "testNetwork": false,
+    "networkId": 95319
+  },
+  {
+    "name": "kilo-741-pk2",
+    "displayName": "charlie-137",
+    "networkCode": "delta-330",
+    "propertyCode": "mike-765",
+    "timeZone": "oscar-146",
+    "currencyCode": "uniform-219",
+    "secondaryCurrencyCodes": [],
+    "effectiveRootAdUnit": "lima-352",
+    "testNetwork": false,
+    "networkId": 2258
+  },
+  {
+    "name": "zulu-629-pk3",
+    "displayName": "echo-141",
+    "networkCode": "uniform-541",
+    "propertyCode": "victor-946",
+    "timeZone": "xray-436",
+    "currencyCode": "alpha-552",
+    "secondaryCurrencyCodes": [],
+    "effectiveRootAdUnit": "quebec-381",
+    "testNetwork": false,
+    "networkId": 91664
+  },
+  {
+    "name": "india-95-pk4",
+    "displayName": "tango-694",
+    "networkCode": "bravo-629",
+    "propertyCode": "whiskey-477",
+    "timeZone": "romeo-101",
+    "currencyCode": "charlie-768",
+    "secondaryCurrencyCodes": [
+      "juliet-249",
+      "hotel-818"
+    ],
+    "effectiveRootAdUnit": "mike-159",
+    "testNetwork": false,
+    "networkId": 56591
+  },
+  {
+    "name": "oscar-54-pk5",
+    "displayName": "papa-897",
+    "networkCode": "zulu-443",
+    "propertyCode": "whiskey-386",
+    "timeZone": "foxtrot-328",
+    "currencyCode": "romeo-673",
+    "secondaryCurrencyCodes": [],
+    "effectiveRootAdUnit": "victor-144",
+    "testNetwork": true,
+    "networkId": 86756
+  },
+  {
+    "name": "lima-580-pk6",
+    "displayName": "zulu-701",
+    "networkCode": "bravo-509",
+    "propertyCode": "november-177",
+    "timeZone": "tango-536",
+    "currencyCode": "sierra-493",
+    "secondaryCurrencyCodes": [],
+    "effectiveRootAdUnit": "whiskey-789",
+    "testNetwork": true,
+    "networkId": 21196
+  },
+  {
+    "name": "romeo-75-pk7",
+    "displayName": "xray-471",
+    "networkCode": "juliet-319",
+    "propertyCode": "india-512",
+    "timeZone": "kilo-685",
+    "currencyCode": "juliet-979",
+    "secondaryCurrencyCodes": [
+      "romeo-240",
+      "xray-550"
+    ],
+    "effectiveRootAdUnit": "echo-170",
+    "testNetwork": true,
+    "networkId": 48163
+  },
+  {
+    "name": "charlie--pk8",
+    "displayName": "alpha-862",
+    "networkCode": "juliet-511",
+    "propertyCode": "alpha-277",
+    "timeZone": "kilo-127",
+    "currencyCode": "whiskey-818",
+    "secondaryCurrencyCodes": [
+      "uniform-739"
+    ],
+    "effectiveRootAdUnit": "delta-238",
+    "testNetwork": true,
+    "networkId": 18057
+  },
+  {
+    "name": "charlie--pk9",
+    "displayName": "november-900",
+    "networkCode": "sierra-727",
+    "propertyCode": "uniform-649",
+    "timeZone": "yankee-200",
+    "currencyCode": "sierra-552",
+    "secondaryCurrencyCodes": [
+      "echo-815"
+    ],
+    "effectiveRootAdUnit": "charlie-219",
+    "testNetwork": true,
+    "networkId": 4164
+  }
+]
