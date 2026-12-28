@@ -1,0 +1,67 @@
+# Jack Henry jXchange Community Connector Spec
+
+display_name: Jack Henry jXchange
+connection:
+  parameters:
+    - name: soap_url
+      type: string
+      required: true
+      description: >
+        Full URL of the jXchange SOAP endpoint that receives the POSTed SOAP
+        envelopes (host `jx.jackhenry.com` plus the path supplied by Jack Henry).
+    - name: token_url
+      type: string
+      required: true
+      description: OAuth 2.0 token endpoint that accepts the signed-JWT client assertion.
+    - name: client_id
+      type: string
+      required: true
+      description: API client id created by the financial institution for your public key.
+    - name: private_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        RSA private key in PEM format (including the BEGIN/END lines) whose public
+        key was registered with the institution. Used to sign the JWT client assertion.
+    - name: inst_rt_id
+      type: string
+      required: true
+      description: 9-digit institution routing/transit number sent as `InstRtId` in every request.
+    - name: inst_env
+      type: string
+      required: false
+      description: Institution environment sent as `InstEnv`, `PROD` (default) or `TEST`.
+    - name: consumer_name
+      type: string
+      required: false
+      description: Value sent as `ValidConsmName` in the jXchange header.
+    - name: consumer_prod
+      type: string
+      required: false
+      description: Value sent as `ValidConsmProd` in the jXchange header.
+    - name: jwt_audience
+      type: string
+      required: false
+      description: Audience (`aud`) claim of the JWT assertion. Defaults to `token_url`.
+    - name: key_id
+      type: string
+      required: false
+      description: Optional key id placed in the JWT `kid` header.
+    - name: scope
+      type: string
+      required: false
+      description: >
+        OAuth scope. Defaults to `https://jackhenry.com/jx/service-gateway.write`.
+
+# Table options (gl_accounts, gl_account_history):
+#   acct_id_prefixes   comma-separated AcctId prefixes enumerated with SrchType=StartsWith (default 0-9)
+#   page_size          MaxRec per SOAP call (default 100)
+# Table options (gl_account_history only):
+#   start_date         first PostDt to ingest, YYYY-MM-DD (required on the first run)
+#   window_days        days of PostDt read per batch (default 31); this is the batch-size control,
+#   max_records_per_batch optional soft cap per batch, cut only where PostDt changes
+#   lookback_days      days re-read at the start of each run for late posts (default 3)
+#   memo_post_inc      Excl (default), Only or True
+#   batch_num          optional BatchNum filter (needed by some providers, e.g. 907)
+external_options_allowlist: "acct_id_prefixes,page_size,start_date,window_days,lookback_days,memo_post_inc,batch_num,max_records_per_batch"
