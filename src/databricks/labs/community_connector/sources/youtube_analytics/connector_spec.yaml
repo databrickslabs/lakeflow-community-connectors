@@ -1,0 +1,33 @@
+# YouTube Analytics Community Connector Spec
+display_name: YouTube Analytics
+connection:
+  parameters:
+    - name: client_id
+      type: string
+      required: true
+      secret: true
+      description: >
+        Google OAuth 2.0 client ID used to exchange the refresh token for an access token.
+    - name: client_secret
+      type: string
+      required: true
+      secret: true
+      description: >
+        Google OAuth 2.0 client secret.
+    - name: refresh_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        OAuth 2.0 refresh token of the channel owner, granted the scopes
+        yt-analytics.readonly and youtube.readonly.
+    - name: channel_id
+      type: string
+      required: false
+      description: >
+        Channel to read, either MINE (the authorizing user's channel, default)
+        or a channel ID starting with UC.
+
+# Table options: start_date (YYYY-MM-DD, default 90 days back), lookback_days (default 3),
+# window_days (default 90), max_records_per_batch (optional, opt-in, never splits a day).
+external_options_allowlist: "start_date,lookback_days,window_days,max_records_per_batch"
