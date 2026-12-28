@@ -1,0 +1,137 @@
+[
+  {
+    "name": "asset_name",
+    "label": "Asset Name",
+    "type": "string",
+    "fieldType": "text",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": false,
+      "readOnlyValue": false
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive"
+  },
+  {
+    "name": "asset_tier",
+    "label": "Asset Tier",
+    "type": "string",
+    "fieldType": "text",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": false,
+      "readOnlyValue": false
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive"
+  },
+  {
+    "name": "asset_value",
+    "label": "Asset Value",
+    "type": "number",
+    "fieldType": "number",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": false,
+      "readOnlyValue": false
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive"
+  },
+  {
+    "name": "hs_createdate",
+    "label": "Create Date",
+    "type": "datetime",
+    "fieldType": "date",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": true,
+      "readOnlyValue": true
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive",
+    "hubspotDefined": true
+  },
+  {
+    "name": "hs_lastmodifieddate",
+    "label": "Last Modified Date",
+    "type": "datetime",
+    "fieldType": "date",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": true,
+      "readOnlyValue": true
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive",
+    "hubspotDefined": true
+  },
+  {
+    "name": "hs_object_id",
+    "label": "Record ID",
+    "type": "number",
+    "fieldType": "number",
+    "description": "",
+    "groupName": "lfcc_asset_information",
+    "options": [],
+    "displayOrder": -1,
+    "calculated": false,
+    "externalOptions": false,
+    "archived": false,
+    "hasUniqueValue": false,
+    "hidden": false,
+    "modificationMetadata": {
+      "archivable": true,
+      "readOnlyDefinition": true,
+      "readOnlyValue": true
+    },
+    "formField": false,
+    "dataSensitivity": "non_sensitive",
+    "hubspotDefined": true
+  }
+]

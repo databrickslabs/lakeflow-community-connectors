@@ -1,0 +1,612 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm-object-schemas/2026-09/schemas",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/calls/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/emails/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/meetings/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/notes/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/2-270969081/tasks/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/calls/2-270969081/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/calls/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/calls/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/calls/deals/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/calls/tickets/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/companies/contacts/batch/read",
+      "count": 5,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/contacts/2-270969081/batch/read",
+      "count": 11,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/contacts/companies/batch/read",
+      "count": 11,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/deals/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/deals/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/deals/tickets/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/emails/2-270969081/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/emails/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/emails/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/emails/deals/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/emails/tickets/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/meetings/2-270969081/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/meetings/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/meetings/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/meetings/deals/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/meetings/tickets/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tasks/2-270969081/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tasks/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tasks/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tasks/deals/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tasks/tickets/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tickets/companies/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tickets/contacts/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/associations/2026-09/tickets/deals/batch/read",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/2-270969081",
+      "count": 2,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/2-270969081/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/calls",
+      "count": 2,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/calls/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/companies",
+      "count": 4,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/companies/search",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/contacts",
+      "count": 68,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ],
+        [
+          "after",
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/contacts/search",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/deals",
+      "count": 13,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ],
+        [
+          "after",
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/deals/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/emails",
+      "count": 3,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/emails/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/meetings",
+      "count": 2,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/meetings/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/notes",
+      "count": 4,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/tasks",
+      "count": 3,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/tasks/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/tickets",
+      "count": 3,
+      "param_shapes": [
+        [
+          "archived",
+          "limit",
+          "properties"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/objects/2026-09/tickets/search",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/2-270969081",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/calls",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/companies",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/contacts",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/deals",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/emails",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/meetings",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/notes",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/tasks",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/properties/2026-09/tickets",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/v3/objects/companies",
+      "count": 2,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+      "count": 1,
+      "param_shapes": [
+        [
+          "archived",
+          "limit"
+        ]
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+      "count": 3,
+      "param_shapes": [
+        []
+      ]
+    },
+    {
+      "method": "DELETE",
+      "url": "https://api.hubapi.com/crm/v3/objects/contacts/580615398136",
+      "count": 1,
+      "param_shapes": [
+        []
+      ]
+    }
+  ]
+}
