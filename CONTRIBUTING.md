@@ -127,6 +127,7 @@ What counts as the framework:
 - `interface/`: `LakeflowConnect` and the `Supports*` mixins
 - `libs/`: helpers that connectors import
 - `pipeline/` and `sparkpds/`: the ingestion pipeline entry point and the Spark data source registration
+- the `lakeflow.connectors` entry-point lookup in `sparkpds/registry.py`, which lets connectors ship as wheels outside `sources/`
 - the root `pyproject.toml`: `requires-python` and the framework's dependencies
 - `source_simulator/` ships in the wheel but is test-only, so changing it doesn't need a bump
 

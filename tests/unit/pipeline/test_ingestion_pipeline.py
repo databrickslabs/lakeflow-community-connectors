@@ -21,14 +21,27 @@ mock_pyspark.sql.functions = MagicMock()
 mock_pyspark.sql.functions.col = MagicMock(side_effect=lambda x: f"col({x})")
 mock_pyspark.sql.functions.expr = MagicMock(side_effect=lambda x: f"expr({x})")
 
-sys.modules["pyspark"] = mock_pyspark
-sys.modules["pyspark.pipelines"] = mock_sdp
-sys.modules["pyspark.sql"] = mock_pyspark.sql
-sys.modules["pyspark.sql.functions"] = mock_pyspark.sql.functions
+_STUBBED_MODULES = {
+    "pyspark": mock_pyspark,
+    "pyspark.pipelines": mock_sdp,
+    "pyspark.sql": mock_pyspark.sql,
+    "pyspark.sql.functions": mock_pyspark.sql.functions,
+}
+_ORIGINAL_MODULES = {name: sys.modules.get(name) for name in _STUBBED_MODULES}
 
-# Now import the module under test
-# pylint: disable=wrong-import-position
-from databricks.labs.community_connector.pipeline import ingest  # noqa: E402
+sys.modules.update(_STUBBED_MODULES)
+try:
+    # Now import the module under test. It only imports pyspark at module level, so the
+    # stubs are not needed afterwards.
+    # pylint: disable=wrong-import-position
+    from databricks.labs.community_connector.pipeline import ingest  # noqa: E402
+finally:
+    # Don't leak the stubs into other test modules (e.g. real cloudpickle users).
+    for _name, _original in _ORIGINAL_MODULES.items():
+        if _original is None:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _original
 
 
 @pytest.fixture(autouse=True)
