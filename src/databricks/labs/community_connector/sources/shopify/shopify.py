@@ -21,6 +21,13 @@ _LOG = logging.getLogger(__name__)
 
 DEFAULT_API_VERSION = "2026-04"
 
+# After ``max_records_per_batch``, fetch at most this many later parent
+# orders for children with ``ts <= max_seen``. Shopify REST's leaky
+# bucket is about 2 extra requests per second; 10 GETs is a few seconds
+# of budget and covers a same-second tie group that spilled across a
+# handful of later orders, without walking the rest of the window.
+_MAX_POST_CAP_LOOKAHEAD_ORDERS = 10
+
 
 def _parse_max_records(table_options: dict[str, str]) -> int | None:
     """Parse the optional ``max_records_per_batch`` admission-control cap.
@@ -175,10 +182,12 @@ class ShopifyLakeflowConnect(LakeflowConnect):
           even on a busy store. Records edited after init time are picked
           up by the next trigger with a fresh ``_init_time``.
         - Admission control via ``max_records_per_batch`` table option.
-          When set and reached mid-walk, returns a partial cursor at the
-          last-emitted record's ``updated_at`` so the next microbatch
-          resumes from there. Records are sorted ascending by
-          ``updated_at`` server-side, so the cap point is well-defined.
+          When set and reached mid-walk, keeps draining records that
+          share the last-emitted ``updated_at`` and stops at the first
+          strictly greater value, then returns a partial cursor at that
+          tie so the next microbatch's exclusive ``>`` resume does not
+          skip it. Records are sorted ascending by ``updated_at``
+          server-side, so the cap point is well-defined.
         - Pagination via Link-header cursor (``page_info``) — see utils.
         """
         start_offset = start_offset or {}
@@ -219,6 +228,15 @@ class ShopifyLakeflowConnect(LakeflowConnect):
             # have slipped through if the server ignored updated_at_max.
             if rec_updated and rec_updated > self._init_time:
                 continue
+            # Soft cap: past the limit we only keep draining the boundary
+            # tie group; a missing timestamp or a strictly greater cursor
+            # ends it.
+            if cap_hit and (
+                not rec_updated
+                or max_seen is None
+                or rec_updated > max_seen
+            ):
+                break
             rec = dict(raw)
             rec["shop"] = self.shop
             records.append(rec)
@@ -228,7 +246,6 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                 max_seen = rec_updated
             if max_records is not None and len(records) >= max_records:
                 cap_hit = True
-                break
 
         if cap_hit:
             # Resume from the last emitted record on the next call.
@@ -294,8 +311,28 @@ class ShopifyLakeflowConnect(LakeflowConnect):
         ``cursor_field > watermark`` and capped at ``self._init_time``.
 
         Honors ``max_records_per_batch`` for admission control: when
-        reached mid-walk, stops at the next order boundary and returns
-        a partial cursor at the last-emitted record's cursor.
+        reached, finishes reading the current order in full, then looks
+        ahead through at most ``_MAX_POST_CAP_LOOKAHEAD_ORDERS`` later
+        parent orders and emits children whose cursor is at or before
+        the batch's maximum child cursor (``ts <= max_seen``). The
+        offset stays ``{cursor_field: max_seen}``. Shopify can bump an
+        order's ``updated_at`` past an older child's cursor, so stopping
+        the look-ahead at the first later order with ``updated_at``
+        after that maximum would skip those children on the next
+        exclusive resume. A parent-order cursor redesign is left to a
+        follow-up.
+
+        Request cost: after the cap, the look-ahead issues at most
+        ``_MAX_POST_CAP_LOOKAHEAD_ORDERS`` extra sub-resource GETs per
+        capped batch. A small ``max_records_per_batch`` therefore
+        repeats that bounded walk. If the cursor is still unset when
+        the cap is reached, the look-ahead stops immediately.
+
+        The child cursor is not monotonic across orders — parents are
+        not sorted by the child's cursor — so the cap point is not a
+        well-defined child-cursor cut. Children in later orders past
+        the look-ahead bound can still be skipped by the next exclusive
+        resume.
         """
         start_offset = start_offset or {}
         since: str | None = start_offset.get(cursor_field)
@@ -319,6 +356,13 @@ class ShopifyLakeflowConnect(LakeflowConnect):
         all_records: list[dict[str, Any]] = []
         max_seen: str | None = since
         cap_hit = False
+        # After the cap, the rest of the current order is read in full.
+        # Once that order is done, later orders only contribute children
+        # whose cursor is at or before the batch's maximum child cursor,
+        # and at most ``_MAX_POST_CAP_LOOKAHEAD_ORDERS`` of them are
+        # fetched.
+        drain_boundary_ties = False
+        lookahead_orders = 0
 
         for order in paginate_get(
             self._session,
@@ -327,9 +371,17 @@ class ShopifyLakeflowConnect(LakeflowConnect):
             f"{sub_resource}-discovery",
             "orders",
         ):
+            if cap_hit:
+                if max_seen is None:
+                    break
+                drain_boundary_ties = True
             order_id = order.get("id")
             if not order_id:
                 continue
+            if drain_boundary_ties:
+                if lookahead_orders >= _MAX_POST_CAP_LOOKAHEAD_ORDERS:
+                    break
+                lookahead_orders += 1
             try:
                 data, _ = api_get(
                     self._session,
@@ -352,14 +404,21 @@ class ShopifyLakeflowConnect(LakeflowConnect):
                 # Defensive: drop records past init_time cap.
                 if ts and ts > self._init_time:
                     continue
+                # Later orders after the cap: keep children at or
+                # before the batch's maximum child cursor. A child with
+                # a strictly greater cursor is left for the next read.
+                # Older children do not move ``max_seen``.
+                if drain_boundary_ties and (
+                    not ts or ts > max_seen
+                ):
+                    continue
                 rec = dict(item)
                 rec["shop"] = self.shop
                 all_records.append(rec)
                 if ts and (max_seen is None or ts > max_seen):
                     max_seen = ts
-            if max_records is not None and len(all_records) >= max_records:
-                cap_hit = True
-                break
+                if max_records is not None and len(all_records) >= max_records:
+                    cap_hit = True
 
         if cap_hit:
             return iter(all_records), {cursor_field: max_seen}
