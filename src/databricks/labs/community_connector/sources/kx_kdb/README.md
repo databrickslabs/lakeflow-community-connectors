@@ -311,9 +311,12 @@ in each table's `table_configuration`.
    recently changed date, until it passes. Any other incomplete date ends the
    batch just before it, so earlier dates are committed, and then fails the
    next batch instead of being skipped. A date without the table's directory
-   is incomplete too, unless `missing_tables` is `skip`; a date directory that
-   disappears after it was listed fails the read. Admission stops at
-   `max_dates_per_batch` dates or `max_tasks_per_batch` tasks.
+   is incomplete too, unless `missing_tables` is `skip`, and the dates skipped
+   that way are logged once per batch. A date directory that disappears after
+   it was listed fails the read, except for dates older than the table's first
+   date: retention that removes the oldest dates, or dates older than the
+   committed offset, is supported. Admission stops at `max_dates_per_batch`
+   dates or `max_tasks_per_batch` tasks.
 3. `get_partitions()` reads each admitted date's row count from the first
    column in `.d` and emits JSON-serializable
    `{date_partition, row_offset, row_count, total_rows}` descriptors of at
@@ -341,7 +344,10 @@ in each table's `table_configuration`.
   with a schema column of another q type, fails the read.
 - q column names are case-sensitive and Spark column names are not, so a
   table with columns such as `Price` and `price` fails schema inference with an
-  error naming both. Rename one of them in the HDB.
+  error naming both. Rename one of them in the HDB. Table directories are
+  matched the same way: `Trades` and `trades` on one date, or a table whose
+  directory name changes case from one date to the next, fail with an error
+  that names both directories.
 - Dates written earlier than the committed offset (backfills) are not read.
   With `missing_tables` set to `skip`, this includes a table directory that
   appears for a date the offset has already passed, so each table's dates
@@ -365,6 +371,10 @@ in each table's `table_configuration`.
   The move to a stable PyKX 4 release, and the removal of this install, are
   tracked in
   [issue #378](https://github.com/databrickslabs/lakeflow-community-connectors/issues/378).
+- Use one license and one KDB-X bundle per pipeline. A Python worker loads one
+  KDB-X runtime, so a worker that serves two connections with different
+  license or bundle paths fails the second one, even when the license is the
+  same file copied to two Volumes.
 - An older date whose `.d` lists a column without a file (q cannot select
   that partition either) stops ingestion until the partition is repaired, for
   example with dbmaint's `addcol`, or `missing_columns` is set to `null`.

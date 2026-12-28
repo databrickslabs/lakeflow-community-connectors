@@ -16,6 +16,7 @@ from typing import Iterable, Iterator, List, Sequence
 
 from databricks.labs.community_connector.sources.kx_kdb.conversion import (
     TypedValues,
+    array_element_type,
     is_pandas_null,
     iter_records,
     to_python,
@@ -264,7 +265,14 @@ def read_partition_shape(
         return shape
 
     counted = readable if check_all_columns else readable[:1]
-    recent = _recent_shape(entries, counted, partition_path, min_age_seconds)
+    # ``count get col`` reads only ``col``; a nested column's values live in
+    # ``col#`` and ``col##``, so a copy still writing them must also count as recent.
+    recent = _recent_shape(
+        entries,
+        [n for name in counted for n in (name, f"{name}#", f"{name}##") if n in entries],
+        partition_path,
+        min_age_seconds,
+    )
     if recent is not None:
         return recent
     try:
@@ -581,7 +589,7 @@ def read_kdb_row_range(
                 physical_columns,
                 vectors,
                 expected_rows=size,
-                row_vector_columns=_array_columns(nested),
+                row_vector_columns=_array_columns(column_defs, nested),
             )
             for column in symbol_columns:
                 values_by_name[column] = TypedValues(
@@ -651,12 +659,17 @@ def _typed_nested_columns(column_defs: List[dict], physical_columns: list[str]) 
     return nested
 
 
-def _array_columns(nested: dict[str, str]) -> set[str]:
-    """Return the typed nested columns read as arrays.
+def _array_columns(column_defs: List[dict], nested: dict[str, str]) -> set[str]:
+    """Return the typed nested columns whose schema type is an array.
 
-    A ``C`` column holds one q string per row and stays text.
+    The schema already decides which nested columns are arrays (a ``C`` column
+    holds one q string per row and stays text), so this reads that decision.
     """
-    return {name for name, type_char in nested.items() if type_char != "C"}
+    return {
+        column["name"]
+        for column in column_defs
+        if column["name"] in nested and array_element_type(column.get("spark_type", ""))
+    }
 
 
 def _check_nested_rows(

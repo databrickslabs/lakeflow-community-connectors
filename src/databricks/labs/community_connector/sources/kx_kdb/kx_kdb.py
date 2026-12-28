@@ -96,11 +96,13 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # The runtime config is built on the driver and travels with the
         # serialized connector object to executors.
         self.runtime_config = build_runtime_config(self.options)
-        self.discovery_sample_dates = self._non_negative_int_option("discovery_sample_dates", 0)
+        self.discovery_sample_dates = _int_option(
+            self.options, "discovery_sample_dates", 0, minimum=0
+        )
         self._schema_cache: dict[str, StructType] = {}
         self._column_cache: dict[str, list[dict]] = {}
         self._table_dir_cache: dict[str, str] = {}
-        self._shape_cache: dict[tuple[str, str], PartitionShape] = {}
+        self._shape_cache: dict[tuple[str, str, bool], PartitionShape] = {}
         self._unread_columns_logged: set[str] = set()
 
     def list_tables(self) -> list[str]:
@@ -188,13 +190,13 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         allow_missing = self._allow_missing_columns(table_options)
         skip_missing_tables = self._skip_missing_tables(table_options)
         newest = latest_table_partition(self.hdb_root_path, table_name)
-        shapes = self._partition_shapes(table_name, selected, newest, min_age, allow_missing)
+        shapes = self._partition_shapes(
+            table_name, selected, newest, min_age, allow_missing, skip_missing_tables
+        )
         descriptors: list[dict] = []
         total_rows = 0
         for partition in selected:
-            shape = _require_table_directory(
-                table_name, partition, shapes[partition], skip_missing_tables
-            )
+            shape = shapes[partition]
             if not shape.complete:
                 raise RuntimeError(
                     f"KX KDB table {table_name!r} date {partition} is in this batch but "
@@ -274,11 +276,11 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             return []
 
         newest = latest_table_partition(self.hdb_root_path, table_name)
-        max_dates = self._positive_int_option(
-            table_options, "max_dates_per_batch", DEFAULT_MAX_DATES_PER_BATCH
+        max_dates = _int_option(
+            table_options, "max_dates_per_batch", DEFAULT_MAX_DATES_PER_BATCH, minimum=1
         )
-        max_tasks = self._positive_int_option(
-            table_options, "max_tasks_per_batch", DEFAULT_MAX_TASKS_PER_BATCH
+        max_tasks = _int_option(
+            table_options, "max_tasks_per_batch", DEFAULT_MAX_TASKS_PER_BATCH, minimum=1
         )
         max_rows = self._max_rows_per_task(table_options)
         min_age = self._min_partition_age_seconds(table_options)
@@ -287,14 +289,14 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         if capped:
             candidates = candidates[:max_dates]
-        shapes = self._partition_shapes(table_name, candidates, newest, min_age, allow_missing)
+        shapes = self._partition_shapes(
+            table_name, candidates, newest, min_age, allow_missing, skip_missing_tables
+        )
 
         admitted: list[str] = []
         tasks = 0
         for partition in candidates:
-            shape = _require_table_directory(
-                table_name, partition, shapes[partition], skip_missing_tables
-            )
+            shape = shapes[partition]
             if not shape.complete:
                 if partition == newest or shape.recent:
                     self._log_waiting_date(table_name, partition, shape)
@@ -342,6 +344,17 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 admitted[0],
                 tasks,
                 max_tasks,
+            )
+        skipped = [partition for partition in admitted if not shapes[partition].present]
+        if skipped:
+            # These dates are never read again, so a later gap in the target can be traced here.
+            logger.warning(
+                "KX KDB table=%s admitted %s dates without the table directory as empty "
+                "because missing_tables is 'skip'; they are not read later. first=%s last=%s",
+                table_name,
+                len(skipped),
+                skipped[0],
+                skipped[-1],
             )
         if admitted:
             logger.info(
@@ -413,8 +426,9 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         newest: str,
         min_age_seconds: float,
         allow_missing_columns: bool,
+        skip_missing_tables: bool,
     ) -> dict[str, PartitionShape]:
-        """Return the shape of each date.
+        """Return the shape of each date, with the ``missing_tables`` policy applied.
 
         Older dates are read from their file headers on several threads. The
         newest date, and any date whose files the header reader does not
@@ -453,7 +467,12 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 shapes[date_partition] = self._partition_shape(
                     table_name, date_partition, newest, min_age_seconds, allow_missing_columns
                 )
-        return shapes
+        return {
+            date_partition: _require_table_directory(
+                table_name, date_partition, shapes[date_partition], skip_missing_tables
+            )
+            for date_partition in dates
+        }
 
     def _partition_shape(
         self,
@@ -517,34 +536,9 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             raise ValueError(f"KX KDB connector requires {key!r} to be an absolute filesystem path")
         return value
 
-    def _non_negative_int_option(self, key: str, default: int) -> int:
-        raw = str(self.options.get(key, "")).strip()
-        if not raw:
-            return default
-        try:
-            value = int(raw)
-        except ValueError:
-            raise ValueError(f"{key} must be a non-negative integer, got {raw!r}") from None
-        if value < 0:
-            raise ValueError(f"{key} must be a non-negative integer, got {raw!r}")
-        return value
-
-    @staticmethod
-    def _positive_int_option(table_options: dict[str, str], key: str, default: int) -> int:
-        raw = str(table_options.get(key, "")).strip()
-        if not raw:
-            return default
-        try:
-            value = int(raw)
-        except ValueError:
-            raise ValueError(f"{key} must be a positive integer, got {raw!r}") from None
-        if value <= 0:
-            raise ValueError(f"{key} must be a positive integer, got {raw!r}")
-        return value
-
     def _max_rows_per_task(self, table_options: dict[str, str]) -> int:
-        return self._positive_int_option(
-            table_options, "max_rows_per_task", DEFAULT_MAX_ROWS_PER_TASK
+        return _int_option(
+            table_options, "max_rows_per_task", DEFAULT_MAX_ROWS_PER_TASK, minimum=1
         )
 
     @staticmethod
@@ -564,17 +558,11 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     @staticmethod
     def _allow_missing_columns(table_options: dict[str, str]) -> bool:
-        policy = str(table_options.get("missing_columns", "fail")).strip().lower() or "fail"
-        if policy not in _MISSING_COLUMN_POLICIES:
-            raise ValueError(f"Unsupported missing_columns {policy!r}. Expected 'fail' or 'null'.")
-        return policy == "null"
+        return _choice_option(table_options, "missing_columns", _MISSING_COLUMN_POLICIES) == "null"
 
     @staticmethod
     def _skip_missing_tables(table_options: dict[str, str]) -> bool:
-        policy = str(table_options.get("missing_tables", "fail")).strip().lower() or "fail"
-        if policy not in _MISSING_TABLE_POLICIES:
-            raise ValueError(f"Unsupported missing_tables {policy!r}. Expected 'fail' or 'skip'.")
-        return policy == "skip"
+        return _choice_option(table_options, "missing_tables", _MISSING_TABLE_POLICIES) == "skip"
 
     def _validate_table_options(self, table_options: dict[str, str]) -> None:
         self._allow_missing_columns(table_options)
@@ -628,6 +616,30 @@ class KxKdbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
         self._column_cache[cache_key] = columns
         return columns
+
+
+def _int_option(options: dict[str, str], key: str, default: int, *, minimum: int) -> int:
+    """Parse an integer option of at least ``minimum`` (0 or 1), or return ``default`` when unset."""
+    raw = str(options.get(key, "")).strip()
+    if not raw:
+        return default
+    kind = "positive" if minimum > 0 else "non-negative"
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{key} must be a {kind} integer, got {raw!r}") from None
+    if value < minimum:
+        raise ValueError(f"{key} must be a {kind} integer, got {raw!r}")
+    return value
+
+
+def _choice_option(options: dict[str, str], key: str, choices: tuple[str, ...]) -> str:
+    """Return the lower-case value of a choice option; ``choices[0]`` is the default."""
+    value = str(options.get(key, "")).strip().lower() or choices[0]
+    if value not in choices:
+        expected = " or ".join(repr(choice) for choice in choices)
+        raise ValueError(f"Unsupported {key} {value!r}. Expected {expected}.")
+    return value
 
 
 def _require_table_directory(

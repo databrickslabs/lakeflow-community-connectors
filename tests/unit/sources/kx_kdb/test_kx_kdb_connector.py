@@ -437,6 +437,19 @@ def test_sparse_interior_date_is_admitted_without_tasks_when_skipping(monkeypatc
     ]
 
 
+def test_skipped_dates_are_logged_once_per_batch(monkeypatch, tmp_path, caplog):
+    connector = _connector(_build_hdb(tmp_path))
+    _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})
+
+    with caplog.at_level("WARNING"):
+        connector.latest_offset("trades", _SKIP)
+
+    skipped = [r.getMessage() for r in caplog.records if "missing_tables is 'skip'" in r.getMessage()]
+    assert len(skipped) == 1
+    assert "admitted 1 dates" in skipped[0]
+    assert "first=2024.01.02 last=2024.01.02" in skipped[0]
+
+
 def test_a_sparse_date_is_probed_again_in_case_its_table_appears(monkeypatch, tmp_path):
     connector = _connector(_build_hdb(tmp_path))
     shapes = _Shapes(monkeypatch, **{"2024_01_02": PartitionShape(present=False, complete=True)})

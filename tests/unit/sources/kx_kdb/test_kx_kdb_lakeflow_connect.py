@@ -7,6 +7,7 @@ only the licensed PyKX schema, partition-shape, and row-range read boundaries.
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import tempfile
 from pathlib import Path
@@ -196,7 +197,9 @@ class TestKxKdbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests):
                 assert batches <= 2, f"{table} did not stop after its two dates"
 
             assert batches == 2
-            assert len(rows) == len([r for r in self._corpus if r["table"] == table.upper()])
+            # Counting rows per date also catches one date read twice in place of another.
+            expected = Counter(r["date"] for r in self._corpus if r["table"] == table.upper())
+            assert Counter(r["date"] for r in rows) == expected
             assert self.connector.latest_offset(table, options, start) == start
             records, offset = self.connector.read_table(table, start, options)
             assert list(records) == [] and offset == start

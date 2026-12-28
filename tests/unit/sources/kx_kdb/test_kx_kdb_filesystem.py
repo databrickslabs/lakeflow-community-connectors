@@ -208,7 +208,7 @@ def test_a_refresh_lists_only_dates_after_the_cached_newest_date(monkeypatch, tm
     monkeypatch.setattr(
         filesystem,
         "_scan_child_directories",
-        lambda path: listed.append(path.rsplit("/", 1)[-1]) or original_children(path),
+        lambda path, **kw: listed.append(path.rsplit("/", 1)[-1]) or original_children(path, **kw),
     )
     monkeypatch.setattr(filesystem, "_DISCOVERY_CACHE_TTL_SECONDS", -1)
 
@@ -250,8 +250,51 @@ def test_a_listed_date_that_disappears_raises_instead_of_reading_as_empty(tmp_pa
 
     with pytest.raises(FileNotFoundError, match=r"2024\.01\.02 was listed but no longer exists"):
         filesystem.scan_partition_table(str(tmp_path), "2024.01.02", "TRADES")
-    with pytest.raises(FileNotFoundError, match="was listed"):
-        filesystem.table_partition_exists(str(tmp_path), "2024.01.02", "TRADES")
+    # Picking the schema date treats it as absent instead.
+    assert not filesystem.table_partition_exists(str(tmp_path), "2024.01.02", "TRADES")
+
+
+def test_a_removed_first_date_does_not_fail_table_discovery(monkeypatch, tmp_path):
+    (tmp_path / "sym").write_text("")
+    (tmp_path / "2024.01.01").mkdir()
+    for date in ("2024.01.02", "2024.01.03"):
+        (tmp_path / date / "TRADES").mkdir(parents=True)
+    # The root listing is cached with 2024.01.01, then retention removes it
+    # before the table is discovered for the first time.
+    filesystem._DISCOVERY_CACHE.root(str(tmp_path))
+    (tmp_path / "2024.01.01").rmdir()
+
+    assert discover_table_partitions(str(tmp_path), "trades") == ["2024.01.02", "2024.01.03"]
+
+
+def test_a_removed_first_table_date_moves_the_first_date(monkeypatch, tmp_path):
+    (tmp_path / "sym").write_text("")
+    for date in ("2024.01.01", "2024.01.02", "2024.01.03"):
+        (tmp_path / date / "TRADES").mkdir(parents=True)
+    filesystem._DISCOVERY_CACHE.root(str(tmp_path))
+    (tmp_path / "2024.01.01" / "TRADES").rmdir()
+    (tmp_path / "2024.01.01").rmdir()
+
+    assert discover_table_partitions(str(tmp_path), "trades") == ["2024.01.02", "2024.01.03"]
+
+
+@pytest.mark.parametrize("newer_name", ["trades", "Trades"])
+def test_table_directories_that_differ_only_by_case_fail_discovery(tmp_path, newer_name):
+    (tmp_path / "sym").write_text("")
+    (tmp_path / "2024.01.01" / "TRADES").mkdir(parents=True)
+    (tmp_path / "2024.01.02" / newer_name).mkdir(parents=True)
+
+    with pytest.raises(ValueError, match=r"2024\.01\.02 has table directories .*differ only by case"):
+        discover_table_partitions(str(tmp_path), "trades")
+
+
+def test_two_casings_on_one_date_fail_discovery(tmp_path):
+    (tmp_path / "sym").write_text("")
+    for name in ("TRADES", "trades"):
+        (tmp_path / "2024.01.01" / name).mkdir(parents=True)
+
+    with pytest.raises(ValueError, match=r"\['TRADES', 'trades'\]"):
+        discover_table_partitions(str(tmp_path), "trades")
 
 
 def test_table_listing_ignores_a_date_that_disappears(tmp_path):

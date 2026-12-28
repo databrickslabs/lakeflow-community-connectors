@@ -269,3 +269,19 @@ def test_typed_values_are_not_converted_a_second_time(monkeypatch):
     )
 
     assert [record["size"] for record in records] == [1, None]
+
+
+def test_typed_values_of_a_blank_meta_column_are_still_written_as_json():
+    # A blank-meta (mixed) column stored as a simple vector on a later date
+    # arrives through a raw path; it must keep the JSON text form of other dates.
+    records = list(
+        iter_records(
+            {"misc": TypedValues([1, None])},
+            row_count=2,
+            date_partition="2024.01.02",
+            column_names=["date", "misc"],
+            column_defs=[{"name": "misc", "spark_type": "StringType", "q_type": ""}],
+        )
+    )
+
+    assert [record["misc"] for record in records] == ["1", None]

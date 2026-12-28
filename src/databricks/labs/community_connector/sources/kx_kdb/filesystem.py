@@ -295,8 +295,35 @@ def _scan_child_directories(parent_path: str, *, missing_ok: bool = False) -> li
     return children
 
 
-def _table_directory_exists(root_path: str, date_partition: str, actual_name: str) -> bool:
-    return actual_name in _scan_child_directories(hdb_child_path(root_path, date_partition))
+def _table_directory_exists(
+    root_path: str, date_partition: str, actual_name: str, *, missing_ok: bool = False
+) -> bool:
+    """Return whether ``actual_name`` is a directory of the date.
+
+    Another casing of the same name on that date raises: it would never be
+    read, and a stream waiting for it would stop without an error.
+    """
+    children = _scan_child_directories(
+        hdb_child_path(root_path, date_partition), missing_ok=missing_ok
+    )
+    variants = _case_variants(children, actual_name.lower())
+    if variants and variants != [actual_name]:
+        raise _case_conflict(date_partition, sorted({actual_name, *variants}))
+    return bool(variants)
+
+
+def _case_variants(children: list[str], table_name: str) -> list[str]:
+    """Return the child directories whose lower-case name is ``table_name``."""
+    return sorted(child for child in children if child.lower() == table_name)
+
+
+def _case_conflict(date_partition: str, names: list[str]) -> ValueError:
+    return ValueError(
+        f"HDB date partition {date_partition} has table directories {names} whose names "
+        "differ only by case. q table names are case-sensitive but the connector's are "
+        "not, so it cannot tell them apart. Rename the directories so that one table "
+        "uses one name on every date."
+    )
 
 
 def scan_partition_table(
@@ -351,12 +378,18 @@ def _find_table_boundaries(
         actual_name = ""
         first_partition = ""
         for date_partition in date_partitions:
-            for child_name in _scan_child_directories(hdb_child_path(root_path, date_partition)):
-                if child_name.lower() == table_name:
-                    actual_name = child_name
-                    first_partition = date_partition
-                    break
-            if actual_name:
+            # A date removed after the cached root listing (a retention job on
+            # the oldest dates) is older than the table's first date, so it
+            # cannot hold rows of this table that were not read.
+            children = _scan_child_directories(
+                hdb_child_path(root_path, date_partition), missing_ok=True
+            )
+            variants = _case_variants(children, table_name)
+            if len(variants) > 1:
+                raise _case_conflict(date_partition, variants)
+            if variants:
+                actual_name = variants[0]
+                first_partition = date_partition
                 break
         if not actual_name:
             raise ValueError(f"Table {table_name!r} was not found under the HDB root")
@@ -403,8 +436,12 @@ def resolve_table_directory_name(root_path: str, table_name: str) -> str:
 
 
 def table_partition_exists(root_path: str, date_partition: str, table_name: str) -> bool:
-    """Return whether ``table_name`` has a directory under ``date_partition``."""
-    return _table_directory_exists(root_path, date_partition, table_name)
+    """Return whether ``table_name`` has a directory under ``date_partition``.
+
+    Only used to pick the date the schema is read from, so a date removed after
+    it was listed counts as absent rather than failing the lookup.
+    """
+    return _table_directory_exists(root_path, date_partition, table_name, missing_ok=True)
 
 
 def latest_table_partition(root_path: str, table_name: str) -> str:

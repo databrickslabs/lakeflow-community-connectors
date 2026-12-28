@@ -297,17 +297,32 @@ def _license_file_name(license_kind: str | None, detected_name: str | None) -> s
     return "kc.lic"
 
 
+def _find_license_file(directory: Path, *, skip_unreadable: bool = False) -> Path | None:
+    """Return the first known license file in ``directory``, or None.
+
+    ``skip_unreadable`` treats a name that the mount cannot stat as absent.
+    """
+    for file_name in _LICENSE_FILE_NAMES:
+        license_file = directory / file_name
+        try:
+            if license_file.is_file():
+                return license_file
+        except OSError:
+            if not skip_unreadable:
+                raise
+    return None
+
+
 def _read_license_file(path: str) -> tuple[str, str | None]:
     """Return the base64 license and its file name when it is a known license name."""
     if not path:
         return "", None
     candidate = Path(_fuse_path(path))
     if candidate.is_dir():
-        for file_name in _LICENSE_FILE_NAMES:
-            license_file = candidate / file_name
-            if license_file.is_file():
-                return base64.b64encode(license_file.read_bytes()).decode("ascii"), file_name
-        return "", None
+        license_file = _find_license_file(candidate)
+        if license_file is None:
+            return "", None
+        return base64.b64encode(license_file.read_bytes()).decode("ascii"), license_file.name
     if candidate.is_file():
         name = candidate.name if candidate.name in _LICENSE_FILE_NAMES else None
         return base64.b64encode(candidate.read_bytes()).decode("ascii"), name
@@ -437,13 +452,8 @@ def _require_license_in_directory(license_directory: str) -> None:
 
     Without it, PyKX fails later with a q license error that names no option.
     """
-    directory = Path(_fuse_path(license_directory))
-    for file_name in _LICENSE_FILE_NAMES:
-        try:
-            if (directory / file_name).is_file():
-                return
-        except OSError:
-            continue
+    if _find_license_file(Path(_fuse_path(license_directory)), skip_unreadable=True):
+        return
     raise RuntimeError(
         f"No KX license file ({', '.join(_LICENSE_FILE_NAMES)}) was found in "
         f"license_volume_path {license_directory!r}. Put the license in that directory, "

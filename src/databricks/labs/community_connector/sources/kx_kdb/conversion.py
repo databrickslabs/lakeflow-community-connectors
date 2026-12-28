@@ -17,9 +17,20 @@ _PANDAS_NULL_TYPES = frozenset({"NaTType", "NAType"})
 class TypedValues(list):
     """Column values that are already in their Spark type, with nulls as None.
 
-    The exact raw paths (integers, timestamps, booleans, symbols, GUIDs) build
-    these, so ``iter_records`` does not convert each value a second time.
+    The exact raw paths (integers, timestamps, symbols, GUIDs) build these, so
+    ``iter_records`` does not convert each value a second time.
     """
+
+
+_ARRAY_TYPE_PREFIX = "ArrayType("
+
+
+def array_element_type(spark_type: str) -> str | None:
+    """Return ``X`` for a ``ArrayType(X)`` column type, or None."""
+    text = str(spark_type or "")
+    if text.startswith(_ARRAY_TYPE_PREFIX) and text.endswith(")"):
+        return text[len(_ARRAY_TYPE_PREFIX) : -1]
+    return None
 
 
 def iter_records(
@@ -40,10 +51,12 @@ def iter_records(
     for column_name in column_names:
         if column_name in values_by_name:
             values = values_by_name[column_name]
-            if isinstance(values, TypedValues):
+            column_def = defs.get(column_name, {})
+            # A blank-meta column is JSON text on every date, even when a date
+            # stores it as a simple vector that a raw path already converted.
+            if isinstance(values, TypedValues) and column_def.get("q_type") != "":
                 columns.append(values)
                 continue
-            column_def = defs.get(column_name, {})
             coerce = column_coercer(column_def.get("spark_type", ""), column_def.get("q_type"))
             columns.append([coerce(value) for value in values])
         elif column_name == "date":
@@ -60,10 +73,10 @@ def column_coercer(spark_type: str, q_type: str | None = None) -> Callable[[obje
     ``ArrayType(X)`` converts each element with the coercer of ``X``. A string
     column whose q type is blank (a mixed general list) is written as JSON.
     """
-    text = str(spark_type or "")
-    if text.startswith("ArrayType(") and text.endswith(")"):
-        return _array_coercer(column_coercer(text[len("ArrayType(") : -1]))
-    normalized_type = text.lower()
+    element = array_element_type(spark_type)
+    if element is not None:
+        return _array_coercer(column_coercer(element))
+    normalized_type = str(spark_type or "").lower()
     if "string" in normalized_type:
         return _to_json_text if q_type == "" else _to_text
     if "timestamp" in normalized_type:

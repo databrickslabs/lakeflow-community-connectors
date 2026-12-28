@@ -91,7 +91,9 @@ class _FakeKx:
             return [len(column) for column in args[0]]
         if query == sym_reader._NESTED_ROW_TYPES_Q:
             name = next(n for n, column in self.columns.items() if column is args[0])
-            return self.nested_row_types.get(name, [])
+            answer = self.nested_row_types.get(name, [])
+            # A dict answers per ``(row_offset, row_count)`` chunk, so a wrong offset shows.
+            return answer[(args[1], args[2])] if isinstance(answer, dict) else answer
         if query == sym_reader._READ_ROWS_Q:
             mapped, offset, size = args
             return [column[offset : offset + size] for column in mapped]
@@ -274,6 +276,32 @@ def test_recently_modified_partition_is_incomplete_under_min_age(monkeypatch, tm
     for path in partition.iterdir():
         os.utime(path, (old, old))
     assert _shape(tmp_path, min_age_seconds=600).complete
+
+
+def test_newest_date_is_recent_when_any_counted_column_is_fresh(monkeypatch, tmp_path):
+    partition = _partition(tmp_path)
+    _use(monkeypatch, _FakeKx(_three_rows()))
+    old = time.time() - 3600
+    for name in (".d", "sym", "time"):
+        os.utime(partition / name, (old, old))
+
+    # Only price is fresh, so the .d check alone would call the date complete.
+    shape = _shape(tmp_path, min_age_seconds=600)
+
+    assert (shape.complete, shape.recent) == (False, True)
+
+
+def test_newest_date_is_recent_when_a_nested_companion_file_is_fresh(monkeypatch, tmp_path):
+    partition = _partition(tmp_path, files=("sym", "time", "price", "price#", "price##"))
+    _use(monkeypatch, _FakeKx(_three_rows()))
+    old = time.time() - 3600
+    for path in partition.iterdir():
+        if path.name != "price##":
+            os.utime(path, (old, old))
+
+    shape = _shape(tmp_path, min_age_seconds=600)
+
+    assert (shape.complete, shape.recent) == (False, True)
 
 
 def test_unsafe_column_name_in_dot_d_is_rejected(monkeypatch, tmp_path):
@@ -845,6 +873,28 @@ def test_a_nested_column_whose_rows_changed_type_fails_the_task(monkeypatch, tmp
 
     with pytest.raises(RuntimeError, match=r"'sizes' has rows of q type 'f'.*'J'.*full refresh"):
         _nested_read(monkeypatch, tmp_path, fake_kx)
+
+
+def test_nested_row_types_are_checked_for_every_chunk(monkeypatch, tmp_path):
+    monkeypatch.setattr(sym_reader, "_ROW_CHUNK_SIZE", 1)
+    fake_kx = _FakeKx(
+        {"sizes": [[1], [2.5]], "misc": [[1], [2]], "note": [b"a", b"b"]},
+        types={"sizes": 0, "misc": 0, "note": 87},
+        nested_row_types={
+            "sizes": {(0, 1): [7], (1, 1): [9]},
+            "note": {(0, 1): [10], (1, 1): [10]},
+        },
+    )
+
+    # Only the second chunk holds a float row.
+    with pytest.raises(RuntimeError, match=r"'sizes' has rows of q type 'f'"):
+        _nested_read(monkeypatch, tmp_path, fake_kx)
+    checked = [
+        (args[1], args[2])
+        for query, args in fake_kx.calls
+        if query == sym_reader._NESTED_ROW_TYPES_Q and args[0] is fake_kx.columns["sizes"]
+    ]
+    assert checked == [(0, 1), (1, 1)]
 
 
 def test_minimum_age_looks_only_at_dot_d_and_the_counted_column(monkeypatch, tmp_path):

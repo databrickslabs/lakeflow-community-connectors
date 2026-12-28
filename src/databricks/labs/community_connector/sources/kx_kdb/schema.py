@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import List
 
-from databricks.labs.community_connector.sources.kx_kdb.conversion import to_python
+from databricks.labs.community_connector.sources.kx_kdb.conversion import (
+    array_element_type,
+    to_python,
+)
 from databricks.labs.community_connector.sources.kx_kdb.filesystem import (
     hdb_child_path,
     scan_partition_table,
@@ -41,26 +44,17 @@ Q_META_TYPE_TO_SPARK = {
     "g": "StringType",
     "C": "StringType",
 }
+
+
 # A nested column whose rows are q strings (meta type C) stays one string per
 # row. Other typed nested columns (meta J, F, P, ...) become arrays of the
 # element's scalar type. A mixed general list (blank meta type) has no single
 # element type, so each row is stored as JSON text.
-_ARRAY_TYPE_PREFIX = "ArrayType("
-
-
 def nested_element_type(type_char: str) -> str | None:
     """Return the Spark element type of a typed nested q column, or None."""
     if len(type_char) != 1 or not type_char.isupper() or type_char == "C":
         return None
     return Q_META_TYPE_TO_SPARK.get(type_char.lower())
-
-
-def array_element_type(spark_type: str) -> str | None:
-    """Return ``X`` for a ``ArrayType(X)`` column type, or None."""
-    text = str(spark_type or "")
-    if text.startswith(_ARRAY_TYPE_PREFIX) and text.endswith(")"):
-        return text[len(_ARRAY_TYPE_PREFIX) : -1]
-    return None
 
 
 def _unique_column_defs(columns: List[dict]) -> List[dict]:
@@ -109,7 +103,7 @@ def _map_meta_type_char(type_char) -> str:
     clean = _clean_type_char(type_char)
     element = nested_element_type(clean)
     if element is not None:
-        return f"{_ARRAY_TYPE_PREFIX}{element})"
+        return f"ArrayType({element})"
     return Q_META_TYPE_TO_SPARK.get(clean, "StringType")
 
 
