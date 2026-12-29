@@ -1,0 +1,41 @@
+# Infobip message logs (SMS and email).
+#
+# Logs (/sms/3/logs, /email/1/logs): sentSince/sentUntil filter on sentAt;
+# cursor pagination (useCursor/cursor) is ignored -- the simulator returns the
+# whole filtered set in one page under ``results`` with no nextCursor, which
+# ends the connector's cursor loop.
+#
+endpoints:
+  - path: "/sms/3/logs"
+    method: GET
+    corpus: sms_logs
+    response:
+      pagination_style: none
+      default_sort: "sentAt asc"
+      wrapper: {records_key: results}
+    params:
+      sentSince:   {role: filter, field: sentAt, op: gte}
+      sentUntil:   {role: filter, field: sentAt, op: lte}
+      limit:       {role: ignore}
+      useCursor:   {role: ignore}
+      cursor:      {role: ignore}
+    synthesize_future_records:
+      cursor_field: sentAt
+      count: 3
+
+  - path: "/email/1/logs"
+    method: GET
+    corpus: email_logs
+    response:
+      pagination_style: none
+      default_sort: "sentAt asc"
+      wrapper: {records_key: results}
+    params:
+      sentSince:   {role: filter, field: sentAt, op: gte}
+      sentUntil:   {role: filter, field: sentAt, op: lte}
+      limit:       {role: ignore}
+      useCursor:   {role: ignore}
+      cursor:      {role: ignore}
+    synthesize_future_records:
+      cursor_field: sentAt
+      count: 3

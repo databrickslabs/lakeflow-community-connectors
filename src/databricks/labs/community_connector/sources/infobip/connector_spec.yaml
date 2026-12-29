@@ -1,0 +1,17 @@
+display_name: Infobip
+connection:
+  parameters:
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Infobip API key, sent as `Authorization: App {api_key}`.
+    - name: base_url
+      type: string
+      required: true
+      description: >
+        Account-specific Infobip base URL, for example `https://api.infobip.com`
+        or `https://{subdomain}.api.infobip.com`.
+
+external_options_allowlist: "window_seconds,windows_per_batch,start_timestamp,limit,lookback_seconds"
