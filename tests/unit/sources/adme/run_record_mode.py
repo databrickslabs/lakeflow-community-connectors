@@ -45,7 +45,7 @@ import sys
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent
-REPO_ROOT = SCRIPT_DIR.parents[4]
+REPO_ROOT = SCRIPT_DIR.parents[3]
 CONFIG_DIR = SCRIPT_DIR / "configs"
 CONFIG_PATH = CONFIG_DIR / "dev_config.json"
 
@@ -119,7 +119,7 @@ def main():
             print(f"    {coverage}")
 
     print("=" * 60)
-    sys.exit(result.returncode)
+    sys.exit(result.returncode or (0 if rewritten else 1))
 
 
 def _mtime(path: Path) -> float:

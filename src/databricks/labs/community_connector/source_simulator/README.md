@@ -236,10 +236,11 @@ mode until that lands.
 
 ## Re-recording after a source-API change
 
-1. Delete the old cassette: `rm tests/unit/sources/{source}/cassettes/*.json`
-2. Re-run in `live` mode with live creds: `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/`
-3. Inspect the diff in the cassette JSON — it should reflect the API change
-4. Commit the new cassette alongside the connector change
+1. Delete the old raw cassette only. It is named after the test class: `cassettes/<TestClass>.json` (for example `cassettes/TestADMEConnector.json`). Keep the two committed reports (`<TestClass>.json.validation.json`, `<TestClass>.json.coverage.json`); the run rewrites them.
+2. Re-run in `live` mode with live creds. If the test class mixes in `LakeflowConnectWriteBackTests`, a live run also creates, updates and deletes records in the live account; the `-k` below leaves out only those three tests (drop it only if you mean to run them):
+   `CONNECTOR_TEST_MODE=live pytest tests/unit/sources/{source}/ -k "not write_to_source and not after_write and not delete_and_read"`
+3. Inspect the new cassette and the diff in the two reports — they should reflect the API change. Search both report files for the key value and any token: request URLs appear in `sample_url`, `endpoints[].url` and error messages in `issues[]`.
+4. Commit the two reports alongside the connector change. The raw cassette is gitignored and stays local; re-seed the corpus from it with `tools.cassette_to_corpus` if the responses changed.
 
 ## Limitations (v1)
 
