@@ -1,0 +1,58 @@
+# Braintree connector endpoints.
+#
+# * GraphQL (single endpoint): transactions, refunds, disputes, customers and
+#   payment_methods all POST to /graphql. The query text selects the top-level
+#   field, so a custom handler routes it to the matching corpus
+#   (transactions, refunds, disputes, customers, payment_methods), applies the
+#   createdAt / receivedDate window from ``variables.input`` and renders a
+#   Relay connection (``first`` / ``after`` cursors).
+# * REST gateway (XML): subscriptions via the two-step advanced_search_ids /
+#   advanced_search flow, merchant_accounts via GET ?page=N. Corpus records are
+#   the connector's output rows; the handler renders them as gateway XML.
+#
+# Termination: the connector caps every search window at its init time. The
+# cursor-bearing searches (transactions createdAt, refunds createdAt, disputes
+# receivedDate) declare ``synthesize_future_records`` so the simulator seeds
+# records past the cap and a broken cap would stop the read from converging.
+# The three /graphql entries share one handler; the first match serves every
+# query, and the extra entries exist so each corpus gets its directive.
+
+endpoints:
+  - path: "/graphql"
+    method: POST
+    corpus: transactions
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.graphql:serve_graphql
+    synthesize_future_records:
+      cursor_field: createdAt
+      count: 3
+
+  - path: "/graphql"
+    method: POST
+    corpus: refunds
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.graphql:serve_graphql
+    synthesize_future_records:
+      cursor_field: createdAt
+      count: 3
+
+  - path: "/graphql"
+    method: POST
+    corpus: disputes
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.graphql:serve_graphql
+    synthesize_future_records:
+      cursor_field: receivedDate
+      count: 3
+
+  - path: "/merchants/{merchant_id}/subscriptions/advanced_search_ids"
+    method: POST
+    corpus: subscriptions
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.rest:serve_subscription_ids
+
+  - path: "/merchants/{merchant_id}/subscriptions/advanced_search"
+    method: POST
+    corpus: subscriptions
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.rest:serve_subscriptions
+
+  - path: "/merchants/{merchant_id}/merchant_accounts"
+    method: GET
+    corpus: merchant_accounts
+    handler: databricks.labs.community_connector.source_simulator.specs.braintree.handlers.rest:serve_merchant_accounts

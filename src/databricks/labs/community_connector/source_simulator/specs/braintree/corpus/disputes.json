@@ -1,0 +1,243 @@
+[
+  {
+    "id": "romeo-99-pk0",
+    "legacyId": "juliet-328",
+    "amountDisputed": {
+      "value": "quebec-909",
+      "currencyCode": "charlie-426"
+    },
+    "amountWon": {
+      "value": "victor-384",
+      "currencyCode": "xray-140"
+    },
+    "caseNumber": "zulu-120",
+    "createdAt": "2024-01-29T07:18:37Z",
+    "receivedDate": "2024-01-01T00:00:00Z",
+    "referenceNumber": "xray-995",
+    "responseDeadline": "2024-01-18T06:14:28Z",
+    "replyByDate": "2024-03-01",
+    "type": "charlie-430",
+    "status": "victor-225",
+    "statusHistory": [
+      {
+        "disbursementDate": null,
+        "status": "bravo-533",
+        "timestamp": "2024-01-01T20:45:22Z",
+        "effectiveDate": null
+      },
+      {
+        "disbursementDate": null,
+        "status": "golf-847",
+        "timestamp": "2024-01-13T00:40:44Z",
+        "effectiveDate": null
+      }
+    ],
+    "originalDispute": {
+      "id": "mike-718"
+    },
+    "processorResponse": {
+      "processorComments": "xray-725",
+      "reason": "hotel-886",
+      "reasonCode": "papa-651",
+      "reasonDescription": "zulu-580",
+      "receivedDate": null,
+      "referenceNumber": "hotel-957"
+    },
+    "transaction": {
+      "id": "kilo-358",
+      "legacyId": "romeo-456"
+    },
+    "protectionLevel": "victor-814",
+    "preDisputeProgram": "hotel-216",
+    "remainingFileEvidenceStorage": 2482
+  },
+  {
+    "id": "whiskey--pk1",
+    "legacyId": "hotel-680",
+    "amountDisputed": {
+      "value": "charlie-658",
+      "currencyCode": "tango-727"
+    },
+    "amountWon": {
+      "value": "victor-649",
+      "currencyCode": "juliet-621"
+    },
+    "caseNumber": "papa-693",
+    "createdAt": "2024-01-13T11:21:17Z",
+    "receivedDate": "2024-01-01T01:00:00Z",
+    "referenceNumber": "november-596",
+    "responseDeadline": "2024-01-06T01:10:09Z",
+    "replyByDate": "2024-03-02",
+    "type": "mike-377",
+    "status": "xray-360",
+    "statusHistory": [
+      {
+        "disbursementDate": null,
+        "status": "hotel-169",
+        "timestamp": "2024-01-26T21:02:27Z",
+        "effectiveDate": null
+      }
+    ],
+    "originalDispute": {
+      "id": "hotel-424"
+    },
+    "processorResponse": {
+      "processorComments": "foxtrot-168",
+      "reason": "sierra-825",
+      "reasonCode": "mike-195",
+      "reasonDescription": "tango-227",
+      "receivedDate": null,
+      "referenceNumber": "charlie-146"
+    },
+    "transaction": {
+      "id": "charlie-332",
+      "legacyId": "tango-807"
+    },
+    "protectionLevel": "tango-139",
+    "preDisputeProgram": "mike-614",
+    "remainingFileEvidenceStorage": 82900
+  },
+  {
+    "id": "juliet-2-pk2",
+    "legacyId": "delta-123",
+    "amountDisputed": {
+      "value": "hotel-924",
+      "currencyCode": "lima-736"
+    },
+    "amountWon": {
+      "value": "oscar-920",
+      "currencyCode": "golf-421"
+    },
+    "caseNumber": "oscar-838",
+    "createdAt": "2024-01-15T17:10:06Z",
+    "receivedDate": "2024-01-01T02:00:00Z",
+    "referenceNumber": "kilo-355",
+    "responseDeadline": "2024-01-13T22:41:59Z",
+    "replyByDate": "2024-03-03",
+    "type": "lima-642",
+    "status": "foxtrot-685",
+    "statusHistory": [],
+    "originalDispute": {
+      "id": "golf-637"
+    },
+    "processorResponse": {
+      "processorComments": "delta-993",
+      "reason": "alpha-207",
+      "reasonCode": "kilo-185",
+      "reasonDescription": "bravo-848",
+      "receivedDate": null,
+      "referenceNumber": "tango-605"
+    },
+    "transaction": {
+      "id": "victor-367",
+      "legacyId": "hotel-568"
+    },
+    "protectionLevel": "foxtrot-659",
+    "preDisputeProgram": "november-229",
+    "remainingFileEvidenceStorage": 58024
+  },
+  {
+    "id": "xray-466-pk3",
+    "legacyId": "zulu-828",
+    "amountDisputed": {
+      "value": "hotel-810",
+      "currencyCode": "victor-930"
+    },
+    "amountWon": {
+      "value": "lima-729",
+      "currencyCode": "november-969"
+    },
+    "caseNumber": "xray-426",
+    "createdAt": "2024-01-23T09:50:15Z",
+    "receivedDate": "2024-01-01T03:00:00Z",
+    "referenceNumber": "india-950",
+    "responseDeadline": "2024-01-06T10:11:33Z",
+    "replyByDate": "2024-03-04",
+    "type": "uniform-118",
+    "status": "echo-780",
+    "statusHistory": [
+      {
+        "disbursementDate": null,
+        "status": "charlie-276",
+        "timestamp": "2024-01-21T18:15:46Z",
+        "effectiveDate": null
+      },
+      {
+        "disbursementDate": null,
+        "status": "india-820",
+        "timestamp": "2024-01-13T01:50:59Z",
+        "effectiveDate": null
+      }
+    ],
+    "originalDispute": {
+      "id": "alpha-352"
+    },
+    "processorResponse": {
+      "processorComments": "tango-521",
+      "reason": "uniform-670",
+      "reasonCode": "hotel-275",
+      "reasonDescription": "quebec-133",
+      "receivedDate": null,
+      "referenceNumber": "india-258"
+    },
+    "transaction": {
+      "id": "romeo-356",
+      "legacyId": "juliet-852"
+    },
+    "protectionLevel": "xray-900",
+    "preDisputeProgram": "golf-534",
+    "remainingFileEvidenceStorage": 6157
+  },
+  {
+    "id": "bravo-70-pk4",
+    "legacyId": "charlie-631",
+    "amountDisputed": {
+      "value": "delta-956",
+      "currencyCode": "yankee-853"
+    },
+    "amountWon": {
+      "value": "oscar-820",
+      "currencyCode": "november-317"
+    },
+    "caseNumber": "golf-821",
+    "createdAt": "2024-01-12T15:38:27Z",
+    "receivedDate": "2024-01-01T04:00:00Z",
+    "referenceNumber": "papa-574",
+    "responseDeadline": "2024-01-03T12:39:08Z",
+    "replyByDate": "2024-03-05",
+    "type": "lima-737",
+    "status": "kilo-597",
+    "statusHistory": [
+      {
+        "disbursementDate": null,
+        "status": "alpha-965",
+        "timestamp": "2024-01-28T06:21:42Z",
+        "effectiveDate": null
+      },
+      {
+        "disbursementDate": null,
+        "status": "golf-193",
+        "timestamp": "2024-01-06T14:41:30Z",
+        "effectiveDate": null
+      }
+    ],
+    "originalDispute": {
+      "id": "alpha-433"
+    },
+    "processorResponse": {
+      "processorComments": "lima-977",
+      "reason": "sierra-913",
+      "reasonCode": "zulu-347",
+      "reasonDescription": "lima-508",
+      "receivedDate": null,
+      "referenceNumber": "november-298"
+    },
+    "transaction": {
+      "id": "alpha-627",
+      "legacyId": "india-155"
+    },
+    "protectionLevel": "golf-457",
+    "preDisputeProgram": "oscar-872",
+    "remainingFileEvidenceStorage": 98216
+  }
+]

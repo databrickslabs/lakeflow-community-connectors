@@ -1,0 +1,38 @@
+# Braintree Community Connector Spec
+display_name: Braintree
+connection:
+  parameters:
+    - name: merchant_id
+      type: string
+      required: true
+      description: >
+        Braintree gateway merchant ID (not a merchant account ID). Used in the REST
+        URL for the subscriptions and merchant_accounts tables.
+    - name: public_key
+      type: string
+      required: true
+      description: >
+        Public key of a Braintree API key pair (HTTP Basic username).
+    - name: private_key
+      type: string
+      required: true
+      description: >
+        Private key of the API key pair (HTTP Basic password).
+    - name: environment
+      type: string
+      required: true
+      description: >
+        Braintree environment: `Sandbox` or `Production`.
+    - name: start_date
+      type: string
+      required: false
+      description: >
+        ISO-8601 timestamp (for example 2024-01-01T00:00:00Z) from which transactions,
+        refunds and disputes are first read. When omitted, the first read starts 365
+        days before the connector starts.
+
+# Table-specific options (transactions, refunds, disputes):
+#   window_seconds (default 86400): size of each createdAt / receivedDate search window.
+#   lookback_seconds (default 604800 for transactions and refunds, 10368000 for disputes):
+#     range re-read once per trigger to pick up status changes of older records.
+external_options_allowlist: "window_seconds,lookback_seconds"
