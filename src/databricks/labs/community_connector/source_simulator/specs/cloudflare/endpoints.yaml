@@ -1,0 +1,63 @@
+# Cloudflare API v4 endpoints exercised by the connector.
+#
+#   * Every list response is wrapped: {"result": [...], "success": true,
+#     "errors": [], "messages": [], "result_info": {...}}. The connector stops
+#     on an empty page, so result_info is a fixed placeholder.
+#   * Pagination is page_number (page, per_page).
+#   * audit_logs ``since`` / ``before`` are exclusive (gt / lt) on ``when``.
+#   * The connector caps its audit window at an init-time snapshot, so
+#     audit_logs declares synthesize_future_records to inject post-now events
+#     that a correctly capped connector must exclude.
+
+endpoints:
+  - path: "/client/v4/accounts"
+    method: GET
+    corpus: accounts
+    response:
+      pagination_style: page_number
+      wrapper: {records_key: result, extras: {success: true, errors: [], messages: [], result_info: {}}, ignore_extra_keys: true}
+    params:
+      name:      {role: filter, field: name, op: eq}
+      direction: {role: ignore}
+      page:      {role: page}
+      per_page:  {role: per_page, default: 20, max: 50}
+
+  - path: "/client/v4/zones"
+    method: GET
+    corpus: zones
+    response:
+      pagination_style: page_number
+      wrapper: {records_key: result, extras: {success: true, errors: [], messages: [], result_info: {}}, ignore_extra_keys: true}
+    params:
+      page:     {role: page}
+      per_page: {role: per_page, default: 20, max: 50}
+
+  - path: "/client/v4/zones/{zone_id}/dns_records"
+    method: GET
+    corpus: dns_records
+    response:
+      pagination_style: page_number
+      default_sort: "created_on asc"
+      wrapper: {records_key: result, extras: {success: true, errors: [], messages: [], result_info: {}}, ignore_extra_keys: true}
+    params:
+      order:     {role: sort_by, options: [type, name, content, ttl, proxied, created_on, modified_on]}
+      direction: {role: sort_order, options: [asc, desc]}
+      page:      {role: page}
+      per_page:  {role: per_page, default: 100, max: 5000000}
+
+  - path: "/client/v4/accounts/{account_id}/audit_logs"
+    method: GET
+    corpus: audit_logs
+    response:
+      pagination_style: page_number
+      default_sort: "when desc"
+      wrapper: {records_key: result, extras: {success: true, errors: [], messages: [], result_info: {}}, ignore_extra_keys: true}
+    params:
+      since:     {role: filter, field: when, op: gt}
+      before:    {role: filter, field: when, op: lt}
+      direction: {role: sort_order, options: [asc, desc]}
+      page:      {role: page}
+      per_page:  {role: per_page, default: 100, max: 1000}
+    synthesize_future_records:
+      cursor_field: when
+      count: 3

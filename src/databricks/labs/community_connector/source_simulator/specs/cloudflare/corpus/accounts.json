@@ -1,0 +1,47 @@
+[
+  {
+    "id": "foxtrot--pk0",
+    "name": "quebec-370",
+    "type": "sierra-271",
+    "created_on": "romeo-430",
+    "settings": "oscar-119",
+    "managed_by": "bravo-567",
+    "legacy_flags": "mike-872"
+  },
+  {
+    "id": "lima-984-pk1",
+    "name": "romeo-553",
+    "type": "victor-890",
+    "created_on": "victor-614",
+    "settings": "romeo-211",
+    "managed_by": "foxtrot-934",
+    "legacy_flags": "golf-516"
+  },
+  {
+    "id": "alpha-64-pk2",
+    "name": "uniform-772",
+    "type": "mike-619",
+    "created_on": "india-902",
+    "settings": "echo-956",
+    "managed_by": "victor-754",
+    "legacy_flags": "romeo-463"
+  },
+  {
+    "id": "hotel-41-pk3",
+    "name": "foxtrot-140",
+    "type": "lima-259",
+    "created_on": "hotel-158",
+    "settings": "oscar-428",
+    "managed_by": "quebec-174",
+    "legacy_flags": "quebec-279"
+  },
+  {
+    "id": "quebec-8-pk4",
+    "name": "yankee-659",
+    "type": "quebec-591",
+    "created_on": "tango-501",
+    "settings": "kilo-184",
+    "managed_by": "juliet-829",
+    "legacy_flags": "uniform-748"
+  }
+]
