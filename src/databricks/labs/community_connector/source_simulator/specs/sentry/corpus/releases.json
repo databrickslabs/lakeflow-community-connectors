@@ -1,0 +1,278 @@
+[
+  {
+    "id": 1000,
+    "version": "bravo-167",
+    "shortVersion": "xray-146",
+    "status": "foxtrot-590",
+    "versionInfo": {
+      "package": "yankee-767",
+      "version": {
+        "raw": "papa-301",
+        "major": 2318,
+        "minor": 14419,
+        "patch": 23615,
+        "pre": "lima-500",
+        "buildCode": "whiskey-277"
+      },
+      "description": "hotel-924",
+      "buildHash": "november-617"
+    },
+    "ref": "kilo-270",
+    "url": "golf-891",
+    "dateReleased": "2024-01-27T00:28:04Z",
+    "dateCreated": "2024-01-01T00:00:00Z",
+    "newGroups": 27902,
+    "owner": {
+      "id": "golf-919",
+      "name": "yankee-696",
+      "username": "alpha-610",
+      "email": "golf-670"
+    },
+    "commitCount": 63701,
+    "lastCommit": {
+      "id": "quebec-722",
+      "message": "yankee-374",
+      "dateCreated": "2024-01-30T21:55:27Z"
+    },
+    "deployCount": 29562,
+    "lastDeploy": {
+      "id": "charlie-256",
+      "environment": "oscar-604",
+      "name": "charlie-621",
+      "url": "india-535",
+      "dateStarted": "2024-01-17T21:16:36Z",
+      "dateFinished": "2024-01-27T06:04:20Z"
+    },
+    "authors": [
+      {
+        "id": "yankee-925",
+        "name": "xray-696",
+        "username": "romeo-783",
+        "email": "delta-635"
+      }
+    ],
+    "projects": [],
+    "firstEvent": "2024-01-18T02:07:32Z",
+    "lastEvent": "2024-01-12T14:14:39Z",
+    "userAgent": "juliet-506"
+  },
+  {
+    "id": 1001,
+    "version": "kilo-692",
+    "shortVersion": "golf-561",
+    "status": "charlie-672",
+    "versionInfo": {
+      "package": "golf-328",
+      "version": {
+        "raw": "alpha-170",
+        "major": 74634,
+        "minor": 38859,
+        "patch": 7043,
+        "pre": "quebec-245",
+        "buildCode": "xray-988"
+      },
+      "description": "whiskey-741",
+      "buildHash": "whiskey-881"
+    },
+    "ref": "xray-481",
+    "url": "mike-364",
+    "dateReleased": "2024-01-14T00:11:59Z",
+    "dateCreated": "2024-01-01T01:00:00Z",
+    "newGroups": 41625,
+    "owner": {
+      "id": "mike-551",
+      "name": "uniform-972",
+      "username": "bravo-420",
+      "email": "foxtrot-930"
+    },
+    "commitCount": 64106,
+    "lastCommit": {
+      "id": "bravo-945",
+      "message": "charlie-919",
+      "dateCreated": "2024-01-31T05:19:02Z"
+    },
+    "deployCount": 4145,
+    "lastDeploy": {
+      "id": "november-866",
+      "environment": "yankee-223",
+      "name": "uniform-530",
+      "url": "whiskey-950",
+      "dateStarted": "2024-01-02T15:10:53Z",
+      "dateFinished": "2024-01-17T01:32:58Z"
+    },
+    "authors": [],
+    "projects": [
+      {
+        "id": 68401,
+        "slug": "charlie-431",
+        "name": "november-712",
+        "newGroups": 8004,
+        "platform": "juliet-877",
+        "platforms": [],
+        "hasHealthData": false
+      },
+      {
+        "id": 59944,
+        "slug": "mike-937",
+        "name": "alpha-860",
+        "newGroups": 68060,
+        "platform": "india-782",
+        "platforms": [],
+        "hasHealthData": false
+      }
+    ],
+    "firstEvent": "2024-01-23T16:51:09Z",
+    "lastEvent": "2024-01-12T16:59:09Z",
+    "userAgent": "juliet-673"
+  },
+  {
+    "id": 1002,
+    "version": "charlie-399",
+    "shortVersion": "delta-794",
+    "status": "golf-967",
+    "versionInfo": {
+      "package": "india-272",
+      "version": {
+        "raw": "charlie-942",
+        "major": 93114,
+        "minor": 36649,
+        "patch": 62872,
+        "pre": "delta-531",
+        "buildCode": "golf-688"
+      },
+      "description": "november-332",
+      "buildHash": "yankee-465"
+    },
+    "ref": "zulu-684",
+    "url": "romeo-645",
+    "dateReleased": "2024-01-03T07:44:23Z",
+    "dateCreated": "2024-01-01T02:00:00Z",
+    "newGroups": 99875,
+    "owner": {
+      "id": "xray-742",
+      "name": "whiskey-438",
+      "username": "bravo-515",
+      "email": "whiskey-915"
+    },
+    "commitCount": 63677,
+    "lastCommit": {
+      "id": "zulu-677",
+      "message": "foxtrot-290",
+      "dateCreated": "2024-01-29T01:06:11Z"
+    },
+    "deployCount": 31362,
+    "lastDeploy": {
+      "id": "xray-454",
+      "environment": "echo-896",
+      "name": "delta-147",
+      "url": "romeo-937",
+      "dateStarted": "2024-01-20T11:42:28Z",
+      "dateFinished": "2024-01-20T15:25:58Z"
+    },
+    "authors": [],
+    "projects": [],
+    "firstEvent": "2024-01-11T13:43:05Z",
+    "lastEvent": "2024-01-29T10:34:58Z",
+    "userAgent": "bravo-210"
+  },
+  {
+    "id": 1003,
+    "version": "oscar-845",
+    "shortVersion": "mike-819",
+    "status": "tango-616",
+    "versionInfo": {
+      "package": "oscar-918",
+      "version": {
+        "raw": "bravo-690",
+        "major": 7225,
+        "minor": 13769,
+        "patch": 3011,
+        "pre": "mike-180",
+        "buildCode": "mike-553"
+      },
+      "description": "tango-789",
+      "buildHash": "juliet-344"
+    },
+    "ref": "sierra-525",
+    "url": "kilo-892",
+    "dateReleased": "2024-01-10T18:27:56Z",
+    "dateCreated": "2024-01-01T03:00:00Z",
+    "newGroups": 87506,
+    "owner": {
+      "id": "romeo-948",
+      "name": "lima-197",
+      "username": "hotel-273",
+      "email": "hotel-108"
+    },
+    "commitCount": 61681,
+    "lastCommit": {
+      "id": "papa-809",
+      "message": "november-255",
+      "dateCreated": "2024-01-23T22:38:25Z"
+    },
+    "deployCount": 44356,
+    "lastDeploy": {
+      "id": "foxtrot-851",
+      "environment": "uniform-518",
+      "name": "hotel-339",
+      "url": "tango-404",
+      "dateStarted": "2024-01-02T05:11:46Z",
+      "dateFinished": "2024-01-03T08:32:22Z"
+    },
+    "authors": [],
+    "projects": [],
+    "firstEvent": "2024-01-19T07:33:07Z",
+    "lastEvent": "2024-01-28T06:37:37Z",
+    "userAgent": "lima-974"
+  },
+  {
+    "id": 1004,
+    "version": "november-867",
+    "shortVersion": "victor-450",
+    "status": "sierra-332",
+    "versionInfo": {
+      "package": "delta-663",
+      "version": {
+        "raw": "papa-292",
+        "major": 46892,
+        "minor": 60870,
+        "patch": 49393,
+        "pre": "hotel-611",
+        "buildCode": "xray-175"
+      },
+      "description": "hotel-687",
+      "buildHash": "foxtrot-717"
+    },
+    "ref": "oscar-910",
+    "url": "november-506",
+    "dateReleased": "2024-01-02T02:17:20Z",
+    "dateCreated": "2024-01-01T04:00:00Z",
+    "newGroups": 7857,
+    "owner": {
+      "id": "papa-723",
+      "name": "yankee-132",
+      "username": "lima-581",
+      "email": "mike-413"
+    },
+    "commitCount": 72082,
+    "lastCommit": {
+      "id": "foxtrot-243",
+      "message": "quebec-482",
+      "dateCreated": "2024-01-25T15:29:03Z"
+    },
+    "deployCount": 99755,
+    "lastDeploy": {
+      "id": "alpha-621",
+      "environment": "romeo-498",
+      "name": "golf-307",
+      "url": "yankee-540",
+      "dateStarted": "2024-01-26T18:59:03Z",
+      "dateFinished": "2024-01-31T16:17:00Z"
+    },
+    "authors": [],
+    "projects": [],
+    "firstEvent": "2024-01-15T03:03:16Z",
+    "lastEvent": "2024-01-29T17:42:50Z",
+    "userAgent": "papa-777"
+  }
+]

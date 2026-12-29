@@ -1,0 +1,317 @@
+[
+  {
+    "id": "uniform--pk0",
+    "shortId": "zulu-943",
+    "title": "romeo-495",
+    "culprit": "sierra-222",
+    "permalink": "victor-608",
+    "type": "sierra-527",
+    "issueCategory": "lima-544",
+    "issueType": "victor-939",
+    "platform": "sierra-792",
+    "level": "papa-895",
+    "logger": "uniform-268",
+    "status": "victor-185",
+    "substatus": "hotel-259",
+    "priority": "juliet-267",
+    "priorityLockedAt": "2024-01-12T08:26:08Z",
+    "isPublic": false,
+    "isBookmarked": true,
+    "isSubscribed": false,
+    "hasSeen": true,
+    "isUnhandled": false,
+    "shareId": "xray-278",
+    "count": 54143,
+    "userCount": 84633,
+    "numComments": 29540,
+    "firstSeen": "2024-01-21T16:55:25Z",
+    "lastSeen": "2024-01-01T00:00:00Z",
+    "lifetime": {
+      "count": 86997,
+      "userCount": 94769,
+      "firstSeen": "2024-01-14T18:17:44Z",
+      "lastSeen": "2024-01-27T17:51:27Z"
+    },
+    "filtered": {
+      "count": 37188,
+      "userCount": 72782,
+      "firstSeen": "2024-01-24T13:25:00Z",
+      "lastSeen": "2024-01-25T01:00:22Z"
+    },
+    "project": {
+      "id": "yankee-6-pk0",
+      "name": "tango-945",
+      "slug": "foxtrot-887",
+      "platform": "romeo-401"
+    },
+    "assignedTo": {
+      "type": "charlie-841",
+      "id": "xray-490",
+      "name": "mike-302",
+      "email": "romeo-644"
+    },
+    "metadata": {
+      "title": "tango-840",
+      "type": "hotel-203",
+      "value": "oscar-754",
+      "filename": "foxtrot-638",
+      "function": "yankee-370"
+    },
+    "latestEventHasAttachments": false,
+    "matchingEventId": "victor-237",
+    "matchingEventEnvironment": "uniform-512",
+    "seerFixabilityScore": 581.84
+  },
+  {
+    "id": "romeo-51-pk1",
+    "shortId": "whiskey-203",
+    "title": "uniform-128",
+    "culprit": "sierra-331",
+    "permalink": "romeo-574",
+    "type": "hotel-870",
+    "issueCategory": "hotel-468",
+    "issueType": "victor-617",
+    "platform": "quebec-396",
+    "level": "zulu-993",
+    "logger": "romeo-576",
+    "status": "xray-571",
+    "substatus": "november-139",
+    "priority": "india-316",
+    "priorityLockedAt": "2024-01-27T00:50:19Z",
+    "isPublic": true,
+    "isBookmarked": true,
+    "isSubscribed": true,
+    "hasSeen": false,
+    "isUnhandled": false,
+    "shareId": "papa-106",
+    "count": 27845,
+    "userCount": 85031,
+    "numComments": 59428,
+    "firstSeen": "2024-01-16T00:35:24Z",
+    "lastSeen": "2024-01-01T01:00:00Z",
+    "lifetime": {
+      "count": 60624,
+      "userCount": 58418,
+      "firstSeen": "2024-01-27T14:49:22Z",
+      "lastSeen": "2024-01-18T09:14:35Z"
+    },
+    "filtered": {
+      "count": 69725,
+      "userCount": 4680,
+      "firstSeen": "2024-01-03T22:51:39Z",
+      "lastSeen": "2024-01-10T13:21:49Z"
+    },
+    "project": {
+      "id": "sierra-1-pk1",
+      "name": "alpha-561",
+      "slug": "yankee-586",
+      "platform": "bravo-694"
+    },
+    "assignedTo": {
+      "type": "foxtrot-262",
+      "id": "papa-862",
+      "name": "lima-840",
+      "email": "delta-993"
+    },
+    "metadata": {
+      "title": "oscar-154",
+      "type": "november-352",
+      "value": "zulu-405",
+      "filename": "echo-657",
+      "function": "xray-637"
+    },
+    "latestEventHasAttachments": false,
+    "matchingEventId": "november-406",
+    "matchingEventEnvironment": "whiskey-145",
+    "seerFixabilityScore": 312.96
+  },
+  {
+    "id": "foxtrot--pk2",
+    "shortId": "lima-981",
+    "title": "tango-900",
+    "culprit": "kilo-518",
+    "permalink": "golf-891",
+    "type": "tango-641",
+    "issueCategory": "quebec-832",
+    "issueType": "hotel-620",
+    "platform": "kilo-971",
+    "level": "victor-952",
+    "logger": "sierra-161",
+    "status": "delta-253",
+    "substatus": "kilo-634",
+    "priority": "mike-153",
+    "priorityLockedAt": "2024-01-24T00:03:23Z",
+    "isPublic": true,
+    "isBookmarked": false,
+    "isSubscribed": false,
+    "hasSeen": true,
+    "isUnhandled": false,
+    "shareId": "charlie-533",
+    "count": 14316,
+    "userCount": 30866,
+    "numComments": 60165,
+    "firstSeen": "2024-01-07T04:46:01Z",
+    "lastSeen": "2024-01-01T02:00:00Z",
+    "lifetime": {
+      "count": 80654,
+      "userCount": 65280,
+      "firstSeen": "2024-01-27T16:32:51Z",
+      "lastSeen": "2024-01-16T13:20:14Z"
+    },
+    "filtered": {
+      "count": 75290,
+      "userCount": 6587,
+      "firstSeen": "2024-01-13T19:14:30Z",
+      "lastSeen": "2024-01-01T02:39:23Z"
+    },
+    "project": {
+      "id": "bravo-33-pk2",
+      "name": "oscar-946",
+      "slug": "oscar-799",
+      "platform": "xray-504"
+    },
+    "assignedTo": {
+      "type": "romeo-395",
+      "id": "romeo-830",
+      "name": "foxtrot-536",
+      "email": "zulu-587"
+    },
+    "metadata": {
+      "title": "alpha-334",
+      "type": "zulu-596",
+      "value": "foxtrot-745",
+      "filename": "november-748",
+      "function": "uniform-714"
+    },
+    "latestEventHasAttachments": true,
+    "matchingEventId": "foxtrot-304",
+    "matchingEventEnvironment": "papa-434",
+    "seerFixabilityScore": 560.26
+  },
+  {
+    "id": "mike-769-pk3",
+    "shortId": "sierra-418",
+    "title": "yankee-844",
+    "culprit": "oscar-560",
+    "permalink": "charlie-672",
+    "type": "yankee-234",
+    "issueCategory": "kilo-904",
+    "issueType": "xray-177",
+    "platform": "bravo-995",
+    "level": "foxtrot-923",
+    "logger": "juliet-920",
+    "status": "zulu-432",
+    "substatus": "tango-112",
+    "priority": "november-305",
+    "priorityLockedAt": "2024-01-05T02:29:03Z",
+    "isPublic": true,
+    "isBookmarked": true,
+    "isSubscribed": false,
+    "hasSeen": true,
+    "isUnhandled": true,
+    "shareId": "juliet-221",
+    "count": 33807,
+    "userCount": 50679,
+    "numComments": 95299,
+    "firstSeen": "2024-01-08T07:08:16Z",
+    "lastSeen": "2024-01-01T03:00:00Z",
+    "lifetime": {
+      "count": 98844,
+      "userCount": 22189,
+      "firstSeen": "2024-01-25T03:31:36Z",
+      "lastSeen": "2024-01-14T11:36:04Z"
+    },
+    "filtered": {
+      "count": 8455,
+      "userCount": 98826,
+      "firstSeen": "2024-01-13T13:01:25Z",
+      "lastSeen": "2024-01-29T16:07:07Z"
+    },
+    "project": {
+      "id": "whiskey--pk3",
+      "name": "oscar-661",
+      "slug": "yankee-878",
+      "platform": "alpha-766"
+    },
+    "assignedTo": {
+      "type": "golf-468",
+      "id": "echo-459",
+      "name": "mike-837",
+      "email": "delta-630"
+    },
+    "metadata": {
+      "title": "yankee-430",
+      "type": "sierra-373",
+      "value": "foxtrot-262",
+      "filename": "charlie-183",
+      "function": "alpha-468"
+    },
+    "latestEventHasAttachments": false,
+    "matchingEventId": "juliet-119",
+    "matchingEventEnvironment": "yankee-276",
+    "seerFixabilityScore": 270.4
+  },
+  {
+    "id": "hotel-44-pk4",
+    "shortId": "quebec-892",
+    "title": "oscar-812",
+    "culprit": "alpha-781",
+    "permalink": "kilo-680",
+    "type": "november-386",
+    "issueCategory": "india-426",
+    "issueType": "delta-919",
+    "platform": "alpha-416",
+    "level": "xray-883",
+    "logger": "quebec-985",
+    "status": "quebec-356",
+    "substatus": "whiskey-732",
+    "priority": "oscar-263",
+    "priorityLockedAt": "2024-01-19T17:17:46Z",
+    "isPublic": false,
+    "isBookmarked": true,
+    "isSubscribed": false,
+    "hasSeen": true,
+    "isUnhandled": false,
+    "shareId": "juliet-192",
+    "count": 84684,
+    "userCount": 98453,
+    "numComments": 52745,
+    "firstSeen": "2024-01-08T02:14:34Z",
+    "lastSeen": "2024-01-01T04:00:00Z",
+    "lifetime": {
+      "count": 93237,
+      "userCount": 22899,
+      "firstSeen": "2024-01-18T05:42:04Z",
+      "lastSeen": "2024-01-27T00:21:45Z"
+    },
+    "filtered": {
+      "count": 1614,
+      "userCount": 79232,
+      "firstSeen": "2024-01-14T04:22:53Z",
+      "lastSeen": "2024-01-26T11:42:44Z"
+    },
+    "project": {
+      "id": "golf-131-pk4",
+      "name": "india-651",
+      "slug": "foxtrot-843",
+      "platform": "romeo-427"
+    },
+    "assignedTo": {
+      "type": "uniform-337",
+      "id": "alpha-472",
+      "name": "kilo-810",
+      "email": "lima-213"
+    },
+    "metadata": {
+      "title": "hotel-567",
+      "type": "november-417",
+      "value": "juliet-572",
+      "filename": "november-974",
+      "function": "oscar-894"
+    },
+    "latestEventHasAttachments": true,
+    "matchingEventId": "victor-751",
+    "matchingEventEnvironment": "romeo-853",
+    "seerFixabilityScore": 296.34
+  }
+]

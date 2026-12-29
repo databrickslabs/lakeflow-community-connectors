@@ -1,0 +1,279 @@
+[
+  {
+    "id": "romeo-10-pk0",
+    "email": "papa-864",
+    "name": "delta-523",
+    "orgRole": "tango-242",
+    "role": "november-704",
+    "pending": true,
+    "expired": true,
+    "flags": {
+      "idp:provisioned": true,
+      "idp:role-restricted": true,
+      "sso:linked": false,
+      "sso:invalid": true,
+      "member-limit:restricted": true,
+      "partnership:restricted": true
+    },
+    "dateCreated": "2024-01-25T18:15:40Z",
+    "inviteStatus": "juliet-808",
+    "inviterName": "romeo-661",
+    "teams": [],
+    "teamRoles": [
+      {
+        "teamSlug": "foxtrot-845",
+        "role": "uniform-980"
+      }
+    ],
+    "user": {
+      "id": "foxtrot-182",
+      "name": "papa-215",
+      "username": "uniform-623",
+      "email": "victor-444",
+      "avatarUrl": "whiskey-350",
+      "isActive": true,
+      "isSuspended": true,
+      "hasPasswordAuth": false,
+      "isManaged": true,
+      "dateJoined": "2024-01-04T12:49:25Z",
+      "lastLogin": "2024-01-18T22:20:20Z",
+      "has2fa": true,
+      "lastActive": "2024-01-06T04:16:10Z",
+      "isSuperuser": false,
+      "isStaff": false,
+      "emails": [],
+      "avatar": {
+        "avatarType": "delta-997",
+        "avatarUuid": "bravo-798",
+        "avatarUrl": "victor-272"
+      },
+      "canReset2fa": true
+    }
+  },
+  {
+    "id": "xray-607-pk1",
+    "email": "delta-915",
+    "name": "oscar-282",
+    "orgRole": "papa-165",
+    "role": "echo-727",
+    "pending": false,
+    "expired": true,
+    "flags": {
+      "idp:provisioned": false,
+      "idp:role-restricted": true,
+      "sso:linked": false,
+      "sso:invalid": true,
+      "member-limit:restricted": false,
+      "partnership:restricted": true
+    },
+    "dateCreated": "2024-01-22T20:34:59Z",
+    "inviteStatus": "juliet-412",
+    "inviterName": "kilo-413",
+    "teams": [
+      "alpha-661",
+      "november-406"
+    ],
+    "teamRoles": [
+      {
+        "teamSlug": "oscar-513",
+        "role": "tango-498"
+      }
+    ],
+    "user": {
+      "id": "alpha-664",
+      "name": "yankee-221",
+      "username": "november-307",
+      "email": "mike-225",
+      "avatarUrl": "tango-249",
+      "isActive": true,
+      "isSuspended": false,
+      "hasPasswordAuth": false,
+      "isManaged": true,
+      "dateJoined": "2024-01-23T22:42:22Z",
+      "lastLogin": "2024-01-12T13:38:25Z",
+      "has2fa": false,
+      "lastActive": "2024-01-11T22:18:16Z",
+      "isSuperuser": true,
+      "isStaff": true,
+      "emails": [],
+      "avatar": {
+        "avatarType": "whiskey-874",
+        "avatarUuid": "romeo-768",
+        "avatarUrl": "foxtrot-262"
+      },
+      "canReset2fa": false
+    }
+  },
+  {
+    "id": "papa-734-pk2",
+    "email": "sierra-329",
+    "name": "india-437",
+    "orgRole": "bravo-358",
+    "role": "foxtrot-265",
+    "pending": true,
+    "expired": true,
+    "flags": {
+      "idp:provisioned": false,
+      "idp:role-restricted": true,
+      "sso:linked": false,
+      "sso:invalid": false,
+      "member-limit:restricted": true,
+      "partnership:restricted": false
+    },
+    "dateCreated": "2024-01-07T13:35:10Z",
+    "inviteStatus": "whiskey-359",
+    "inviterName": "oscar-135",
+    "teams": [],
+    "teamRoles": [
+      {
+        "teamSlug": "oscar-831",
+        "role": "hotel-440"
+      }
+    ],
+    "user": {
+      "id": "zulu-641",
+      "name": "alpha-550",
+      "username": "whiskey-212",
+      "email": "oscar-472",
+      "avatarUrl": "quebec-958",
+      "isActive": false,
+      "isSuspended": false,
+      "hasPasswordAuth": false,
+      "isManaged": true,
+      "dateJoined": "2024-01-14T02:54:55Z",
+      "lastLogin": "2024-01-10T23:11:22Z",
+      "has2fa": false,
+      "lastActive": "2024-01-27T21:21:46Z",
+      "isSuperuser": false,
+      "isStaff": true,
+      "emails": [
+        {
+          "id": "tango-143",
+          "email": "quebec-476",
+          "is_verified": false
+        },
+        {
+          "id": "bravo-695",
+          "email": "india-984",
+          "is_verified": true
+        }
+      ],
+      "avatar": {
+        "avatarType": "quebec-699",
+        "avatarUuid": "lima-684",
+        "avatarUrl": "lima-144"
+      },
+      "canReset2fa": true
+    }
+  },
+  {
+    "id": "kilo-656-pk3",
+    "email": "uniform-401",
+    "name": "delta-454",
+    "orgRole": "kilo-505",
+    "role": "sierra-496",
+    "pending": false,
+    "expired": false,
+    "flags": {
+      "idp:provisioned": false,
+      "idp:role-restricted": true,
+      "sso:linked": false,
+      "sso:invalid": true,
+      "member-limit:restricted": true,
+      "partnership:restricted": false
+    },
+    "dateCreated": "2024-01-20T13:43:26Z",
+    "inviteStatus": "victor-884",
+    "inviterName": "uniform-563",
+    "teams": [
+      "victor-434",
+      "juliet-762"
+    ],
+    "teamRoles": [],
+    "user": {
+      "id": "whiskey-101",
+      "name": "foxtrot-730",
+      "username": "hotel-471",
+      "email": "golf-940",
+      "avatarUrl": "echo-665",
+      "isActive": false,
+      "isSuspended": true,
+      "hasPasswordAuth": false,
+      "isManaged": true,
+      "dateJoined": "2024-01-13T19:22:59Z",
+      "lastLogin": "2024-01-03T16:48:36Z",
+      "has2fa": false,
+      "lastActive": "2024-01-30T10:23:34Z",
+      "isSuperuser": true,
+      "isStaff": true,
+      "emails": [
+        {
+          "id": "echo-410",
+          "email": "papa-819",
+          "is_verified": true
+        }
+      ],
+      "avatar": {
+        "avatarType": "bravo-252",
+        "avatarUuid": "romeo-452",
+        "avatarUrl": "kilo-289"
+      },
+      "canReset2fa": true
+    }
+  },
+  {
+    "id": "bravo-69-pk4",
+    "email": "yankee-806",
+    "name": "quebec-593",
+    "orgRole": "kilo-875",
+    "role": "mike-583",
+    "pending": false,
+    "expired": false,
+    "flags": {
+      "idp:provisioned": true,
+      "idp:role-restricted": true,
+      "sso:linked": true,
+      "sso:invalid": false,
+      "member-limit:restricted": true,
+      "partnership:restricted": false
+    },
+    "dateCreated": "2024-01-17T03:16:43Z",
+    "inviteStatus": "echo-110",
+    "inviterName": "papa-312",
+    "teams": [],
+    "teamRoles": [
+      {
+        "teamSlug": "lima-465",
+        "role": "november-787"
+      },
+      {
+        "teamSlug": "golf-248",
+        "role": "sierra-336"
+      }
+    ],
+    "user": {
+      "id": "india-378",
+      "name": "delta-119",
+      "username": "tango-983",
+      "email": "romeo-470",
+      "avatarUrl": "bravo-854",
+      "isActive": true,
+      "isSuspended": true,
+      "hasPasswordAuth": false,
+      "isManaged": true,
+      "dateJoined": "2024-01-12T04:07:04Z",
+      "lastLogin": "2024-01-01T23:15:35Z",
+      "has2fa": false,
+      "lastActive": "2024-01-20T04:16:46Z",
+      "isSuperuser": false,
+      "isStaff": true,
+      "emails": [],
+      "avatar": {
+        "avatarType": "november-433",
+        "avatarUuid": "victor-954",
+        "avatarUrl": "quebec-104"
+      },
+      "canReset2fa": false
+    }
+  }
+]
