@@ -1,0 +1,103 @@
+[
+  {
+    "profileId": 1000,
+    "keywordId": "foxtrot--pk0",
+    "campaignId": "yankee-652",
+    "adGroupId": "november-190",
+    "keywordText": "echo-990",
+    "matchType": "tango-628",
+    "bid": 368.08,
+    "state": "delta-391",
+    "nativeLanguageKeyword": "mike-260",
+    "nativeLanguageLocale": "echo-758",
+    "extendedData": {
+      "creationDateTime": "india-833",
+      "lastUpdateDateTime": "hotel-503",
+      "servingStatus": "zulu-171",
+      "servingStatusDetails": [
+        "alpha-947",
+        "golf-700"
+      ]
+    }
+  },
+  {
+    "profileId": 1001,
+    "keywordId": "mike-262-pk1",
+    "campaignId": "echo-194",
+    "adGroupId": "tango-652",
+    "keywordText": "quebec-977",
+    "matchType": "juliet-566",
+    "bid": 989.52,
+    "state": "yankee-561",
+    "nativeLanguageKeyword": "india-953",
+    "nativeLanguageLocale": "echo-441",
+    "extendedData": {
+      "creationDateTime": "papa-632",
+      "lastUpdateDateTime": "echo-534",
+      "servingStatus": "yankee-644",
+      "servingStatusDetails": [
+        "oscar-825",
+        "tango-751"
+      ]
+    }
+  },
+  {
+    "profileId": 1002,
+    "keywordId": "november-pk2",
+    "campaignId": "mike-681",
+    "adGroupId": "victor-345",
+    "keywordText": "sierra-863",
+    "matchType": "bravo-250",
+    "bid": 14.55,
+    "state": "sierra-657",
+    "nativeLanguageKeyword": "november-951",
+    "nativeLanguageLocale": "foxtrot-172",
+    "extendedData": {
+      "creationDateTime": "victor-927",
+      "lastUpdateDateTime": "victor-405",
+      "servingStatus": "foxtrot-400",
+      "servingStatusDetails": [
+        "hotel-938"
+      ]
+    }
+  },
+  {
+    "profileId": 1003,
+    "keywordId": "mike-911-pk3",
+    "campaignId": "quebec-509",
+    "adGroupId": "bravo-153",
+    "keywordText": "golf-627",
+    "matchType": "zulu-599",
+    "bid": 251.36,
+    "state": "zulu-358",
+    "nativeLanguageKeyword": "papa-214",
+    "nativeLanguageLocale": "echo-357",
+    "extendedData": {
+      "creationDateTime": "romeo-434",
+      "lastUpdateDateTime": "sierra-881",
+      "servingStatus": "foxtrot-876",
+      "servingStatusDetails": []
+    }
+  },
+  {
+    "profileId": 1004,
+    "keywordId": "zulu-337-pk4",
+    "campaignId": "zulu-144",
+    "adGroupId": "kilo-273",
+    "keywordText": "whiskey-126",
+    "matchType": "uniform-538",
+    "bid": 899.02,
+    "state": "echo-179",
+    "nativeLanguageKeyword": "victor-297",
+    "nativeLanguageLocale": "sierra-530",
+    "extendedData": {
+      "creationDateTime": "xray-948",
+      "lastUpdateDateTime": "whiskey-557",
+      "servingStatus": "oscar-647",
+      "servingStatusDetails": [
+        "tango-125",
+        "romeo-862"
+      ]
+    }
+  }
+]

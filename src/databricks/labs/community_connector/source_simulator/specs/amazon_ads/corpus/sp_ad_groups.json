@@ -1,0 +1,83 @@
+[
+  {
+    "profileId": 1000,
+    "adGroupId": "tango-14-pk0",
+    "campaignId": "kilo-747",
+    "name": "november-686",
+    "defaultBid": 209.21,
+    "state": "papa-331",
+    "extendedData": {
+      "creationDateTime": "juliet-235",
+      "lastUpdateDateTime": "zulu-560",
+      "servingStatus": "hotel-713",
+      "servingStatusDetails": [
+        "papa-138",
+        "whiskey-149"
+      ]
+    }
+  },
+  {
+    "profileId": 1001,
+    "adGroupId": "yankee-4-pk1",
+    "campaignId": "papa-753",
+    "name": "victor-701",
+    "defaultBid": 400.6,
+    "state": "zulu-826",
+    "extendedData": {
+      "creationDateTime": "whiskey-271",
+      "lastUpdateDateTime": "papa-992",
+      "servingStatus": "oscar-496",
+      "servingStatusDetails": [
+        "quebec-676",
+        "tango-512"
+      ]
+    }
+  },
+  {
+    "profileId": 1002,
+    "adGroupId": "whiskey--pk2",
+    "campaignId": "juliet-362",
+    "name": "uniform-562",
+    "defaultBid": 422.98,
+    "state": "yankee-152",
+    "extendedData": {
+      "creationDateTime": "charlie-519",
+      "lastUpdateDateTime": "lima-335",
+      "servingStatus": "papa-567",
+      "servingStatusDetails": []
+    }
+  },
+  {
+    "profileId": 1003,
+    "adGroupId": "golf-658-pk3",
+    "campaignId": "lima-470",
+    "name": "yankee-238",
+    "defaultBid": 987.94,
+    "state": "alpha-493",
+    "extendedData": {
+      "creationDateTime": "mike-492",
+      "lastUpdateDateTime": "india-851",
+      "servingStatus": "golf-330",
+      "servingStatusDetails": [
+        "hotel-227",
+        "golf-528"
+      ]
+    }
+  },
+  {
+    "profileId": 1004,
+    "adGroupId": "juliet-6-pk4",
+    "campaignId": "november-992",
+    "name": "sierra-927",
+    "defaultBid": 994.81,
+    "state": "victor-635",
+    "extendedData": {
+      "creationDateTime": "november-439",
+      "lastUpdateDateTime": "foxtrot-197",
+      "servingStatus": "echo-548",
+      "servingStatusDetails": [
+        "quebec-947"
+      ]
+    }
+  }
+]
