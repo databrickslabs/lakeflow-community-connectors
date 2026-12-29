@@ -1,0 +1,19 @@
+{
+    "lcc_orders": {
+        "max_records_per_batch": "10",
+        "page_size": "4"
+    },
+    "lcc-events": {
+        "ingestion_type": "append",
+        "max_records_per_batch": "8",
+        "page_size": "5"
+    },
+    "lcc_metrics": {
+        "cursor_field": "seq",
+        "max_records_per_batch": "6"
+    },
+    "lcc_catalog": {
+        "page_size": "5"
+    },
+    "lcc_catalog_alias": {}
+}

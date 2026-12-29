@@ -1,0 +1,46 @@
+# Elasticsearch REST API (8.x / 9.x) — the subset the connector calls.
+#
+# Search parameters (PIT id, sort, search_after, query) travel in the JSON
+# body, which the declarative param-role pipeline can't model, so every
+# endpoint uses a custom handler in handlers/search.py.
+#
+# Corpus layout:
+#   corpus/_cluster.json          indices (with mappings), aliases, data streams
+#   corpus/<concrete index>.json  documents as {"_id": ..., "_source": {...}}
+#
+# Future-record synthesis (the equivalent of the declarative
+# ``synthesize_future_records:`` directive) lives in the search handler:
+# sorting on a date / date_nanos field appends a few clones dated a year
+# ahead, so the connector's ``_init_time`` cap is exercised by
+# ``test_read_terminates``.
+#
+# Order matters: the first matching path wins, so fixed paths come first.
+
+endpoints:
+  # Discovery: indices, aliases and data streams visible to the caller.
+  - path: /_resolve/index/{expression}
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:resolve_index
+
+  # Search within a point in time (no index in the path).
+  - path: /_search
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:search_pit
+  - path: /_pit
+    method: DELETE
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:close_pit
+
+  # Mapping of every concrete index behind an index / alias / data stream.
+  - path: /{target}/_mapping
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:get_mapping
+
+  # Open a point in time on an index / alias / data stream.
+  - path: /{target}/_pit
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:open_pit
+
+  # Index-scoped search (high-watermark lookup for non-date cursors).
+  - path: /{target}/_search
+    method: POST
+    handler: databricks.labs.community_connector.source_simulator.specs.elasticsearch.handlers.search:search_index
