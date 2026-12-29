@@ -1,0 +1,102 @@
+[
+  {
+    "uri": "https://api.calendly.com/organization_memberships/OM0",
+    "role": "quebec-701",
+    "organization": "delta-348",
+    "created_at": "2024-01-03T15:39:17Z",
+    "updated_at": "2024-01-10T09:00:00Z",
+    "user": {
+      "uri": "november-869",
+      "name": "lima-341",
+      "email": "golf-734",
+      "slug": "uniform-156",
+      "avatar_url": "echo-934",
+      "scheduling_url": "oscar-373",
+      "timezone": "oscar-237",
+      "locale": "zulu-968",
+      "time_notation": "oscar-857",
+      "created_at": "2024-01-28T23:58:05Z",
+      "updated_at": "2024-01-12T11:01:52Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/organization_memberships/OM1",
+    "role": "foxtrot-269",
+    "organization": "oscar-592",
+    "created_at": "2024-01-04T05:02:46Z",
+    "updated_at": "2024-01-11T09:00:00Z",
+    "user": {
+      "uri": "delta-964",
+      "name": "bravo-559",
+      "email": "charlie-638",
+      "slug": "kilo-655",
+      "avatar_url": "november-214",
+      "scheduling_url": "alpha-626",
+      "timezone": "oscar-892",
+      "locale": "golf-257",
+      "time_notation": "mike-994",
+      "created_at": "2024-01-28T22:06:58Z",
+      "updated_at": "2024-01-25T20:00:27Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/organization_memberships/OM2",
+    "role": "oscar-176",
+    "organization": "echo-201",
+    "created_at": "2024-01-21T11:58:10Z",
+    "updated_at": "2024-01-12T09:00:00Z",
+    "user": {
+      "uri": "papa-594",
+      "name": "whiskey-945",
+      "email": "bravo-801",
+      "slug": "charlie-197",
+      "avatar_url": "papa-262",
+      "scheduling_url": "lima-993",
+      "timezone": "mike-116",
+      "locale": "alpha-807",
+      "time_notation": "sierra-632",
+      "created_at": "2024-01-17T09:03:16Z",
+      "updated_at": "2024-01-24T13:02:18Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/organization_memberships/OM3",
+    "role": "papa-694",
+    "organization": "lima-350",
+    "created_at": "2024-01-31T09:18:36Z",
+    "updated_at": "2024-01-13T09:00:00Z",
+    "user": {
+      "uri": "zulu-766",
+      "name": "november-618",
+      "email": "alpha-144",
+      "slug": "sierra-383",
+      "avatar_url": "papa-328",
+      "scheduling_url": "golf-207",
+      "timezone": "tango-182",
+      "locale": "delta-647",
+      "time_notation": "foxtrot-880",
+      "created_at": "2024-01-30T19:12:14Z",
+      "updated_at": "2024-01-18T22:07:11Z"
+    }
+  },
+  {
+    "uri": "https://api.calendly.com/organization_memberships/OM4",
+    "role": "echo-518",
+    "organization": "victor-960",
+    "created_at": "2024-01-05T08:56:39Z",
+    "updated_at": "2024-01-14T09:00:00Z",
+    "user": {
+      "uri": "delta-352",
+      "name": "romeo-523",
+      "email": "papa-972",
+      "slug": "victor-613",
+      "avatar_url": "lima-824",
+      "scheduling_url": "echo-510",
+      "timezone": "papa-727",
+      "locale": "charlie-122",
+      "time_notation": "delta-321",
+      "created_at": "2024-01-01T02:24:25Z",
+      "updated_at": "2024-01-27T07:00:57Z"
+    }
+  }
+]
