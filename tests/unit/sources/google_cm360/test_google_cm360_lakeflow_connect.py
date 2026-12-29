@@ -31,6 +31,11 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
     simulator_source = "google_cm360"
     sample_records = 6
     read_termination_max_iterations = 45
+    # corpus/ad_report_daily.json holds one row for 2026-08-24, the day after
+    # the "yesterday" cap that setup_class pins to 2026-08-23. The connector
+    # must never read it (test_daily_read_never_returns_a_day_after_the_upper_bound
+    # asserts this), so a full drain returns 6 of the 7 corpus rows by design.
+    completeness_exempt_tables = frozenset({"ad_report_daily"})
     replay_config = {"access_token": "simulator-token", "profile_id": "123"}
 
     @staticmethod
@@ -200,11 +205,20 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         by_campaign = {row["campaign_id"]: row for row in rows}
         assert len(rows) == 6 and len(by_campaign) == 6
         assert {k: by_campaign[k]["unique_reach_impression_reach"] for k in by_campaign} == {
-            "4001": "1500", "4002": "-", "4003": "", "4004": None, "4005": None, "4006": "0",
+            "4001": "1500",
+            "4002": "-",
+            "4003": "",
+            "4004": None,
+            "4005": None,
+            "4006": "0",
         }
         assert {k: by_campaign[k]["coverage_status"] for k in by_campaign} == {
-            "4001": "COMPLETE", "4002": "COMPLETE", "4003": "COMPLETE",
-            "4004": "WINDOW_LIMIT", "4005": "UNPROVEN_START", "4006": "COMPLETE",
+            "4001": "COMPLETE",
+            "4002": "COMPLETE",
+            "4003": "COMPLETE",
+            "4004": "WINDOW_LIMIT",
+            "4005": "UNPROVEN_START",
+            "4006": "COMPLETE",
         }
         assert all(row["snapshot_campaign_count"] == 6 for row in rows)
         operations = [entry["operation"] for entry in state["request_log"]]
@@ -237,7 +251,8 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}
         with caplog.at_level(logging.WARNING):
             rows, _ = connector.read_table(
-                "ad_report_daily", None, {"sync_start_date": "2026-08-23"})
+                "ad_report_daily", None, {"sync_start_date": "2026-08-23"}
+            )
         assert list(rows)
         assert "Report Time Zone" in caplog.text
 
@@ -254,9 +269,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         state = self._simulator_state()
         state.clear()
         state["report_time_zone"] = "Europe/Paris"
-        with pytest.raises(
-            google_cm360_module.Cm360ConfigurationError, match="Europe/Paris.*UTC"
-        ):
+        with pytest.raises(google_cm360_module.Cm360ConfigurationError, match="Europe/Paris.*UTC"):
             self.connector_class(self.config).read_table(
                 "reach_report_period", None, self._period_options()
             )
@@ -267,7 +280,8 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         connector = self.connector_class(self.config)
         connector._upper_bounds = {"ad_report_daily": date(2026, 8, 23)}
         monkeypatch.setattr(
-            connector._client, "delete_report",
+            connector._client,
+            "delete_report",
             Mock(side_effect=google_cm360_module.Cm360ApiError("boom")),
         )
         with caplog.at_level(logging.WARNING):
@@ -291,7 +305,8 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         offset, dates = None, set()
         for _ in range(10):
             rows, end = connector.read_table(
-                "ad_report_daily", offset, {"sync_start_date": "2026-08-20"})
+                "ad_report_daily", offset, {"sync_start_date": "2026-08-20"}
+            )
             dates.update(str(row["report_date"]) for row in rows)
             if end == offset:
                 break
@@ -485,7 +500,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         while (progress := wrapper.latestOffset(offset, ReadAllAvailable())) != offset:
             list(wrapper.getCache(offset, progress))
             offset = progress
-        assert state["report_dates"][-len(replayed_days):] == replayed_days
+        assert state["report_dates"][-len(replayed_days) :] == replayed_days
         inserts = [entry for entry in state["request_log"] if entry["operation"] == "insert"]
         assert len(inserts) == len(replayed_days)
         assert offset == {"high_watermark": "2026-08-21", "upper_bound": "2026-08-21"}
@@ -524,8 +539,10 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
     def test_simulator_deletes_old_temporary_reports_before_the_first_report(self):
         state = self._simulator_state()
         state.clear()
-        old = {f"old-{i:02d}": self._report(f"lakeflow-google-cm360-2026-07-{i:02d}", 25)
-               for i in range(1, 12)}
+        old = {
+            f"old-{i:02d}": self._report(f"lakeflow-google-cm360-2026-07-{i:02d}", 25)
+            for i in range(1, 12)
+        }
         state["reports"] = {
             **old,
             "fresh-period": self._report("lakeflow-google-cm360-period-1001", 1),
@@ -539,9 +556,10 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         assert set(state["reports"]) == {"fresh-period", "foreign-old"}
         operations = [entry["operation"] for entry in state["request_log"]]
         # 13 reports in pages of 10: two list calls, then 11 deletes one at a time.
-        assert operations[:2 + len(old)] == ["list", "list"] + ["delete"] * len(old)
-        deleted = [entry["path"].rsplit("/", 1)[-1]
-                   for entry in state["request_log"][2:2 + len(old)]]
+        assert operations[: 2 + len(old)] == ["list", "list"] + ["delete"] * len(old)
+        deleted = [
+            entry["path"].rsplit("/", 1)[-1] for entry in state["request_log"][2 : 2 + len(old)]
+        ]
         assert deleted == sorted(old)
 
         # The sweep runs once per connector instance.
@@ -588,9 +606,7 @@ class TestGoogleCm360Connector(LakeflowConnectTests, SupportsPartitionedStreamTe
         assert "old temporary report cleanup skipped" in caplog.text
         assert set(state["reports"]) == {"old-1"}
 
-    @pytest.mark.parametrize(
-        "table", ["reach_report_period", "reach_report_period_incremental"]
-    )
+    @pytest.mark.parametrize("table", ["reach_report_period", "reach_report_period_incremental"])
     def test_simulator_period_tables_delete_old_temporary_reports_first(self, table):
         state = self._simulator_state()
         state.clear()
