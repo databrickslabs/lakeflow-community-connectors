@@ -1,0 +1,62 @@
+# DigitalOcean API v2 list endpoints (snapshot tables).
+endpoints:
+  - path: /v2/droplets
+    method: GET
+    corpus: droplets
+    response:
+      pagination_style: page_number
+      wrapper:
+        records_key: droplets
+        extras:
+          links: {}
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 20, max: 200}
+  - path: /v2/volumes
+    method: GET
+    corpus: volumes
+    response:
+      pagination_style: page_number
+      wrapper:
+        records_key: volumes
+        extras:
+          links: {}
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 20, max: 200}
+  - path: /v2/domains
+    method: GET
+    corpus: domains
+    response:
+      pagination_style: page_number
+      wrapper:
+        records_key: domains
+        extras:
+          links: {}
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 20, max: 200}
+  - path: /v2/projects
+    method: GET
+    corpus: projects
+    response:
+      pagination_style: page_number
+      wrapper:
+        records_key: projects
+        extras:
+          links: {}
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 20, max: 200}
+  - path: /v2/customers/my/invoices
+    method: GET
+    corpus: invoices
+    response:
+      pagination_style: page_number
+      wrapper:
+        records_key: invoices
+        extras:
+          links: {}
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 20, max: 200}
