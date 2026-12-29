@@ -1,0 +1,52 @@
+[
+  {
+    "id": "oscar-21-pk0",
+    "name": "zulu-629",
+    "description": "echo-230",
+    "highlight": "xray-953",
+    "is_private": true,
+    "is_visible_in_conversation_lists": false,
+    "created_at": 1704067200.0,
+    "updated_at": 1704067200.0
+  },
+  {
+    "id": "india-52-pk1",
+    "name": "bravo-171",
+    "description": "hotel-216",
+    "highlight": "romeo-680",
+    "is_private": true,
+    "is_visible_in_conversation_lists": false,
+    "created_at": 1704070800.0,
+    "updated_at": 1704070800.0
+  },
+  {
+    "id": "victor-5-pk2",
+    "name": "zulu-230",
+    "description": "whiskey-246",
+    "highlight": "lima-953",
+    "is_private": false,
+    "is_visible_in_conversation_lists": true,
+    "created_at": 1704074400.0,
+    "updated_at": 1704074400.0
+  },
+  {
+    "id": "sierra-1-pk3",
+    "name": "victor-337",
+    "description": "mike-786",
+    "highlight": "golf-650",
+    "is_private": true,
+    "is_visible_in_conversation_lists": true,
+    "created_at": 1704078000.0,
+    "updated_at": 1704078000.0
+  },
+  {
+    "id": "papa-201-pk4",
+    "name": "lima-287",
+    "description": "hotel-142",
+    "highlight": "november-890",
+    "is_private": true,
+    "is_visible_in_conversation_lists": false,
+    "created_at": 1704081600.0,
+    "updated_at": 1704081600.0
+  }
+]

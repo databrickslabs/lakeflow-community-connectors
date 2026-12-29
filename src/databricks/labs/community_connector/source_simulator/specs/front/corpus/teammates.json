@@ -1,0 +1,62 @@
+[
+  {
+    "id": "papa-814-pk0",
+    "email": "lima-170",
+    "username": "mike-184",
+    "first_name": "sierra-946",
+    "last_name": "hotel-662",
+    "is_admin": true,
+    "is_available": true,
+    "is_blocked": true,
+    "type": "november-285",
+    "custom_fields": "india-912"
+  },
+  {
+    "id": "echo-833-pk1",
+    "email": "xray-228",
+    "username": "bravo-639",
+    "first_name": "xray-245",
+    "last_name": "zulu-188",
+    "is_admin": true,
+    "is_available": true,
+    "is_blocked": true,
+    "type": "quebec-552",
+    "custom_fields": "november-169"
+  },
+  {
+    "id": "golf-640-pk2",
+    "email": "november-718",
+    "username": "charlie-652",
+    "first_name": "delta-615",
+    "last_name": "sierra-970",
+    "is_admin": false,
+    "is_available": false,
+    "is_blocked": false,
+    "type": "delta-835",
+    "custom_fields": "xray-442"
+  },
+  {
+    "id": "tango-52-pk3",
+    "email": "yankee-853",
+    "username": "tango-746",
+    "first_name": "bravo-365",
+    "last_name": "hotel-166",
+    "is_admin": true,
+    "is_available": false,
+    "is_blocked": false,
+    "type": "oscar-447",
+    "custom_fields": "golf-928"
+  },
+  {
+    "id": "november-pk4",
+    "email": "golf-434",
+    "username": "november-431",
+    "first_name": "quebec-202",
+    "last_name": "victor-520",
+    "is_admin": true,
+    "is_available": true,
+    "is_blocked": true,
+    "type": "oscar-498",
+    "custom_fields": "zulu-556"
+  }
+]

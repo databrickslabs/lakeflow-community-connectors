@@ -1,0 +1,37 @@
+[
+  {
+    "id": "november-pk0",
+    "name": "uniform-769",
+    "is_private": false,
+    "is_public": false,
+    "custom_fields": "delta-573"
+  },
+  {
+    "id": "november-pk1",
+    "name": "india-493",
+    "is_private": false,
+    "is_public": true,
+    "custom_fields": "golf-438"
+  },
+  {
+    "id": "bravo-37-pk2",
+    "name": "india-377",
+    "is_private": true,
+    "is_public": true,
+    "custom_fields": "alpha-688"
+  },
+  {
+    "id": "hotel-22-pk3",
+    "name": "kilo-876",
+    "is_private": true,
+    "is_public": true,
+    "custom_fields": "charlie-709"
+  },
+  {
+    "id": "oscar-71-pk4",
+    "name": "whiskey-899",
+    "is_private": true,
+    "is_public": true,
+    "custom_fields": "mike-284"
+  }
+]

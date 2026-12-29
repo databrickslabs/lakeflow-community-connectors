@@ -1,0 +1,66 @@
+[
+  {
+    "id": "foxtrot--pk0",
+    "name": "quebec-370",
+    "logo_url": "sierra-271",
+    "description": "romeo-430",
+    "domains": [
+      "alpha-146"
+    ],
+    "external_id": "oscar-494",
+    "custom_fields": "yankee-541",
+    "created_at": 1704067200.0,
+    "updated_at": 1704067200.0
+  },
+  {
+    "id": "lima-984-pk1",
+    "name": "romeo-553",
+    "logo_url": "victor-890",
+    "description": "victor-614",
+    "domains": [
+      "delta-267",
+      "golf-516"
+    ],
+    "external_id": "hotel-596",
+    "custom_fields": "bravo-274",
+    "created_at": 1704070800.0,
+    "updated_at": 1704070800.0
+  },
+  {
+    "id": "alpha-64-pk2",
+    "name": "uniform-772",
+    "logo_url": "mike-619",
+    "description": "india-902",
+    "domains": [],
+    "external_id": "victor-754",
+    "custom_fields": "romeo-463",
+    "created_at": 1704074400.0,
+    "updated_at": 1704074400.0
+  },
+  {
+    "id": "hotel-41-pk3",
+    "name": "foxtrot-140",
+    "logo_url": "lima-259",
+    "description": "hotel-158",
+    "domains": [
+      "kilo-616"
+    ],
+    "external_id": "charlie-628",
+    "custom_fields": "foxtrot-298",
+    "created_at": 1704078000.0,
+    "updated_at": 1704078000.0
+  },
+  {
+    "id": "quebec-8-pk4",
+    "name": "yankee-659",
+    "logo_url": "quebec-591",
+    "description": "tango-501",
+    "domains": [
+      "charlie-388"
+    ],
+    "external_id": "whiskey-771",
+    "custom_fields": "uniform-961",
+    "created_at": 1704081600.0,
+    "updated_at": 1704081600.0
+  }
+]
