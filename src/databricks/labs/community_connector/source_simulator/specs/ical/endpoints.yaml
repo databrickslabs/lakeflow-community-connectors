@@ -1,0 +1,14 @@
+# iCalendar connector endpoints.
+#
+# A calendar is one .ics file fetched with GET from the table option calendar_url. The
+# simulator matches on path only, so the host in calendar_url does not matter. Every
+# calendar_url in the test suite uses this path.
+#
+# The response is a VCALENDAR text body, which the generic JSON/text encoder cannot build
+# from the corpus, so the custom handler renders it (text/calendar; charset=utf-8).
+
+endpoints:
+  - path: "/ical/team.ics"
+    method: GET
+    corpus: team_calendar
+    handler: databricks.labs.community_connector.source_simulator.specs.ical.handlers.calendar:serve_calendar

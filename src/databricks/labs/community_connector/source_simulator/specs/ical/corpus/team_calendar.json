@@ -1,0 +1,115 @@
+{
+  "calendar_properties": [
+    "VERSION:2.0",
+    "PRODID:-//Lakeflow Community Connectors//iCal harness//EN",
+    "METHOD:PUBLISH",
+    "X-WR-CALNAME:Team calendar",
+    "X-WR-CALDESC:Offline harness calendar for the iCalendar connector",
+    "X-WR-TIMEZONE:America/New_York",
+    "REFRESH-INTERVAL;VALUE=DURATION:PT1H"
+  ],
+  "events": [
+    {
+      "name": "kickoff: timed event with organizer, attendee, alarm, geo and an unknown property",
+      "lines": [
+        "UID:kickoff@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "CREATED:20260220T120000Z",
+        "LAST-MODIFIED:20260302T080000Z",
+        "DTSTART;TZID=America/New_York:20260311T100000",
+        "DTEND;TZID=America/New_York:20260311T110000",
+        "SUMMARY:Project kickoff",
+        "DESCRIPTION:Agenda, roles and the first milestones.",
+        "LOCATION:Room 4B",
+        "STATUS:CONFIRMED",
+        "TRANSP:OPAQUE",
+        "CLASS:PUBLIC",
+        "CATEGORIES:Work,Planning",
+        "ORGANIZER;CN=Ada Lovelace:mailto:ada@example.com",
+        "ATTENDEE;CN=Grace Hopper;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:grace@example.com",
+        "URL:https://calendar.example.com/events/kickoff",
+        "SEQUENCE:2",
+        "GEO:40.7128;-74.006",
+        "X-HARNESS-NOTE:kept in raw_properties",
+        "BEGIN:VALARM",
+        "ACTION:DISPLAY",
+        "TRIGGER:-PT15M",
+        "DESCRIPTION:Reminder",
+        "END:VALARM"
+      ]
+    },
+    {
+      "name": "offsite: all-day event",
+      "lines": [
+        "UID:offsite@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "DTSTART;VALUE=DATE:20260318",
+        "DTEND;VALUE=DATE:20260320",
+        "SUMMARY:Team offsite",
+        "LOCATION:Lake house",
+        "STATUS:TENTATIVE",
+        "CATEGORIES:Team"
+      ]
+    },
+    {
+      "name": "standup: master of a weekly series with an EXDATE and an RDATE",
+      "lines": [
+        "UID:standup@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "DTSTART;TZID=America/New_York:20260302T093000",
+        "DTEND;TZID=America/New_York:20260302T094500",
+        "RRULE:FREQ=WEEKLY;COUNT=10",
+        "EXDATE;TZID=America/New_York:20260309T093000",
+        "RDATE;TZID=America/New_York:20260330T150000",
+        "SUMMARY:Team standup",
+        "DESCRIPTION:One skipped week and one extra date."
+      ]
+    },
+    {
+      "name": "standup override: moved instance",
+      "lines": [
+        "UID:standup@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "RECURRENCE-ID;TZID=America/New_York:20260316T093000",
+        "DTSTART;TZID=America/New_York:20260316T110000",
+        "DTEND;TZID=America/New_York:20260316T111500",
+        "SUMMARY:Team standup (moved)"
+      ]
+    },
+    {
+      "name": "standup override: cancelled instance",
+      "lines": [
+        "UID:standup@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "RECURRENCE-ID;TZID=America/New_York:20260323T093000",
+        "DTSTART;TZID=America/New_York:20260323T093000",
+        "DTEND;TZID=America/New_York:20260323T094500",
+        "STATUS:CANCELLED",
+        "SUMMARY:Team standup"
+      ]
+    },
+    {
+      "name": "all-hands: monthly all-day series, so occurrences carry start_date, end_date, location and url",
+      "lines": [
+        "UID:all-hands@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "DTSTART;VALUE=DATE:20260115",
+        "RRULE:FREQ=MONTHLY;COUNT=6",
+        "SUMMARY:All hands",
+        "LOCATION:Main hall",
+        "URL:https://calendar.example.com/events/all-hands"
+      ]
+    },
+    {
+      "name": "maintenance: RRULE the connector cannot expand, so the occurrence row carries expansion_error",
+      "lines": [
+        "UID:maintenance@harness.example",
+        "DTSTAMP:20260301T090000Z",
+        "DTSTART:20260305T020000Z",
+        "DURATION:PT2H",
+        "RRULE:FREQ=HOURLY;INTERVAL=6",
+        "SUMMARY:Maintenance window"
+      ]
+    }
+  ]
+}
