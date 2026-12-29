@@ -1,0 +1,346 @@
+[
+  {
+    "id": 1000,
+    "subject": "sierra-430",
+    "description": "november-745",
+    "description_text": "papa-686",
+    "structured_description": {
+      "content": "<p>hi</p>"
+    },
+    "status": 27909,
+    "priority": 59608,
+    "source": 4421,
+    "source_info": {
+      "type": "email"
+    },
+    "type": "charlie-244",
+    "requester_id": 55876,
+    "responder_id": 26963,
+    "group_id": 39418,
+    "company_id": 95594,
+    "product_id": 23849,
+    "email_config_id": 70977,
+    "association_type": 13481,
+    "associated_tickets_count": 13987,
+    "cc_emails": [],
+    "fwd_emails": [],
+    "reply_cc_emails": [],
+    "ticket_cc_emails": [],
+    "to_emails": [
+      "quebec-909",
+      "mike-800"
+    ],
+    "spam": true,
+    "is_escalated": true,
+    "fr_escalated": true,
+    "nr_escalated": false,
+    "due_by": "2024-01-22T23:43:03Z",
+    "fr_due_by": "2024-01-28T14:46:43Z",
+    "nr_due_by": "2024-01-02T09:39:27Z",
+    "tags": [
+      "mike-933"
+    ],
+    "custom_fields": {
+      "cf_plan": "gold"
+    },
+    "created_at": "2024-01-18T02:41:58Z",
+    "updated_at": "2024-01-01T00:00:00Z",
+    "requester": {
+      "id": 11708,
+      "name": "tango-936",
+      "email": "whiskey-177",
+      "mobile": "uniform-986",
+      "phone": "india-978"
+    },
+    "stats": {
+      "agent_responded_at": "2024-01-08T13:18:34Z",
+      "requester_responded_at": "2024-01-04T13:44:59Z",
+      "first_responded_at": "2024-01-13T15:07:28Z",
+      "status_updated_at": "2024-01-23T21:31:24Z",
+      "reopened_at": "2024-01-03T03:10:42Z",
+      "resolved_at": "2024-01-13T19:17:10Z",
+      "closed_at": "2024-01-26T01:36:56Z",
+      "pending_since": "2024-01-17T19:10:12Z"
+    }
+  },
+  {
+    "id": 1001,
+    "subject": "kilo-317",
+    "description": "golf-646",
+    "description_text": "alpha-368",
+    "structured_description": {
+      "content": "<p>hi</p>"
+    },
+    "status": 97031,
+    "priority": 89492,
+    "source": 63008,
+    "source_info": {
+      "type": "email"
+    },
+    "type": "mike-204",
+    "requester_id": 94922,
+    "responder_id": 79371,
+    "group_id": 8203,
+    "company_id": 29796,
+    "product_id": 76986,
+    "email_config_id": 95074,
+    "association_type": 99535,
+    "associated_tickets_count": 26844,
+    "cc_emails": [
+      "uniform-174"
+    ],
+    "fwd_emails": [
+      "sierra-123",
+      "alpha-608"
+    ],
+    "reply_cc_emails": [
+      "uniform-133",
+      "kilo-393"
+    ],
+    "ticket_cc_emails": [],
+    "to_emails": [
+      "yankee-961",
+      "romeo-256"
+    ],
+    "spam": false,
+    "is_escalated": true,
+    "fr_escalated": true,
+    "nr_escalated": true,
+    "due_by": "2024-01-21T17:45:25Z",
+    "fr_due_by": "2024-01-27T01:01:58Z",
+    "nr_due_by": "2024-01-19T09:59:42Z",
+    "tags": [
+      "juliet-714",
+      "india-632"
+    ],
+    "custom_fields": {
+      "cf_plan": "gold"
+    },
+    "created_at": "2024-01-16T08:39:40Z",
+    "updated_at": "2024-01-01T01:00:00Z",
+    "requester": {
+      "id": 53985,
+      "name": "uniform-376",
+      "email": "xray-663",
+      "mobile": "oscar-567",
+      "phone": "juliet-338"
+    },
+    "stats": {
+      "agent_responded_at": "2024-01-22T02:44:05Z",
+      "requester_responded_at": "2024-01-29T02:43:49Z",
+      "first_responded_at": "2024-01-08T08:23:46Z",
+      "status_updated_at": "2024-01-25T00:39:16Z",
+      "reopened_at": "2024-01-30T14:24:07Z",
+      "resolved_at": "2024-01-30T13:15:00Z",
+      "closed_at": "2024-01-02T07:05:25Z",
+      "pending_since": "2024-01-04T08:46:48Z"
+    }
+  },
+  {
+    "id": 1002,
+    "subject": "echo-938",
+    "description": "tango-175",
+    "description_text": "alpha-908",
+    "structured_description": {
+      "content": "<p>hi</p>"
+    },
+    "status": 9682,
+    "priority": 76257,
+    "source": 75609,
+    "source_info": {
+      "type": "email"
+    },
+    "type": "quebec-827",
+    "requester_id": 44042,
+    "responder_id": 13106,
+    "group_id": 42149,
+    "company_id": 92101,
+    "product_id": 77469,
+    "email_config_id": 21521,
+    "association_type": 39756,
+    "associated_tickets_count": 59776,
+    "cc_emails": [],
+    "fwd_emails": [
+      "whiskey-424"
+    ],
+    "reply_cc_emails": [
+      "echo-813",
+      "romeo-600"
+    ],
+    "ticket_cc_emails": [],
+    "to_emails": [],
+    "spam": true,
+    "is_escalated": false,
+    "fr_escalated": true,
+    "nr_escalated": false,
+    "due_by": "2024-01-06T07:55:30Z",
+    "fr_due_by": "2024-01-10T23:38:56Z",
+    "nr_due_by": "2024-01-13T03:19:50Z",
+    "tags": [
+      "delta-575"
+    ],
+    "custom_fields": {
+      "cf_plan": "gold"
+    },
+    "created_at": "2024-01-05T23:43:58Z",
+    "updated_at": "2024-01-01T02:00:00Z",
+    "requester": {
+      "id": 23166,
+      "name": "tango-767",
+      "email": "foxtrot-481",
+      "mobile": "echo-381",
+      "phone": "golf-465"
+    },
+    "stats": {
+      "agent_responded_at": "2024-01-08T09:26:46Z",
+      "requester_responded_at": "2024-01-29T15:42:29Z",
+      "first_responded_at": "2024-01-22T07:13:02Z",
+      "status_updated_at": "2024-01-23T04:43:24Z",
+      "reopened_at": "2024-01-19T00:07:38Z",
+      "resolved_at": "2024-01-08T01:56:55Z",
+      "closed_at": "2024-01-31T04:33:17Z",
+      "pending_since": "2024-01-15T00:24:39Z"
+    }
+  },
+  {
+    "id": 1003,
+    "subject": "yankee-415",
+    "description": "hotel-379",
+    "description_text": "hotel-381",
+    "structured_description": {
+      "content": "<p>hi</p>"
+    },
+    "status": 30684,
+    "priority": 7944,
+    "source": 32141,
+    "source_info": {
+      "type": "email"
+    },
+    "type": "oscar-738",
+    "requester_id": 56074,
+    "responder_id": 17766,
+    "group_id": 2316,
+    "company_id": 24099,
+    "product_id": 23405,
+    "email_config_id": 79887,
+    "association_type": 26259,
+    "associated_tickets_count": 44104,
+    "cc_emails": [],
+    "fwd_emails": [],
+    "reply_cc_emails": [
+      "quebec-610",
+      "zulu-931"
+    ],
+    "ticket_cc_emails": [
+      "tango-882",
+      "zulu-915"
+    ],
+    "to_emails": [
+      "golf-855",
+      "yankee-771"
+    ],
+    "spam": false,
+    "is_escalated": false,
+    "fr_escalated": false,
+    "nr_escalated": true,
+    "due_by": "2024-01-24T07:04:19Z",
+    "fr_due_by": "2024-01-08T00:13:40Z",
+    "nr_due_by": "2024-01-29T03:58:28Z",
+    "tags": [
+      "bravo-695",
+      "hotel-349"
+    ],
+    "custom_fields": {
+      "cf_plan": "gold"
+    },
+    "created_at": "2024-01-24T06:42:51Z",
+    "updated_at": "2024-01-01T03:00:00Z",
+    "requester": {
+      "id": 60216,
+      "name": "juliet-861",
+      "email": "echo-225",
+      "mobile": "india-138",
+      "phone": "romeo-271"
+    },
+    "stats": {
+      "agent_responded_at": "2024-01-13T14:14:09Z",
+      "requester_responded_at": "2024-01-18T20:42:35Z",
+      "first_responded_at": "2024-01-17T07:55:46Z",
+      "status_updated_at": "2024-01-10T17:06:54Z",
+      "reopened_at": "2024-01-17T14:27:25Z",
+      "resolved_at": "2024-01-04T14:50:35Z",
+      "closed_at": "2024-01-01T17:08:40Z",
+      "pending_since": "2024-01-05T04:44:38Z"
+    }
+  },
+  {
+    "id": 1004,
+    "subject": "romeo-706",
+    "description": "xray-990",
+    "description_text": "lima-731",
+    "structured_description": {
+      "content": "<p>hi</p>"
+    },
+    "status": 75383,
+    "priority": 96807,
+    "source": 9833,
+    "source_info": {
+      "type": "email"
+    },
+    "type": "kilo-434",
+    "requester_id": 88982,
+    "responder_id": 53258,
+    "group_id": 57916,
+    "company_id": 47938,
+    "product_id": 83261,
+    "email_config_id": 27902,
+    "association_type": 57759,
+    "associated_tickets_count": 36218,
+    "cc_emails": [
+      "juliet-452",
+      "foxtrot-519"
+    ],
+    "fwd_emails": [],
+    "reply_cc_emails": [
+      "india-975"
+    ],
+    "ticket_cc_emails": [],
+    "to_emails": [
+      "victor-928",
+      "bravo-173"
+    ],
+    "spam": true,
+    "is_escalated": false,
+    "fr_escalated": false,
+    "nr_escalated": true,
+    "due_by": "2024-01-26T14:10:38Z",
+    "fr_due_by": "2024-01-29T21:47:11Z",
+    "nr_due_by": "2024-01-18T20:51:06Z",
+    "tags": [
+      "india-341",
+      "quebec-127"
+    ],
+    "custom_fields": {
+      "cf_plan": "gold"
+    },
+    "created_at": "2024-01-31T00:03:35Z",
+    "updated_at": "2024-01-01T04:00:00Z",
+    "requester": {
+      "id": 64036,
+      "name": "golf-682",
+      "email": "echo-431",
+      "mobile": "romeo-674",
+      "phone": "zulu-900"
+    },
+    "stats": {
+      "agent_responded_at": "2024-01-11T10:45:02Z",
+      "requester_responded_at": "2024-01-20T11:33:07Z",
+      "first_responded_at": "2024-01-12T12:34:36Z",
+      "status_updated_at": "2024-01-11T22:56:11Z",
+      "reopened_at": "2024-01-24T22:49:00Z",
+      "resolved_at": "2024-01-30T02:18:32Z",
+      "closed_at": "2024-01-04T10:20:25Z",
+      "pending_since": "2024-01-20T22:31:56Z"
+    }
+  }
+]

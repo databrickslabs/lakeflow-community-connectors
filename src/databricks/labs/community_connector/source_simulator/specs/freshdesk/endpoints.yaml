@@ -1,0 +1,96 @@
+# Freshdesk REST API v2 endpoints used by the connector.
+#
+# All list endpoints use ``page`` / ``per_page`` (max 100) and signal more
+# pages with a ``Link: <url>; rel="next"`` header.
+#
+# The simulator does not filter by path parameter, so the per-ticket
+# conversations endpoint serves the whole conversations corpus for every ticket.
+
+endpoints:
+  - path: "/api/v2/tickets"
+    method: GET
+    corpus: tickets
+    response:
+      pagination_style: page_number_with_link_header
+      default_sort: "created_at desc"
+    params:
+      updated_since: {role: filter, field: updated_at, op: gte}
+      order_by: {role: sort_by, options: [created_at, due_by, updated_at, status]}
+      order_type: {role: sort_order, options: [asc, desc]}
+      include: {role: ignore}
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+
+  - path: "/api/v2/tickets/{ticket_id}/conversations"
+    method: GET
+    corpus: conversations
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+
+  - path: "/api/v2/time_entries"
+    method: GET
+    corpus: time_entries
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+
+  - path: "/api/v2/surveys/satisfaction_ratings"
+    method: GET
+    corpus: satisfaction_ratings
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      created_since: {role: filter, field: created_at, op: gte}
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+
+  - path: "/api/v2/contacts"
+    method: GET
+    corpus: contacts
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      _updated_since: {role: filter, field: updated_at, op: gte}
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+
+  - path: "/api/v2/companies"
+    method: GET
+    corpus: companies
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+
+  - path: "/api/v2/agents"
+    method: GET
+    corpus: agents
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+
+  - path: "/api/v2/groups"
+    method: GET
+    corpus: groups
+    response:
+      pagination_style: page_number_with_link_header
+    params:
+      page: {role: page}
+      per_page: {role: per_page, default: 30, max: 100}

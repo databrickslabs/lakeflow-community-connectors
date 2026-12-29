@@ -1,0 +1,180 @@
+[
+  {
+    "id": 1000,
+    "ticket_id": 94293,
+    "user_id": 45548,
+    "body": "lima-925",
+    "body_text": "zulu-966",
+    "structured_body": {
+      "content": "<p>reply</p>"
+    },
+    "incoming": false,
+    "private": false,
+    "source": 13660,
+    "category": 70170,
+    "support_email": "papa-618",
+    "from_email": "whiskey-600",
+    "to_emails": [
+      "golf-616",
+      "november-105"
+    ],
+    "cc_emails": [],
+    "bcc_emails": [
+      "golf-252"
+    ],
+    "attachments": [],
+    "source_additional_info": {
+      "channel": "web"
+    },
+    "last_edited_at": "2024-01-01T01:10:38Z",
+    "last_edited_user_id": 43013,
+    "created_at": "2024-01-30T16:21:13Z",
+    "updated_at": "2024-01-01T00:00:00Z"
+  },
+  {
+    "id": 1001,
+    "ticket_id": 59778,
+    "user_id": 46846,
+    "body": "quebec-348",
+    "body_text": "hotel-153",
+    "structured_body": {
+      "content": "<p>reply</p>"
+    },
+    "incoming": true,
+    "private": false,
+    "source": 11734,
+    "category": 59774,
+    "support_email": "victor-267",
+    "from_email": "charlie-740",
+    "to_emails": [
+      "alpha-350"
+    ],
+    "cc_emails": [],
+    "bcc_emails": [
+      "sierra-247"
+    ],
+    "attachments": [],
+    "source_additional_info": {
+      "channel": "web"
+    },
+    "last_edited_at": "2024-01-29T13:28:26Z",
+    "last_edited_user_id": 57899,
+    "created_at": "2024-01-12T20:38:11Z",
+    "updated_at": "2024-01-01T01:00:00Z"
+  },
+  {
+    "id": 1002,
+    "ticket_id": 96441,
+    "user_id": 59606,
+    "body": "yankee-594",
+    "body_text": "november-635",
+    "structured_body": {
+      "content": "<p>reply</p>"
+    },
+    "incoming": true,
+    "private": false,
+    "source": 58277,
+    "category": 35379,
+    "support_email": "november-209",
+    "from_email": "tango-854",
+    "to_emails": [
+      "juliet-190"
+    ],
+    "cc_emails": [
+      "echo-792",
+      "papa-463"
+    ],
+    "bcc_emails": [
+      "india-467",
+      "foxtrot-676"
+    ],
+    "attachments": [],
+    "source_additional_info": {
+      "channel": "web"
+    },
+    "last_edited_at": "2024-01-17T22:46:44Z",
+    "last_edited_user_id": 72828,
+    "created_at": "2024-01-04T22:02:19Z",
+    "updated_at": "2024-01-01T02:00:00Z"
+  },
+  {
+    "id": 1003,
+    "ticket_id": 93139,
+    "user_id": 48901,
+    "body": "zulu-553",
+    "body_text": "november-281",
+    "structured_body": {
+      "content": "<p>reply</p>"
+    },
+    "incoming": false,
+    "private": false,
+    "source": 5501,
+    "category": 85054,
+    "support_email": "quebec-561",
+    "from_email": "quebec-267",
+    "to_emails": [
+      "echo-617"
+    ],
+    "cc_emails": [],
+    "bcc_emails": [
+      "mike-501"
+    ],
+    "attachments": [
+      {
+        "id": 29694,
+        "name": "quebec-539",
+        "content_type": "tango-669",
+        "size": 41042,
+        "attachment_url": "zulu-944",
+        "created_at": "2024-01-20T21:15:52Z",
+        "updated_at": "2024-01-02T17:56:30Z"
+      },
+      {
+        "id": 67643,
+        "name": "delta-915",
+        "content_type": "echo-203",
+        "size": 67537,
+        "attachment_url": "bravo-371",
+        "created_at": "2024-01-01T08:24:02Z",
+        "updated_at": "2024-01-05T07:16:46Z"
+      }
+    ],
+    "source_additional_info": {
+      "channel": "web"
+    },
+    "last_edited_at": "2024-01-02T08:11:41Z",
+    "last_edited_user_id": 42202,
+    "created_at": "2024-01-10T14:42:08Z",
+    "updated_at": "2024-01-01T03:00:00Z"
+  },
+  {
+    "id": 1004,
+    "ticket_id": 71570,
+    "user_id": 45618,
+    "body": "golf-878",
+    "body_text": "papa-280",
+    "structured_body": {
+      "content": "<p>reply</p>"
+    },
+    "incoming": true,
+    "private": true,
+    "source": 14611,
+    "category": 159,
+    "support_email": "papa-189",
+    "from_email": "oscar-245",
+    "to_emails": [],
+    "cc_emails": [
+      "mike-162",
+      "alpha-857"
+    ],
+    "bcc_emails": [],
+    "attachments": [],
+    "source_additional_info": {
+      "channel": "web"
+    },
+    "last_edited_at": "2024-01-09T17:38:29Z",
+    "last_edited_user_id": 77472,
+    "created_at": "2024-01-15T06:35:47Z",
+    "updated_at": "2024-01-01T04:00:00Z"
+  }
+]
