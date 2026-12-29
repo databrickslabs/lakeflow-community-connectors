@@ -1,0 +1,39 @@
+# Chargebee Billing API v2 list endpoints.
+#
+# ``updated_at[after]`` / ``updated_at[before]``, ``include_deleted``, ``sort_by[asc]`` and the
+# opaque ``next_offset`` / ``list[].<resource>`` envelope don't fit the declarative
+# param-role pipeline, so every list endpoint uses one custom handler that also
+# relies on ``synthesize_future_records`` to add future-dated clones that exercise the
+# connector's init-time cap (the handler accepts the injected ISO timestamps).
+
+endpoints:
+  - path: /api/v2/customers
+    method: GET
+    corpus: customers
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_customers
+  - path: /api/v2/subscriptions
+    method: GET
+    corpus: subscriptions
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_subscriptions
+  - path: /api/v2/invoices
+    method: GET
+    corpus: invoices
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_invoices
+  - path: /api/v2/transactions
+    method: GET
+    corpus: transactions
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_transactions
+  - path: /api/v2/credit_notes
+    method: GET
+    corpus: credit_notes
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_credit_notes
+  - path: /api/v2/item_prices
+    method: GET
+    corpus: item_prices
+    synthesize_future_records: {cursor_field: updated_at, count: 3}
+    handler: databricks.labs.community_connector.source_simulator.specs.chargebee.handlers.list_endpoint:serve_item_prices
