@@ -1,0 +1,147 @@
+# Synthetic Recurly list endpoints. Pagination (has_more / next link) and the
+# begin_time / end_time filters on `sort` are modeled by the custom handler.
+endpoints:
+  - path: /accounts
+    method: GET
+    corpus: accounts
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore
+  - path: /subscriptions
+    method: GET
+    corpus: subscriptions
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore
+  - path: /invoices
+    method: GET
+    corpus: invoices
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore
+  - path: /transactions
+    method: GET
+    corpus: transactions
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore
+  - path: /plans
+    method: GET
+    corpus: plans
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore
+  - path: /coupons
+    method: GET
+    corpus: coupons
+    handler: databricks.labs.community_connector.source_simulator.specs.recurly.handlers:list_resources
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
+    response:
+      pagination_style: none
+      wrapper:
+        records_key: data
+    params:
+      limit:
+        role: ignore
+      sort:
+        role: ignore
+      order:
+        role: ignore
+      begin_time:
+        role: ignore
+      end_time:
+        role: ignore
+      cursor:
+        role: ignore

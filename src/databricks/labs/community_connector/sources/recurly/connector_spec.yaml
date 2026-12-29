@@ -1,0 +1,21 @@
+display_name: Recurly
+connection:
+  parameters:
+    - name: api_key
+      type: string
+      required: true
+      secret: true
+      description: >
+        Recurly private API key with read access (Integrations > API Credentials).
+        Used as the HTTP Basic username with an empty password.
+
+    - name: region
+      type: string
+      required: false
+      description: >
+        Recurly data center of the site: 'us' (default, https://v3.recurly.com)
+        or 'eu' (https://v3.eu.recurly.com).
+
+external_options_allowlist: "start_date,max_records_per_batch"
+
+experimental: true
