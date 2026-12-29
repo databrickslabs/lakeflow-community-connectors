@@ -1,0 +1,33 @@
+# Datadog REST API. All list endpoints share one handler because paging is 0-based
+# and uses endpoint-specific parameter names.
+
+endpoints:
+  - path: "/api/v1/monitor"
+    method: GET
+    corpus: monitors
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list
+
+  - path: "/api/v1/dashboard"
+    method: GET
+    corpus: dashboards
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list
+
+  - path: "/api/v2/incidents"
+    method: GET
+    corpus: incidents
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list
+
+  - path: "/api/v1/slo"
+    method: GET
+    corpus: service_level_objectives
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list
+
+  - path: "/api/v2/users"
+    method: GET
+    corpus: users
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list
+
+  - path: "/api/v1/synthetics/tests"
+    method: GET
+    corpus: synthetics_tests
+    handler: databricks.labs.community_connector.source_simulator.specs.datadog.handlers.list_endpoint:serve_list

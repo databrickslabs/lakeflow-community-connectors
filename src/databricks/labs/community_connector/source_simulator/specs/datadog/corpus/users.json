@@ -1,0 +1,107 @@
+[
+  {
+    "id": "india-76-pk0",
+    "type": "sierra-340",
+    "attributes": {
+      "uuid": "victor-758",
+      "email": "mike-144",
+      "handle": "delta-545",
+      "name": "yankee-699",
+      "title": "quebec-101",
+      "icon": "november-279",
+      "status": "echo-853",
+      "disabled": true,
+      "verified": false,
+      "service_account": false,
+      "mfa_enabled": true,
+      "created_at": "2024-01-08T22:36:42Z",
+      "modified_at": "2024-01-17T15:56:56Z",
+      "last_login_time": "2024-01-16T14:05:05Z"
+    },
+    "relationships": "india-186"
+  },
+  {
+    "id": "victor-1-pk1",
+    "type": "mike-538",
+    "attributes": {
+      "uuid": "yankee-907",
+      "email": "juliet-165",
+      "handle": "oscar-172",
+      "name": "victor-622",
+      "title": "bravo-728",
+      "icon": "bravo-437",
+      "status": "romeo-427",
+      "disabled": false,
+      "verified": false,
+      "service_account": true,
+      "mfa_enabled": true,
+      "created_at": "2024-01-09T04:46:33Z",
+      "modified_at": "2024-01-30T02:22:31Z",
+      "last_login_time": "2024-01-09T20:52:40Z"
+    },
+    "relationships": "oscar-946"
+  },
+  {
+    "id": "xray-376-pk2",
+    "type": "kilo-743",
+    "attributes": {
+      "uuid": "golf-584",
+      "email": "hotel-556",
+      "handle": "quebec-222",
+      "name": "india-552",
+      "title": "kilo-487",
+      "icon": "foxtrot-965",
+      "status": "oscar-918",
+      "disabled": false,
+      "verified": true,
+      "service_account": true,
+      "mfa_enabled": false,
+      "created_at": "2024-01-25T03:07:59Z",
+      "modified_at": "2024-01-02T21:53:59Z",
+      "last_login_time": "2024-01-16T08:33:57Z"
+    },
+    "relationships": "charlie-348"
+  },
+  {
+    "id": "victor-1-pk3",
+    "type": "sierra-956",
+    "attributes": {
+      "uuid": "kilo-298",
+      "email": "juliet-358",
+      "handle": "uniform-310",
+      "name": "bravo-944",
+      "title": "romeo-948",
+      "icon": "alpha-468",
+      "status": "charlie-855",
+      "disabled": true,
+      "verified": true,
+      "service_account": false,
+      "mfa_enabled": true,
+      "created_at": "2024-01-16T16:41:07Z",
+      "modified_at": "2024-01-27T03:57:51Z",
+      "last_login_time": "2024-01-01T08:03:38Z"
+    },
+    "relationships": "bravo-555"
+  },
+  {
+    "id": "mike-414-pk4",
+    "type": "romeo-276",
+    "attributes": {
+      "uuid": "oscar-156",
+      "email": "alpha-254",
+      "handle": "delta-452",
+      "name": "quebec-358",
+      "title": "papa-124",
+      "icon": "oscar-716",
+      "status": "juliet-754",
+      "disabled": true,
+      "verified": true,
+      "service_account": true,
+      "mfa_enabled": true,
+      "created_at": "2024-01-25T22:25:09Z",
+      "modified_at": "2024-01-21T11:30:11Z",
+      "last_login_time": "2024-01-18T21:44:12Z"
+    },
+    "relationships": "foxtrot-540"
+  }
+]
