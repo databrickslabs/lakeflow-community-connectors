@@ -1,0 +1,36 @@
+# Google Ad Manager Community Connector Spec
+display_name: Google Ad Manager
+connection:
+  parameters:
+    - name: network_code
+      type: string
+      required: true
+      description: >
+        Numeric Ad Manager network code (for example 123456). Used in every
+        API path as networks/{network_code}.
+    - name: client_id
+      type: string
+      required: true
+      description: Google OAuth client ID.
+    - name: client_secret
+      type: string
+      required: true
+      secret: true
+      description: Google OAuth client secret.
+    - name: refresh_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        OAuth refresh token for an Ad Manager user, granted with the scope
+        https://www.googleapis.com/auth/admanager. The user must have API
+        access on the network and a role that can see the data (and create
+        reports, for delivery_report_daily).
+
+# Table-specific options read by the connector:
+#   page_size, max_records_per_batch, start_timestamp  (orders, line_items,
+#     ad_units, placements, companies)
+#   start_date, lookback_days, window_days  (delivery_report_daily)
+external_options_allowlist: "page_size,max_records_per_batch,start_timestamp,start_date,lookback_days,window_days"
+
+experimental: true

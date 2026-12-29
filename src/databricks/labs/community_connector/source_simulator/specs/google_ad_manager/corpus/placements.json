@@ -1,0 +1,102 @@
+[
+  {
+    "name": "yankee-8-pk0",
+    "displayName": "bravo-545",
+    "description": "kilo-146",
+    "placementCode": "whiskey-499",
+    "status": "lima-600",
+    "updateTime": "2024-01-01T00:00:00Z",
+    "targetedAdUnits": [
+      "india-691"
+    ]
+  },
+  {
+    "name": "india-73-pk1",
+    "displayName": "foxtrot-396",
+    "description": "lima-312",
+    "placementCode": "uniform-378",
+    "status": "romeo-361",
+    "updateTime": "2024-01-01T01:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "alpha-24-pk2",
+    "displayName": "juliet-671",
+    "description": "hotel-367",
+    "placementCode": "echo-691",
+    "status": "india-390",
+    "updateTime": "2024-01-01T02:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "quebec-6-pk3",
+    "displayName": "xray-996",
+    "description": "november-554",
+    "placementCode": "charlie-450",
+    "status": "lima-702",
+    "updateTime": "2024-01-01T03:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "foxtrot--pk4",
+    "displayName": "juliet-366",
+    "description": "mike-604",
+    "placementCode": "hotel-487",
+    "status": "yankee-236",
+    "updateTime": "2024-01-01T04:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "whiskey--pk5",
+    "displayName": "papa-825",
+    "description": "quebec-117",
+    "placementCode": "xray-420",
+    "status": "india-306",
+    "updateTime": "2024-01-01T05:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "bravo-69-pk6",
+    "displayName": "november-841",
+    "description": "yankee-752",
+    "placementCode": "foxtrot-892",
+    "status": "whiskey-538",
+    "updateTime": "2024-01-01T06:00:00Z",
+    "targetedAdUnits": [
+      "xray-270",
+      "lima-607"
+    ]
+  },
+  {
+    "name": "oscar-44-pk7",
+    "displayName": "charlie-398",
+    "description": "tango-423",
+    "placementCode": "hotel-662",
+    "status": "zulu-101",
+    "updateTime": "2024-01-01T07:00:00Z",
+    "targetedAdUnits": []
+  },
+  {
+    "name": "golf-208-pk8",
+    "displayName": "sierra-207",
+    "description": "charlie-560",
+    "placementCode": "zulu-914",
+    "status": "zulu-222",
+    "updateTime": "2024-01-01T08:00:00Z",
+    "targetedAdUnits": [
+      "bravo-658"
+    ]
+  },
+  {
+    "name": "alpha-27-pk9",
+    "displayName": "uniform-751",
+    "description": "juliet-523",
+    "placementCode": "xray-856",
+    "status": "zulu-227",
+    "updateTime": "2024-01-01T09:00:00Z",
+    "targetedAdUnits": [
+      "november-312",
+      "romeo-827"
+    ]
+  }
+]

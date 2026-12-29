@@ -1,0 +1,426 @@
+[
+  {
+    "name": "charlie--pk0",
+    "displayName": "zulu-225",
+    "programmatic": false,
+    "trafficker": "xray-480",
+    "salesperson": "yankee-407",
+    "advertiser": "tango-905",
+    "agency": "alpha-724",
+    "creator": "sierra-552",
+    "currencyCode": "hotel-541",
+    "startTime": "2024-01-16T17:18:30Z",
+    "endTime": "2024-01-29T22:55:04Z",
+    "endTimeUnlimited": true,
+    "externalOrderId": 43478,
+    "archived": true,
+    "lastModifiedByApp": "oscar-511",
+    "updateTime": "2024-01-01T00:00:00Z",
+    "notes": "india-368",
+    "poNumber": "whiskey-526",
+    "status": "charlie-635",
+    "impressionsDelivered": 55367,
+    "totalClicksDelivered": 56472,
+    "totalViewableImpressionsDelivered": 88774,
+    "advertiserContacts": [
+      "yankee-102"
+    ],
+    "agencyContacts": [
+      "echo-537"
+    ],
+    "appliedTeams": [
+      "quebec-215"
+    ],
+    "effectiveTeams": [
+      "victor-845",
+      "foxtrot-869"
+    ],
+    "secondarySalespeople": [
+      "alpha-921"
+    ],
+    "secondaryTraffickers": [],
+    "appliedLabels": "quebec-989",
+    "effectiveAppliedLabels": "romeo-651",
+    "customFieldValues": "oscar-609"
+  },
+  {
+    "name": "papa-336-pk1",
+    "displayName": "juliet-646",
+    "programmatic": false,
+    "trafficker": "sierra-589",
+    "salesperson": "november-997",
+    "advertiser": "kilo-553",
+    "agency": "delta-224",
+    "creator": "yankee-931",
+    "currencyCode": "hotel-544",
+    "startTime": "2024-01-20T03:47:08Z",
+    "endTime": "2024-01-31T21:12:03Z",
+    "endTimeUnlimited": true,
+    "externalOrderId": 19240,
+    "archived": true,
+    "lastModifiedByApp": "foxtrot-761",
+    "updateTime": "2024-01-01T01:00:00Z",
+    "notes": "bravo-401",
+    "poNumber": "alpha-844",
+    "status": "kilo-565",
+    "impressionsDelivered": 54022,
+    "totalClicksDelivered": 44128,
+    "totalViewableImpressionsDelivered": 66334,
+    "advertiserContacts": [
+      "echo-304",
+      "india-424"
+    ],
+    "agencyContacts": [
+      "bravo-967"
+    ],
+    "appliedTeams": [],
+    "effectiveTeams": [
+      "kilo-614",
+      "november-962"
+    ],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [],
+    "appliedLabels": "hotel-622",
+    "effectiveAppliedLabels": "romeo-667",
+    "customFieldValues": "delta-732"
+  },
+  {
+    "name": "echo-167-pk2",
+    "displayName": "sierra-800",
+    "programmatic": true,
+    "trafficker": "india-632",
+    "salesperson": "charlie-678",
+    "advertiser": "alpha-974",
+    "agency": "uniform-998",
+    "creator": "sierra-211",
+    "currencyCode": "victor-645",
+    "startTime": "2024-01-28T22:48:58Z",
+    "endTime": "2024-01-07T01:34:55Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 97159,
+    "archived": false,
+    "lastModifiedByApp": "mike-707",
+    "updateTime": "2024-01-01T02:00:00Z",
+    "notes": "alpha-535",
+    "poNumber": "hotel-138",
+    "status": "papa-761",
+    "impressionsDelivered": 19167,
+    "totalClicksDelivered": 25150,
+    "totalViewableImpressionsDelivered": 45196,
+    "advertiserContacts": [],
+    "agencyContacts": [
+      "charlie-462",
+      "yankee-258"
+    ],
+    "appliedTeams": [
+      "bravo-265",
+      "foxtrot-151"
+    ],
+    "effectiveTeams": [
+      "tango-475",
+      "hotel-214"
+    ],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [
+      "hotel-724",
+      "yankee-553"
+    ],
+    "appliedLabels": "alpha-720",
+    "effectiveAppliedLabels": "delta-386",
+    "customFieldValues": "sierra-424"
+  },
+  {
+    "name": "juliet-4-pk3",
+    "displayName": "charlie-756",
+    "programmatic": true,
+    "trafficker": "charlie-227",
+    "salesperson": "alpha-673",
+    "advertiser": "victor-983",
+    "agency": "bravo-996",
+    "creator": "hotel-748",
+    "currencyCode": "whiskey-741",
+    "startTime": "2024-01-04T17:00:46Z",
+    "endTime": "2024-01-29T06:57:04Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 28310,
+    "archived": true,
+    "lastModifiedByApp": "juliet-622",
+    "updateTime": "2024-01-01T03:00:00Z",
+    "notes": "xray-158",
+    "poNumber": "zulu-531",
+    "status": "golf-910",
+    "impressionsDelivered": 28538,
+    "totalClicksDelivered": 51657,
+    "totalViewableImpressionsDelivered": 49882,
+    "advertiserContacts": [
+      "foxtrot-294",
+      "echo-912"
+    ],
+    "agencyContacts": [],
+    "appliedTeams": [],
+    "effectiveTeams": [],
+    "secondarySalespeople": [
+      "november-877",
+      "victor-542"
+    ],
+    "secondaryTraffickers": [
+      "delta-901"
+    ],
+    "appliedLabels": "foxtrot-986",
+    "effectiveAppliedLabels": "victor-739",
+    "customFieldValues": "papa-287"
+  },
+  {
+    "name": "november-pk4",
+    "displayName": "india-382",
+    "programmatic": true,
+    "trafficker": "zulu-138",
+    "salesperson": "juliet-939",
+    "advertiser": "echo-444",
+    "agency": "romeo-144",
+    "creator": "charlie-986",
+    "currencyCode": "mike-366",
+    "startTime": "2024-01-20T06:14:33Z",
+    "endTime": "2024-01-31T11:23:09Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 33294,
+    "archived": true,
+    "lastModifiedByApp": "yankee-847",
+    "updateTime": "2024-01-01T04:00:00Z",
+    "notes": "quebec-411",
+    "poNumber": "kilo-219",
+    "status": "echo-175",
+    "impressionsDelivered": 10693,
+    "totalClicksDelivered": 88244,
+    "totalViewableImpressionsDelivered": 60263,
+    "advertiserContacts": [],
+    "agencyContacts": [
+      "juliet-864"
+    ],
+    "appliedTeams": [
+      "echo-315"
+    ],
+    "effectiveTeams": [
+      "alpha-987"
+    ],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [
+      "lima-156"
+    ],
+    "appliedLabels": "delta-848",
+    "effectiveAppliedLabels": "foxtrot-830",
+    "customFieldValues": "charlie-661"
+  },
+  {
+    "name": "yankee-8-pk5",
+    "displayName": "golf-149",
+    "programmatic": false,
+    "trafficker": "bravo-581",
+    "salesperson": "juliet-231",
+    "advertiser": "echo-139",
+    "agency": "papa-778",
+    "creator": "juliet-299",
+    "currencyCode": "uniform-824",
+    "startTime": "2024-01-18T21:26:37Z",
+    "endTime": "2024-01-23T06:53:39Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 80736,
+    "archived": true,
+    "lastModifiedByApp": "kilo-328",
+    "updateTime": "2024-01-01T05:00:00Z",
+    "notes": "hotel-254",
+    "poNumber": "bravo-768",
+    "status": "delta-659",
+    "impressionsDelivered": 23450,
+    "totalClicksDelivered": 86515,
+    "totalViewableImpressionsDelivered": 13665,
+    "advertiserContacts": [
+      "juliet-372"
+    ],
+    "agencyContacts": [
+      "tango-164",
+      "xray-832"
+    ],
+    "appliedTeams": [],
+    "effectiveTeams": [
+      "india-848"
+    ],
+    "secondarySalespeople": [
+      "papa-880",
+      "delta-443"
+    ],
+    "secondaryTraffickers": [],
+    "appliedLabels": "xray-318",
+    "effectiveAppliedLabels": "sierra-485",
+    "customFieldValues": "yankee-770"
+  },
+  {
+    "name": "yankee-5-pk6",
+    "displayName": "delta-580",
+    "programmatic": false,
+    "trafficker": "kilo-622",
+    "salesperson": "kilo-187",
+    "advertiser": "zulu-798",
+    "agency": "xray-615",
+    "creator": "papa-207",
+    "currencyCode": "golf-676",
+    "startTime": "2024-01-29T18:22:39Z",
+    "endTime": "2024-01-14T11:42:24Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 84927,
+    "archived": false,
+    "lastModifiedByApp": "november-543",
+    "updateTime": "2024-01-01T06:00:00Z",
+    "notes": "india-359",
+    "poNumber": "uniform-998",
+    "status": "xray-170",
+    "impressionsDelivered": 17208,
+    "totalClicksDelivered": 93356,
+    "totalViewableImpressionsDelivered": 99287,
+    "advertiserContacts": [],
+    "agencyContacts": [
+      "hotel-585"
+    ],
+    "appliedTeams": [
+      "foxtrot-970"
+    ],
+    "effectiveTeams": [
+      "victor-678",
+      "foxtrot-674"
+    ],
+    "secondarySalespeople": [
+      "whiskey-757",
+      "uniform-979"
+    ],
+    "secondaryTraffickers": [],
+    "appliedLabels": "kilo-823",
+    "effectiveAppliedLabels": "foxtrot-396",
+    "customFieldValues": "zulu-846"
+  },
+  {
+    "name": "november-pk7",
+    "displayName": "whiskey-240",
+    "programmatic": true,
+    "trafficker": "xray-444",
+    "salesperson": "hotel-637",
+    "advertiser": "yankee-344",
+    "agency": "hotel-767",
+    "creator": "foxtrot-891",
+    "currencyCode": "juliet-181",
+    "startTime": "2024-01-12T04:10:30Z",
+    "endTime": "2024-01-16T23:43:49Z",
+    "endTimeUnlimited": true,
+    "externalOrderId": 9481,
+    "archived": false,
+    "lastModifiedByApp": "romeo-324",
+    "updateTime": "2024-01-01T07:00:00Z",
+    "notes": "november-857",
+    "poNumber": "lima-147",
+    "status": "golf-721",
+    "impressionsDelivered": 93509,
+    "totalClicksDelivered": 96,
+    "totalViewableImpressionsDelivered": 93077,
+    "advertiserContacts": [
+      "quebec-231",
+      "xray-687"
+    ],
+    "agencyContacts": [
+      "yankee-589"
+    ],
+    "appliedTeams": [],
+    "effectiveTeams": [
+      "yankee-237"
+    ],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [],
+    "appliedLabels": "tango-481",
+    "effectiveAppliedLabels": "uniform-334",
+    "customFieldValues": "delta-664"
+  },
+  {
+    "name": "romeo-64-pk8",
+    "displayName": "kilo-963",
+    "programmatic": true,
+    "trafficker": "lima-600",
+    "salesperson": "quebec-131",
+    "advertiser": "tango-552",
+    "agency": "kilo-602",
+    "creator": "echo-278",
+    "currencyCode": "hotel-777",
+    "startTime": "2024-01-05T15:51:47Z",
+    "endTime": "2024-01-16T18:51:27Z",
+    "endTimeUnlimited": false,
+    "externalOrderId": 98361,
+    "archived": true,
+    "lastModifiedByApp": "bravo-275",
+    "updateTime": "2024-01-01T08:00:00Z",
+    "notes": "charlie-442",
+    "poNumber": "golf-646",
+    "status": "lima-269",
+    "impressionsDelivered": 22892,
+    "totalClicksDelivered": 98502,
+    "totalViewableImpressionsDelivered": 82950,
+    "advertiserContacts": [
+      "xray-893",
+      "charlie-919"
+    ],
+    "agencyContacts": [
+      "golf-155"
+    ],
+    "appliedTeams": [
+      "xray-935"
+    ],
+    "effectiveTeams": [
+      "quebec-386",
+      "charlie-140"
+    ],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [],
+    "appliedLabels": "tango-446",
+    "effectiveAppliedLabels": "xray-683",
+    "customFieldValues": "alpha-905"
+  },
+  {
+    "name": "november-pk9",
+    "displayName": "lima-435",
+    "programmatic": false,
+    "trafficker": "golf-778",
+    "salesperson": "yankee-686",
+    "advertiser": "mike-693",
+    "agency": "yankee-182",
+    "creator": "romeo-667",
+    "currencyCode": "victor-626",
+    "startTime": "2024-01-28T02:29:43Z",
+    "endTime": "2024-01-18T02:57:53Z",
+    "endTimeUnlimited": true,
+    "externalOrderId": 2829,
+    "archived": false,
+    "lastModifiedByApp": "juliet-538",
+    "updateTime": "2024-01-01T09:00:00Z",
+    "notes": "hotel-404",
+    "poNumber": "quebec-710",
+    "status": "bravo-376",
+    "impressionsDelivered": 96057,
+    "totalClicksDelivered": 44173,
+    "totalViewableImpressionsDelivered": 6556,
+    "advertiserContacts": [
+      "yankee-584"
+    ],
+    "agencyContacts": [
+      "zulu-578"
+    ],
+    "appliedTeams": [
+      "delta-722",
+      "kilo-990"
+    ],
+    "effectiveTeams": [],
+    "secondarySalespeople": [],
+    "secondaryTraffickers": [
+      "delta-495",
+      "whiskey-989"
+    ],
+    "appliedLabels": "alpha-468",
+    "effectiveAppliedLabels": "lima-985",
+    "customFieldValues": "india-831"
+  }
+]
