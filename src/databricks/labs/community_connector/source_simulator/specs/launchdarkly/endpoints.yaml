@@ -1,0 +1,74 @@
+# LaunchDarkly REST API v2 endpoints exercised by the connector.
+#
+# * List endpoints use offset/limit and wrap records in {items: [...]}; the
+#   connector pages until an empty page.
+# * /auditlog is served as a single page (no _links.next), filtered by the
+#   after/before epoch-ms bounds on ``date``.
+# * The flags endpoint is hit twice per project; ``filter`` (state:archived)
+#   is accepted but not modelled.
+
+endpoints:
+  - path: /api/v2/projects
+    method: GET
+    corpus: projects
+    response:
+      pagination_style: offset_limit
+      wrapper:
+        records_key: items
+    params:
+      limit:  {role: limit, default: 20, max: 100}
+      offset: {role: offset}
+      sort:   {role: ignore}
+
+  - path: /api/v2/projects/{projectKey}/environments
+    method: GET
+    corpus: environments
+    response:
+      pagination_style: offset_limit
+      wrapper:
+        records_key: items
+    params:
+      limit:  {role: limit, default: 20, max: 100}
+      offset: {role: offset}
+      sort:   {role: ignore}
+
+  - path: /api/v2/flags/{projectKey}
+    method: GET
+    corpus: flags
+    response:
+      pagination_style: offset_limit
+      wrapper:
+        records_key: items
+    params:
+      limit:  {role: limit, default: 20, max: 100}
+      offset: {role: offset}
+      sort:   {role: ignore}
+      filter: {role: ignore}
+
+  - path: /api/v2/members
+    method: GET
+    corpus: members
+    response:
+      pagination_style: offset_limit
+      wrapper:
+        records_key: items
+    params:
+      limit:  {role: limit, default: 20, max: 100}
+      offset: {role: offset}
+      sort:   {role: ignore}
+
+  - path: /api/v2/auditlog
+    method: GET
+    corpus: audit_log
+    response:
+      pagination_style: none
+      default_sort: "date desc"
+      wrapper:
+        records_key: items
+    params:
+      limit:  {role: ignore}
+      after:  {role: filter, field: date, op: gt}
+      before: {role: filter, field: date, op: lt}
+    synthesize_future_records:
+      cursor_field: date
+      count: 3

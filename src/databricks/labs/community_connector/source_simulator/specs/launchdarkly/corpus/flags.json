@@ -1,0 +1,392 @@
+[
+  {
+    "project_key": "quebec-6-pk0",
+    "key": "victor-7-pk0",
+    "name": "hotel-178",
+    "kind": "quebec-111",
+    "description": "kilo-215",
+    "_version": 40141,
+    "creationDate": 80284,
+    "includeInSnippet": false,
+    "clientSideAvailability": {
+      "usingMobileKey": true,
+      "usingEnvironmentId": true
+    },
+    "variations": [
+      {
+        "_id": "golf-318",
+        "value": "echo-509",
+        "valueHash": 31692,
+        "description": "papa-774",
+        "name": "lima-553"
+      }
+    ],
+    "temporary": true,
+    "tags": [
+      "charlie-620",
+      "romeo-387"
+    ],
+    "maintainerId": "romeo-679",
+    "_maintainer": {
+      "_id": "india-578",
+      "_links": {
+        "key_0": {
+          "href": "romeo-875",
+          "type": "charlie-245"
+        }
+      },
+      "firstName": "delta-217",
+      "lastName": "delta-668",
+      "role": "papa-199",
+      "email": "hotel-940"
+    },
+    "maintainerTeamKey": "november-986",
+    "_maintainerTeam": {
+      "key": "victor-458",
+      "name": "echo-293",
+      "_links": {}
+    },
+    "goalIds": [],
+    "customProperties": "juliet-669",
+    "archived": false,
+    "archivedDate": 30829,
+    "deprecated": false,
+    "deprecatedDate": 20111,
+    "defaults": {
+      "onVariation": 97041,
+      "offVariation": 92647
+    },
+    "_purpose": "lima-212",
+    "migrationSettings": {
+      "contextKind": "india-763",
+      "stageCount": 82818
+    },
+    "_links": {
+      "key_0": {
+        "href": "lima-625",
+        "type": "delta-100"
+      },
+      "key_1": {
+        "href": "alpha-784",
+        "type": "delta-619"
+      }
+    }
+  },
+  {
+    "project_key": "uniform--pk1",
+    "key": "golf-633-pk1",
+    "name": "victor-580",
+    "kind": "yankee-949",
+    "description": "alpha-173",
+    "_version": 75465,
+    "creationDate": 18324,
+    "includeInSnippet": true,
+    "clientSideAvailability": {
+      "usingMobileKey": true,
+      "usingEnvironmentId": true
+    },
+    "variations": [
+      {
+        "_id": "victor-806",
+        "value": "yankee-720",
+        "valueHash": 74979,
+        "description": "charlie-672",
+        "name": "echo-188"
+      }
+    ],
+    "temporary": true,
+    "tags": [
+      "echo-748"
+    ],
+    "maintainerId": "india-508",
+    "_maintainer": {
+      "_id": "papa-833",
+      "_links": {},
+      "firstName": "charlie-342",
+      "lastName": "hotel-585",
+      "role": "oscar-118",
+      "email": "golf-501"
+    },
+    "maintainerTeamKey": "uniform-583",
+    "_maintainerTeam": {
+      "key": "alpha-209",
+      "name": "victor-692",
+      "_links": {
+        "key_0": {
+          "href": "india-759",
+          "type": "delta-406"
+        },
+        "key_1": {
+          "href": "alpha-724",
+          "type": "yankee-118"
+        }
+      }
+    },
+    "goalIds": [
+      "whiskey-610"
+    ],
+    "customProperties": "juliet-625",
+    "archived": false,
+    "archivedDate": 92929,
+    "deprecated": true,
+    "deprecatedDate": 56463,
+    "defaults": {
+      "onVariation": 58724,
+      "offVariation": 83513
+    },
+    "_purpose": "alpha-697",
+    "migrationSettings": {
+      "contextKind": "golf-255",
+      "stageCount": 23187
+    },
+    "_links": {
+      "key_0": {
+        "href": "quebec-219",
+        "type": "lima-608"
+      }
+    }
+  },
+  {
+    "project_key": "uniform--pk2",
+    "key": "echo-727-pk2",
+    "name": "delta-401",
+    "kind": "foxtrot-834",
+    "description": "oscar-906",
+    "_version": 80791,
+    "creationDate": 35443,
+    "includeInSnippet": false,
+    "clientSideAvailability": {
+      "usingMobileKey": true,
+      "usingEnvironmentId": false
+    },
+    "variations": [
+      {
+        "_id": "xray-412",
+        "value": "charlie-735",
+        "valueHash": 90340,
+        "description": "yankee-582",
+        "name": "echo-271"
+      },
+      {
+        "_id": "quebec-439",
+        "value": "papa-870",
+        "valueHash": 80166,
+        "description": "mike-898",
+        "name": "oscar-993"
+      }
+    ],
+    "temporary": false,
+    "tags": [
+      "charlie-920"
+    ],
+    "maintainerId": "zulu-258",
+    "_maintainer": {
+      "_id": "xray-128",
+      "_links": {
+        "key_0": {
+          "href": "yankee-315",
+          "type": "xray-252"
+        },
+        "key_1": {
+          "href": "bravo-633",
+          "type": "bravo-247"
+        }
+      },
+      "firstName": "romeo-727",
+      "lastName": "hotel-609",
+      "role": "delta-558",
+      "email": "mike-758"
+    },
+    "maintainerTeamKey": "romeo-187",
+    "_maintainerTeam": {
+      "key": "india-307",
+      "name": "zulu-219",
+      "_links": {
+        "key_0": {
+          "href": "hotel-881",
+          "type": "whiskey-409"
+        }
+      }
+    },
+    "goalIds": [],
+    "customProperties": "whiskey-929",
+    "archived": true,
+    "archivedDate": 30023,
+    "deprecated": true,
+    "deprecatedDate": 13522,
+    "defaults": {
+      "onVariation": 56267,
+      "offVariation": 5267
+    },
+    "_purpose": "echo-400",
+    "migrationSettings": {
+      "contextKind": "foxtrot-306",
+      "stageCount": 11911
+    },
+    "_links": {
+      "key_0": {
+        "href": "yankee-629",
+        "type": "quebec-479"
+      },
+      "key_1": {
+        "href": "xray-824",
+        "type": "uniform-897"
+      }
+    }
+  },
+  {
+    "project_key": "uniform--pk3",
+    "key": "hotel-44-pk3",
+    "name": "tango-273",
+    "kind": "yankee-672",
+    "description": "xray-725",
+    "_version": 81268,
+    "creationDate": 64782,
+    "includeInSnippet": false,
+    "clientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": true
+    },
+    "variations": [
+      {
+        "_id": "victor-696",
+        "value": "charlie-265",
+        "valueHash": 67057,
+        "description": "bravo-525",
+        "name": "india-170"
+      },
+      {
+        "_id": "golf-144",
+        "value": "tango-940",
+        "valueHash": 98188,
+        "description": "xray-131",
+        "name": "sierra-510"
+      }
+    ],
+    "temporary": false,
+    "tags": [
+      "yankee-601"
+    ],
+    "maintainerId": "november-883",
+    "_maintainer": {
+      "_id": "november-558",
+      "_links": {},
+      "firstName": "november-121",
+      "lastName": "zulu-412",
+      "role": "mike-183",
+      "email": "zulu-474"
+    },
+    "maintainerTeamKey": "charlie-417",
+    "_maintainerTeam": {
+      "key": "mike-358",
+      "name": "echo-205",
+      "_links": {
+        "key_0": {
+          "href": "yankee-499",
+          "type": "hotel-142"
+        },
+        "key_1": {
+          "href": "juliet-724",
+          "type": "november-735"
+        }
+      }
+    },
+    "goalIds": [
+      "november-879",
+      "victor-514"
+    ],
+    "customProperties": "charlie-213",
+    "archived": false,
+    "archivedDate": 6463,
+    "deprecated": false,
+    "deprecatedDate": 78824,
+    "defaults": {
+      "onVariation": 16146,
+      "offVariation": 32671
+    },
+    "_purpose": "tango-277",
+    "migrationSettings": {
+      "contextKind": "papa-200",
+      "stageCount": 23677
+    },
+    "_links": {}
+  },
+  {
+    "project_key": "delta-48-pk4",
+    "key": "victor-5-pk4",
+    "name": "whiskey-131",
+    "kind": "golf-305",
+    "description": "uniform-257",
+    "_version": 39966,
+    "creationDate": 77349,
+    "includeInSnippet": true,
+    "clientSideAvailability": {
+      "usingMobileKey": false,
+      "usingEnvironmentId": true
+    },
+    "variations": [
+      {
+        "_id": "tango-424",
+        "value": "juliet-514",
+        "valueHash": 22015,
+        "description": "sierra-639",
+        "name": "sierra-763"
+      }
+    ],
+    "temporary": true,
+    "tags": [
+      "yankee-429",
+      "delta-230"
+    ],
+    "maintainerId": "kilo-877",
+    "_maintainer": {
+      "_id": "foxtrot-564",
+      "_links": {
+        "key_0": {
+          "href": "uniform-330",
+          "type": "romeo-146"
+        }
+      },
+      "firstName": "charlie-289",
+      "lastName": "lima-141",
+      "role": "oscar-632",
+      "email": "zulu-142"
+    },
+    "maintainerTeamKey": "tango-246",
+    "_maintainerTeam": {
+      "key": "echo-875",
+      "name": "golf-209",
+      "_links": {
+        "key_0": {
+          "href": "hotel-493",
+          "type": "charlie-279"
+        },
+        "key_1": {
+          "href": "papa-539",
+          "type": "whiskey-400"
+        }
+      }
+    },
+    "goalIds": [],
+    "customProperties": "echo-933",
+    "archived": true,
+    "archivedDate": 47166,
+    "deprecated": true,
+    "deprecatedDate": 36461,
+    "defaults": {
+      "onVariation": 27863,
+      "offVariation": 12459
+    },
+    "_purpose": "victor-792",
+    "migrationSettings": {
+      "contextKind": "uniform-728",
+      "stageCount": 37953
+    },
+    "_links": {
+      "key_0": {
+        "href": "juliet-803",
+        "type": "alpha-232"
+      }
+    }
+  }
+]

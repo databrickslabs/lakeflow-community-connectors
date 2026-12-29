@@ -1,0 +1,21 @@
+display_name: LaunchDarkly
+connection:
+  parameters:
+    - name: access_token
+      type: string
+      required: true
+      description: >
+        LaunchDarkly personal or service access token with the built-in Reader
+        role. Sent as-is in the Authorization header (no Bearer prefix).
+    - name: base_url
+      type: string
+      required: false
+      description: >
+        API base URL. Defaults to https://app.launchdarkly.com. Use
+        https://app.launchdarkly.us for federal or https://app.eu.launchdarkly.com
+        for EU accounts.
+
+# Table-specific options that must be passed through the UC connection.
+external_options_allowlist: "window_seconds,start_timestamp,max_records_per_batch"
+
+experimental: true

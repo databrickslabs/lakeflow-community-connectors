@@ -1,0 +1,351 @@
+[
+  {
+    "_id": "mike-708-pk0",
+    "firstName": "zulu-212",
+    "lastName": "alpha-373",
+    "email": "quebec-773",
+    "role": "uniform-716",
+    "_pendingInvite": true,
+    "_verified": true,
+    "_pendingEmail": "charlie-880",
+    "customRoles": [
+      "india-452"
+    ],
+    "mfa": "november-934",
+    "excludedDashboards": [
+      "charlie-347",
+      "juliet-756"
+    ],
+    "_lastSeen": 21855,
+    "_lastSeenMetadata": {
+      "tokenId": "whiskey-591"
+    },
+    "_integrationMetadata": {
+      "externalId": "romeo-444",
+      "externalStatus": "echo-262",
+      "externalUrl": "golf-507",
+      "lastChecked": 35615
+    },
+    "teams": [],
+    "permissionGrants": [
+      {
+        "actionSet": "foxtrot-950",
+        "actions": [
+          "tango-664",
+          "juliet-975"
+        ],
+        "resource": "bravo-299"
+      },
+      {
+        "actionSet": "uniform-342",
+        "actions": [],
+        "resource": "uniform-486"
+      }
+    ],
+    "creationDate": 81579,
+    "oauthProviders": [
+      "yankee-995",
+      "tango-852"
+    ],
+    "hasPassword": true,
+    "version": 88265,
+    "mfaEnforced": true,
+    "mfaGracePeriodExpiresAt": 17142,
+    "mfaGracePeriodPending": true,
+    "_links": {
+      "key_0": {
+        "href": "hotel-576",
+        "type": "uniform-548"
+      }
+    }
+  },
+  {
+    "_id": "uniform--pk1",
+    "firstName": "alpha-298",
+    "lastName": "charlie-279",
+    "email": "quebec-482",
+    "role": "sierra-181",
+    "_pendingInvite": false,
+    "_verified": false,
+    "_pendingEmail": "tango-341",
+    "customRoles": [
+      "oscar-247",
+      "victor-773"
+    ],
+    "mfa": "foxtrot-519",
+    "excludedDashboards": [
+      "lima-487",
+      "oscar-379"
+    ],
+    "_lastSeen": 7281,
+    "_lastSeenMetadata": {
+      "tokenId": "whiskey-410"
+    },
+    "_integrationMetadata": {
+      "externalId": "quebec-573",
+      "externalStatus": "kilo-264",
+      "externalUrl": "tango-225",
+      "lastChecked": 23410
+    },
+    "teams": [
+      {
+        "key": "oscar-388",
+        "name": "november-760",
+        "customRoleKeys": [],
+        "_links": {
+          "key_0": {
+            "href": "zulu-428",
+            "type": "papa-274"
+          }
+        }
+      },
+      {
+        "key": "uniform-661",
+        "name": "foxtrot-352",
+        "customRoleKeys": [
+          "quebec-410",
+          "kilo-722"
+        ],
+        "_links": {
+          "key_0": {
+            "href": "echo-286",
+            "type": "sierra-166"
+          },
+          "key_1": {
+            "href": "bravo-319",
+            "type": "papa-497"
+          }
+        }
+      }
+    ],
+    "permissionGrants": [
+      {
+        "actionSet": "lima-484",
+        "actions": [
+          "bravo-429",
+          "kilo-436"
+        ],
+        "resource": "yankee-282"
+      },
+      {
+        "actionSet": "november-572",
+        "actions": [
+          "alpha-354",
+          "alpha-288"
+        ],
+        "resource": "xray-884"
+      }
+    ],
+    "creationDate": 35057,
+    "oauthProviders": [
+      "whiskey-786"
+    ],
+    "hasPassword": true,
+    "version": 58435,
+    "mfaEnforced": false,
+    "mfaGracePeriodExpiresAt": 48726,
+    "mfaGracePeriodPending": false,
+    "_links": {}
+  },
+  {
+    "_id": "juliet-7-pk2",
+    "firstName": "whiskey-757",
+    "lastName": "delta-217",
+    "email": "uniform-157",
+    "role": "charlie-584",
+    "_pendingInvite": false,
+    "_verified": false,
+    "_pendingEmail": "tango-502",
+    "customRoles": [
+      "golf-593",
+      "hotel-232"
+    ],
+    "mfa": "oscar-924",
+    "excludedDashboards": [],
+    "_lastSeen": 32498,
+    "_lastSeenMetadata": {
+      "tokenId": "hotel-121"
+    },
+    "_integrationMetadata": {
+      "externalId": "foxtrot-452",
+      "externalStatus": "alpha-719",
+      "externalUrl": "mike-129",
+      "lastChecked": 68962
+    },
+    "teams": [
+      {
+        "key": "india-345",
+        "name": "mike-762",
+        "customRoleKeys": [
+          "bravo-692",
+          "charlie-420"
+        ],
+        "_links": {
+          "key_0": {
+            "href": "foxtrot-572",
+            "type": "mike-739"
+          }
+        }
+      },
+      {
+        "key": "victor-943",
+        "name": "whiskey-979",
+        "customRoleKeys": [],
+        "_links": {}
+      }
+    ],
+    "permissionGrants": [
+      {
+        "actionSet": "whiskey-298",
+        "actions": [
+          "tango-132"
+        ],
+        "resource": "yankee-323"
+      },
+      {
+        "actionSet": "xray-563",
+        "actions": [
+          "golf-842",
+          "tango-499"
+        ],
+        "resource": "xray-425"
+      }
+    ],
+    "creationDate": 25042,
+    "oauthProviders": [],
+    "hasPassword": true,
+    "version": 21628,
+    "mfaEnforced": true,
+    "mfaGracePeriodExpiresAt": 94529,
+    "mfaGracePeriodPending": true,
+    "_links": {}
+  },
+  {
+    "_id": "foxtrot--pk3",
+    "firstName": "echo-162",
+    "lastName": "quebec-843",
+    "email": "papa-849",
+    "role": "quebec-957",
+    "_pendingInvite": false,
+    "_verified": false,
+    "_pendingEmail": "victor-931",
+    "customRoles": [
+      "charlie-892",
+      "xray-143"
+    ],
+    "mfa": "charlie-564",
+    "excludedDashboards": [],
+    "_lastSeen": 93100,
+    "_lastSeenMetadata": {
+      "tokenId": "golf-530"
+    },
+    "_integrationMetadata": {
+      "externalId": "foxtrot-995",
+      "externalStatus": "uniform-775",
+      "externalUrl": "echo-621",
+      "lastChecked": 55946
+    },
+    "teams": [],
+    "permissionGrants": [
+      {
+        "actionSet": "zulu-713",
+        "actions": [
+          "papa-326",
+          "alpha-142"
+        ],
+        "resource": "xray-813"
+      },
+      {
+        "actionSet": "charlie-901",
+        "actions": [
+          "golf-156"
+        ],
+        "resource": "oscar-292"
+      }
+    ],
+    "creationDate": 34508,
+    "oauthProviders": [],
+    "hasPassword": true,
+    "version": 16910,
+    "mfaEnforced": false,
+    "mfaGracePeriodExpiresAt": 99856,
+    "mfaGracePeriodPending": false,
+    "_links": {
+      "key_0": {
+        "href": "victor-428",
+        "type": "foxtrot-570"
+      },
+      "key_1": {
+        "href": "november-290",
+        "type": "quebec-496"
+      }
+    }
+  },
+  {
+    "_id": "mike-424-pk4",
+    "firstName": "papa-725",
+    "lastName": "delta-855",
+    "email": "kilo-846",
+    "role": "bravo-629",
+    "_pendingInvite": true,
+    "_verified": true,
+    "_pendingEmail": "uniform-538",
+    "customRoles": [
+      "papa-528"
+    ],
+    "mfa": "juliet-694",
+    "excludedDashboards": [
+      "victor-290"
+    ],
+    "_lastSeen": 20061,
+    "_lastSeenMetadata": {
+      "tokenId": "delta-308"
+    },
+    "_integrationMetadata": {
+      "externalId": "alpha-519",
+      "externalStatus": "mike-619",
+      "externalUrl": "juliet-294",
+      "lastChecked": 3404
+    },
+    "teams": [
+      {
+        "key": "india-801",
+        "name": "echo-846",
+        "customRoleKeys": [],
+        "_links": {}
+      }
+    ],
+    "permissionGrants": [
+      {
+        "actionSet": "golf-883",
+        "actions": [
+          "uniform-435"
+        ],
+        "resource": "foxtrot-217"
+      },
+      {
+        "actionSet": "kilo-776",
+        "actions": [
+          "lima-129",
+          "zulu-126"
+        ],
+        "resource": "papa-611"
+      }
+    ],
+    "creationDate": 96511,
+    "oauthProviders": [
+      "bravo-144"
+    ],
+    "hasPassword": false,
+    "version": 24836,
+    "mfaEnforced": true,
+    "mfaGracePeriodExpiresAt": 79256,
+    "mfaGracePeriodPending": true,
+    "_links": {
+      "key_0": {
+        "href": "xray-931",
+        "type": "victor-188"
+      }
+    }
+  }
+]
