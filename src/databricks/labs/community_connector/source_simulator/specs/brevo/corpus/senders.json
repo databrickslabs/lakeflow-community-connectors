@@ -1,0 +1,59 @@
+[
+  {
+    "id": 1000,
+    "name": "lima-807",
+    "email": "india-743",
+    "active": false,
+    "ips": []
+  },
+  {
+    "id": 1001,
+    "name": "uniform-711",
+    "email": "xray-612",
+    "active": true,
+    "ips": []
+  },
+  {
+    "id": 1002,
+    "name": "mike-828",
+    "email": "delta-486",
+    "active": true,
+    "ips": []
+  },
+  {
+    "id": 1003,
+    "name": "papa-254",
+    "email": "lima-503",
+    "active": false,
+    "ips": [
+      {
+        "ip": "lima-399",
+        "domain": "golf-510",
+        "weight": 45236
+      },
+      {
+        "ip": "alpha-127",
+        "domain": "victor-118",
+        "weight": 3742
+      }
+    ]
+  },
+  {
+    "id": 1004,
+    "name": "charlie-966",
+    "email": "kilo-122",
+    "active": false,
+    "ips": [
+      {
+        "ip": "whiskey-935",
+        "domain": "bravo-790",
+        "weight": 63103
+      },
+      {
+        "ip": "golf-480",
+        "domain": "hotel-855",
+        "weight": 55473
+      }
+    ]
+  }
+]
