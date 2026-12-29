@@ -1,0 +1,14 @@
+# RSS connector endpoints.
+#
+# The feed lives at whatever URL the ``feed_url`` table option names. The simulator
+# matches on path only, so the spec uses the path of the test feed,
+# https://feeds.example.com/news.xml, and the test config's base_url is the same host.
+#
+# The body is RSS 2.0 XML, which the simulator's built-in JSON/text encoding cannot
+# produce, so a custom handler renders it from the corpus. It also answers conditional
+# GETs with 304, which the connector sends once a read has left no entries pending.
+
+endpoints:
+  - path: "/news.xml"
+    method: GET
+    handler: databricks.labs.community_connector.source_simulator.specs.rss.handlers.feed:serve_feed
