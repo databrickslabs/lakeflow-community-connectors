@@ -1,0 +1,48 @@
+# Simulator spec for the OpenAPI connector's unit tests. The served API is the
+# PETSTORE_OPENAPI3 fixture in tests/unit/sources/openapi/_openapi_fixtures.py
+# (base path /v1). The connector reads the document inline, so only the data
+# endpoints the connector calls are modelled here.
+#
+# Pagination mirrors what the document declares: pets and orders use offset and
+# limit, toys uses page and per_page with the records under "data".
+
+endpoints:
+  - path: "/v1/pets"
+    method: GET
+    corpus: listPets
+    response:
+      pagination_style: offset_limit
+      default_sort: "id asc"
+    params:
+      offset: {role: offset}
+      limit:  {role: limit, default: 30, max: 100}
+
+  - path: "/v1/stores/{storeId}/toys"
+    method: GET
+    corpus: get_stores_storeId_toys
+    response:
+      pagination_style: page_number
+      default_sort: "id asc"
+      wrapper:
+        records_key: data
+    params:
+      page:     {role: page}
+      per_page: {role: per_page, default: 30, max: 100}
+
+  - path: "/v1/orders"
+    method: GET
+    corpus: list_orders
+    response:
+      pagination_style: offset_limit
+      default_sort: "updated_at asc"
+      wrapper:
+        records_key: items
+    params:
+      updated_since: {role: filter, field: updated_at, op: gte}
+      offset:        {role: offset}
+      limit:         {role: limit, default: 30, max: 100}
+    # The connector caps the cursor at its init time. Injecting records with a
+    # post-now updated_at makes test_read_terminates exercise that cap.
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3

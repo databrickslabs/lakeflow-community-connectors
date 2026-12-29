@@ -1,0 +1,177 @@
+[
+  {
+    "id": 1000,
+    "name": "india-675",
+    "status": "tango-912",
+    "tags": [
+      "romeo-872"
+    ],
+    "category": {
+      "id": 80738,
+      "name": "delta-352"
+    },
+    "created_at": "2024-01-28T08:09:20Z",
+    "attributes": "yankee-762",
+    "parent": "zulu-963"
+  },
+  {
+    "id": 1001,
+    "name": "romeo-348",
+    "status": "mike-976",
+    "tags": [],
+    "category": {
+      "id": 82157,
+      "name": "bravo-872"
+    },
+    "created_at": "2024-01-31T22:10:29Z",
+    "attributes": "lima-732",
+    "parent": "romeo-770"
+  },
+  {
+    "id": 1002,
+    "name": "tango-398",
+    "status": "foxtrot-827",
+    "tags": [
+      "uniform-167"
+    ],
+    "category": {
+      "id": 12332,
+      "name": "golf-406"
+    },
+    "created_at": "2024-01-03T06:52:36Z",
+    "attributes": "sierra-372",
+    "parent": "oscar-792"
+  },
+  {
+    "id": 1003,
+    "name": "yankee-637",
+    "status": "hotel-695",
+    "tags": [],
+    "category": {
+      "id": 94758,
+      "name": "alpha-174"
+    },
+    "created_at": "2024-01-29T17:50:23Z",
+    "attributes": "tango-924",
+    "parent": "sierra-703"
+  },
+  {
+    "id": 1004,
+    "name": "alpha-740",
+    "status": "lima-656",
+    "tags": [],
+    "category": {
+      "id": 56867,
+      "name": "hotel-745"
+    },
+    "created_at": "2024-01-08T11:32:05Z",
+    "attributes": "november-700",
+    "parent": "echo-348"
+  },
+  {
+    "id": 1005,
+    "name": "kilo-236",
+    "status": "foxtrot-516",
+    "tags": [
+      "hotel-976",
+      "juliet-888"
+    ],
+    "category": {
+      "id": 88259,
+      "name": "echo-532"
+    },
+    "created_at": "2024-01-10T13:02:03Z",
+    "attributes": "victor-168",
+    "parent": "charlie-884"
+  },
+  {
+    "id": 1006,
+    "name": "tango-644",
+    "status": "kilo-147",
+    "tags": [
+      "yankee-214"
+    ],
+    "category": {
+      "id": 1967,
+      "name": "whiskey-571"
+    },
+    "created_at": "2024-01-22T23:05:07Z",
+    "attributes": "uniform-960",
+    "parent": "hotel-560"
+  },
+  {
+    "id": 1007,
+    "name": "lima-628",
+    "status": "bravo-330",
+    "tags": [
+      "india-220"
+    ],
+    "category": {
+      "id": 73879,
+      "name": "romeo-434"
+    },
+    "created_at": "2024-01-22T15:31:56Z",
+    "attributes": "echo-389",
+    "parent": "hotel-472"
+  },
+  {
+    "id": 1008,
+    "name": "xray-836",
+    "status": "delta-903",
+    "tags": [
+      "sierra-202",
+      "november-601"
+    ],
+    "category": {
+      "id": 39438,
+      "name": "bravo-641"
+    },
+    "created_at": "2024-01-29T17:31:11Z",
+    "attributes": "romeo-406",
+    "parent": "whiskey-807"
+  },
+  {
+    "id": 1009,
+    "name": "kilo-367",
+    "status": "tango-925",
+    "tags": [
+      "charlie-529"
+    ],
+    "category": {
+      "id": 85077,
+      "name": "bravo-929"
+    },
+    "created_at": "2024-01-30T13:12:05Z",
+    "attributes": "yankee-527",
+    "parent": "delta-662"
+  },
+  {
+    "id": 1010,
+    "name": "victor-404",
+    "status": "hotel-905",
+    "tags": [],
+    "category": {
+      "id": 38199,
+      "name": "zulu-465"
+    },
+    "created_at": "2024-01-24T08:12:55Z",
+    "attributes": "oscar-660",
+    "parent": "tango-809"
+  },
+  {
+    "id": 1011,
+    "name": "sierra-860",
+    "status": "uniform-886",
+    "tags": [
+      "november-470",
+      "whiskey-765"
+    ],
+    "category": {
+      "id": 85773,
+      "name": "kilo-589"
+    },
+    "created_at": "2024-01-18T04:13:08Z",
+    "attributes": "november-449",
+    "parent": "charlie-543"
+  }
+]
