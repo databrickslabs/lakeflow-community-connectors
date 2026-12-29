@@ -11,6 +11,9 @@
 #   ``dataProducts`` and ``terms`` page by ``skip``/``top`` and return NO
 #   ``nextLink`` (they return ``count``), so they are modelled as
 #   ``offset_limit`` (skip=offset, top=limit) to exercise multi-page reads.
+#   The declarative wrapper can only add fixed fields, so ``serve_counted``
+#   (handlers/data_quality.py) serves them with the same params and adds
+#   ``count``, the total of matching records, as the live API does.
 #   ``businessdomains`` continues via ``nextLink`` (``next_link_paginate``).
 #   The simulator has no nextLink style, so businessdomains uses
 #   ``pagination_style: none`` (whole corpus in one ``value`` page, no
@@ -42,6 +45,7 @@ endpoints:
   - path: "/datagovernance/catalog/dataProducts"
     method: GET
     corpus: data_products
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_counted
     response:
       pagination_style: offset_limit
       default_sort: "systemData.lastModifiedAt asc"
@@ -60,6 +64,7 @@ endpoints:
   - path: "/datagovernance/catalog/terms"
     method: GET
     corpus: terms
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_counted
     response:
       pagination_style: offset_limit
       default_sort: "systemData.lastModifiedAt asc"
@@ -77,3 +82,54 @@ endpoints:
       cursor_field: systemData.lastModifiedAt
       count: 3
 
+  # ---- Data quality (opt-in dq_* tables; Data Quality API 2026-01-12-preview) ----
+  # Scoped by path IDs, so custom handlers filter the corpus (see
+  # handlers/data_quality.py). Product ``yankee-1-pk1`` sits in domain
+  # ``bravo-78-pk0`` and ``alpha-30-pk0`` in its subdomain ``hotel-93-pk1``;
+  # the subdomain product's five data assets and the parent domain's five
+  # standalone DQ assets each span three pages.
+  - path: "/datagovernance/catalog/dataProducts/{dataProductId}/relationships"
+    method: GET
+    corpus: data_product_relationships
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_relationships
+
+  - path: "/datagovernance/catalog/dataAssets/{dataAssetId}"
+    method: GET
+    corpus: data_assets
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_data_asset
+
+  - path: "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/rules"
+    method: GET
+    corpus: dq_rules
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_rules
+
+  - path: "/datagovernance/quality/business-domains/{businessDomainId}/data-products/{dataProductId}/data-assets/{dataAssetId}/snapshots"
+    method: GET
+    corpus: dq_snapshots
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_snapshot
+
+  # Live shape {continuationToken, response}; the wrapper and cursor let a
+  # live validation run compare records and pair live tokens with ours.
+  - path: "/datagovernance/quality/business-domains/{businessDomainId}/assets"
+    method: GET
+    corpus: dq_assets
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_assets
+    response:
+      wrapper: {records_key: response}
+    params:
+      api-version:       {role: ignore}
+      dataProductId:     {role: ignore}
+      continuationToken: {role: ignore}
+    validation_cursor:
+      request_param: continuationToken
+      response_path: continuationToken
+
+  - path: "/datagovernance/quality/business-domains/{businessDomainId}/data-assets/{dataAssetId}/rules"
+    method: GET
+    corpus: dq_rules
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_rules
+
+  - path: "/datagovernance/quality/business-domains/{businessDomainId}/data-assets/{dataAssetId}/snapshots"
+    method: GET
+    corpus: dq_snapshots
+    handler: databricks.labs.community_connector.source_simulator.specs.microsoft_purview.handlers.data_quality:serve_snapshot

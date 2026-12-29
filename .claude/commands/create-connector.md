@@ -47,7 +47,7 @@ Gate: verify implementation file(s) exist.
 
 ---
 
-## Step 4 — Simulator spec, record-mode seed, then default-mode tests
+## Step 4 — Simulator spec, live-mode seed, then default-mode tests
 
 Subagent: `connector-tester` → produces:
 - `{TESTS}/test_{source_name}_lakeflow_connect.py` (subclasses
@@ -57,12 +57,12 @@ Subagent: `connector-tester` → produces:
   (one entry per HTTP path the connector hits; correct param roles,
   pagination style, response wrapper).
 - `src/databricks/labs/community_connector/source_simulator/specs/{source_name}/corpus/*.json`
-  (seeded from a record-mode run if credentials are available, else
+  (seeded from a live-mode run if credentials are available, else
   synthesized from connector schemas via `corpus_from_schema`).
 
 Prompt: source name, implementation path, and the credentials path
 (the local JSON file the user picked when running
-``collect-credentials``) so the subagent can run record mode if
+``collect-credentials``) so the subagent can run live mode if
 applicable.
 
 After subagent: run `pytest {TESTS}/ -v --tb=short` yourself using a
@@ -75,7 +75,7 @@ times out, do NOT increase the timeout — instead tighten
 report failure to user.
 
 Gate: confirm all tests pass in default (simulate) mode and the spec
-validation report from the record-mode run had no unresolved drift.
+validation report from the live-mode run had no unresolved drift.
 
 ---
 

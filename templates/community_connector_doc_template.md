@@ -76,18 +76,17 @@ Special `table_configuration` options
 
 ## How to Run
 
-### Step 1: Clone/Copy the Source Connector Code
-Follow the Lakeflow Community Connector UI, which will guide you through setting up a pipeline using the selected source connector code.
+### Step 1: Create the Pipeline
+1. In your Databricks workspace, click **+New** > **Add or upload data**, then select <Source Name> under **Community and custom connectors**.
+2. Follow the ingestion wizard. It installs the connector, then asks for the connection, the tables to ingest, the destination and the schedule.
+3. <If an object can have extra configurable options, describe how to set them in the wizard.>
 
-### Step 2: Configure Your Pipeline
-1. Update the `pipeline_spec` in the main pipeline file (e.g., `ingest.py`).
-2. <If an object can have extra configurable options, describe how to use them.> 
-   <The example would be things like below>
+To run the connector from its source code instead, add this repository to your workspace as a Git folder and point a pipeline at `src/ingest.py`. See [Run a connector from a Git folder](https://github.com/databrickslabs/lakeflow-community-connectors#run-a-connector-from-a-git-folder). In that case, set the tables and their options in the `pipeline_spec` in `ingest.py`, for example:
 ```json
 {
   "pipeline_spec": {
       "connection_name": "...",
-      "object": [
+      "objects": [
         {
             "table": {
                 "source_table": "<YOUR_TABLE_NAME>",
@@ -104,7 +103,9 @@ Follow the Lakeflow Community Connector UI, which will guide you through setting
   }
 }
 ```
-3. (Optional) Customize the source connector code if needed for special use cases.
+
+### Step 2: (Optional) Customize the Connector
+Customize the source connector code if needed for special use cases, and run it from a Git folder as described above.
 
 ### Step 3: Run and Schedule the Pipeline
 

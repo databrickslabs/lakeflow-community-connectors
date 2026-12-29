@@ -1,5 +1,6 @@
 from typing import Iterator
 import json
+import logging
 from pyspark.sql.types import StructType, StructField, StringType, ArrayType
 from pyspark.sql.datasource import (
     DataSource,
@@ -52,6 +53,33 @@ IS_DELETE_FLOW = "isDeleteFlow"
 NAMESPACE_PREFIX = "namespacePrefix"
 NAMESPACE = "namespace"
 
+# Upper bound on read_table calls in one batch read. Generous enough for any
+# real table; it only stops a connector that never stops returning offsets.
+MAX_BATCH_READ_CALLS = 100_000
+
+# Upper bound on read() calls when a micro-batch is replayed after a restart.
+# The batch was planned from one read(), so reaching `end` again takes a few
+# reads at most; the bound stops a replay that overshoots `end` (offsets that
+# carry wall-clock values never match it) from pulling the whole backlog.
+MAX_REPLAY_READS = 100
+
+_LOGGER = logging.getLogger(__name__)
+
+_NO_RECORD = object()
+
+
+def _same_offset(a: dict | None, b: dict | None) -> bool:
+    """Compare offsets by their JSON form, ignoring key order.
+
+    Offsets round-trip through Spark's offset log as JSON, so two offsets are
+    the same when their serialized forms are.
+    """
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _has_records(records) -> bool:
+    return next(iter(records), _NO_RECORD) is not _NO_RECORD
+
 
 def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
     """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -77,6 +105,39 @@ def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str]
     return decoded
 
 
+def read_whole_table(
+    lakeflow_connect: LakeflowConnect,
+    table_name: str,
+    table_options: dict[str, str],
+) -> Iterator[dict]:
+    """Yield every record of ``table_name`` for a batch read.
+
+    A batch read must see the whole table: a snapshot apply deletes every row
+    the read does not return. By default read_table is called once from
+    ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+    across calls instead: keep calling read_table with the previous end offset,
+    keeping every call's records, until it returns ``None``, ``{}`` or its start
+    offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+    partial table. Records are yielded lazily.
+    """
+    if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
+        records, _ = lakeflow_connect.read_table(table_name, None, table_options)
+        yield from records
+        return
+    start = None
+    for _ in range(MAX_BATCH_READ_CALLS):
+        records, end = lakeflow_connect.read_table(table_name, start, table_options)
+        yield from records
+        if end is None or end == {} or (start is not None and _same_offset(end, start)):
+            return
+        start = end
+    raise RuntimeError(
+        f"read_table for table '{table_name}' returned a new offset on each of "
+        f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+        f"partial batch read. Last offset: {start!r}"
+    )
+
+
 def _decode_dict_option(option_name: str, value: str | None) -> dict:
     """Decode and validate a JSON-encoded ``dict`` Spark option."""
     if value is None:
@@ -93,6 +154,11 @@ def _decode_dict_option(option_name: str, value: str | None) -> dict:
             f"option '{option_name}' must be a JSON-encoded dict; got: {decoded!r}"
         )
     return decoded
+
+
+def _is_delete_flow(options: dict[str, str]) -> bool:
+    """Whether the read asks for a table's deleted records (``cdc_with_deletes``)."""
+    return options.get(IS_DELETE_FLOW) == "true"
 
 
 # PySpark's DataSource API requires camelCase method names and inherits
@@ -120,7 +186,7 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         return {}
 
     def read(self, start: dict) -> (Iterator[tuple], dict):
-        is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
+        is_delete_flow = _is_delete_flow(self.options)
         # Strip delete flow options before passing to connector
         table_options = {
             k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
@@ -138,12 +204,39 @@ class LakeflowStreamReader(SimpleDataSourceStreamReader, SupportsTriggerAvailabl
         return rows, offset
 
     def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
-        # TODO: This does not ensure the records returned are identical across repeated calls.
-        # For append-only tables, the data source must guarantee that reading from the same
-        # start offset will always yield the same set of records.
-        # For tables ingested as incremental CDC, it is only necessary that no new changes
-        # are missed in the returned records.
-        return self.read(start)[0]
+        # Spark calls this to replay a micro-batch whose offsets were logged but
+        # not committed before a restart, and the next batch starts at `end`. A
+        # replayed read() from `start` may end before `end` (paging or batch-cap
+        # options changed), which would leave a gap, so chain reads until one
+        # returns exactly `end`. If the source can't land on `end`, read until a
+        # read makes no progress or MAX_REPLAY_READS is reached; records past
+        # `end` may then be read again by the next batch.
+        if _same_offset(start, end):
+            return
+        current = start
+        for _ in range(MAX_REPLAY_READS):
+            records, offset = self.read(current)
+            if _same_offset(offset, current):
+                # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                # records returned without advancing the offset are an error.
+                if _has_records(records):
+                    raise RuntimeError(
+                        f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                        f"records without advancing past offset {current}."
+                    )
+                reason = "the source returned no new data"
+                break
+            yield from records
+            if _same_offset(offset, end):
+                return
+            current = offset
+        else:
+            reason = f"{MAX_REPLAY_READS} reads were made"
+        _LOGGER.warning(
+            "Replay of table %r from %s stopped at %s without landing on the logged end "
+            "offset %s (%s); records after it may be read again by the next batch.",
+            self.options.get(TABLE_NAME), start, current, end, reason,
+        )
 
     def prepareForTriggerAvailableNow(self) -> None:
         # No need to do anything special here. Everything is handled in the __init__ method.
@@ -230,7 +323,15 @@ class LakeflowBatchReader(DataSourceReader):
                     self.table_name, self.options
                 )
                 return [InputPartition(json.dumps(p)) for p in partition_descs]
-            except Exception:
+            except Exception as e:
+                # Fall back to the paginated read_table path, which reads the
+                # whole table; log so a broken get_partitions is not invisible.
+                _LOGGER.warning(
+                    "get_partitions failed for table '%s'; falling back to "
+                    "read_table pagination: %r",
+                    self.table_name,
+                    e,
+                )
                 self._supports_partition = False
         return [InputPartition(None)]
 
@@ -247,7 +348,7 @@ class LakeflowBatchReader(DataSourceReader):
                 self.table_name, partition_desc, self.options
             )
         else:
-            records, _ = self.lakeflow_connect.read_table(self.table_name, None, self.options)
+            records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
         return map(lambda x: parse_value(x, self.schema), records)
 
     def _read_table_metadata(self):
@@ -392,13 +493,23 @@ class LakeflowSource(DataSource):
         return self.lakeflow_connect.get_table_schema(table, self.options)
 
     def reader(self, schema: StructType):
+        # Deleted records are only read by the streaming delete flow. A batch
+        # read would return upserted records under a delete-flow request.
+        if _is_delete_flow(self.options):
+            raise ValueError(
+                f"'{IS_DELETE_FLOW}=true' is only supported on streaming reads "
+                f"(table '{self.options.get(TABLE_NAME)}')."
+            )
         return LakeflowBatchReader(self.options, schema, self.lakeflow_connect)
 
     def streamReader(self, schema: StructType):
         # Use the partitioned DataSourceStreamReader when the connector
         # implements SupportsPartitionedStream and the table opts in.
         # Otherwise, delegate to super() which raises PySparkNotImplementedError,
-        # causing Spark to fall back to simpleStreamReader().
+        # causing Spark to fall back to simpleStreamReader(). The delete flow
+        # always takes the simple reader: only it calls read_table_deletes().
+        if _is_delete_flow(self.options):
+            return super().streamReader(schema)
         if isinstance(self.lakeflow_connect, SupportsPartitionedStream):
             table = self.options[TABLE_NAME]
             if self.lakeflow_connect.is_partitioned(table):

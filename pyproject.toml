@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakeflow-community-connectors"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lakeflow community connectors built on Spark Python Data Source API"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -25,3 +25,11 @@ Produce a Markdown file strictly following the standard template at `templates/c
 
   See the Gmail connector README for the reference pattern. (Only surface a flow choice if the connector genuinely supports more than one and the user must pick.)
 - AVOID mentioning internal implementation terms such as function or argument names from the `LakeflowConnect`.
+- **Every claim must be true of the code at this commit.** The README sentences reviews most often find wrong are the ones that describe behaviour. Check each against the code before you write it:
+  - which tables exist, and each table's ingestion type, primary key and cursor
+  - each table option, with its default, its unit (records, pages, seconds, days) and what happens on a bad value
+  - how far back the first run reads (full history, or a default window)
+  - what is retried and how often, and what happens on rate limits
+  - which errors stop the pipeline and which records are skipped
+  If the code and the API doc disagree, the code wins. Fix the doc, or flag the code as a bug. Don't describe what the API supports if the connector doesn't use it.
+- When you edit an existing connector, re-read the whole README against the change, not only the section you are adding.

@@ -4,6 +4,7 @@ Tests for the parse_value function in libs/utils.py
 This module tests the conversion of JSON/dict values to PySpark-compatible data types.
 """
 
+import base64
 from datetime import datetime, date
 from decimal import Decimal
 
@@ -99,6 +100,34 @@ class TestIntegerTypes:
     @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
     def test_float_to_int(self, field_type):
         assert parse_value(3.9, field_type) == 3
+
+    @pytest.mark.parametrize("value, expected", [("-0.5", 0), ("-3.7", -3), ("1e-3", 0)])
+    def test_fraction_truncates_toward_zero(self, value, expected):
+        assert parse_value(value, LongType()) == expected
+
+    @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
+    @pytest.mark.parametrize(
+        "value, expected",
+        [("12.0", 12), (" 12 ", 12), ("1e3", 1000), ("-7.00", -7), (3.0, 3)],
+    )
+    def test_integral_values(self, field_type, value, expected):
+        assert parse_value(value, field_type) == expected
+
+    def test_large_integral_string_keeps_precision(self):
+        # float() would round this to 9007199254740992.
+        assert parse_value("9007199254740993.0", LongType()) == 9007199254740993
+
+    def test_large_fractional_string_keeps_integer_digits(self):
+        assert parse_value("9007199254740993.7", LongType()) == 9007199254740993
+
+    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e5000", float("inf"), float("nan")])
+    def test_non_finite_or_huge_value_raises(self, value):
+        with pytest.raises(ValueError):
+            parse_value(value, LongType())
+
+    def test_bool_converts_to_int(self):
+        assert parse_value(True, LongType()) == 1
+        assert parse_value(False, LongType()) == 0
 
     @pytest.mark.parametrize("field_type", [IntegerType(), LongType()])
     def test_negative_int(self, field_type):
@@ -301,6 +330,47 @@ class TestBinaryType:
         # "48656c6c6f" is hex for "Hello"
         result = parse_value("48656c6c6f", BinaryType())
         assert result == b"Hello"
+
+    def test_base64url_string_is_kept_as_text(self):
+        # Lenient base64 decoding dropped "-" and "_" and returned b"\x01\x02\x03".
+        # base64url can't be told apart from text, so it is kept as its text.
+        raw = bytes([0xFB, 0xFF, 0xBF, 0x01, 0x02, 0x03])
+        encoded = base64.urlsafe_b64encode(raw).decode()
+        assert encoded == "-_-_AQID"
+        assert parse_value(encoded, BinaryType()) == b"-_-_AQID"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "hello-world",
+            "my_file",
+            "snake_case_name",
+            "a-b",
+            "user_123",
+            "my-files",
+            "abc-def_ghij",
+            "test data",
+            "test\u00a0data",
+            "abcd\u3000efgh",
+        ],
+    )
+    def test_text_stays_text(self, text):
+        # Each would decode as base64 or base64url if "-"/"_" were accepted or
+        # spaces were stripped.
+        assert parse_value(text, BinaryType()) == text.encode("utf-8")
+
+    def test_line_wrapped_base64_decoding(self):
+        assert parse_value("SGVsbG8g\nV29ybGQ=", BinaryType()) == b"Hello World"
+
+    def test_string_valid_as_standard_and_hex_keeps_base64_meaning(self):
+        # "deadbeef" is valid in both encodings; base64 wins.
+        assert parse_value("deadbeef", BinaryType()) == base64.b64decode("deadbeef")
+
+    def test_text_with_characters_outside_base64_is_not_partially_decoded(self):
+        assert parse_value("a+b/c=d!", BinaryType()) == b"a+b/c=d!"
+
+    def test_non_ascii_string_falls_back_to_utf8(self):
+        assert parse_value("h\u00e9llo", BinaryType()) == "h\u00e9llo".encode("utf-8")
 
     def test_utf8_fallback_for_plain_string(self):
         # A string that's not valid base64 or hex should be UTF-8 encoded

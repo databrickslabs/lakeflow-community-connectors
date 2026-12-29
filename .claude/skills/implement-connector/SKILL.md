@@ -20,9 +20,16 @@ For simple connectors, keeping everything in a single `{source_name}.py` file is
 
 - **Schema:** In `get_table_schema`, prefer `StructType` over `MapType` to enforce explicit typing. Avoid flattening nested fields. Prefer `LongType` over `IntegerType` to avoid overflow. Do not convert the JSON into dictionaries based on the schema before returning in `read_table`; return the raw parsed JSON and let the framework handle type coercion.
 - **Metadata:** If `ingestion_type` returned from `read_table_metadata` is `cdc` or `cdc_with_deletes`, both `primary_keys` and `cursor_field` are required.
+- **Top-level cursor and keys:** `cursor_field` and every entry in `primary_keys` must name a **top-level** column of the table schema, never a dotted path like `attributes.updated_at`. Managed ingestion only resolves top-level columns for these: a nested cursor fails pipeline analysis with `SEQUENCE_BY_COLUMN_NOT_FOUND`, and a nested key is quoted as one literal column name that doesn't exist. If the source only exposes the value inside a nested object (common for JSON:API `attributes`), this is the one exception to "avoid flattening": keep the nested struct as is, and also add a top-level copy to `get_table_schema()` and to every record returned by `read_table` (and `read_table_deletes`). For example, add `StructField("updated_at", ...)` and yield `{**row, "updated_at": row["attributes"].get("updated_at")}`. Use the same type as the nested field.
 - **Deletes:** If `ingestion_type` is `cdc_with_deletes`, you must implement `read_table_deletes()`. This method should return records with at minimum the primary key fields and cursor field populated.
 - **Data Processing:** If a StructType field is absent in the response, assign `None` as the default value instead of an empty dictionary `{}`.
+- **Nested values are never stored as Python repr:** a `StringType` column that receives a dict or list is stored as `str(value)` (`{'a': 1}`), which no one can parse later, and `MapType(StringType(), StringType())` does the same to every nested value. If a field can hold an object or array, declare it as `StructType` / `ArrayType`. If its shape really varies, keep `StringType` and yield `json.dumps(value)` yourself.
+- **Dates and times:** parse cursor and filter values into timezone-aware `datetime` objects and compare those, never the raw strings. As strings, `"2026-03-01T10:00:00+05:30"` sorts after `"2026-03-01T05:00:00Z"`, but it is 30 minutes earlier. Make user-supplied start or end values timezone-aware before you compare them or do arithmetic with them, and keep the time of day the user gave.
 - **Table Options:** Do not include parameters required by individual tables in the global connection options; rely on `table_options` instead.
+- **Every table option is declared, validated and stable:**
+  - Every key the code reads from `table_options`, in any module or helper, is listed in `external_options_allowlist` in `connector_spec.yaml` and documented in the README. The connection passes only allowlisted keys through to the connector, so a missing key never reaches your code in a deployed pipeline, even though local tests pass.
+  - Parse each value once, at the top of the read. Raise `ValueError` that names the option and the value for anything malformed (not a number, below 1, an unknown enum value). Never clamp, ignore or silently default a bad value.
+  - Never change what an existing option means. For example, turning a page-size option into a total cap breaks every pipeline that already sets it. Add a new option instead.
 - **API Usage:** If a data source provides both a list API and a get API for the same object, always use the list API. Only call the get API for individual entries if explicitly requested. For child objects that require a parent identifier, list the parent objects first, then list child objects for each parent, and combine the results.
 
 ## Incremental read_table with offsets 
@@ -77,6 +84,18 @@ When accumulating records to reach `max_records_per_batch`, how you stop depends
 - **Why truncation fails:** Append-only tables do not have primary keys and use Inserts instead of Upserts. If you stop halfway through a set of records with the same timestamp, the next trigger will query that timestamp again. The server will return those records again, resulting in permanent duplicate rows in Databricks (or data loss if the API uses strict greater-than `>` filtering).
 - **How to control batch size:** Because you must process full pages, you must keep the server's pages small. You must use **Strategy B** (pass a small limit parameter, e.g., `limit=50`, directly to the API) so the server controls the boundary. You accumulate these small full pages until you reach or slightly exceed `max_records_per_batch`.
 
+**Ties at the batch boundary (both types):** when several records share the cursor value at which you stop, the next read must still return the ones you did not emit, and must still make progress:
+- Resume with an inclusive filter (`>=` the stored cursor). With a strict `>` filter, the tied records you did not emit are lost. If the API only supports `>`, stop *before* the tied group, or store a composite offset (cursor plus the last primary key).
+- If every record in a batch has the same cursor value, an inclusive resume returns the same batch again forever. Emit the whole tied group, even past `max_records_per_batch`, so the cursor moves on.
+- `max_records_per_batch` and a page-size option are different things. The cap bounds one `read_table` call, not the whole table, and never replaces the page size the API is asked for.
+
+### The Offset Describes Exactly What Was Emitted
+
+The returned `end_offset` is the resume point for the next call, so it must point at the first record you did **not** yield:
+- When you stop because of the cap, save the resume state (next page token, last emitted cursor, partition position) *before* you break out of the loop. If you break first, the offset still holds the token that fetched the current page. The next call then re-emits that page, or stalls when the cap is at or below the page size.
+- Never return `_init_ts`, the end of a window or "now" as the offset unless every record up to that point was yielded. Advance to the window end only when the window was drained, or when it was empty.
+- Cover three starting states: the first run (no `start_offset`), a resume from a stored offset, and an empty window or empty page in the middle of a read.
+
 ### Guaranteeing Termination
 
 The connector must ensure `read_table` eventually returns `end_offset == start_offset` to signal that all currently available data has been read. This happens in two cases:
@@ -102,6 +121,20 @@ These options are **critical for testing**. Without them, tests may hang or take
 - **Always set explicit timeouts:** Every HTTP request must include a `timeout` parameter (e.g., `timeout=20`). Without it, a slow API hangs the connector and tests indefinitely with no error output.
 - **Prefer server-side filtering:** Push filters (`since`/`until` etc.) to the API instead of fetching everything and filtering in Python. Client-side filtering still forces the server to scan the full dataset, which can cause timeouts on large accounts.
 - **Design for large accounts:** What works on a small dev account may hang on a production account with millions of records. Avoid unbounded full-history parameters like `date_range=all`. Always scope queries to a bounded range.
+- **Stream, don't collect:** yield records as pages arrive. Don't build a list of a whole window or table in the driver. Give `max_records_per_batch` a finite default: with no default, one call reads the whole window into memory. Reuse one `requests.Session` for all calls. Don't re-scan data you already read on every batch.
+
+## Retries and Errors
+
+- **Retry what is transient, a bounded number of times:** retry HTTP 429, 500, 502, 503 and 504, and transport errors (`requests.ConnectionError`, `requests.Timeout`). Use exponential backoff and a fixed maximum number of attempts. Honour `Retry-After`, but cap the wait so one bad header can't stall a pipeline for hours. Start from the loop in `_request_with_retry` in `sources/example/example.py`. It checks only status codes because it talks to the in-process simulator. A real connector must also catch the transport exceptions around the HTTP call: a loop that only checks `status_code` never sees a dropped connection. Make the README describe exactly what is retried.
+- **Never turn an error into "no data":** a 4xx, a permission error, an unparsable body or a partial response must raise with the status and the endpoint, not return empty rows or default values. This matters most for snapshot tables: an empty or partial snapshot deletes the missing rows from the target table. Skip a record only for a case the API documents (for example, a 404 for a child that was deleted after its parent was listed), and log each skip.
+- **No silent fallbacks:** don't switch to another endpoint, scope or auth mode that returns fewer rows when the first one fails (for example, falling back from an admin API to a user API on any 401/403). If a fallback is intended, make it an explicit option and document it.
+- **Log what the connector decides:** use a module logger, and log each retry (status, attempt, wait), each fallback and each skip at `WARNING`. Never log headers, tokens, full URLs carrying credentials, or response bodies that may hold credentials.
+
+## Credentials
+
+- Send credentials only in headers or the request body, never in the URL path or query string. A URL shows up in exception messages, logs and proxy logs.
+- Send them only to the source's own API host. Don't attach the auth header to downloads from other hosts (CDN links, pre-signed URLs, redirects).
+- Mark every credential parameter `secret: true` in `connector_spec.yaml` (see `generate-connector-spec`).
 
 ## Out of scope: ingestion-agent surface
 
@@ -127,3 +160,12 @@ add the class to `__all__`. Copy the shape from `sources/example/__init__.py`.
 
 ## Merge files
 After completion, run `python tools/scripts/merge_python_source.py {source_name}` to generate the merged connector file `_generated_{source_name}_python_source.py`. 
+
+## Before You Finish
+
+These are the items reviews most often send back. Check each one in the same change, not in a follow-up:
+
+1. **Docs match the code.** Re-read the README, `connector_spec.yaml` and `{source_name}_api_doc.md` against what the code now does: tables, parameters, table options and their defaults, what is retried, and how far back the first run reads. Fix whichever side is wrong.
+2. **Version, change log and wheel.** For any change to packaged files, follow `build_connector_package`: bump `version`, add the `version-change-log.md` entry, rebuild `wheelhouse/{source_name}/`, and make `python tools/scripts/build_wheelhouse.py {source_name} --check --base origin/master` pass. A bump without a change-log entry fails that check.
+3. **Pylint with the CI flags** (see "Running pylint" in `self-review-connector`). No unused code, no copied loops: if the same read loop appears for several tables, factor it out once.
+4. **Stay inside the connector.** Don't edit `libs/`, `interface/`, `pipeline/` or the test harness in a connector change. If the connector needs a framework change, that is a separate PR with its own framework version bump.

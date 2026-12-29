@@ -113,7 +113,7 @@ jobs:
 
           # Check libs (also covers tools/scripts/connector_overview.py, whose tests read the
           # zendesk and dicomweb connectors through the shared test harness and simulator)
-          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/|source_simulator/|interface/|sources/(zendesk|dicomweb)/)|tests/unit/(libs/|tools/|sources/(test_suite\.py|zendesk/|dicomweb/))|tools/scripts/connector_overview\.py)'; then
+          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/|source_simulator/|interface/|sparkpds/|sources/(zendesk|dicomweb)/)|tests/unit/(libs/|tools/|sources/(test_suite\.py|zendesk/|dicomweb/))|tools/scripts/connector_overview\.py)'; then
             echo "libs=true" >> $GITHUB_OUTPUT
           else
             echo "libs=false" >> $GITHUB_OUTPUT
@@ -150,7 +150,7 @@ jobs:
           # silently allowed corpus drift on 6 connectors to be merged
           # before PR #205 surfaced it by changing every source pyproject.
           SHARED_INFRA_CHANGED=false
-          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/utils\.py|interface/)|tests/unit/sources/(test_suite\.py|test_partition_suite\.py|test_utils\.py|lakeflow_connect_test_utils\.py))$'; then
+          if echo "$CHANGED_FILES" | grep -qE '^(src/databricks/labs/community_connector/(libs/utils\.py|interface/|sparkpds/lakeflow_datasource\.py)|tests/unit/sources/(test_suite\.py|test_partition_suite\.py|test_utils\.py|lakeflow_connect_test_utils\.py))$'; then
             SHARED_INFRA_CHANGED=true
           fi
 
