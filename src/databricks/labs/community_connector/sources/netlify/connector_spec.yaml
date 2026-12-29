@@ -1,0 +1,17 @@
+# Netlify Community Connector Spec
+display_name: Netlify
+connection:
+  parameters:
+    - name: api_token
+      type: string
+      required: true
+      secret: true
+      description: >
+        Netlify Personal Access Token (User settings > Applications >
+        Personal access tokens). The token can read every account and site
+        the user belongs to.
+
+# Table-specific options that must be passed through the UC connection.
+external_options_allowlist: "max_records_per_batch"
+
+experimental: true
