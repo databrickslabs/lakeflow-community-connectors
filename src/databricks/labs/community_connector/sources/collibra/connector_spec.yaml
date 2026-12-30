@@ -103,4 +103,4 @@ connection:
 # parameter of the UC connection to allow them to be passed through.
 # Use a comma-separated string of option names.
 # ============================================================================
-external_options_allowlist: "domain_id,community_id,sort_field,asset_id,type_public_ids,resource_ids,role_ids,max_records_per_batch,page_size"
+external_options_allowlist: "domain_id,community_id,sort_field,asset_id,type_public_ids,resource_ids,role_ids,max_records_per_batch,max_pages_per_batch,lookback_seconds,page_size"

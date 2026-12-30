@@ -18,6 +18,30 @@ Tests run against live source environments (no mocks):
 - **Unit tests** — For complex connector-specific logic
 - **Write-back testing** *(recommended)* — Write data, read it back, verify incremental reads and deletes
 
+## Reusable incremental-read helpers
+
+A connector that pages a keyset- or continuation-paginated endpoint while filtering incrementally on a modified-since cursor can reuse the **resumable CDC** helper in [`libs/resumable.py`](src/databricks/labs/community_connector/libs/resumable.py) instead of hand-rolling the offset state machine. A run killed partway through a long scan (commonly an m2m OAuth token expiring) then **resumes** from the last completed batch on the next run instead of restarting. Resume points are only set where a cap (`max_records` or `max_pages`) ends a batch, so set a cap that keeps one batch well inside the token lifetime. Pass `snapshot_ts` in the cursor's type and units (e.g. epoch ms for epoch-ms cursors). A connector that uses the helper must require `lakeflow-community-connectors>=0.3.0` in its `pyproject.toml`. If Spark replays a batch after a driver restart and that batch started a fresh pass, the replay can read past the logged end offset; nothing is lost, and the CDC merge on the primary key dedupes the overlap.
+
+```python
+from databricks.labs.community_connector.libs.resumable import resumable_cdc_read
+
+records, end_offset = resumable_cdc_read(
+    start_offset=start_offset,   # framework-checkpointed offset (may be None)
+    snapshot_ts=self._init_ts,   # frozen upper bound so the microbatch terminates
+    paginate=lambda token: ...,  # token -> Iterator[(batch, next_token)]
+    cursor_of=lambda raw: ...,   # raw -> comparable cursor (or None)
+    shape=self._shape_row,       # raw -> output row
+    max_records=...,             # page-granular cap on records emitted, or None
+    max_pages=...,               # cap on pages scanned per batch, or None
+    lookback=...,                # re-read window below the watermark, or None
+    offset_keys=...,             # optional: map to key names you already save
+)
+```
+
+The watermark advances **only after a complete pass**, to the pass's snapshot bound, so truncation never skips a record. That's safe only if every record stamped at or below the bound was visible when its page was read, i.e. the source stamps a record no earlier than it becomes visible and the clock that sets the bound doesn't run ahead of the source's. Use `lookback` to re-read a window below the watermark when either may not hold (the CDC merge dedupes the re-read rows), and `max_pages` when the source has no server-side modified-since filter, so a long scan still saves resume points. Cursor values are compared with plain ordering, so the order must match time order: numeric cursors such as int epoch ms always work, while string cursors are safe only in one fixed-width format (ISO-8601 strings with varying fractional digits or offsets sort wrongly and would skip records; parse them to a number in `cursor_of`); `lookback` additionally needs cursors that support subtraction, such as epoch ms, and raises `ValueError` otherwise. The offset keys (`watermark`, `resume_token`, `snapshot_ts`, exported as `RESUMABLE_WATERMARK` and so on) are the saved checkpoint format and are stable; a connector that already saves the same state under other names maps them with `offset_keys`. See the Collibra `assets` reader for a reference use.
+
+Because SDP forbids imports, a shared lib is *inlined* into the merged source at build time. To add one: create `libs/<name>.py` and list `<name>` in `OPTIONAL_SHARED_LIBS` in [`tools/scripts/merge_python_source.py`](tools/scripts/merge_python_source.py). The merged-source workflow, the connector-test trigger in `.github/workflows/tests.yml` and the `merge-python-source` pre-commit hook already match every top-level `libs/*.py`. Import it only as `from databricks.labs.community_connector.libs.<name> import ...`, with the other imports at the top of the file; the merge stops on any other form or position. A shared lib is inlined into the same scope as the connector's code, so give every top-level name in it a unique prefix (as `resumable.py` does with `Resumable`, `RESUMABLE_` and `_resumable_`), and don't import one shared lib from another. It is then inlined only into connectors that import it (`libs/utils.py` is the exception — always inlined).
+
 ## Build a Connector with Genie Code in Your Workspace
 
 You can build a connector without leaving your Databricks workspace. Genie Code in the Lakeflow Pipelines Editor (the Spark Declarative Pipelines editor) has a built-in community connectors skill. It takes a source from "I want to ingest this" to data in Unity Catalog tables.

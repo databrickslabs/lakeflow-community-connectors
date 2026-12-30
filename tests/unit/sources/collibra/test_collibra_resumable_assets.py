@@ -13,6 +13,8 @@ These exercise the pure offset logic with a fake keyset paginator — no network
 import sys
 from pathlib import Path
 
+import pytest
+
 from databricks.labs.community_connector.sources.collibra import collibra as collibra_mod
 from databricks.labs.community_connector.sources.collibra.collibra import (
     CollibraLakeflowConnect,
@@ -183,7 +185,7 @@ def test_incremental_window_excludes_committed_and_future(monkeypatch):
     monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
     conn = _connector()
 
-    ids, off = _drain(_read(conn, {"cursor": 100}, {}))
+    ids, off = _drain(_read(conn, {"cursor": 100}, {"lookback_seconds": "0"}))
     assert ids == ["a01", "a03"]           # 150 and 200 only
     assert off["cursor"] == _FAR_FUTURE     # pass completed to snapshot boundary
 
@@ -228,3 +230,194 @@ def test_caught_up_converges(monkeypatch):
     assert off == start
     # Should not have paged the API at all.
     assert fake.calls == []
+
+
+def test_resumed_pass_holds_the_committed_cursor_floor(monkeypatch):
+    """Adapter path: a capped pass from {"cursor": 100} keeps the floor on the
+    resumed page, so a record at 50 isn't re-emitted."""
+    assets = [
+        _asset("a00", 150),
+        _asset("a01", 30),   # below the floor, same page
+        _asset("a02", 50),   # below the floor, on the resumed page
+        _asset("a03", 160),
+    ]
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    conn = _connector()
+    opts = {"max_records_per_batch": "1", "lookback_seconds": "0"}
+
+    ids1, off1 = _drain(_read(conn, {"cursor": 100}, opts))
+    assert ids1 == ["a00"]
+    assert off1 == {"cursor": 100, "page_token": "a01", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(conn, off1, opts))
+    assert ids2 == ["a03"]
+    assert off2 == {"cursor": _FAR_FUTURE}
+
+
+def test_lookback_rereads_the_window_below_the_cursor(monkeypatch):
+    """A 10-minute lookback: a record stamped just below the committed cursor
+    (e.g. it wasn't visible yet last pass) is re-read; older ones aren't. The
+    saved cursor still moves to the snapshot bound."""
+    committed = 10_000_000
+    assets = [
+        _asset("a00", committed - 700_000),  # 11.7 min below: outside the window
+        _asset("a01", committed - 60_000),   # 1 min below: re-read
+        _asset("a02", committed + 5),
+    ]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=10))
+    conn = _connector()
+
+    ids, off = _drain(_read(conn, {"cursor": committed}, {"lookback_seconds": "600"}))
+    assert ids == ["a01", "a02"]
+    assert off == {"cursor": _FAR_FUTURE}
+
+
+def test_no_lookback_by_default(monkeypatch):
+    """Lookback is opt-in: by default the floor is the committed cursor, as on
+    0.1.x, so an upgraded pipeline gets the same rows."""
+    committed = 10_000_000
+    assets = [_asset("a01", committed - 60_000), _asset("a02", committed + 5)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=10))
+
+    ids, off = _drain(_read(_connector(), {"cursor": committed}, {}))
+    assert ids == ["a02"]
+    assert off == {"cursor": _FAR_FUTURE}
+
+
+def test_default_page_cap_is_50_pages(monkeypatch):
+    """With no options, a pass over 51 pages stops after the 50th page and
+    saves it as the resume point."""
+    assets = [_asset(f"a{i:03d}", 50) for i in range(102)]   # 51 pages of 2
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+
+    ids, off = _drain(_read(_connector(), {"cursor": 100}, {}))
+    assert ids == []
+    assert off == {"cursor": 100, "page_token": "a099", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(_connector(), off, {}))
+    assert off2 == {"cursor": _FAR_FUTURE}
+    assert fake.calls == ["", "a099"]
+
+
+def test_mid_pass_offset_with_no_floor_saves_cursor_zero(monkeypatch):
+    """The checkpoint format is unchanged: mid-pass with no committed floor
+    saves ``cursor: 0``, as before the shared helper."""
+    assets = [_asset(f"a{i:02d}", 50) for i in range(4)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=2))
+
+    _, off = _drain(_read(_connector(), None, {"max_pages_per_batch": "1"}))
+    assert off == {"cursor": 0, "page_token": "a01", "pass_ts": _FAR_FUTURE}
+
+
+def test_resume_from_string_cursor_and_pass_ts(monkeypatch):
+    """Older offsets may hold the epoch-ms cursor and snapshot bound as numeric
+    strings; they're coerced to int and the pass resumes from the saved page."""
+    assets = [_asset(f"a{i:02d}", 150) for i in range(4)]
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    start = {"cursor": "100", "page_token": "a01", "pass_ts": "200"}
+
+    ids, off = _drain(_read(_connector(), start, {}))
+    assert ids == ["a02", "a03"]
+    assert off == {"cursor": 200}
+    assert fake.calls == ["a01"]
+
+
+def test_replay_after_restart_leaves_no_gap(monkeypatch, caplog):
+    """A batch that started a fresh pass is logged but not committed, then the
+    driver restarts with a later init time. Spark replays it with
+    readBetweenOffsets(start, logged_end). The new bound can't reproduce the
+    logged end exactly, so the replay reads to the end of the pass and warns;
+    the next batch resumes from the logged end. Every asset is still read,
+    some twice (the CDC merge on ``id`` dedupes them)."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        TABLE_NAME,
+        LakeflowStreamReader,
+    )
+
+    assets = [_asset(f"a{i:02d}", 500) for i in range(6)] + [_asset("a06", 1500)]
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", _FakeAssets(assets, page_size=2))
+    options = {TABLE_NAME: "assets", "max_pages_per_batch": "1"}
+
+    def reader(init_ts):
+        conn = _connector()
+        conn._init_ts = init_ts
+        return LakeflowStreamReader(options, conn.get_table_schema("assets", {}), conn)
+
+    def ids(rows):
+        return [r["id"] for r in rows]
+
+    # Original process: one page, then the driver dies before the commit.
+    start = {"cursor": 100}
+    first_rows, logged_end = reader(1000).read(start)
+    assert ids(first_rows) == ["a00", "a01"]
+    assert logged_end == {"cursor": 100, "page_token": "a01", "pass_ts": 1000}
+
+    # Restarted process (later init time) replays the logged batch.
+    restarted = reader(2000)
+    with caplog.at_level("WARNING"):
+        replayed = ids(restarted.readBetweenOffsets(start, logged_end))
+    assert set(replayed) >= {"a00", "a01"}  # the logged batch is fully covered
+    assert "without landing on the logged end offset" in caplog.text
+
+    # The next batch starts at the logged end; then the stream carries on.
+    seen = set(replayed)
+    offset = logged_end
+    for _ in range(10):
+        rows, end = restarted.read(offset)
+        seen.update(ids(rows))
+        if end == offset:
+            break
+        offset = end
+    assert seen == {a["id"] for a in assets}
+
+
+@pytest.mark.parametrize("raw", ["abc", "-1", "2.5", ""])
+def test_invalid_limit_warns_and_keeps_the_default(raw, caplog):
+    with caplog.at_level("WARNING"):
+        value = CollibraLakeflowConnect._parse_limit({"max_pages_per_batch": raw},
+                                                     "max_pages_per_batch", 50)
+    assert value == 50
+    assert f"Ignoring max_pages_per_batch={raw!r}" in caplog.text
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 50), ("0", None), ("7", 7), (" 7 ", 7)])
+def test_limit_parsing(raw, expected):
+    opts = {} if raw is None else {"max_pages_per_batch": raw}
+    assert CollibraLakeflowConnect._parse_limit(opts, "max_pages_per_batch", 50) == expected
+
+
+def test_invalid_lookback_falls_back_to_off(caplog):
+    """lookback_seconds defaults to None (off): a bad value warns and stays off."""
+    with caplog.at_level("WARNING"):
+        value = CollibraLakeflowConnect._parse_limit(
+            {"lookback_seconds": "abc"}, "lookback_seconds", collibra_mod.DEFAULT_LOOKBACK_SECONDS)
+    assert value is None
+    assert "Ignoring lookback_seconds='abc'" in caplog.text
+
+
+def test_negative_max_records_keeps_the_default_cap(caplog):
+    with caplog.at_level("WARNING"):
+        assert CollibraLakeflowConnect._parse_max_records({"max_records_per_batch": "-1"}) == 5000
+    assert "Ignoring max_records_per_batch='-1'" in caplog.text
+
+
+def test_page_cap_saves_a_resume_point_even_when_nothing_matches(monkeypatch):
+    """/assets has no server filter: a pass that scans many pages but matches
+    few records must still stop at max_pages_per_batch and save its page."""
+    assets = [_asset(f"a{i:02d}", 50) for i in range(6)]   # all below the floor
+    fake = _FakeAssets(assets, page_size=2)
+    monkeypatch.setattr(collibra_mod, "cursor_paginate_pages", fake)
+    conn = _connector()
+    opts = {"max_pages_per_batch": "2", "lookback_seconds": "0"}
+
+    ids1, off1 = _drain(_read(conn, {"cursor": 100}, opts))
+    assert ids1 == []
+    assert off1 == {"cursor": 100, "page_token": "a03", "pass_ts": _FAR_FUTURE}
+
+    ids2, off2 = _drain(_read(conn, off1, opts))
+    assert ids2 == []
+    assert off2 == {"cursor": _FAR_FUTURE}   # last page reached: pass complete
+    assert fake.calls == ["", "a03"]
