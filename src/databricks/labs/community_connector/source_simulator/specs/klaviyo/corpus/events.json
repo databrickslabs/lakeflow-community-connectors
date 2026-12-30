@@ -1,0 +1,301 @@
+[
+  {
+    "type": "event",
+    "id": "EVSYN000001",
+    "attributes": {
+      "timestamp": 1767882970,
+      "event_properties": {
+        "Info": "some info",
+        "$is_session_activity": false,
+        "$event_id": "1767882970"
+      },
+      "datetime": "2026-01-08T14:36:10+00:00",
+      "uuid": "9428bdb8-23db-5e9a-92af-081c2e28bbf6"
+    },
+    "relationships": {
+      "profile": {
+        "data": {
+          "type": "profile",
+          "id": "01SYNMBDYX70VW2J9D2XWYA7MY"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000001/relationships/profile/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000001/profile/"
+        }
+      },
+      "metric": {
+        "data": {
+          "type": "metric",
+          "id": "SZYCB9"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000001/relationships/metric/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000001/metric/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/events/EVSYN000001/"
+    }
+  },
+  {
+    "type": "event",
+    "id": "EVSYN000002",
+    "attributes": {
+      "timestamp": 1768059356,
+      "event_properties": {
+        "Recipient Email Address": "redacted@example.com",
+        "Message Type": "campaign",
+        "$_cohort$message_send_cohort": "1768059354:01SYNRDP0Q5GSC343T3QJW8NH1",
+        "Subject": "Example subject line",
+        "$campaign_audience": "01SYN5FGFSF7GZBD6S6TX88NPC",
+        "$internal": {
+          "Handoff Time": 1768059354,
+          "IpPool": "example_pool",
+          "Sending Ip Address": "203.0.113.10",
+          "Sending Domain": "mail.example.com",
+          "Transmission ID": "01SYNJ8SCWRQRFQ2PFZ5WWCSWV",
+          "Friendly From Domain": "example.com"
+        },
+        "Inbox Provider": "Example Mail Provider",
+        "$ESP": 2,
+        "Message Name": "Email 1",
+        "$message_variation": "01SYNM0S451P6Z11M63H5MY9YZ",
+        "$message": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign": "01SYNSQTYQC922WQ0R2Q10GMSD",
+        "Email Domain": "example.com",
+        "$group_ids": [
+          "Vdhjfg"
+        ],
+        "Campaign Name": "Example campaign",
+        "$originating_email": "redacted@example.com",
+        "$event_id": "01SYNRDP0Q5GSC343T3QJW8NH1:01SYNJ8SCWRQRFQ2PFZ5WWCSWV"
+      },
+      "datetime": "2026-01-10T15:35:56+00:00",
+      "uuid": "18dd1809-9827-5a4f-9c2b-5f732514bb21"
+    },
+    "relationships": {
+      "profile": {
+        "data": {
+          "type": "profile",
+          "id": "01SYNMBDYX70VW2J9D2XWYA7MY"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000002/relationships/profile/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000002/profile/"
+        }
+      },
+      "metric": {
+        "data": {
+          "type": "metric",
+          "id": "S2GY94"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000002/relationships/metric/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000002/metric/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/events/EVSYN000002/"
+    }
+  },
+  {
+    "type": "event",
+    "id": "EVSYN000003",
+    "attributes": {
+      "timestamp": 1768168560,
+      "event_properties": {
+        "Client Name": null,
+        "Recipient Email Address": "redacted@example.com",
+        "Message Type": "campaign",
+        "$_cohort$message_send_cohort": "1768058288:01SYNRDP0Q5GSC343T3QJW8NH1",
+        "Subject": "Example subject line",
+        "$message_interaction": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign_audience": "01SYN5FGFSF7GZBD6S6TX88NPC",
+        "$internal": {
+          "Handoff Time": 1768058288,
+          "Transmission ID": "01SYNJ8SCWRQRFQ2PFZ5WWCSWV",
+          "Friendly From Domain": "example.com",
+          "User Agent": "Mozilla/5.0 (example)"
+        },
+        "Client OS": null,
+        "Inbox Provider": "Example Mail Provider",
+        "Client Type": null,
+        "Client OS Family": null,
+        "$ESP": 2,
+        "Message Name": "Email 1",
+        "$message_variation": "01SYNM0S451P6Z11M63H5MY9YZ",
+        "$message": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign": "01SYNSQTYQC922WQ0R2Q10GMSD",
+        "Email Domain": "example.com",
+        "machine_open": true,
+        "Campaign Name": "Example campaign",
+        "$group_ids": [
+          "Vdhjfg"
+        ],
+        "$originating_email": "redacted@example.com",
+        "$event_id": "01SYNRDP0Q5GSC343T3QJW8NH1:01SYNJ8SCWRQRFQ2PFZ5WWCSWV:1768168560"
+      },
+      "datetime": "2026-01-11T21:56:00+00:00",
+      "uuid": "aa69159b-1aa2-50e7-8131-6ae6a0d488be"
+    },
+    "relationships": {
+      "profile": {
+        "data": {
+          "type": "profile",
+          "id": "01SYNMBDYX70VW2J9D2XWYA7MY"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000003/relationships/profile/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000003/profile/"
+        }
+      },
+      "metric": {
+        "data": {
+          "type": "metric",
+          "id": "SHK8R8"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000003/relationships/metric/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000003/metric/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/events/EVSYN000003/"
+    }
+  },
+  {
+    "type": "event",
+    "id": "EVSYN000004",
+    "attributes": {
+      "timestamp": 1768221535,
+      "event_properties": {
+        "Client Name": null,
+        "Recipient Email Address": "redacted@example.com",
+        "Message Type": "campaign",
+        "$_cohort$message_send_cohort": "1768058288:01SYNRDP0Q5GSC343T3QJW8NH1",
+        "Subject": "Example subject line",
+        "$message_interaction": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign_audience": "01SYN5FGFSF7GZBD6S6TX88NPC",
+        "$internal": {
+          "Handoff Time": 1768058288,
+          "Transmission ID": "01SYNJ8SCWRQRFQ2PFZ5WWCSWV",
+          "Friendly From Domain": "example.com",
+          "User Agent": "Mozilla/5.0 (example)"
+        },
+        "Client OS": null,
+        "Inbox Provider": "Example Mail Provider",
+        "Client Type": null,
+        "Client OS Family": null,
+        "$ESP": 2,
+        "Message Name": "Email 1",
+        "$message_variation": "01SYNM0S451P6Z11M63H5MY9YZ",
+        "$message": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign": "01SYNSQTYQC922WQ0R2Q10GMSD",
+        "Email Domain": "example.com",
+        "machine_open": false,
+        "Campaign Name": "Example campaign",
+        "$group_ids": [
+          "Vdhjfg"
+        ],
+        "$originating_email": "redacted@example.com",
+        "$event_id": "01SYNRDP0Q5GSC343T3QJW8NH1:01SYNJ8SCWRQRFQ2PFZ5WWCSWV:1768221535"
+      },
+      "datetime": "2026-01-12T12:38:55+00:00",
+      "uuid": "37a1799c-f4b6-5454-afeb-8f36178d881b"
+    },
+    "relationships": {
+      "profile": {
+        "data": {
+          "type": "profile",
+          "id": "01SYNMBDYX70VW2J9D2XWYA7MY"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000004/relationships/profile/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000004/profile/"
+        }
+      },
+      "metric": {
+        "data": {
+          "type": "metric",
+          "id": "SHK8R8"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000004/relationships/metric/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000004/metric/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/events/EVSYN000004/"
+    }
+  },
+  {
+    "type": "event",
+    "id": "EVSYN000005",
+    "attributes": {
+      "timestamp": 1768635445,
+      "event_properties": {
+        "Client Name": null,
+        "Recipient Email Address": "redacted@example.com",
+        "Message Type": "campaign",
+        "$_cohort$message_send_cohort": "1768058288:01SYNRDP0Q5GSC343T3QJW8NH1",
+        "Subject": "Example subject line",
+        "$message_interaction": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign_audience": "01SYN5FGFSF7GZBD6S6TX88NPC",
+        "$internal": {
+          "Handoff Time": 1768058288,
+          "Transmission ID": "01SYNJ8SCWRQRFQ2PFZ5WWCSWV",
+          "Friendly From Domain": "example.com",
+          "User Agent": "Mozilla/5.0 (example)"
+        },
+        "Client OS": null,
+        "Inbox Provider": "Example Mail Provider",
+        "Client Type": null,
+        "Client OS Family": null,
+        "$ESP": 2,
+        "Message Name": "Email 1",
+        "$message_variation": "01SYNM0S451P6Z11M63H5MY9YZ",
+        "$message": "01SYNRDP0Q5GSC343T3QJW8NH1",
+        "$campaign": "01SYNSQTYQC922WQ0R2Q10GMSD",
+        "Email Domain": "example.com",
+        "machine_open": false,
+        "Campaign Name": "Example campaign",
+        "$group_ids": [
+          "Vdhjfg"
+        ],
+        "$originating_email": "redacted@example.com",
+        "$event_id": "01SYNRDP0Q5GSC343T3QJW8NH1:01SYNJ8SCWRQRFQ2PFZ5WWCSWV:1768635445"
+      },
+      "datetime": "2026-01-17T07:37:25+00:00",
+      "uuid": "4d715b33-9e48-506f-81f6-289b08d68c2f"
+    },
+    "relationships": {
+      "profile": {
+        "data": {
+          "type": "profile",
+          "id": "01SYNMBDYX70VW2J9D2XWYA7MY"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000005/relationships/profile/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000005/profile/"
+        }
+      },
+      "metric": {
+        "data": {
+          "type": "metric",
+          "id": "SHK8R8"
+        },
+        "links": {
+          "self": "https://a.klaviyo.com/api/events/EVSYN000005/relationships/metric/",
+          "related": "https://a.klaviyo.com/api/events/EVSYN000005/metric/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/events/EVSYN000005/"
+    }
+  }
+]

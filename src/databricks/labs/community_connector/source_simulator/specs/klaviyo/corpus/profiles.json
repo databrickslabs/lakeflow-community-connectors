@@ -1,0 +1,63 @@
+[
+  {
+    "type": "profile",
+    "id": "01SYNMBDYX70VW2J9D2XWYA7MY",
+    "attributes": {
+      "email": "redacted@example.com",
+      "phone_number": "+15555550123",
+      "external_id": "cust-1001",
+      "anonymous_id": "anon-01SYNMBDYX70VW2J9D2XWYA7MY",
+      "first_name": "Ada",
+      "last_name": "Lovelace",
+      "organization": "Example Analytics Inc",
+      "locale": "en-US",
+      "title": "Data Engineer",
+      "image": "https://example.com/avatars/ada.png",
+      "created": "2025-12-28T21:51:50+00:00",
+      "updated": "2026-01-17T08:13:29+00:00",
+      "last_event_date": "2026-01-17T07:37:25+00:00",
+      "location": {
+        "address1": null,
+        "address2": null,
+        "city": null,
+        "country": null,
+        "latitude": null,
+        "longitude": null,
+        "region": null,
+        "zip": null,
+        "timezone": null,
+        "ip": null
+      },
+      "properties": {}
+    },
+    "relationships": {
+      "lists": {
+        "links": {
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/lists/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/lists/"
+        }
+      },
+      "segments": {
+        "links": {
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/segments/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/segments/"
+        }
+      },
+      "push-tokens": {
+        "links": {
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/push-tokens/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/push-tokens/"
+        }
+      },
+      "conversation": {
+        "links": {
+          "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/relationships/conversation/",
+          "related": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/conversation/"
+        }
+      }
+    },
+    "links": {
+      "self": "https://a.klaviyo.com/api/profiles/01SYNMBDYX70VW2J9D2XWYA7MY/"
+    }
+  }
+]
