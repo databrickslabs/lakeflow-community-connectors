@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "endpoints": [
+    {
+      "method": "GET",
+      "url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer/0",
+      "count": 1,
+      "param_shapes": [
+        [
+          "f"
+        ]
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer/0/query",
+      "count": 4,
+      "param_shapes": [
+        [
+          "f",
+          "orderByFields",
+          "outFields",
+          "resultRecordCount",
+          "returnGeometry",
+          "where"
+        ]
+      ]
+    }
+  ]
+}

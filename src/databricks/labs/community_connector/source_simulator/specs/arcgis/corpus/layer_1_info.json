@@ -1,0 +1,45 @@
+{
+  "id": 1,
+  "name": "Trails",
+  "type": "Feature Layer",
+  "geometryType": "esriGeometryPolyline",
+  "objectIdField": "OBJECTID",
+  "maxRecordCount": 4,
+  "advancedQueryCapabilities": {
+    "supportsPagination": false,
+    "supportsOrderBy": true,
+    "supportsQueryWithResultType": true
+  },
+  "fields": [
+    {
+      "name": "OBJECTID",
+      "type": "esriFieldTypeOID",
+      "alias": "OBJECTID",
+      "nullable": false
+    },
+    {
+      "name": "TrailName",
+      "type": "esriFieldTypeString",
+      "alias": "TrailName",
+      "nullable": true
+    },
+    {
+      "name": "LengthKm",
+      "type": "esriFieldTypeDouble",
+      "alias": "LengthKm",
+      "nullable": true
+    },
+    {
+      "name": "Surface",
+      "type": "esriFieldTypeString",
+      "alias": "Surface",
+      "nullable": true
+    },
+    {
+      "name": "OpenedOn",
+      "type": "esriFieldTypeDate",
+      "alias": "OpenedOn",
+      "nullable": true
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-23T06:08:55.072731Z",
+  "endpoints": [
+    {
+      "method": "GET",
+      "spec_path": "/{org}/arcgis/rest/services/{service}/FeatureServer",
+      "sample_url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer?f=json",
+      "status": "validated",
+      "calls": 1,
+      "matched": 1,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/{org}/arcgis/rest/services/{service}/FeatureServer/{layer}",
+      "sample_url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer/0?f=json",
+      "status": "validated",
+      "calls": 1,
+      "matched": 1,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    },
+    {
+      "method": "GET",
+      "spec_path": "/{org}/arcgis/rest/services/{service}/FeatureServer/{layer}/query",
+      "sample_url": "https://services6.arcgis.com/3bHrvz66KoZaTkIR/arcgis/rest/services/arcgis_test_assets/FeatureServer/0/query?f=geojson&where=%281%3D1%29+AND+EditDate+IS+NULL+AND+ObjectId+%3E+-1&outFields=%2A&orderByFields=ObjectId+ASC&returnGeometry=true&resultRecordCount=1000",
+      "status": "validated",
+      "calls": 4,
+      "matched": 4,
+      "mismatched": 0,
+      "no_spec": 0,
+      "issues": []
+    }
+  ],
+  "summary": {
+    "endpoints_total": 3,
+    "endpoints_validated": 3,
+    "endpoints_mismatched": 0,
+    "endpoints_missing_spec": 0
+  }
+}
