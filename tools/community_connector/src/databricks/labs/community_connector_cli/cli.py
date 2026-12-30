@@ -32,10 +32,8 @@ from databricks.sdk.service.workspace import ImportFormat, Language
 
 from databricks.labs.community_connector_cli.config import build_config, load_default_config
 from databricks.labs.community_connector_cli.oauth_flow import (
-    AUTH_TYPE_M2M,
     AUTH_TYPE_STATIC,
     AUTH_TYPE_U2M,
-    AUTH_TYPE_U2M_PER_USER,
     AUTH_TYPE_CHOICES,
     AUTH_TYPE_OAUTH_FLOW_VALUE,
     AUTH_TYPE_REQUIRED_OPTIONS,
