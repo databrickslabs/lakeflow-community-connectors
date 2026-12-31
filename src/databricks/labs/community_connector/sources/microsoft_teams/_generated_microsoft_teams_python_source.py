@@ -917,6 +917,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/microsoft_teams/microsoft_teams_utils.py
     ########################################################
 
+    MAX_RETRY_AFTER_SECONDS = 300
+
+
     class MicrosoftGraphClient:
         """HTTP client for Microsoft Graph API with OAuth 2.0 and retry logic."""
 
@@ -1023,8 +1026,12 @@ def register_lakeflow_source(spark):
                         )
 
                     elif response.status_code == 429:
-                        retry_after = int(response.headers.get("Retry-After", 60))
-                        time.sleep(retry_after)
+                        try:
+                            retry_after = int(response.headers.get("Retry-After", 60))
+                        except ValueError:
+                            # The HTTP-date form of Retry-After is not parsed.
+                            retry_after = 60
+                        time.sleep(max(0, min(retry_after, MAX_RETRY_AFTER_SECONDS)))
                         continue
 
                     elif response.status_code in [500, 502, 503]:
@@ -1271,6 +1278,9 @@ def register_lakeflow_source(spark):
     # src/databricks/labs/community_connector/sources/microsoft_teams/microsoft_teams.py
     ########################################################
 
+    logger = logging.getLogger(__name__)
+
+    # Fields that need JSON serialization in team records
     _TEAM_SETTINGS_FIELDS = [
         "memberSettings", "guestSettings",
         "messagingSettings", "funSettings",
@@ -1461,6 +1471,57 @@ def register_lakeflow_source(spark):
                 return start_offset if start_offset else {"cursor": next_cursor}
 
             return {"cursor": next_cursor}
+
+        @classmethod
+        def _resolve_cdc_batch(
+            cls, records: list, start_offset: dict | None, next_offset: dict,
+            init_time: str | None = None,
+        ) -> tuple[Iterator[dict], dict]:
+            """Build the (records, offset) result of a legacy CDC read.
+
+            Spark fails a micro-batch that has records but ends at the offset it
+            started from (``SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE``). A re-read
+            inside the ``lookback_seconds`` window can end up there: every record it
+            returns is at or before the checkpoint cursor, so the cursor does not
+            move. Those records overlap the previous batch, so the batch is returned
+            empty and the offset is kept.
+
+            Limits: the check compares offsets, not records. A new record carrying
+            exactly the checkpoint cursor is also dropped, and is emitted again only
+            once a later record moves the cursor. A read that starts with no offset
+            is never emptied, so it can still end at an unchanged offset.
+            """
+            stalled = bool(start_offset) and next_offset == start_offset
+            init_dt = cls._parse_ts(init_time)
+            newer_than_init = (
+                sum(
+                    1 for r in records
+                    if (dt := cls._parse_ts(r.get("lastModifiedDateTime"))) is not None
+                    and init_dt is not None and dt > init_dt
+                )
+                if stalled and init_dt is not None and next_offset.get("cursor") == init_time
+                else 0
+            )
+            if stalled and newer_than_init:
+                logger.warning(
+                    "Teams CDC read found %d record(s) newer than the connector's start "
+                    "time %s. The cursor is held at the start time, so this batch is "
+                    "returned empty. A run that starts after these records reads them; "
+                    "a long-running query reads them only after it restarts. Schedule "
+                    "these tables as triggered runs and not as a continuous stream.",
+                    newer_than_init, init_time,
+                )
+            elif stalled and records:
+                logger.warning(
+                    "Teams CDC read found %d record(s) at or before the checkpoint cursor %s "
+                    "and the offset did not advance, so the batch is returned empty. This "
+                    "is expected when a re-read overlaps the previous batch. If it repeats "
+                    "in a long-running query, records newer than the connector's start "
+                    "time wait for the next triggered run: schedule these tables as "
+                    "triggered runs and not as a continuous stream.",
+                    len(records), next_offset.get("cursor"),
+                )
+            return (iter([]) if stalled else iter(records)), next_offset
 
         # ================================================================
         # Table-Specific Read Methods
@@ -1764,7 +1825,9 @@ def register_lakeflow_source(spark):
             next_offset = self._compute_next_offset(
                 next_cursor, cursor, start_offset, records,
             )
-            return iter(records), next_offset
+            return self._resolve_cdc_batch(
+                records, start_offset, next_offset, self._init_time,
+            )
 
         def _fetch_channel_messages(
             self, team_id, channel_id, fetch_params,
@@ -1822,6 +1885,9 @@ def register_lakeflow_source(spark):
             except Exception as e:
                 if "404" not in str(e) and "403" not in str(e):
                     raise
+                logger.warning(
+                    "Skipping messages of team %s channel %s: %s", team_id, channel_id, e,
+                )
 
             return records, max_modified
 
@@ -2008,12 +2074,19 @@ def register_lakeflow_source(spark):
                         if ("404" not in str(e)
                                 and "403" not in str(e)):
                             raise
+                        tid, cid, mid = futures[future]
+                        logger.warning(
+                            "Skipping replies of team %s channel %s message %s: %s",
+                            tid, cid, mid, e,
+                        )
 
             next_cursor = compute_next_cursor(max_modified, cursor)
             next_offset = self._compute_next_offset(
                 next_cursor, cursor, start_offset, records,
             )
-            return iter(records), next_offset
+            return self._resolve_cdc_batch(
+                records, start_offset, next_offset, self._init_time,
+            )
 
         def _fetch_replies_for_message(
             self, team_id, channel_id, message_id, fetch_params,
@@ -2073,6 +2146,10 @@ def register_lakeflow_source(spark):
             except Exception as e:
                 if "404" not in str(e):
                     raise
+                logger.warning(
+                    "Skipping replies of team %s channel %s message %s: %s",
+                    team_id, channel_id, message_id, e,
+                )
 
             return records, max_modified
 
