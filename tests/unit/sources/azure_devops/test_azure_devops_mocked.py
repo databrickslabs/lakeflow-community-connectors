@@ -368,6 +368,20 @@ def test_workitems_unparseable_changed_date_warns(conn, caplog):
     assert "none of the 1 items read for project proj1 has a parseable" in caplog.text
 
 
+def test_workitems_wiql_unchanged_watermark_returns_empty_batch(conn):
+    """The WIQL path (no ``ids``) with nothing changed since the watermark must
+    return an empty batch at the same offset, or Spark would abort on rows
+    returned without advancing (the bug this PR fixes)."""
+    conn._session.post.return_value = _response(json_body={"workItems": [{"id": 2}, {"id": 10}]})
+    conn._session.get.return_value = _response(
+        json_body=_items((2, "2024-01-01T10:00:00Z"), (10, "2024-01-03T10:00:00Z"))
+    )
+    start = {"watermarks": {"proj1": "2024-01-03T10:00:00Z"}}
+    records, offset = conn._read_workitems(start, {"project": "proj1"})
+    assert list(records) == []
+    assert offset == start
+
+
 def test_workitems_switch_from_ids_to_wiql_forces_one_batch(conn):
     conn._session.post.return_value = _response(json_body={"workItems": [{"id": 2}, {"id": 10}]})
     conn._session.get.return_value = _response(
