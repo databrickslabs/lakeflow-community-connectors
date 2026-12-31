@@ -66,6 +66,11 @@ endpoints:
         records_key: value
         extras:
           '@odata.nextLink': null
+    # The legacy CDC reader caps its cursor at the connector's start time; records
+    # newer than that make test_read_terminates reach the cap.
+    synthesize_future_records:
+      cursor_field: lastModifiedDateTime
+      count: 3
 
   # Graph delta query — incremental message reads.
   - path: /v1.0/teams/{team_id}/channels/{channel_id}/messages/delta
@@ -77,7 +82,9 @@ endpoints:
         records_key: value
         extras:
           '@odata.nextLink': null
-          '@odata.deltaLink': null
+          # A delta link the connector can save in its offset and follow on the
+          # next read; without it, a delta read has no offset to advance.
+          '@odata.deltaLink': https://graph.microsoft.com/v1.0/teams/t/channels/c/messages/delta?$deltatoken=simulated
 
   - path: /v1.0/teams/{team_id}/channels/{channel_id}/messages/{message_id}/replies
     method: GET
@@ -88,6 +95,9 @@ endpoints:
         records_key: value
         extras:
           '@odata.nextLink': null
+    synthesize_future_records:
+      cursor_field: lastModifiedDateTime
+      count: 3
 
   # Graph delta query — incremental reply reads (mirrors messages/delta).
   - path: /v1.0/teams/{team_id}/channels/{channel_id}/messages/{message_id}/replies/delta

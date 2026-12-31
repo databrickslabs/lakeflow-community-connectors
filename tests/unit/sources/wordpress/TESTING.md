@@ -5,7 +5,7 @@ Two test postures:
 - **Simulate mode (default)** — offline, no credentials, no network. Runs against
   the checked-in spec + corpus under `source_simulator/specs/wordpress/`. This is
   what CI runs.
-- **Live / record mode** — runs the connector against a real WordPress site to
+- **Live mode** — runs the connector against a real WordPress site to
   validate that the simulator spec still matches reality (drift detection).
 
 This guide shows how to stand up a throwaway WordPress site, enable REST API
@@ -27,7 +27,7 @@ pytest tests/unit/sources/wordpress/ -q
 # -> 20 passed, 1 skipped
 ```
 
-Everything below is only needed for **live / record mode**.
+Everything below is only needed for **live mode**.
 
 ---
 
@@ -225,7 +225,7 @@ Local Docker:
 
 ---
 
-## Run live / record mode
+## Run live mode
 
 Live mode hits the real site, records a cassette, and **diffs each live response
 against the spec + corpus** (drift detection). It is read-only on the committed
@@ -238,10 +238,11 @@ CONNECTOR_TEST_CONFIG_PATH=/absolute/path/to/config.json \
 # -> 18 passed, 3 skipped
 ```
 
-> Use an **absolute** path — `~` is not expanded. `CONNECTOR_TEST_MODE=record` is
-> an accepted alias for `live`.
+> Use an **absolute** path — `~` is not expanded. Use `CONNECTOR_TEST_MODE=live`,
+> not `record`: `record` is a deprecated alias that still hits the live site but
+> skips the drift report (`*.validation.json`).
 
-Artifacts are written next to the test (all gitignored):
+Artifacts are written next to the test. The raw cassette is gitignored; the validation and coverage reports are committed as live-run evidence (`.gitignore` keeps them):
 
 ```
 tests/unit/sources/wordpress/cassettes/TestWordPressConnector.json

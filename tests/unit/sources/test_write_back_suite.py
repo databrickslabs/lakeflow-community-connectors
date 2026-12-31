@@ -29,9 +29,7 @@ from typing import Dict, List, Optional
 
 import pytest
 
-from databricks.labs.community_connector.source_simulator import MODE_LIVE
-
-from tests.unit.sources.test_suite import _resolve_env_mode_for_simulator
+from tests.unit.sources.test_suite import write_back_tests_enabled
 
 
 class LakeflowConnectWriteBackTests:
@@ -62,10 +60,9 @@ class LakeflowConnectWriteBackTests:
         """Write-back tests POST/PUT/DELETE against the source. In simulate
         mode there's no real source to mutate (and stubbed write endpoints
         aren't authored in the spec), so skip. ``CONNECTOR_TEST_MODE=live``
-        opts back in by routing requests to the real source."""
-        if cls.simulator_source and _resolve_env_mode_for_simulator(
-            cls.simulator_source
-        ) != MODE_LIVE:
+        opts back in by routing requests to the real source; the deprecated
+        ``record`` alias does not."""
+        if not write_back_tests_enabled(cls.simulator_source):
             pytest.skip(
                 "Write-back test requires a real source; "
                 "set CONNECTOR_TEST_MODE=live to run."
