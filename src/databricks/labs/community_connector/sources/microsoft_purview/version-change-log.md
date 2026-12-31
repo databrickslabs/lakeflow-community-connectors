@@ -10,6 +10,7 @@ Newest releases first. Versions match `version` in `sources/microsoft_purview/py
 - A few records without a parseable cursor beside normal ones are emitted, with a warning, even on a quiet table. They're tracked under an optional `uncursored_rows` offset key (`{id: fingerprint of the stored record}`; if a row is listed twice in one read, the first copy wins), so the batch advances, later reads skip them while they're unchanged, and an edited one is emitted again. Only rows still without a cursor are kept in the offset.
 - Removed the unused `DEFAULT_MAX_RECORDS_PER_BATCH` constant (no table reads `max_records_per_batch`).
 - README: note Microsoft's announcement that Purview Data Governance support ends Nov 12, 2027; correct where table options go for managed and `ingest.py` pipelines.
+- A `lastModifiedAt` near the date limits (e.g. `0001-01-01T00:00:00+05:00`) is treated as unparseable instead of raising `OverflowError` and failing the read.
 
 ### Compatibility
 - Affects `data_products` and `terms`. `business_domains` keeps its behavior.

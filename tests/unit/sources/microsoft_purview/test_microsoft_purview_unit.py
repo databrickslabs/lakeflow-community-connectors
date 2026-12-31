@@ -852,6 +852,12 @@ class TestParseTs:
         )
         assert parse("2026-09-22T22:32:33Z") == parse("2026-09-23T00:32:33+02:00")
 
+    @pytest.mark.parametrize("value", ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00"])
+    def test_out_of_range_after_utc_conversion_returns_none(self, value):
+        """Near the date limits, converting to UTC overflows. That must read as
+        a bad value (None), not raise and fail the whole read."""
+        assert mp.MicrosoftPurviewLakeflowConnect._parse_ts(value) is None
+
     @pytest.mark.parametrize("value", [None, "", "not-a-timestamp", 123])
     def test_unparseable_returns_none(self, value):
         assert MicrosoftPurviewLakeflowConnect._parse_ts(value) is None

@@ -765,11 +765,13 @@ class MicrosoftPurviewLakeflowConnect(LakeflowConnect):
         if zone in (None, "Z", "z"):
             zone = "+00:00"
         try:
-            parsed = datetime.fromisoformat(base + zone)
-        except ValueError:
+            # Converting to UTC can overflow near the date limits (e.g.
+            # 0001-01-01T00:00:00+05:00); that's a bad value, not a failed read.
+            parsed = datetime.fromisoformat(base + zone).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             return None
         nanos = int((fraction or "").ljust(9, "0")[:9])
-        return parsed.astimezone(timezone.utc), nanos
+        return parsed, nanos
 
     @staticmethod
     def _record_cursor(raw: dict[str, Any]) -> str | None:
