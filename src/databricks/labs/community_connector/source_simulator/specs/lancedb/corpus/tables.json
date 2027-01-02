@@ -1,0 +1,43 @@
+{
+  "tables": [
+    "cdc_demo",
+    "documents",
+    "embeddings",
+    "growing_test",
+    "my_table1",
+    "my_table2",
+    "my_table3",
+    "nested_test",
+    "volume_test"
+  ],
+  "table_entries": [
+    {
+      "name": "cdc_demo"
+    },
+    {
+      "name": "documents"
+    },
+    {
+      "name": "embeddings"
+    },
+    {
+      "name": "growing_test"
+    },
+    {
+      "name": "my_table1"
+    },
+    {
+      "name": "my_table2"
+    },
+    {
+      "name": "my_table3"
+    },
+    {
+      "name": "nested_test"
+    },
+    {
+      "name": "volume_test"
+    }
+  ],
+  "page_token": "volume_test"
+}

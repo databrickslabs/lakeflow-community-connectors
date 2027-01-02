@@ -1,0 +1,20 @@
+[
+  {
+    "vector": [
+      3.1,
+      4.1
+    ],
+    "item": "foo",
+    "price": 10.0,
+    "_rowid": 0
+  },
+  {
+    "vector": [
+      5.9,
+      26.5
+    ],
+    "item": "bar",
+    "price": 20.0,
+    "_rowid": 1
+  }
+]

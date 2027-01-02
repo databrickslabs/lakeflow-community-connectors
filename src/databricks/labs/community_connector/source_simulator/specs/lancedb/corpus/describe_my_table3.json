@@ -1,0 +1,47 @@
+{
+  "table": "my_table3",
+  "version": 2,
+  "schema": {
+    "fields": [
+      {
+        "name": "vector",
+        "type": {
+          "type": "fixed_size_list",
+          "fields": [
+            {
+              "name": "item",
+              "type": {
+                "type": "float"
+              },
+              "nullable": true
+            }
+          ],
+          "length": 2
+        },
+        "nullable": true
+      },
+      {
+        "name": "item",
+        "type": {
+          "type": "string"
+        },
+        "nullable": true
+      },
+      {
+        "name": "price",
+        "type": {
+          "type": "float"
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 0,
+    "num_fragments": 1
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.0"
+  }
+}
