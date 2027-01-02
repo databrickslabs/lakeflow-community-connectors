@@ -678,6 +678,9 @@ def register_lakeflow_source(spark):
     RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
     MAX_RETRIES = 5
     INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
+    # Longest wait honoured from a ``Retry-After`` header, so one answer cannot
+    # stall a run (the retry count bounds the total).
+    MAX_RETRY_AFTER = 60.0  # seconds
     DEFAULT_TIMEOUT = 60  # seconds; every request sets an explicit timeout
 
     # LanceDB's query API is top-K; ``k`` doubles as the page size for full scans.
@@ -944,7 +947,7 @@ def register_lakeflow_source(spark):
                         retry_after = resp.headers.get("Retry-After", "").strip()
                         if retry_after:
                             try:
-                                sleep_for = max(sleep_for, float(retry_after))
+                                sleep_for = max(sleep_for, min(float(retry_after), MAX_RETRY_AFTER))
                             except ValueError:
                                 pass
                     time.sleep(sleep_for)
@@ -1448,7 +1451,11 @@ def register_lakeflow_source(spark):
                 raise ValueError(
                     f"LanceDB option 'batch_size' must be an integer; got {raw!r}"
                 ) from exc
-            return max(1, min(value, MAX_BATCH_SIZE))
+            if not 1 <= value <= MAX_BATCH_SIZE:
+                raise ValueError(
+                    f"LanceDB option 'batch_size' must be between 1 and {MAX_BATCH_SIZE}; got {value}"
+                )
+            return value
 
         def _columns_option(self, table_options: dict[str, str]) -> list[str] | None:
             """Parse the ``columns`` projection option (JSON array, or a single name)."""
@@ -1528,7 +1535,11 @@ def register_lakeflow_source(spark):
                 raise ValueError(
                     f"LanceDB option 'max_records_per_batch' must be an integer; got {raw!r}"
                 ) from exc
-            return max(1, value)
+            if value < 1:
+                raise ValueError(
+                    f"LanceDB option 'max_records_per_batch' must be at least 1; got {value}"
+                )
+            return value
 
         @staticmethod
         def _parse_name_list(raw, option_name: str) -> list[str] | None:
@@ -1609,18 +1620,25 @@ def register_lakeflow_source(spark):
 
         @staticmethod
         def _extract_table_names(body) -> list[str]:
-            """Extract table names from a List Tables response (bare or wrapped)."""
-            tables = body.get("tables", []) if isinstance(body, dict) else body
+            """Extract table names from a List Tables response (bare or wrapped).
+
+            An answer in any other shape raises rather than reading as "no tables".
+            """
+            tables = body.get("tables") if isinstance(body, dict) else body
             if not isinstance(tables, list):
-                return []
+                raise RuntimeError(
+                    "LanceDB list tables returned an unexpected body: expected a list of "
+                    f"tables or an object with a 'tables' list, got {type(body).__name__}"
+                    + (f" with keys {sorted(body)[:10]}" if isinstance(body, dict) else "")
+                )
             names = []
             for entry in tables:
-                if isinstance(entry, dict):
-                    name = entry.get("name")
-                    if isinstance(name, str):
-                        names.append(name)
-                elif isinstance(entry, str):
-                    names.append(entry)
+                name = entry.get("name") if isinstance(entry, dict) else entry
+                if not isinstance(name, str):
+                    raise RuntimeError(
+                        f"LanceDB list tables returned an entry that is not a table name: {entry!r}"
+                    )
+                names.append(name)
             return names
 
         @staticmethod

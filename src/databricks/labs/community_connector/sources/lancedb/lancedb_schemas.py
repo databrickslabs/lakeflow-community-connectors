@@ -47,6 +47,9 @@ from pyspark.sql.types import (
 RETRIABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_RETRIES = 5
 INITIAL_BACKOFF = 1.0  # seconds; doubled after each retry
+# Longest wait honoured from a ``Retry-After`` header, so one answer cannot
+# stall a run (the retry count bounds the total).
+MAX_RETRY_AFTER = 60.0  # seconds
 DEFAULT_TIMEOUT = 60  # seconds; every request sets an explicit timeout
 
 # LanceDB's query API is top-K; ``k`` doubles as the page size for full scans.

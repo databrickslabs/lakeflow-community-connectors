@@ -595,3 +595,87 @@ def test_streaming_with_constructor_options_reads_all_rows_once(monkeypatch):
         start, batches = end, batches + 1
     assert sorted(ids) == list(range(6)) and batches == 3  # 6 rows, 2 per batch
     assert _versions_queried(calls) == {3}
+
+
+# ----- bounded waits, strict options, no silent empty table list -------------
+
+
+@pytest.mark.parametrize("retry_after, expected", [("86400", 60.0), ("5", 5.0), ("junk", 1.0)])
+def test_retry_after_is_capped(connector, monkeypatch, retry_after, expected):
+    answers = iter([_Resp(429, headers={"Retry-After": retry_after}), _Resp(200, {"tables": []})])
+    sleeps = []
+
+    class _Session:
+        headers = {}
+
+        def request(self, *args, **kwargs):
+            return next(answers)
+
+    monkeypatch.setattr(lancedb_mod.time, "sleep", sleeps.append)
+    monkeypatch.setattr(connector, "_get_session", lambda: _Session())
+    assert connector._request_with_retry("GET", "/v1/table/").status_code == 200
+    assert sleeps == [expected]
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"batch_size": "0"}, "'batch_size' must be between 1 and 10000; got 0"),
+        ({"batch_size": "20000"}, "'batch_size' must be between 1 and 10000; got 20000"),
+        (
+            {
+                "ingestion_type": "cdc",
+                "cursor_field": "c",
+                "primary_keys": '["id"]',
+                "max_records_per_batch": "0",
+            },
+            "'max_records_per_batch' must be at least 1; got 0",
+        ),
+    ],
+)
+def test_out_of_range_options_raise(connector, monkeypatch, options, message):
+    _growing_table_route(connector, monkeypatch)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        if options.get("ingestion_type") == "cdc":
+            connector.latest_offset("t", options, start_offset={})
+        else:
+            list(connector.read_table("t", None, options)[0])
+
+
+@pytest.mark.parametrize("batch_size", ["1", "10000"])
+def test_batch_size_bounds_are_accepted(connector, monkeypatch, batch_size):
+    _growing_table_route(connector, monkeypatch)
+    iterator, _ = connector.read_table("t", None, {"batch_size": batch_size})
+    assert sorted(r["id"] for r in iterator) == list(range(6))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"page_token": None},
+        {"tables": "documents"},
+        "documents",
+        None,
+        {"tables": [123]},
+        {"tables": [{"id": "x"}]},
+    ],
+)
+def test_list_tables_unexpected_body_raises(connector, monkeypatch, body):
+    _route(connector, monkeypatch, lambda *a: _Resp(200, body))
+    with pytest.raises(RuntimeError, match="list tables returned"):
+        connector.list_tables()
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({"tables": []}, []),
+        ({"tables": ["a", "b"]}, ["a", "b"]),
+        ({"tables": [{"name": "a"}]}, ["a"]),
+        (["a"], ["a"]),
+    ],
+)
+def test_list_tables_accepted_shapes(connector, monkeypatch, body, expected):
+    _route(connector, monkeypatch, lambda *a: _Resp(200, body))
+    assert connector.list_tables() == expected

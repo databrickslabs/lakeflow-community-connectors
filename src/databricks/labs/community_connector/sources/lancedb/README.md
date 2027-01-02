@@ -141,9 +141,9 @@ These settings are **optional** — all tables work without them. On a managed i
 | `ingestion_type` | `snapshot` | Ingestion mode: `snapshot`, `cdc`, or `append` (see [Ingestion modes](#ingestion-modes-at-a-glance)). |
 | `cursor_field` | *(none)* | **Required for `cdc` and `append`.** Name of an orderable column (e.g. an `updated_at` timestamp or an increasing id). For `append`, the column must only grow for new rows. |
 | `primary_keys` | `["_rowid"]` (`snapshot`) | JSON array of column names used as the merge/upsert key, e.g. `["id"]`. **Required for `cdc`** (`_rowid` changes when a row is updated, see above). Ignored for `append`. |
-| `max_records_per_batch` | `1000` | (`cdc` / `append`) Target number of rows per microbatch. A batch can be larger when many rows share the cut-off cursor value, because those rows are always kept together. |
+| `max_records_per_batch` | `1000` | (`cdc` / `append`) Target number of rows per microbatch; must be at least `1`. A batch can be larger when many rows share the cut-off cursor value, because those rows are always kept together. |
 | `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. `_rowid`, the `primary_keys` (`snapshot` / `cdc`) and the `cursor_field` (`cdc` / `append`) are always kept, even when not listed. |
-| `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Clamped to the range `1`–`10000`. In `cdc` and `append` mode, the pass that picks each batch's cursor bound reads only the cursor column and always pages at `10000`. |
+| `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Must be between `1` and `10000`; any other value stops the pipeline with an error. In `cdc` and `append` mode, the pass that picks each batch's cursor bound reads only the cursor column and always pages at `10000`. |
 | `filter_expression` | *(none)* | A Lance SQL filter applied server-side, e.g. `category = 'news'`. For `cdc` and `append` it is AND-combined with the cursor filter. |
 
 **Full example: a `cdc` pipeline for one table:**
@@ -234,7 +234,7 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 - Put tables whose settings differ in separate pipelines. Tables with identical settings can share one pipeline.
 
 ### Rate limiting (`429`) or transient errors (`5xx`)
-- LanceDB Cloud does not publish rate limits. The connector retries `429`, `500`, `502`, `503`, and `504` responses with exponential backoff, honoring the `Retry-After` header when present.
+- LanceDB Cloud does not publish rate limits. The connector retries `429`, `500`, `502`, `503`, and `504` responses with exponential backoff, honoring the `Retry-After` header when present (waits of up to 60 seconds).
 - If you see persistent throttling, widen the pipeline schedule interval.
 
 ### Query is slow or times out on large tables
