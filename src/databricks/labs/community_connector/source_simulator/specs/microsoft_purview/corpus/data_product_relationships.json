@@ -1,0 +1,74 @@
+[
+  {
+    "dataProductId": "yankee-1-pk1",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a01",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  },
+  {
+    "dataProductId": "alpha-30-pk0",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a02",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  },
+  {
+    "dataProductId": "alpha-30-pk0",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a03",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  },
+  {
+    "dataProductId": "alpha-30-pk0",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a04",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  },
+  {
+    "dataProductId": "alpha-30-pk0",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a05",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  },
+  {
+    "dataProductId": "alpha-30-pk0",
+    "entityId": "7d1c3a52-5b0e-4f7a-9a51-2f3c8e1d0a06",
+    "relationshipType": "Related",
+    "description": "",
+    "systemData": {
+      "createdAt": "2026-12-01T08:00:00Z",
+      "createdBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a",
+      "lastModifiedAt": "2026-12-01T09:00:00Z",
+      "lastModifiedBy": "a576fbe6-1c38-52ef-975a-67c63acf5e9a"
+    }
+  }
+]

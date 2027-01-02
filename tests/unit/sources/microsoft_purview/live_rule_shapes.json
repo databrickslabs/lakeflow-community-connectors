@@ -1,0 +1,38 @@
+{
+  "_note": "Shapes of the 8 live rules read on 2026-12-17 (product-scoped rules endpoint, a bare JSON list). Key names, nesting and value types are as received; every value is replaced with a generic one. Optional keys seen live: dimension (absent on the NotNull rule).",
+  "common": {
+    "name": "Rule_name",
+    "id": "00000000-0000-0000-0000-000000000001",
+    "description": "Rule description",
+    "type": "NotNull",
+    "typeProperties": {},
+    "status": "Active",
+    "score": -1.0,
+    "dimension": "Uniqueness",
+    "businessDomain": {"type": "BusinessDomainReference", "referenceId": "00000000-0000-0000-0000-000000000002"},
+    "dataProduct": {"type": "DataProductReference", "referenceId": "00000000-0000-0000-0000-000000000003"},
+    "dataAsset": {"type": "DataAssetReference", "referenceId": "00000000-0000-0000-0000-000000000004"},
+    "lastModifiedAt": "2026-01-01T00:00:00.0000000Z",
+    "lastModifiedBy": "00000000-0000-0000-0000-000000000005",
+    "createdAt": "2026-01-01T00:00:00.0000000Z",
+    "createdBy": "00000000-0000-0000-0000-000000000005",
+    "isClonedRule": false,
+    "filters": ["incremental"],
+    "threshold": {"lower": 40, "upper": 80, "status": true, "alert": {"status": false, "condition": null, "receivers": []}}
+  },
+  "typeProperties_by_type": {
+    "NotNull": {"column": {"value": "col_a", "type": "Column"}},
+    "Unique": {"column": {"value": "col_a", "type": "Column"}},
+    "Duplicate": {"columns": [{"value": "col_a", "type": "Column"}, {"value": "col_b", "type": "Column"}]},
+    "Regex": {"column": {"value": "col_a", "type": "Column"}, "pattern": "^[A-Z][0-9]{7}$"},
+    "TypeMatch": {"column": {"value": "col_a", "type": "Column"}, "dataType": "long"},
+    "CustomTruth": {"condition": "{col_a} > 0", "columns": [{"value": "col_a", "type": "Column"}]},
+    "CustomSQL": {"condition": "col_b >= col_a", "columns": [{"value": "col_b", "type": "Column"}, {"value": "col_a", "type": "Column"}]},
+    "ReferenceCheck": {
+      "column": {"value": "col_a", "type": "Column"},
+      "referenceAsset": {"type": "DataAssetReference", "referenceId": "00000000-0000-0000-0000-000000000004"},
+      "referenceDataProduct": {"type": "DataProductReference", "referenceId": "00000000-0000-0000-0000-000000000003"},
+      "referenceColumn": {"value": "col_c", "type": "Column"}
+    }
+  }
+}

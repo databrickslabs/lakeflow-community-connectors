@@ -109,6 +109,12 @@ class AzureDevopsLakeflowConnect(LakeflowConnect):
             raise ValueError(f"Unsupported table: {table_name!r}")
         return TABLE_METADATA[table_name]
 
+    def batch_read_follows_offsets(
+        self, table_name: str, table_options: dict[str, str]
+    ) -> bool:
+        """The users snapshot pages through X-MS-ContinuationToken across calls."""
+        return table_name == "users"
+
     def read_table(
         self,
         table_name: str,

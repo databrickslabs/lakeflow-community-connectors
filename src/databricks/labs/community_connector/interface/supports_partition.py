@@ -63,6 +63,11 @@ class SupportsPartitionedStream(SupportsPartition):
     both partitioned batch reads (via the inherited interface) and partitioned
     streaming reads.
 
+    Partitioned streaming covers upserted records only. For a table whose
+    ``ingestion_type`` is ``"cdc_with_deletes"``, the delete stream always uses
+    the simple stream reader, which calls
+    :meth:`LakeflowConnect.read_table_deletes`; implement that method as usual.
+
     Usage::
 
         class MyConnector(LakeflowConnect, SupportsPartitionedStream):

@@ -519,3 +519,27 @@ def test_for_all_repos_propagates_non_runtime_error(conn):
 
     with pytest.raises(AttributeError):
         conn._for_all_repos({}, {}, buggy_reader)
+
+
+def test_batch_read_of_users_returns_every_page(conn):
+    """A snapshot batch read of users follows X-MS-ContinuationToken; reading
+    only the first page would make the snapshot apply delete the other users."""
+    from databricks.labs.community_connector.sparkpds.lakeflow_datasource import (  # pylint: disable=import-outside-toplevel
+        read_whole_table,
+    )
+
+    conn._session.get.side_effect = [
+        _response(json_body={"value": [{"descriptor": "a"}, {"descriptor": "b"}]},
+                  headers={"X-MS-ContinuationToken": "t2"}),
+        _response(json_body={"value": [{"descriptor": "c"}]}, headers={}),
+    ]
+
+    records = list(read_whole_table(conn, "users", {}))
+
+    assert [r["descriptor"] for r in records] == ["a", "b", "c"]
+    assert conn._session.get.call_count == 2
+
+
+def test_only_users_follows_offsets_in_batch_reads(conn):
+    assert conn.batch_read_follows_offsets("users", {}) is True
+    assert conn.batch_read_follows_offsets("pullrequests", {}) is False

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakeflow-community-connectors-rootly"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read-only Rootly connector for Lakeflow Community Connectors"
 readme = "README.md"
 requires-python = ">=3.10"
