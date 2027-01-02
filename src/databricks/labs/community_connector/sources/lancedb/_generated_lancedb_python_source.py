@@ -7,8 +7,13 @@
 
 from abc import ABC, abstractmethod
 from datetime import date, datetime
-from decimal import Decimal
-from typing import Any, Iterator, Sequence
+from decimal import Decimal, InvalidOperation
+from typing import (
+    Any,
+    Iterator,
+    Optional,
+    Sequence,
+)
 import io
 import json
 import time
@@ -45,6 +50,8 @@ from requests.exceptions import RequestException
 from urllib.parse import quote
 import base64
 import heapq
+import logging
+import math
 import pyarrow as pa  # pylint: disable=import-error  # not in the CI pylint lock
 import requests
 
@@ -101,12 +108,38 @@ def register_lakeflow_source(spark):
         return str(value)
 
 
+    # Larger exponents would make int() build a huge number before Spark rejects it as
+    # out of range for IntegerType/LongType.
+    _MAX_INTEGER_EXPONENT = 1000
+
+
     def _parse_integer(value: Any) -> int:
-        """Convert value to integer."""
-        if isinstance(value, str) and value.strip():
-            return int(float(value)) if "." in value else int(value)
-        if isinstance(value, (int, float)):
+        """Convert value to integer, truncating any fractional part toward zero.
+
+        Strings that are not plain integers are parsed with Decimal rather than float, so
+        large integral values such as ``"9007199254740993.0"`` keep every digit.
+        """
+        if isinstance(value, bool):
             return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            text = value.strip()
+            try:
+                return int(text)
+            except ValueError:
+                pass
+            try:
+                number = Decimal(text)
+            except InvalidOperation as e:
+                raise ValueError(f"Cannot convert {value} to integer") from e
+            if not number.is_finite() or number.adjusted() > _MAX_INTEGER_EXPONENT:
+                raise ValueError(f"Cannot convert {value} to integer")
+            return int(number)
         raise ValueError(f"Cannot convert {value} to integer")
 
 
@@ -164,15 +197,30 @@ def register_lakeflow_source(spark):
         raise ValueError(f"Cannot convert {value} to timestamp")
 
 
-    def _decode_string_to_bytes(value: str) -> bytes:
-        """Try to decode a string as base64, then hex, then UTF-8."""
+    def _decode_base64(value: str) -> Optional[bytes]:
+        """Strictly decode standard base64; ``None`` if the string is not base64.
+
+        Strict, because lenient decoding drops characters outside the alphabet and turns
+        text into the wrong bytes. Only line breaks, as in line-wrapped base64, are
+        ignored. base64url is not decoded: it can't be told
+        apart from text such as ``user_123``, so a connector that knows a field is
+        base64url decodes it itself.
+        """
+        compact = value.replace("\r", "").replace("\n", "")
         try:
-            return base64.b64decode(value)
-        except Exception:
-            pass
+            return base64.b64decode(compact, validate=True)
+        except ValueError:  # binascii.Error, or non-ASCII input
+            return None
+
+
+    def _decode_string_to_bytes(value: str) -> bytes:
+        """Decode a string as base64, then hex, then UTF-8."""
+        decoded = _decode_base64(value)
+        if decoded is not None:
+            return decoded
         try:
             return bytes.fromhex(value)
-        except Exception:
+        except ValueError:
             pass
         return value.encode("utf-8")
 
@@ -335,6 +383,11 @@ def register_lakeflow_source(spark):
             read the entire table in one batch. Non-checkpointable synthetic offsets can
             be used to split the data into multiple batches.
 
+            A batch read (used for snapshot tables) calls read_table once with
+            start_offset None, and a snapshot apply deletes every row it does not
+            return. A table that pages across calls must opt in through
+            :meth:`batch_read_follows_offsets`.
+
             Args:
                 table_name: The name of the table to read.
                 start_offset: The offset to start reading from. None only on the
@@ -352,6 +405,25 @@ def register_lakeflow_source(spark):
                     values according to get_table_schema(); the framework handles that.
                 offset: A dict representing the position after this batch.
             """
+
+        def batch_read_follows_offsets(
+            self, table_name: str, table_options: dict[str, str]
+        ) -> bool:
+            """Return whether a batch read of ``table_name`` follows read_table offsets.
+
+            The default False makes a batch read call read_table once with
+            start_offset None. Return True for a table whose read_table returns the
+            table across several calls: the batch read then keeps calling it with
+            the previous end offset, keeping every call's records, until the
+            returned offset is None, {} or equal to its start_offset.
+
+            Args:
+                table_name: The name of the table being read.
+                table_options: The read's table options.
+            Returns:
+                True to follow offsets in batch reads of the table.
+            """
+            return False
 
         def read_table_deletes(
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
@@ -445,6 +517,11 @@ def register_lakeflow_source(spark):
         micro-batches. A connector implementing this mixin automatically supports
         both partitioned batch reads (via the inherited interface) and partitioned
         streaming reads.
+
+        Partitioned streaming covers upserted records only. For a table whose
+        ``ingestion_type`` is ``"cdc_with_deletes"``, the delete stream always uses
+        the simple stream reader, which calls
+        :meth:`LakeflowConnect.read_table_deletes`; implement that method as usual.
 
         Usage::
 
@@ -614,6 +691,23 @@ def register_lakeflow_source(spark):
     # exceed this when many rows share one cursor value.
     DEFAULT_MAX_RECORDS = 1000
 
+    # Per-table options the connector reads (the spec's ``external_options_allowlist``).
+    # On a managed ingestion pipeline the server sends every table's
+    # ``community_connector_options`` as pipeline-wide Spark options, and its metadata
+    # read carries no ``tableConfigs``, so ``read_table_metadata`` is called with empty
+    # table options.  The connector keeps these keys from its constructor options and
+    # uses them when a call's table options lack them (see
+    # ``LancedbLakeflowConnect._table_options``).
+    TABLE_OPTION_KEYS = (
+        "columns",
+        "batch_size",
+        "filter_expression",
+        "ingestion_type",
+        "cursor_field",
+        "primary_keys",
+        "max_records_per_batch",
+    )
+
     # Ingestion modes selectable via the ``ingestion_type`` table option.
     VALID_INGESTION_TYPES = ("snapshot", "cdc", "append")
 
@@ -673,9 +767,7 @@ def register_lakeflow_source(spark):
         is unknown.
         """
         inner = (
-            arrow_type.get("value_type")
-            or arrow_type.get("element_type")
-            or arrow_type.get("field")
+            arrow_type.get("value_type") or arrow_type.get("element_type") or arrow_type.get("field")
         )
         # LanceDB Cloud ``describe`` nests the element as
         # ``"fields": [{"name": "item", "type": {"type": "float"}}]``.
@@ -684,7 +776,13 @@ def register_lakeflow_source(spark):
             if isinstance(children[0], dict):
                 inner = children[0].get("type")
         if isinstance(inner, dict):
-            return arrow_type_to_spark_type(inner.get("type", inner))
+            # ``inner`` is either a type dict (``{"type": "struct", "fields": [...]}``)
+            # or a field wrapper (``{"name": "item", "type": {...}}``).  Pass the
+            # whole type dict through so nested element types (struct, list) keep
+            # their children; unwrapping ``inner["type"]`` of a type dict would
+            # hand the mapper a bare name like ``"struct"`` and lose them.
+            nested = inner.get("type")
+            return arrow_type_to_spark_type(nested if isinstance(nested, dict) else inner)
         if isinstance(inner, str):
             return _scalar_arrow_to_spark(inner.lower())
         return FloatType()
@@ -697,8 +795,18 @@ def register_lakeflow_source(spark):
         """
         if type_name in ("string", "utf8", "large_string", "large_utf8"):
             return StringType()
-        if type_name in ("int64", "long", "int32", "int16", "int8", "int", "uint32",
-                          "uint64", "uint16", "uint8"):
+        if type_name in (
+            "int64",
+            "long",
+            "int32",
+            "int16",
+            "int8",
+            "int",
+            "uint32",
+            "uint64",
+            "uint16",
+            "uint8",
+        ):
             return LongType()
         if type_name in ("float64", "double"):
             return DoubleType()
@@ -752,12 +860,16 @@ def register_lakeflow_source(spark):
             region = options.get("region")
             if not self._api_key or not project or not region:
                 raise ValueError(
-                    "LanceDB connector requires 'api_key', 'project_name', and 'region' "
-                    "in options"
+                    "LanceDB connector requires 'api_key', 'project_name', and 'region' in options"
                 )
             self._project = self._sanitize_identifier(project)
             self._region = self._sanitize_identifier(region)
             self._base_url = f"https://{self._project}.{self._region}.api.lancedb.com"
+            # Table options that arrived with the constructor options (managed
+            # ingestion sends them pipeline-wide); see :meth:`_table_options`.
+            self._default_table_options = {
+                key: options[key] for key in TABLE_OPTION_KEYS if options.get(key) not in (None, "")
+            }
 
             # Created on first request; dropped on pickling (see __getstate__).
             self._session: requests.Session | None = None
@@ -765,6 +877,21 @@ def register_lakeflow_source(spark):
             # pins every later query of that table in this instance (see module
             # docstring); a failed describe raises and is not cached.
             self._describe_cache: dict[str, dict] = {}
+
+        def _table_options(self, table_options: dict[str, str] | None) -> dict[str, str]:
+            """Return ``table_options`` with missing table-option keys filled from
+            the constructor options.
+
+            A managed ingestion pipeline sends each table's
+            ``community_connector_options`` as pipeline-wide Spark options, so they
+            reach the connector's constructor, but its metadata read passes no
+            ``tableConfigs`` and ``read_table_metadata`` gets ``{}``.  Without this
+            fallback every table would plan as ``snapshot``.  A key set in
+            ``table_options`` always wins.  Because the server merges options across
+            tables, a pipeline whose tables need different options must use one
+            table per pipeline.
+            """
+            return {**self._default_table_options, **(table_options or {})}
 
         def __getstate__(self) -> dict:
             """Drop the HTTP session so the connector pickles cleanly to executors."""
@@ -824,8 +951,7 @@ def register_lakeflow_source(spark):
                     backoff *= 2
             if resp is None and last_exc is not None:
                 raise RuntimeError(
-                    f"LanceDB request failed after {MAX_RETRIES} attempts for {path}: "
-                    f"{last_exc}"
+                    f"LanceDB request failed after {MAX_RETRIES} attempts for {path}: {last_exc}"
                 ) from last_exc
             return resp
 
@@ -836,13 +962,9 @@ def register_lakeflow_source(spark):
                 return
             hint = ""
             if resp.status_code in (401, 403):
-                hint = (
-                    " Check the 'api_key', 'project_name' and 'region' connection "
-                    "parameters."
-                )
+                hint = " Check the 'api_key', 'project_name' and 'region' connection parameters."
             raise RuntimeError(
-                f"LanceDB {action} failed: HTTP {resp.status_code} "
-                f"{resp.text[:500]}{hint}"
+                f"LanceDB {action} failed: HTTP {resp.status_code} {resp.text[:500]}{hint}"
             )
 
         # ----- interface ------------------------------------------------------
@@ -865,9 +987,7 @@ def register_lakeflow_source(spark):
                 params = {"limit": LIST_TABLES_LIMIT, "page_token": page_token}
             return names
 
-        def get_table_schema(
-            self, table_name: str, table_options: dict[str, str]
-        ) -> StructType:
+        def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
             """Derive the Spark schema from ``POST /v1/table/{name}/describe/``.
 
             When a ``columns`` table option is set, the schema is projected to those
@@ -876,11 +996,10 @@ def register_lakeflow_source(spark):
             always included.  A ``primary_keys`` or ``cursor_field`` naming a column
             the table does not have raises ``ValueError``.
             """
+            table_options = self._table_options(table_options)
             schema = self._schema_from_describe(self._describe(table_name))
             if not schema.fields:
-                raise RuntimeError(
-                    f"LanceDB describe returned no columns for table '{table_name}'"
-                )
+                raise RuntimeError(f"LanceDB describe returned no columns for table '{table_name}'")
             present = set(schema.fieldNames()) | {ROW_ID_COLUMN}
             missing = [c for c in self._required_columns(table_options) if c not in present]
             if missing:
@@ -894,9 +1013,7 @@ def register_lakeflow_source(spark):
                 schema = StructType([f for f in schema.fields if f.name in wanted])
             return self._with_row_id_field(schema)
 
-        def read_table_metadata(
-            self, table_name: str, table_options: dict[str, str]
-        ) -> dict:
+        def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
             """Report ingestion metadata for the mode selected by ``ingestion_type``.
 
             * ``snapshot`` (default) — ``primary_keys`` from the option, else
@@ -904,12 +1021,12 @@ def register_lakeflow_source(spark):
             * ``cdc`` — requires ``cursor_field`` and ``primary_keys``.
             * ``append`` — requires ``cursor_field``; no primary key.
             """
+            table_options = self._table_options(table_options)
             self._sanitize_identifier(table_name)
             ingestion_type = self._ingestion_type_option(table_options)
             if ingestion_type == "snapshot":
                 return {
-                    "primary_keys": self._primary_keys_option(table_options)
-                    or [ROW_ID_COLUMN],
+                    "primary_keys": self._primary_keys_option(table_options) or [ROW_ID_COLUMN],
                     "cursor_field": None,
                     "ingestion_type": "snapshot",
                 }
@@ -930,15 +1047,14 @@ def register_lakeflow_source(spark):
             self, table_name: str, start_offset: dict, table_options: dict[str, str]
         ) -> tuple[Iterator[dict], dict]:
             """Read one batch, routed by the ``ingestion_type`` table option."""
+            table_options = self._table_options(table_options)
             ingestion_type = self._ingestion_type_option(table_options)
             if ingestion_type == "snapshot":
                 return self._scan(table_name, table_options), {}
             cursor_field = self._require_cursor_field(table_options, ingestion_type)
             if ingestion_type == "cdc":
                 self._require_cdc_primary_keys(table_options)
-            return self._read_incremental(
-                table_name, start_offset, table_options, cursor_field
-            )
+            return self._read_incremental(table_name, start_offset, table_options, cursor_field)
 
         def _read_incremental(
             self,
@@ -960,9 +1076,7 @@ def register_lakeflow_source(spark):
             if until is None:
                 return iter([]), start_offset or {}
             window = self._cursor_window(table_name, cursor_field, since, until)
-            return self._scan(table_name, table_options, extra_filter=window), {
-                "cursor": until
-            }
+            return self._scan(table_name, table_options, extra_filter=window), {"cursor": until}
 
         def _next_cut(
             self,
@@ -990,15 +1104,18 @@ def register_lakeflow_source(spark):
             lose rows.
             """
             kind = self._temporal_kind(table_name, cursor_field)
-            lower = (
-                self._cursor_clause(cursor_field, ">", since, kind)
-                if since is not None
-                else None
-            )
+            lower = self._cursor_clause(cursor_field, ">", since, kind) if since is not None else None
             cursor_values = (
                 row.get(cursor_field)
+                # Rows here hold only the cursor and ``_rowid``, so page at the
+                # API maximum rather than the user's ``batch_size`` (sized for full
+                # rows, e.g. with embeddings): a large backfill needs far fewer calls.
                 for row in self._scan(
-                    table_name, table_options, extra_filter=lower, columns=[cursor_field]
+                    table_name,
+                    table_options,
+                    extra_filter=lower,
+                    columns=[cursor_field],
+                    batch_size=MAX_BATCH_SIZE,
                 )
             )
             smallest = heapq.nsmallest(
@@ -1012,9 +1129,7 @@ def register_lakeflow_source(spark):
             ``since`` is ``None``)."""
             kind = self._temporal_kind(table_name, cursor_field)
             return self._and_filters(
-                self._cursor_clause(cursor_field, ">", since, kind)
-                if since is not None
-                else None,
+                self._cursor_clause(cursor_field, ">", since, kind) if since is not None else None,
                 self._cursor_clause(cursor_field, "<=", until, kind),
             )
 
@@ -1037,6 +1152,7 @@ def register_lakeflow_source(spark):
             * ``snapshot`` — ``{"version": <pinned table version>}``: one batch for
               the whole table, then the same offset again.
             """
+            table_options = self._table_options(table_options)
             ingestion_type = self._ingestion_type_option(table_options)
             if ingestion_type == "snapshot":
                 return {"version": self._table_version(table_name) or 0}
@@ -1068,6 +1184,7 @@ def register_lakeflow_source(spark):
             * Streaming ``snapshot``: the whole table.
             * Streaming ``cdc`` / ``append``: the window ``(start.cursor, end.cursor]``.
             """
+            table_options = self._table_options(table_options)
             version = self._table_version(table_name)
             if start_offset is None and end_offset is None:
                 return [{"version": version}]
@@ -1090,6 +1207,7 @@ def register_lakeflow_source(spark):
             self, table_name: str, partition: dict, table_options: dict[str, str]
         ) -> Iterator[dict]:
             """Read one partition from :meth:`get_partitions` (runs on executors)."""
+            table_options = self._table_options(table_options)
             version = partition.get("version")
             if "until" not in partition:
                 return self._scan(table_name, table_options, version=version)
@@ -1098,9 +1216,7 @@ def register_lakeflow_source(spark):
             window = self._cursor_window(
                 table_name, cursor_field, partition.get("since"), partition["until"]
             )
-            return self._scan(
-                table_name, table_options, extra_filter=window, version=version
-            )
+            return self._scan(table_name, table_options, extra_filter=window, version=version)
 
         # ----- describe / schema ----------------------------------------------
 
@@ -1110,9 +1226,7 @@ def register_lakeflow_source(spark):
             if cached is not None:
                 return cached
             safe = self._sanitize_identifier(table_name)
-            resp = self._request_with_retry(
-                "POST", f"/v1/table/{quote(safe)}/describe/", json_data={}
-            )
+            resp = self._request_with_retry("POST", f"/v1/table/{quote(safe)}/describe/", json_data={})
             self._raise_for_status(resp, f"describe table '{table_name}'")
             body = resp.json()
             if not isinstance(body, dict):
@@ -1153,8 +1267,7 @@ def register_lakeflow_source(spark):
             if any(field.name == ROW_ID_COLUMN for field in schema.fields):
                 return schema
             return StructType(
-                list(schema.fields)
-                + [StructField(ROW_ID_COLUMN, LongType(), nullable=False)]
+                list(schema.fields) + [StructField(ROW_ID_COLUMN, LongType(), nullable=False)]
             )
 
         @staticmethod
@@ -1185,6 +1298,7 @@ def register_lakeflow_source(spark):
             extra_filter: str | None = None,
             columns: list[str] | None = None,
             version: int | None = None,
+            batch_size: int | None = None,
         ) -> Iterator[dict]:
             """Yield every row matching the filters, paged by keyset on ``_rowid``.
 
@@ -1192,7 +1306,9 @@ def register_lakeflow_source(spark):
             ``columns`` overrides the projection from :meth:`_projection` (the
             incremental modes' first pass reads only the cursor column).  ``_rowid``
             is always returned.  ``version`` overrides the pinned table version (a
-            partition carries the version its driver planned with).
+            partition carries the version its driver planned with).  ``batch_size``
+            overrides the ``batch_size`` option (the cursor-only pass pages at
+            ``MAX_BATCH_SIZE``).
 
             Options, the table name and the table version are resolved here, before
             the first row is requested, so an unknown table or a bad option raises
@@ -1204,11 +1320,9 @@ def register_lakeflow_source(spark):
             return self._iter_pages(
                 table_name,
                 endpoint=f"/v1/table/{quote(safe)}/query/",
-                base_filter=self._and_filters(
-                    table_options.get("filter_expression"), extra_filter
-                ),
+                base_filter=self._and_filters(table_options.get("filter_expression"), extra_filter),
                 columns=columns,
-                batch_size=self._batch_size_option(table_options),
+                batch_size=batch_size or self._batch_size_option(table_options),
                 version=version if version is not None else self._table_version(table_name),
             )
 
@@ -1371,9 +1485,7 @@ def register_lakeflow_source(spark):
 
         def _primary_keys_option(self, table_options: dict[str, str]) -> list[str] | None:
             """Parse the optional ``primary_keys`` option (JSON array, or a name)."""
-            return self._parse_name_list(
-                table_options.get("primary_keys"), "primary_keys"
-            )
+            return self._parse_name_list(table_options.get("primary_keys"), "primary_keys")
 
         def _require_cdc_primary_keys(self, table_options: dict[str, str]) -> list[str]:
             primary_keys = self._primary_keys_option(table_options)
@@ -1404,8 +1516,7 @@ def register_lakeflow_source(spark):
             raw = (table_options.get("ingestion_type") or "snapshot").strip().lower()
             if raw not in VALID_INGESTION_TYPES:
                 raise ValueError(
-                    f"Invalid 'ingestion_type': {raw!r}. Must be one of "
-                    f"{list(VALID_INGESTION_TYPES)}."
+                    f"Invalid 'ingestion_type': {raw!r}. Must be one of {list(VALID_INGESTION_TYPES)}."
                 )
             return raw
 
@@ -1415,8 +1526,7 @@ def register_lakeflow_source(spark):
                 value = int(raw)
             except (TypeError, ValueError) as exc:
                 raise ValueError(
-                    "LanceDB option 'max_records_per_batch' must be an integer; "
-                    f"got {raw!r}"
+                    f"LanceDB option 'max_records_per_batch' must be an integer; got {raw!r}"
                 ) from exc
             return max(1, value)
 
@@ -1439,19 +1549,14 @@ def register_lakeflow_source(spark):
                 if not isinstance(value, list):
                     value = [value]
 
-            names = [
-                LancedbLakeflowConnect._validate_name(name, option_name)
-                for name in value
-            ]
+            names = [LancedbLakeflowConnect._validate_name(name, option_name) for name in value]
             return names or None
 
         @staticmethod
         def _validate_name(name, option_name: str) -> str:
             """Validate a single column/field name for safe query interpolation."""
             if not isinstance(name, str):
-                raise ValueError(
-                    f"LanceDB option {option_name!r} must contain column name strings"
-                )
+                raise ValueError(f"LanceDB option {option_name!r} must contain column name strings")
             if not name.replace("_", "").replace(".", "").isalnum():
                 raise ValueError(
                     f"Invalid name in {option_name!r}: {name!r}. Only alphanumeric, "
@@ -1471,10 +1576,7 @@ def register_lakeflow_source(spark):
 
         @staticmethod
         def _cursor_clause(cursor_field: str, op: str, value, kind: str | None) -> str:
-            return (
-                f"{cursor_field} {op} "
-                f"{LancedbLakeflowConnect._format_cursor_value(value, kind)}"
-            )
+            return f"{cursor_field} {op} {LancedbLakeflowConnect._format_cursor_value(value, kind)}"
 
         @staticmethod
         def _format_cursor_value(value, kind: str | None = None) -> str:
@@ -1549,6 +1651,33 @@ def register_lakeflow_source(spark):
     NAMESPACE_PREFIX = "namespacePrefix"
     NAMESPACE = "namespace"
 
+    # Upper bound on read_table calls in one batch read. Generous enough for any
+    # real table; it only stops a connector that never stops returning offsets.
+    MAX_BATCH_READ_CALLS = 100_000
+
+    # Upper bound on read() calls when a micro-batch is replayed after a restart.
+    # The batch was planned from one read(), so reaching `end` again takes a few
+    # reads at most; the bound stops a replay that overshoots `end` (offsets that
+    # carry wall-clock values never match it) from pulling the whole backlog.
+    MAX_REPLAY_READS = 100
+
+    _LOGGER = logging.getLogger(__name__)
+
+    _NO_RECORD = object()
+
+
+    def _same_offset(a: dict | None, b: dict | None) -> bool:
+        """Compare offsets by their JSON form, ignoring key order.
+
+        Offsets round-trip through Spark's offset log as JSON, so two offsets are
+        the same when their serialized forms are.
+        """
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+    def _has_records(records) -> bool:
+        return next(iter(records), _NO_RECORD) is not _NO_RECORD
+
 
     def _decode_list_of_str_option(option_name: str, value: str | None) -> list[str] | None:
         """Decode and validate a JSON-encoded ``list[str]`` Spark option.
@@ -1574,6 +1703,39 @@ def register_lakeflow_source(spark):
         return decoded
 
 
+    def read_whole_table(
+        lakeflow_connect: LakeflowConnect,
+        table_name: str,
+        table_options: dict[str, str],
+    ) -> Iterator[dict]:
+        """Yield every record of ``table_name`` for a batch read.
+
+        A batch read must see the whole table: a snapshot apply deletes every row
+        the read does not return. By default read_table is called once from
+        ``None``. A table whose ``batch_read_follows_offsets`` returns True pages
+        across calls instead: keep calling read_table with the previous end offset,
+        keeping every call's records, until it returns ``None``, ``{}`` or its start
+        offset. More than ``MAX_BATCH_READ_CALLS`` calls raise rather than return a
+        partial table. Records are yielded lazily.
+        """
+        if not lakeflow_connect.batch_read_follows_offsets(table_name, table_options):
+            records, _ = lakeflow_connect.read_table(table_name, None, table_options)
+            yield from records
+            return
+        start = None
+        for _ in range(MAX_BATCH_READ_CALLS):
+            records, end = lakeflow_connect.read_table(table_name, start, table_options)
+            yield from records
+            if end is None or end == {} or (start is not None and _same_offset(end, start)):
+                return
+            start = end
+        raise RuntimeError(
+            f"read_table for table '{table_name}' returned a new offset on each of "
+            f"{MAX_BATCH_READ_CALLS} calls without finishing; refusing to return a "
+            f"partial batch read. Last offset: {start!r}"
+        )
+
+
     def _decode_dict_option(option_name: str, value: str | None) -> dict:
         """Decode and validate a JSON-encoded ``dict`` Spark option."""
         if value is None:
@@ -1590,6 +1752,11 @@ def register_lakeflow_source(spark):
                 f"option '{option_name}' must be a JSON-encoded dict; got: {decoded!r}"
             )
         return decoded
+
+
+    def _is_delete_flow(options: dict[str, str]) -> bool:
+        """Whether the read asks for a table's deleted records (``cdc_with_deletes``)."""
+        return options.get(IS_DELETE_FLOW) == "true"
 
 
     # PySpark's DataSource API requires camelCase method names and inherits
@@ -1617,7 +1784,7 @@ def register_lakeflow_source(spark):
             return {}
 
         def read(self, start: dict) -> (Iterator[tuple], dict):
-            is_delete_flow = self.options.get(IS_DELETE_FLOW) == "true"
+            is_delete_flow = _is_delete_flow(self.options)
             # Strip delete flow options before passing to connector
             table_options = {
                 k: v for k, v in self.options.items() if k != IS_DELETE_FLOW
@@ -1635,12 +1802,39 @@ def register_lakeflow_source(spark):
             return rows, offset
 
         def readBetweenOffsets(self, start: dict, end: dict) -> Iterator[tuple]:
-            # TODO: This does not ensure the records returned are identical across repeated calls.
-            # For append-only tables, the data source must guarantee that reading from the same
-            # start offset will always yield the same set of records.
-            # For tables ingested as incremental CDC, it is only necessary that no new changes
-            # are missed in the returned records.
-            return self.read(start)[0]
+            # Spark calls this to replay a micro-batch whose offsets were logged but
+            # not committed before a restart, and the next batch starts at `end`. A
+            # replayed read() from `start` may end before `end` (paging or batch-cap
+            # options changed), which would leave a gap, so chain reads until one
+            # returns exactly `end`. If the source can't land on `end`, read until a
+            # read makes no progress or MAX_REPLAY_READS is reached; records past
+            # `end` may then be read again by the next batch.
+            if _same_offset(start, end):
+                return
+            current = start
+            for _ in range(MAX_REPLAY_READS):
+                records, offset = self.read(current)
+                if _same_offset(offset, current):
+                    # As on the live path (SIMPLE_STREAM_READER_OFFSET_DID_NOT_ADVANCE),
+                    # records returned without advancing the offset are an error.
+                    if _has_records(records):
+                        raise RuntimeError(
+                            f"read() for table {self.options.get(TABLE_NAME)!r} returned "
+                            f"records without advancing past offset {current}."
+                        )
+                    reason = "the source returned no new data"
+                    break
+                yield from records
+                if _same_offset(offset, end):
+                    return
+                current = offset
+            else:
+                reason = f"{MAX_REPLAY_READS} reads were made"
+            _LOGGER.warning(
+                "Replay of table %r from %s stopped at %s without landing on the logged end "
+                "offset %s (%s); records after it may be read again by the next batch.",
+                self.options.get(TABLE_NAME), start, current, end, reason,
+            )
 
         def prepareForTriggerAvailableNow(self) -> None:
             # No need to do anything special here. Everything is handled in the __init__ method.
@@ -1727,7 +1921,15 @@ def register_lakeflow_source(spark):
                         self.table_name, self.options
                     )
                     return [InputPartition(json.dumps(p)) for p in partition_descs]
-                except Exception:
+                except Exception as e:
+                    # Fall back to the paginated read_table path, which reads the
+                    # whole table; log so a broken get_partitions is not invisible.
+                    _LOGGER.warning(
+                        "get_partitions failed for table '%s'; falling back to "
+                        "read_table pagination: %r",
+                        self.table_name,
+                        e,
+                    )
                     self._supports_partition = False
             return [InputPartition(None)]
 
@@ -1744,7 +1946,7 @@ def register_lakeflow_source(spark):
                     self.table_name, partition_desc, self.options
                 )
             else:
-                records, _ = self.lakeflow_connect.read_table(self.table_name, None, self.options)
+                records = read_whole_table(self.lakeflow_connect, self.table_name, self.options)
             return map(lambda x: parse_value(x, self.schema), records)
 
         def _read_table_metadata(self):
@@ -1889,13 +2091,23 @@ def register_lakeflow_source(spark):
             return self.lakeflow_connect.get_table_schema(table, self.options)
 
         def reader(self, schema: StructType):
+            # Deleted records are only read by the streaming delete flow. A batch
+            # read would return upserted records under a delete-flow request.
+            if _is_delete_flow(self.options):
+                raise ValueError(
+                    f"'{IS_DELETE_FLOW}=true' is only supported on streaming reads "
+                    f"(table '{self.options.get(TABLE_NAME)}')."
+                )
             return LakeflowBatchReader(self.options, schema, self.lakeflow_connect)
 
         def streamReader(self, schema: StructType):
             # Use the partitioned DataSourceStreamReader when the connector
             # implements SupportsPartitionedStream and the table opts in.
             # Otherwise, delegate to super() which raises PySparkNotImplementedError,
-            # causing Spark to fall back to simpleStreamReader().
+            # causing Spark to fall back to simpleStreamReader(). The delete flow
+            # always takes the simple reader: only it calls read_table_deletes().
+            if _is_delete_flow(self.options):
+                return super().streamReader(schema)
             if isinstance(self.lakeflow_connect, SupportsPartitionedStream):
                 table = self.options[TABLE_NAME]
                 if self.lakeflow_connect.is_partitioned(table):

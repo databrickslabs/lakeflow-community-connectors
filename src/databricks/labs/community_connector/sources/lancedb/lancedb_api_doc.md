@@ -77,10 +77,10 @@ Host: my-lancedb-project.us-east-1.api.lancedb.com
 x-api-key: sk_abc123...
 ```
 
-**Example response** (`200 OK`):
+**Example response** (`200 OK`; table names are illustrative):
 ```json
 {
-  "tables": ["documents", "embeddings", "user_vectors"],
+  "tables": ["documents", "embeddings", "cdc_demo"],
   "page_token": null
 }
 ```
@@ -299,7 +299,7 @@ Pinning `version` makes every page — and every batch of an incremental run —
 
 There is no separate "changes" endpoint, and the query API cannot sort. Incremental reads reuse the Query endpoint with a cursor window, chosen in two passes per batch:
 
-1. Read only `cursor_field` for rows with `cursor_field > <last value>` and keep the `max_records_per_batch` smallest values; the largest of them is the batch's upper bound.
+1. Read only `cursor_field` for rows with `cursor_field > <last value>` and keep the `max_records_per_batch` smallest values; the largest of them is the batch's upper bound. This pass pages at `k = 10,000` whatever `batch_size` is set to, because its rows hold only the cursor and `_rowid`.
 2. Read the full rows with `<last value> < cursor_field <= <upper bound>`, so every row sharing the upper-bound value is in the batch, and store the upper bound as the next offset (timestamps as ISO 8601 strings).
 
 Both are AND-combined with any user `filter_expression`.

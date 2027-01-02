@@ -1,12 +1,21 @@
 import json
 
 import pytest
-from pyspark.sql.types import ArrayType, DoubleType, FloatType, LongType, TimestampType
+from pyspark.sql.types import (
+    ArrayType,
+    DoubleType,
+    FloatType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 
+from databricks.labs.community_connector.source_simulator import MODE_SIMULATE
 from databricks.labs.community_connector.sources.lancedb.lancedb import (
     LancedbLakeflowConnect,
 )
-from databricks.labs.community_connector.source_simulator import MODE_SIMULATE
 from tests.unit.sources.test_partition_suite import SupportsPartitionedStreamTests
 from tests.unit.sources.test_suite import (
     LakeflowConnectTests,
@@ -101,9 +110,35 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
     def test_list_tables_stops_on_short_page(self):
         """The service echoes page_token on the last page; a short page ends listing."""
         assert self.connector.list_tables() == [
-            "cdc_demo", "documents", "embeddings", "my_table1", "my_table2", "my_table3",
+            "cdc_demo",
+            "documents",
+            "embeddings",
+            "growing_test",
+            "my_table1",
+            "my_table2",
+            "my_table3",
+            "nested_test",
             "volume_test",
         ]
+
+    def test_list_of_struct_column_schema_and_read(self):
+        """``nested_test.tags`` is ``list<struct<label, score>>`` on the live service."""
+        schema = {f.name: f.dataType for f in self.connector.get_table_schema("nested_test", {})}
+        assert schema["tags"] == ArrayType(
+            StructType(
+                [
+                    StructField("label", StringType(), True),
+                    StructField("score", LongType(), True),
+                ]
+            ),
+            True,
+        )
+        iterator, _ = self.connector.read_table("nested_test", None, {})
+        rows = {r["id"]: r for r in iterator}
+        assert len(rows) == 7
+        assert rows[1]["tags"] == [{"label": "l1", "score": 10}, {"label": "common", "score": 1}]
+        assert rows[6]["tags"] == []  # empty list
+        assert rows[7]["tags"] is None  # null list
 
     # ------------------------------------------------------------------
     # snapshot
@@ -170,13 +205,12 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
         """columns never drops the columns the mode needs (keys, cursor)."""
         cases = [
             # (options, expected schema columns)
-            ({"columns": '["text"]', "primary_keys": '["id"]'},
-             ["id", "text", "_rowid"]),
-            ({**self._CDC_OPTS, "columns": '["text"]'},
-             ["id", "text", "updated_at", "_rowid"]),
-            ({"ingestion_type": "append", "cursor_field": "updated_at",
-              "columns": '["text"]'},
-             ["text", "updated_at", "_rowid"]),
+            ({"columns": '["text"]', "primary_keys": '["id"]'}, ["id", "text", "_rowid"]),
+            ({**self._CDC_OPTS, "columns": '["text"]'}, ["id", "text", "updated_at", "_rowid"]),
+            (
+                {"ingestion_type": "append", "cursor_field": "updated_at", "columns": '["text"]'},
+                ["text", "updated_at", "_rowid"],
+            ),
         ]
         for opts, expected in cases:
             assert self.connector.get_table_schema("documents", opts).fieldNames() == expected
@@ -221,15 +255,17 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
         parts = self.connector.get_partitions(
             "documents", self._CDC_OPTS, start_offset=start, end_offset=end
         )
-        ids = [r["id"] for p in parts for r in self.connector.read_partition("documents", p, self._CDC_OPTS)]
+        ids = [
+            r["id"]
+            for p in parts
+            for r in self.connector.read_partition("documents", p, self._CDC_OPTS)
+        ]
         assert sorted(ids) == [1004, 1005]
 
         first_pass, second_pass = payloads[0], payloads[1]
         assert first_pass["columns"] == {"column_names": ["updated_at"]}
         # Timestamp columns get a typed literal (the service rejects a bare string).
-        assert first_pass["filter"] == (
-            "updated_at > timestamp '2024-01-13T12:16:17+00:00'"
-        )
+        assert first_pass["filter"] == ("updated_at > timestamp '2024-01-13T12:16:17+00:00'")
         assert second_pass["filter"] == (
             "(updated_at > timestamp '2024-01-13T12:16:17+00:00') AND "
             "(updated_at <= timestamp '2024-01-18T14:06:20+00:00')"
@@ -261,9 +297,7 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
             json.dumps(end)
             if start is not None and end == start:
                 return batches, partitions
-            parts = self.connector.get_partitions(
-                table, opts, start_offset=start, end_offset=end
-            )
+            parts = self.connector.get_partitions(table, opts, start_offset=start, end_offset=end)
             json.dumps(parts)
             partitions.append(parts)
             batches.append(
@@ -299,7 +333,11 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
         parts = self.connector.get_partitions(
             "documents", self._CDC_OPTS, start_offset={}, end_offset=final
         )
-        ids = [r["id"] for p in parts for r in self.connector.read_partition("documents", p, self._CDC_OPTS)]
+        ids = [
+            r["id"]
+            for p in parts
+            for r in self.connector.read_partition("documents", p, self._CDC_OPTS)
+        ]
         assert sorted(ids) == sorted(_DOC_IDS_BY_UPDATED_AT)
 
     def test_partitioned_window_matches_read_table_batch(self, monkeypatch):
@@ -314,14 +352,19 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
         parts = self.connector.get_partitions(
             "documents", self._CDC_OPTS, start_offset=start, end_offset=end
         )
-        ids = sorted(r["id"] for r in self.connector.read_partition("documents", parts[0], self._CDC_OPTS))
+        ids = sorted(
+            r["id"] for r in self.connector.read_partition("documents", parts[0], self._CDC_OPTS)
+        )
         assert ids == [1004, 1005]
         assert payloads[-1]["filter"] == simple_window
         assert payloads[-1]["version"] == 7
 
     def test_partitioned_append_and_snapshot(self):
-        append_opts = {"ingestion_type": "append", "cursor_field": "created_at",
-                       "max_records_per_batch": "2"}
+        append_opts = {
+            "ingestion_type": "append",
+            "cursor_field": "created_at",
+            "max_records_per_batch": "2",
+        }
         batches, _ = self._drain_partitioned("embeddings", append_opts)
         assert [sorted(b) for b in batches] == [[1002, 1003], [1000, 1001], [1004]]
 

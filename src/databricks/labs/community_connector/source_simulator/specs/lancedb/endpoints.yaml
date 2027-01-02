@@ -15,7 +15,7 @@
 # * POST .../describe/ → ``describe_<table>.json`` via ``handlers/describe.py``
 #   (HTTP 404 for a table the corpus does not have): real Arrow field types
 #   in the live shapes (int64, string, ``timestamp:us:UTC``, a fixed_size_list
-#   of float × 384 and of double × 4) and a table ``version``, which the connector pins on every
+#   of float × 384 and of double × 4, a list of struct) and a table ``version``, which the connector pins on every
 #   query.
 #
 # The query endpoint uses a custom handler (``handlers/query.py``) because the
@@ -31,7 +31,13 @@
 # The corpus mirrors the dev project used for record-mode runs, so the live
 # validator compares like with like: ``cdc_demo`` and ``my_table1``-``3`` are
 # copied from it, and ``documents`` / ``embeddings`` were created in it from
-# this corpus.
+# this corpus.  ``nested_test`` (a ``list<struct<label, score>>`` column, with
+# an empty and a null list) was created in it and copied back in full.
+# ``volume_test`` and ``growing_test`` are short samples of
+# larger live tables: their ``describe`` bodies are the live ones and their
+# rows are the first rows of a recorded live page (``growing_test`` was seeded
+# from the cassette with ``tools/cassette_to_corpus`` for ``tables.json``; the
+# Arrow query page was decoded by hand, since the tool reads JSON bodies only).
 #
 # The corpora carry ``_rowid`` explicitly; one ``documents`` row has the
 # second-fragment address ``4294967296`` (1 << 32), and two ``documents`` rows

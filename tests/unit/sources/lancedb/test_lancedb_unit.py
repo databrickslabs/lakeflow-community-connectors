@@ -176,10 +176,12 @@ def _pager_route(connector, monkeypatch, pages, count=None):
 @pytest.mark.parametrize(
     "pages",
     [
-        [[{"id": 1, "_rowid": 5}, {"id": 2, "_rowid": 5}]],   # repeated id in a page
-        [[{"id": 1, "_rowid": 9}, {"id": 2, "_rowid": 3}]],   # descending in a page
-        [[{"id": 1, "_rowid": 1}, {"id": 2, "_rowid": 8}],
-         [{"id": 3, "_rowid": 4}]],                           # next page goes backwards
+        [[{"id": 1, "_rowid": 5}, {"id": 2, "_rowid": 5}]],  # repeated id in a page
+        [[{"id": 1, "_rowid": 9}, {"id": 2, "_rowid": 3}]],  # descending in a page
+        [
+            [{"id": 1, "_rowid": 1}, {"id": 2, "_rowid": 8}],
+            [{"id": 3, "_rowid": 4}],
+        ],  # next page goes backwards
     ],
 )
 def test_pager_raises_on_rows_out_of_rowid_order(connector, monkeypatch, pages):
@@ -213,14 +215,20 @@ def _growing_table_route(connector, monkeypatch):
     """A fake table that gains two rows (a new version) on every request, up to
     200 rows, as if a writer were appending while the stream runs.  Queries and count_rows
     answer from the version they ask for, as LanceDB does."""
-    schema = pa.schema([
-        pa.field("id", pa.int64()), pa.field("c", pa.int64()), pa.field("_rowid", pa.uint64()),
-    ])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("c", pa.int64()),
+            pa.field("_rowid", pa.uint64()),
+        ]
+    )
     describe = {
-        "schema": {"fields": [
-            {"name": "id", "type": {"type": "int64"}, "nullable": False},
-            {"name": "c", "type": {"type": "int64"}, "nullable": True},
-        ]},
+        "schema": {
+            "fields": [
+                {"name": "id", "type": {"type": "int64"}, "nullable": False},
+                {"name": "c", "type": {"type": "int64"}, "nullable": True},
+            ]
+        },
     }
     state = {"version": 3, "rows": [{"id": i, "c": i, "_rowid": i} for i in range(6)]}
     snapshots = {3: list(state["rows"])}
@@ -253,8 +261,13 @@ def _growing_table_route(connector, monkeypatch):
     return _route(connector, monkeypatch, handler)
 
 
-_GROWING_CDC = {"ingestion_type": "cdc", "cursor_field": "c", "primary_keys": '["id"]',
-                "max_records_per_batch": "2", "batch_size": "2"}
+_GROWING_CDC = {
+    "ingestion_type": "cdc",
+    "cursor_field": "c",
+    "primary_keys": '["id"]',
+    "max_records_per_batch": "2",
+    "batch_size": "2",
+}
 
 
 def _versions_queried(calls):
@@ -302,8 +315,10 @@ def test_read_table_terminates_on_growing_table(connector, monkeypatch):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
-         "2024-01-02T03:04:05+00:00"),
+        (
+            datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+            "2024-01-02T03:04:05+00:00",
+        ),
         (datetime.date(2024, 1, 2), "2024-01-02"),
         (42, 42),
         ("abc", "abc"),
@@ -328,8 +343,11 @@ def test_database_alias_is_not_accepted():
         ("news", None, "'news'"),
         ("it's", None, "'it''s'"),
         ("2024-01-18T14:06:20+00:00", "timestamp", "timestamp '2024-01-18T14:06:20+00:00'"),
-        (datetime.datetime(2024, 1, 18, 14, 6, 20, tzinfo=datetime.timezone.utc),
-         "timestamp", "timestamp '2024-01-18T14:06:20+00:00'"),
+        (
+            datetime.datetime(2024, 1, 18, 14, 6, 20, tzinfo=datetime.timezone.utc),
+            "timestamp",
+            "timestamp '2024-01-18T14:06:20+00:00'",
+        ),
         (datetime.date(2024, 1, 2), "date", "date '2024-01-02'"),
     ],
 )
@@ -404,3 +422,176 @@ def test_merged_source_parses_arrow_timestamps():
     ts = datetime.datetime(2024, 1, 18, 2, 28, 27, tzinfo=datetime.timezone.utc)
     schema = StructType([StructField("created_at", TimestampType())])
     assert parse_value({"created_at": ts}, schema)["created_at"] == ts
+
+
+# ----- Arrow → Spark: nested list elements keep their children ---------------
+
+
+def test_list_of_struct_maps_to_array_of_struct():
+    """``describe`` nests a list's element as ``fields[0].type``; a struct
+    element must keep its fields instead of collapsing to StringType."""
+    from pyspark.sql.types import (  # pylint: disable=import-outside-toplevel
+        ArrayType,
+        FloatType,
+        LongType,
+        StringType,
+        StructField,
+        StructType,
+    )
+
+    from databricks.labs.community_connector.sources.lancedb.lancedb_schemas import (  # pylint: disable=import-outside-toplevel
+        arrow_type_to_spark_type,
+    )
+
+    element = {
+        "type": "struct",
+        "fields": [
+            {"name": "label", "type": {"type": "string"}, "nullable": True},
+            {"name": "score", "type": {"type": "int64"}, "nullable": False},
+        ],
+    }
+    expected = ArrayType(
+        StructType(
+            [
+                StructField("label", StringType(), True),
+                StructField("score", LongType(), False),
+            ]
+        ),
+        True,
+    )
+    # LanceDB Cloud shape: element wrapped in a field under ``fields``.
+    assert (
+        arrow_type_to_spark_type({"type": "list", "fields": [{"name": "item", "type": element}]})
+        == expected
+    )
+    # Element given directly as a type dict, and as a field wrapper.
+    assert arrow_type_to_spark_type({"type": "list", "value_type": element}) == expected
+    assert (
+        arrow_type_to_spark_type({"type": "large_list", "field": {"name": "item", "type": element}})
+        == expected
+    )
+    # list<list<float>> keeps both levels.
+    assert arrow_type_to_spark_type(
+        {
+            "type": "list",
+            "fields": [
+                {
+                    "name": "item",
+                    "type": {
+                        "type": "list",
+                        "fields": [{"name": "item", "type": {"type": "float"}}],
+                    },
+                }
+            ],
+        }
+    ) == ArrayType(ArrayType(FloatType(), True), True)
+
+
+def test_cursor_pass_pages_at_max_batch_size(connector, monkeypatch):
+    """The cursor-only pass reads two narrow columns, so it pages at the API
+    maximum; the full-row pass keeps the user's ``batch_size``."""
+    from databricks.labs.community_connector.sources.lancedb.lancedb_schemas import (  # pylint: disable=import-outside-toplevel
+        MAX_BATCH_SIZE,
+    )
+
+    calls = _growing_table_route(connector, monkeypatch)
+    options = {**_GROWING_CDC, "batch_size": "3"}
+    end = connector.latest_offset("t", options, start_offset={})
+    cursor_pass = [c for c in calls if c[1].endswith("/query/")]
+    assert cursor_pass and all(c[2]["k"] == MAX_BATCH_SIZE for c in cursor_pass)
+    assert all(c[2]["columns"] == {"column_names": ["c"]} for c in cursor_pass)
+
+    calls.clear()
+    for partition in connector.get_partitions("t", options, {}, end):
+        list(connector.read_partition("t", partition, options))
+    full_pass = [c for c in calls if c[1].endswith("/query/")]
+    assert full_pass and all(c[2]["k"] == 3 for c in full_pass)
+
+
+# ----- managed ingestion: table options arrive only as constructor options ---
+
+_PIPELINE_CDC = {
+    "ingestion_type": "cdc",
+    "cursor_field": "c",
+    "primary_keys": '["id"]',
+    "max_records_per_batch": "2",
+}
+
+
+def test_metadata_falls_back_to_constructor_table_options(monkeypatch):
+    """Managed ingestion's metadata read passes empty table options; the mode
+    must come from the options the connector was constructed with."""
+    connector = LancedbLakeflowConnect({**_OPTIONS, **_PIPELINE_CDC})
+    _growing_table_route(connector, monkeypatch)
+    assert connector.read_table_metadata("t", {}) == {
+        "primary_keys": ["id"],
+        "cursor_field": "c",
+        "ingestion_type": "cdc",
+    }
+
+
+def test_call_table_options_override_constructor_options(monkeypatch):
+    """Keys set in the call win; keys it leaves out still come from the
+    constructor (here ``primary_keys``), one key at a time."""
+    connector = LancedbLakeflowConnect({**_OPTIONS, **_PIPELINE_CDC})
+    _growing_table_route(connector, monkeypatch)
+    assert connector.read_table_metadata("t", {"ingestion_type": "snapshot"}) == {
+        "primary_keys": ["id"],
+        "cursor_field": None,
+        "ingestion_type": "snapshot",
+    }
+    assert (
+        connector.read_table_metadata("t", {"ingestion_type": "append", "cursor_field": "id"})[
+            "cursor_field"
+        ]
+        == "id"
+    )
+
+
+def test_no_table_options_anywhere_is_snapshot(connector, monkeypatch):
+    _growing_table_route(connector, monkeypatch)
+    assert connector.read_table_metadata("t", {})["ingestion_type"] == "snapshot"
+
+
+def test_framework_metadata_read_without_table_configs_plans_cdc(monkeypatch):
+    """The managed path end to end: the framework's ``_community_table_metadata``
+    read with ``tableNameList`` only (no ``tableConfigs``), the table options sent
+    as top-level options, as the managed ingestion server does."""
+    from databricks.labs.community_connector.sources.lancedb import (  # pylint: disable=import-outside-toplevel
+        LancedbDataSource,
+    )
+
+    spark_options = {
+        **_OPTIONS,
+        **_PIPELINE_CDC,
+        "tableName": "_community_table_metadata",
+        "tableNameList": '["t"]',
+    }
+    source = LancedbDataSource(spark_options)
+    _growing_table_route(source.lakeflow_connect, monkeypatch)
+    reader = source.reader(source.schema())
+    rows = [
+        dict(zip(source.schema().fieldNames(), r))
+        for p in reader.partitions()
+        for r in reader.read(p)
+    ]
+    assert rows == [
+        {"tableName": "t", "primary_keys": ["id"], "cursor_field": "c", "ingestion_type": "cdc"}
+    ]
+
+
+def test_streaming_with_constructor_options_reads_all_rows_once(monkeypatch):
+    """With the mode only in the constructor options, the partitioned stream
+    runs in cdc batches of ``max_records_per_batch`` and lands each row once."""
+    connector = LancedbLakeflowConnect({**_OPTIONS, **_PIPELINE_CDC})
+    calls = _growing_table_route(connector, monkeypatch)
+    start, ids, batches = {}, [], 0
+    for _ in range(50):
+        end = connector.latest_offset("t", {}, start_offset=start)
+        if end == start:
+            break
+        for part in connector.get_partitions("t", {}, start, end):
+            ids += [r["id"] for r in connector.read_partition("t", part, {})]
+        start, batches = end, batches + 1
+    assert sorted(ids) == list(range(6)) and batches == 3  # 6 rows, 2 per batch
+    assert _versions_queried(calls) == {3}

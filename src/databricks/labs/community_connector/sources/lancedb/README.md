@@ -122,15 +122,19 @@ Streaming batches use Spark's partitioned stream reader: each batch is stored as
 
 ## Optional Per-Table Settings
 
-These settings are **optional** — all tables work without them. To use them, add them inside the `table_configuration` block for the relevant table in your pipeline configuration:
+These settings are **optional** — all tables work without them. On a managed ingestion pipeline (created from the **Add data** UI or `community-connector create_pipeline`), put them under `connector_options.community_connector_options.options` on the table, not in `table_configuration`. `table_configuration` only takes the pipeline's own ingestion controls (`scd_type`, `primary_keys`, `sequence_by`), and the service drops any other key you put there without an error.
 
 ```json
 { "table": {
     "source_table": "documents",
-    "table_configuration": { "batch_size": "2000" }
+    "connector_options": {
+      "community_connector_options": { "options": { "batch_size": "2000" } }
+    }
   }
 }
 ```
+
+> **One table per pipeline when settings differ.** The managed ingestion service merges every table's `community_connector_options` into one set of options for the whole pipeline, so if two tables set the same option, both get one value. Put tables whose settings differ (for example a `cdc` table and a `snapshot` table) in separate pipelines. Tables with identical settings, or several `snapshot` tables with no options, can share one.
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -139,10 +143,10 @@ These settings are **optional** — all tables work without them. To use them, a
 | `primary_keys` | `["_rowid"]` (`snapshot`) | JSON array of column names used as the merge/upsert key, e.g. `["id"]`. **Required for `cdc`** (`_rowid` changes when a row is updated, see above). Ignored for `append`. |
 | `max_records_per_batch` | `1000` | (`cdc` / `append`) Target number of rows per microbatch. A batch can be larger when many rows share the cut-off cursor value, because those rows are always kept together. |
 | `columns` | *(all columns)* | JSON array of column names to read, e.g. `["id", "file_name"]`. Prunes the columns fetched — useful to exclude large vector or binary columns. Applied both in the request and re-checked client-side. `_rowid`, the `primary_keys` (`snapshot` / `cdc`) and the `cursor_field` (`cdc` / `append`) are always kept, even when not listed. |
-| `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Clamped to the range `1`–`10000`. |
+| `batch_size` | `1000` | Number of rows fetched per request (the query API's top-`k`), also the pagination page size. Clamped to the range `1`–`10000`. In `cdc` and `append` mode, the pass that picks each batch's cursor bound reads only the cursor column and always pages at `10000`. |
 | `filter_expression` | *(none)* | A Lance SQL filter applied server-side, e.g. `category = 'news'`. For `cdc` and `append` it is AND-combined with the cursor filter. |
 
-**Full example with options:**
+**Full example: a `cdc` pipeline for one table:**
 
 ```json
 {
@@ -151,42 +155,25 @@ These settings are **optional** — all tables work without them. To use them, a
     {
       "table": {
         "source_table": "documents",
-        "table_configuration": {
-          "columns": "[\"id\", \"text\", \"category\", \"updated_at\"]",
-          "batch_size": "2000",
-          "filter_expression": "category = 'news'"
-        }
-      }
-    },
-    {
-      "table": {
-        "source_table": "embeddings",
-        "table_configuration": { "batch_size": "5000" }
-      }
-    },
-    {
-      "table": {
-        "source_table": "changes",
-        "table_configuration": {
-          "ingestion_type": "cdc",
-          "cursor_field": "updated_at",
-          "primary_keys": "[\"id\"]",
-          "max_records_per_batch": "1000"
-        }
-      }
-    },
-    {
-      "table": {
-        "source_table": "event_log",
-        "table_configuration": {
-          "ingestion_type": "append",
-          "cursor_field": "created_at"
+        "connector_options": {
+          "community_connector_options": {
+            "options": {
+              "ingestion_type": "cdc",
+              "cursor_field": "updated_at",
+              "primary_keys": "[\"id\"]",
+              "max_records_per_batch": "1000",
+              "columns": "[\"id\", \"text\", \"category\", \"updated_at\"]",
+              "filter_expression": "category = 'news'"
+            }
+          }
         }
       }
     }
   ]
 }
 ```
+
+An `append` pipeline looks the same with `"ingestion_type": "append"` and `"cursor_field": "created_at"` (no `primary_keys`). A `snapshot` pipeline needs no options at all.
 
 > **Tip — exclude large binary columns to control cost:** Vector (`embedding`/`vector`) and binary columns can be large. For example, a `people` table with an `image_bytes` blob column can be projected to skip that column entirely — `"columns": "[\"id\", \"file_name\", \"gender\", \"age\"]"` — so the large image payloads are never fetched. Since `snapshot` runs re-read the table in full, excluding columns you don't need downstream substantially reduces transfer size and cost.
 
@@ -218,7 +205,7 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 | `date`, `date32`, `date64` | `DateType` | — |
 | `timestamp` | `TimestampType` | — |
 | `fixed_size_list` (embedding/vector column) | `ArrayType(FloatType)` / `ArrayType(DoubleType)` | The vector column. `length` gives the embedding dimension. |
-| `list`, `large_list` | `ArrayType(...)` | Variable-length array; element type mapped recursively when available. |
+| `list`, `large_list` | `ArrayType(...)` | Variable-length array; the element type is mapped recursively, so `list<struct<...>>` becomes `ArrayType(StructType(...))`. |
 | `struct` | `StructType` | Nested records are mapped field-by-field. |
 | *(any unrecognized type)* | `StringType` | Safe fallback. |
 
@@ -237,9 +224,14 @@ The `describe` field types (Arrow-derived) map to Spark/Delta types as follows. 
 ### A table isn't showing up
 - Table discovery reads the current tables in your project on each run. Make sure the table exists in this project (and region) and that the API key has access to it. Use the exact table name from LanceDB Cloud as `source_table`.
 
+### A `cdc` or `append` table is ingested as a full snapshot
+- Check where the options are in the pipeline spec. They must be under `connector_options.community_connector_options.options`. Keys such as `ingestion_type` or `cursor_field` under `table_configuration` are dropped by the service without an error, and the table then runs with the default `snapshot` mode.
+- The pipeline's event log shows the mode: a `flow_definition` event with `flow_type` `SNAPSHOT_CHANGE` is a snapshot.
+- `databricks pipelines get` does not show `community_connector_options` (the SDK has no field for it). To see what the pipeline has stored, read the raw API: `databricks api get /api/2.0/pipelines/<pipeline_id>`.
+
 ### Tables in one pipeline fail with a column from another table's settings
-- Seen on a managed ingestion pipeline (2026-12) with tables that use different per-table settings, e.g. one `cdc` table on `updated_at` and one `append` table on `created_at`. At analysis time every table received the **last** table's `table_configuration`, so the first table failed with `LanceDB table '<name>' has no column(s) ['created_at'] named by the 'primary_keys' / 'cursor_field' table options`.
-- Workaround: put tables whose settings differ in separate pipelines. Tables with identical settings (for example several `snapshot` tables with no options) can share one pipeline.
+- The service merges every table's options into one set for the whole pipeline, so every table receives the same `cursor_field`, `primary_keys` and so on. A `cdc` table on `updated_at` and an `append` table on `created_at` in one pipeline fail with `LanceDB table '<name>' has no column(s) ['created_at'] named by the 'primary_keys' / 'cursor_field' table options`.
+- Put tables whose settings differ in separate pipelines. Tables with identical settings can share one pipeline.
 
 ### Rate limiting (`429`) or transient errors (`5xx`)
 - LanceDB Cloud does not publish rate limits. The connector retries `429`, `500`, `502`, `503`, and `504` responses with exponential backoff, honoring the `Retry-After` header when present.

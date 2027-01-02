@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generated_at": "2026-12-10T04:15:02.954062Z",
+  "generated_at": "2027-01-02T11:51:53.184062Z",
   "endpoints": [
     {
       "method": "GET",
       "spec_path": "/v1/table/",
       "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/?limit=100",
       "status": "validated",
-      "calls": 19,
-      "matched": 19,
+      "calls": 21,
+      "matched": 21,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -29,8 +29,8 @@
       "spec_path": "/v1/table/{table_name}/describe/",
       "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/cdc_demo/describe/",
       "status": "validated",
-      "calls": 7,
-      "matched": 7,
+      "calls": 9,
+      "matched": 9,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []
@@ -40,8 +40,8 @@
       "spec_path": "/v1/table/{table_name}/query/",
       "sample_url": "https://your-project.us-east-1.api.lancedb.com/v1/table/cdc_demo/query/",
       "status": "validated",
-      "calls": 14,
-      "matched": 14,
+      "calls": 18,
+      "matched": 18,
       "mismatched": 0,
       "no_spec": 0,
       "issues": []

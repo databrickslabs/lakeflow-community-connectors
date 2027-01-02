@@ -89,6 +89,7 @@ from databricks.labs.community_connector.sources.lancedb.lancedb_schemas import 
     MAX_RETRIES,
     RETRIABLE_STATUS_CODES,
     ROW_ID_COLUMN,
+    TABLE_OPTION_KEYS,
     VALID_INGESTION_TYPES,
     arrow_type_to_spark_type,
 )
@@ -112,12 +113,16 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         region = options.get("region")
         if not self._api_key or not project or not region:
             raise ValueError(
-                "LanceDB connector requires 'api_key', 'project_name', and 'region' "
-                "in options"
+                "LanceDB connector requires 'api_key', 'project_name', and 'region' in options"
             )
         self._project = self._sanitize_identifier(project)
         self._region = self._sanitize_identifier(region)
         self._base_url = f"https://{self._project}.{self._region}.api.lancedb.com"
+        # Table options that arrived with the constructor options (managed
+        # ingestion sends them pipeline-wide); see :meth:`_table_options`.
+        self._default_table_options = {
+            key: options[key] for key in TABLE_OPTION_KEYS if options.get(key) not in (None, "")
+        }
 
         # Created on first request; dropped on pickling (see __getstate__).
         self._session: requests.Session | None = None
@@ -125,6 +130,21 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         # pins every later query of that table in this instance (see module
         # docstring); a failed describe raises and is not cached.
         self._describe_cache: dict[str, dict] = {}
+
+    def _table_options(self, table_options: dict[str, str] | None) -> dict[str, str]:
+        """Return ``table_options`` with missing table-option keys filled from
+        the constructor options.
+
+        A managed ingestion pipeline sends each table's
+        ``community_connector_options`` as pipeline-wide Spark options, so they
+        reach the connector's constructor, but its metadata read passes no
+        ``tableConfigs`` and ``read_table_metadata`` gets ``{}``.  Without this
+        fallback every table would plan as ``snapshot``.  A key set in
+        ``table_options`` always wins.  Because the server merges options across
+        tables, a pipeline whose tables need different options must use one
+        table per pipeline.
+        """
+        return {**self._default_table_options, **(table_options or {})}
 
     def __getstate__(self) -> dict:
         """Drop the HTTP session so the connector pickles cleanly to executors."""
@@ -184,8 +204,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
                 backoff *= 2
         if resp is None and last_exc is not None:
             raise RuntimeError(
-                f"LanceDB request failed after {MAX_RETRIES} attempts for {path}: "
-                f"{last_exc}"
+                f"LanceDB request failed after {MAX_RETRIES} attempts for {path}: {last_exc}"
             ) from last_exc
         return resp
 
@@ -196,13 +215,9 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             return
         hint = ""
         if resp.status_code in (401, 403):
-            hint = (
-                " Check the 'api_key', 'project_name' and 'region' connection "
-                "parameters."
-            )
+            hint = " Check the 'api_key', 'project_name' and 'region' connection parameters."
         raise RuntimeError(
-            f"LanceDB {action} failed: HTTP {resp.status_code} "
-            f"{resp.text[:500]}{hint}"
+            f"LanceDB {action} failed: HTTP {resp.status_code} {resp.text[:500]}{hint}"
         )
 
     # ----- interface ------------------------------------------------------
@@ -225,9 +240,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             params = {"limit": LIST_TABLES_LIMIT, "page_token": page_token}
         return names
 
-    def get_table_schema(
-        self, table_name: str, table_options: dict[str, str]
-    ) -> StructType:
+    def get_table_schema(self, table_name: str, table_options: dict[str, str]) -> StructType:
         """Derive the Spark schema from ``POST /v1/table/{name}/describe/``.
 
         When a ``columns`` table option is set, the schema is projected to those
@@ -236,11 +249,10 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         always included.  A ``primary_keys`` or ``cursor_field`` naming a column
         the table does not have raises ``ValueError``.
         """
+        table_options = self._table_options(table_options)
         schema = self._schema_from_describe(self._describe(table_name))
         if not schema.fields:
-            raise RuntimeError(
-                f"LanceDB describe returned no columns for table '{table_name}'"
-            )
+            raise RuntimeError(f"LanceDB describe returned no columns for table '{table_name}'")
         present = set(schema.fieldNames()) | {ROW_ID_COLUMN}
         missing = [c for c in self._required_columns(table_options) if c not in present]
         if missing:
@@ -254,9 +266,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             schema = StructType([f for f in schema.fields if f.name in wanted])
         return self._with_row_id_field(schema)
 
-    def read_table_metadata(
-        self, table_name: str, table_options: dict[str, str]
-    ) -> dict:
+    def read_table_metadata(self, table_name: str, table_options: dict[str, str]) -> dict:
         """Report ingestion metadata for the mode selected by ``ingestion_type``.
 
         * ``snapshot`` (default) — ``primary_keys`` from the option, else
@@ -264,12 +274,12 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         * ``cdc`` — requires ``cursor_field`` and ``primary_keys``.
         * ``append`` — requires ``cursor_field``; no primary key.
         """
+        table_options = self._table_options(table_options)
         self._sanitize_identifier(table_name)
         ingestion_type = self._ingestion_type_option(table_options)
         if ingestion_type == "snapshot":
             return {
-                "primary_keys": self._primary_keys_option(table_options)
-                or [ROW_ID_COLUMN],
+                "primary_keys": self._primary_keys_option(table_options) or [ROW_ID_COLUMN],
                 "cursor_field": None,
                 "ingestion_type": "snapshot",
             }
@@ -290,15 +300,14 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self, table_name: str, start_offset: dict, table_options: dict[str, str]
     ) -> tuple[Iterator[dict], dict]:
         """Read one batch, routed by the ``ingestion_type`` table option."""
+        table_options = self._table_options(table_options)
         ingestion_type = self._ingestion_type_option(table_options)
         if ingestion_type == "snapshot":
             return self._scan(table_name, table_options), {}
         cursor_field = self._require_cursor_field(table_options, ingestion_type)
         if ingestion_type == "cdc":
             self._require_cdc_primary_keys(table_options)
-        return self._read_incremental(
-            table_name, start_offset, table_options, cursor_field
-        )
+        return self._read_incremental(table_name, start_offset, table_options, cursor_field)
 
     def _read_incremental(
         self,
@@ -320,9 +329,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if until is None:
             return iter([]), start_offset or {}
         window = self._cursor_window(table_name, cursor_field, since, until)
-        return self._scan(table_name, table_options, extra_filter=window), {
-            "cursor": until
-        }
+        return self._scan(table_name, table_options, extra_filter=window), {"cursor": until}
 
     def _next_cut(
         self,
@@ -350,15 +357,18 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         lose rows.
         """
         kind = self._temporal_kind(table_name, cursor_field)
-        lower = (
-            self._cursor_clause(cursor_field, ">", since, kind)
-            if since is not None
-            else None
-        )
+        lower = self._cursor_clause(cursor_field, ">", since, kind) if since is not None else None
         cursor_values = (
             row.get(cursor_field)
+            # Rows here hold only the cursor and ``_rowid``, so page at the
+            # API maximum rather than the user's ``batch_size`` (sized for full
+            # rows, e.g. with embeddings): a large backfill needs far fewer calls.
             for row in self._scan(
-                table_name, table_options, extra_filter=lower, columns=[cursor_field]
+                table_name,
+                table_options,
+                extra_filter=lower,
+                columns=[cursor_field],
+                batch_size=MAX_BATCH_SIZE,
             )
         )
         smallest = heapq.nsmallest(
@@ -372,9 +382,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``since`` is ``None``)."""
         kind = self._temporal_kind(table_name, cursor_field)
         return self._and_filters(
-            self._cursor_clause(cursor_field, ">", since, kind)
-            if since is not None
-            else None,
+            self._cursor_clause(cursor_field, ">", since, kind) if since is not None else None,
             self._cursor_clause(cursor_field, "<=", until, kind),
         )
 
@@ -397,6 +405,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         * ``snapshot`` — ``{"version": <pinned table version>}``: one batch for
           the whole table, then the same offset again.
         """
+        table_options = self._table_options(table_options)
         ingestion_type = self._ingestion_type_option(table_options)
         if ingestion_type == "snapshot":
             return {"version": self._table_version(table_name) or 0}
@@ -428,6 +437,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         * Streaming ``snapshot``: the whole table.
         * Streaming ``cdc`` / ``append``: the window ``(start.cursor, end.cursor]``.
         """
+        table_options = self._table_options(table_options)
         version = self._table_version(table_name)
         if start_offset is None and end_offset is None:
             return [{"version": version}]
@@ -450,6 +460,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         self, table_name: str, partition: dict, table_options: dict[str, str]
     ) -> Iterator[dict]:
         """Read one partition from :meth:`get_partitions` (runs on executors)."""
+        table_options = self._table_options(table_options)
         version = partition.get("version")
         if "until" not in partition:
             return self._scan(table_name, table_options, version=version)
@@ -458,9 +469,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         window = self._cursor_window(
             table_name, cursor_field, partition.get("since"), partition["until"]
         )
-        return self._scan(
-            table_name, table_options, extra_filter=window, version=version
-        )
+        return self._scan(table_name, table_options, extra_filter=window, version=version)
 
     # ----- describe / schema ----------------------------------------------
 
@@ -470,9 +479,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if cached is not None:
             return cached
         safe = self._sanitize_identifier(table_name)
-        resp = self._request_with_retry(
-            "POST", f"/v1/table/{quote(safe)}/describe/", json_data={}
-        )
+        resp = self._request_with_retry("POST", f"/v1/table/{quote(safe)}/describe/", json_data={})
         self._raise_for_status(resp, f"describe table '{table_name}'")
         body = resp.json()
         if not isinstance(body, dict):
@@ -513,8 +520,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         if any(field.name == ROW_ID_COLUMN for field in schema.fields):
             return schema
         return StructType(
-            list(schema.fields)
-            + [StructField(ROW_ID_COLUMN, LongType(), nullable=False)]
+            list(schema.fields) + [StructField(ROW_ID_COLUMN, LongType(), nullable=False)]
         )
 
     @staticmethod
@@ -545,6 +551,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         extra_filter: str | None = None,
         columns: list[str] | None = None,
         version: int | None = None,
+        batch_size: int | None = None,
     ) -> Iterator[dict]:
         """Yield every row matching the filters, paged by keyset on ``_rowid``.
 
@@ -552,7 +559,9 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         ``columns`` overrides the projection from :meth:`_projection` (the
         incremental modes' first pass reads only the cursor column).  ``_rowid``
         is always returned.  ``version`` overrides the pinned table version (a
-        partition carries the version its driver planned with).
+        partition carries the version its driver planned with).  ``batch_size``
+        overrides the ``batch_size`` option (the cursor-only pass pages at
+        ``MAX_BATCH_SIZE``).
 
         Options, the table name and the table version are resolved here, before
         the first row is requested, so an unknown table or a bad option raises
@@ -564,11 +573,9 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         return self._iter_pages(
             table_name,
             endpoint=f"/v1/table/{quote(safe)}/query/",
-            base_filter=self._and_filters(
-                table_options.get("filter_expression"), extra_filter
-            ),
+            base_filter=self._and_filters(table_options.get("filter_expression"), extra_filter),
             columns=columns,
-            batch_size=self._batch_size_option(table_options),
+            batch_size=batch_size or self._batch_size_option(table_options),
             version=version if version is not None else self._table_version(table_name),
         )
 
@@ -731,9 +738,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     def _primary_keys_option(self, table_options: dict[str, str]) -> list[str] | None:
         """Parse the optional ``primary_keys`` option (JSON array, or a name)."""
-        return self._parse_name_list(
-            table_options.get("primary_keys"), "primary_keys"
-        )
+        return self._parse_name_list(table_options.get("primary_keys"), "primary_keys")
 
     def _require_cdc_primary_keys(self, table_options: dict[str, str]) -> list[str]:
         primary_keys = self._primary_keys_option(table_options)
@@ -764,8 +769,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
         raw = (table_options.get("ingestion_type") or "snapshot").strip().lower()
         if raw not in VALID_INGESTION_TYPES:
             raise ValueError(
-                f"Invalid 'ingestion_type': {raw!r}. Must be one of "
-                f"{list(VALID_INGESTION_TYPES)}."
+                f"Invalid 'ingestion_type': {raw!r}. Must be one of {list(VALID_INGESTION_TYPES)}."
             )
         return raw
 
@@ -775,8 +779,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             value = int(raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                "LanceDB option 'max_records_per_batch' must be an integer; "
-                f"got {raw!r}"
+                f"LanceDB option 'max_records_per_batch' must be an integer; got {raw!r}"
             ) from exc
         return max(1, value)
 
@@ -799,19 +802,14 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
             if not isinstance(value, list):
                 value = [value]
 
-        names = [
-            LancedbLakeflowConnect._validate_name(name, option_name)
-            for name in value
-        ]
+        names = [LancedbLakeflowConnect._validate_name(name, option_name) for name in value]
         return names or None
 
     @staticmethod
     def _validate_name(name, option_name: str) -> str:
         """Validate a single column/field name for safe query interpolation."""
         if not isinstance(name, str):
-            raise ValueError(
-                f"LanceDB option {option_name!r} must contain column name strings"
-            )
+            raise ValueError(f"LanceDB option {option_name!r} must contain column name strings")
         if not name.replace("_", "").replace(".", "").isalnum():
             raise ValueError(
                 f"Invalid name in {option_name!r}: {name!r}. Only alphanumeric, "
@@ -831,10 +829,7 @@ class LancedbLakeflowConnect(LakeflowConnect, SupportsPartitionedStream):
 
     @staticmethod
     def _cursor_clause(cursor_field: str, op: str, value, kind: str | None) -> str:
-        return (
-            f"{cursor_field} {op} "
-            f"{LancedbLakeflowConnect._format_cursor_value(value, kind)}"
-        )
+        return f"{cursor_field} {op} {LancedbLakeflowConnect._format_cursor_value(value, kind)}"
 
     @staticmethod
     def _format_cursor_value(value, kind: str | None = None) -> str:

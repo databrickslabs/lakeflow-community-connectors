@@ -1,0 +1,30 @@
+{
+  "table": "growing_test",
+  "version": 51,
+  "schema": {
+    "fields": [
+      {
+        "name": "id",
+        "type": {
+          "type": "int64"
+        },
+        "nullable": false
+      },
+      {
+        "name": "updated_at",
+        "type": {
+          "type": "timestamp:us:UTC"
+        },
+        "nullable": true
+      }
+    ]
+  },
+  "stats": {
+    "num_deleted_rows": 0,
+    "num_fragments": 13
+  },
+  "managed_versioning": false,
+  "metadata": {
+    "write_storage_version": "2.2"
+  }
+}

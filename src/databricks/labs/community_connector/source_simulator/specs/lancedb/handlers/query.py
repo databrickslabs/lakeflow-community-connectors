@@ -70,15 +70,11 @@ def serve_query(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # n
 
     body = _json_body(prep)
     if "vector" not in body or "k" not in body:
-        return _json_response(
-            prep, 400, {"error": "missing field `vector` or `k` in query body"}
-        )
+        return _json_response(prep, 400, {"error": "missing field `vector` or `k` in query body"})
 
     fields = describe["schema"]["fields"]
     ts_columns = {
-        f["name"]
-        for f in fields
-        if str(f["type"].get("type", "")).lower().startswith("timestamp")
+        f["name"] for f in fields if str(f["type"].get("type", "")).lower().startswith("timestamp")
     }
     try:
         clauses = _parse_filter(body.get("filter"))
@@ -232,6 +228,20 @@ def _arrow_type(t: Dict[str, Any]) -> pa.DataType:
     if name == "fixed_size_list":
         child = (t.get("fields") or [{}])[0].get("type", {"type": "float"})
         return pa.list_(_arrow_type(child), int(t["length"]))
+    if name in ("list", "large_list"):
+        # Live shape: the element is ``fields[0]`` (``{"name": "item", "type": {...}}``).
+        item = (t.get("fields") or [{}])[0]
+        element = pa.field(
+            item.get("name", "item"), _arrow_type(item.get("type", {})), item.get("nullable", True)
+        )
+        return pa.large_list(element) if name == "large_list" else pa.list_(element)
+    if name == "struct":
+        return pa.struct(
+            [
+                pa.field(c["name"], _arrow_type(c["type"]), c.get("nullable", True))
+                for c in t.get("fields") or []
+            ]
+        )
     if name.startswith("timestamp"):
         # Live shape: "timestamp:us:UTC"
         parts = name.split(":")

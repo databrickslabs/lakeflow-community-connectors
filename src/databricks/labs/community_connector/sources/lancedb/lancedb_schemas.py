@@ -60,6 +60,23 @@ MAX_BATCH_SIZE = 10000
 # exceed this when many rows share one cursor value.
 DEFAULT_MAX_RECORDS = 1000
 
+# Per-table options the connector reads (the spec's ``external_options_allowlist``).
+# On a managed ingestion pipeline the server sends every table's
+# ``community_connector_options`` as pipeline-wide Spark options, and its metadata
+# read carries no ``tableConfigs``, so ``read_table_metadata`` is called with empty
+# table options.  The connector keeps these keys from its constructor options and
+# uses them when a call's table options lack them (see
+# ``LancedbLakeflowConnect._table_options``).
+TABLE_OPTION_KEYS = (
+    "columns",
+    "batch_size",
+    "filter_expression",
+    "ingestion_type",
+    "cursor_field",
+    "primary_keys",
+    "max_records_per_batch",
+)
+
 # Ingestion modes selectable via the ``ingestion_type`` table option.
 VALID_INGESTION_TYPES = ("snapshot", "cdc", "append")
 
@@ -119,9 +136,7 @@ def _list_element_type(arrow_type: dict) -> DataType:
     is unknown.
     """
     inner = (
-        arrow_type.get("value_type")
-        or arrow_type.get("element_type")
-        or arrow_type.get("field")
+        arrow_type.get("value_type") or arrow_type.get("element_type") or arrow_type.get("field")
     )
     # LanceDB Cloud ``describe`` nests the element as
     # ``"fields": [{"name": "item", "type": {"type": "float"}}]``.
@@ -130,7 +145,13 @@ def _list_element_type(arrow_type: dict) -> DataType:
         if isinstance(children[0], dict):
             inner = children[0].get("type")
     if isinstance(inner, dict):
-        return arrow_type_to_spark_type(inner.get("type", inner))
+        # ``inner`` is either a type dict (``{"type": "struct", "fields": [...]}``)
+        # or a field wrapper (``{"name": "item", "type": {...}}``).  Pass the
+        # whole type dict through so nested element types (struct, list) keep
+        # their children; unwrapping ``inner["type"]`` of a type dict would
+        # hand the mapper a bare name like ``"struct"`` and lose them.
+        nested = inner.get("type")
+        return arrow_type_to_spark_type(nested if isinstance(nested, dict) else inner)
     if isinstance(inner, str):
         return _scalar_arrow_to_spark(inner.lower())
     return FloatType()
@@ -143,8 +164,18 @@ def _scalar_arrow_to_spark(type_name: str) -> DataType:
     """
     if type_name in ("string", "utf8", "large_string", "large_utf8"):
         return StringType()
-    if type_name in ("int64", "long", "int32", "int16", "int8", "int", "uint32",
-                      "uint64", "uint16", "uint8"):
+    if type_name in (
+        "int64",
+        "long",
+        "int32",
+        "int16",
+        "int8",
+        "int",
+        "uint32",
+        "uint64",
+        "uint16",
+        "uint8",
+    ):
         return LongType()
     if type_name in ("float64", "double"):
         return DoubleType()
