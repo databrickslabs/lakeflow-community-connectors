@@ -340,8 +340,26 @@ The `describe` response's `schema.fields[].type` (Arrow-derived) maps to Spark t
 | `date` | `DateType` | — |
 | `timestamp` | `TimestampType` | — |
 | `fixed_size_list` (with `length` = embedding dimension) | `ArrayType(FloatType)` (reference implementation maps this to `ArrayType(StringType)` generically — prefer `ArrayType(FloatType)`/`ArrayType(DoubleType)` when the inner element type is known, since these columns are numeric embedding vectors) | The **vector/embedding column**. `length` gives the fixed dimension; the element type is in `fields[0].type`. |
-| `list` | `ArrayType` | Variable-length array; element type should be recursively mapped when available. |
+| `list`, `large_list` | `ArrayType(<element>)` | Variable-length array; the element (`fields[0].type`) is mapped recursively, so a `list` of `struct` becomes `ArrayType(StructType(...))` (example below). |
+| `struct` | `StructType` | Nested record; each child in `fields` is mapped recursively and keeps its name and `nullable`. |
 | *(any unrecognized/unknown type)* | `StringType` | Safe fallback used by the reference implementation; log a warning when this path is hit so gaps can be tracked. |
+
+**Nested example: a `list<struct>` column** (verified live 2027-01-02 on table `nested_test`). `describe` returns the element wrapped as a field named `item`:
+
+```json
+{"name": "tags", "nullable": true, "type": {
+  "type": "list",
+  "fields": [{"name": "item", "nullable": true, "type": {
+    "type": "struct",
+    "fields": [
+      {"name": "label", "type": {"type": "string"}, "nullable": true},
+      {"name": "score", "type": {"type": "int64"}, "nullable": true}
+    ]
+  }}]
+}}
+```
+
+It maps to `ArrayType(StructType([StructField("label", StringType(), True), StructField("score", LongType(), True)]), True)` and lands in Delta as `array<struct<label:string,score:bigint>>`. Query rows carry the value as a list of objects, for example `[{"label": "l1", "score": 10}, {"label": "common", "score": 1}]`; an empty list stays `[]` and a null list stays `null`.
 
 ### Special field behaviors
 

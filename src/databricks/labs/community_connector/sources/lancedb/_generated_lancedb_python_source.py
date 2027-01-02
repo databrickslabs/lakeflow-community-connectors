@@ -6,7 +6,7 @@
 # ==============================================================================
 
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
@@ -870,6 +870,11 @@ def register_lakeflow_source(spark):
             self._base_url = f"https://{self._project}.{self._region}.api.lancedb.com"
             # Table options that arrived with the constructor options (managed
             # ingestion sends them pipeline-wide); see :meth:`_table_options`.
+            # Upper bound for timestamp / date cursors: rows stamped after this
+            # instance was created are left for a later run (see :meth:`_next_cut`),
+            # so an ``AvailableNow`` stream ends even if a writer back- or
+            # future-dates rows.  The pinned table version bounds every cursor type.
+            self._init_time = datetime.now(timezone.utc)
             self._default_table_options = {
                 key: options[key] for key in TABLE_OPTION_KEYS if options.get(key) not in (None, "")
             }
@@ -1107,7 +1112,11 @@ def register_lakeflow_source(spark):
             lose rows.
             """
             kind = self._temporal_kind(table_name, cursor_field)
+            cap = self._init_cap(kind)
+            if cap is not None and since is not None and self._at_or_past(since, cap):
+                return None  # caught up to _init_time: no batch until a later run
             lower = self._cursor_clause(cursor_field, ">", since, kind) if since is not None else None
+            upper = self._cursor_clause(cursor_field, "<=", cap, kind) if cap is not None else None
             cursor_values = (
                 row.get(cursor_field)
                 # Rows here hold only the cursor and ``_rowid``, so page at the
@@ -1116,7 +1125,7 @@ def register_lakeflow_source(spark):
                 for row in self._scan(
                     table_name,
                     table_options,
-                    extra_filter=lower,
+                    extra_filter=self._and_filters(lower, upper),
                     columns=[cursor_field],
                     batch_size=MAX_BATCH_SIZE,
                 )
@@ -1588,6 +1597,36 @@ def register_lakeflow_source(spark):
         @staticmethod
         def _cursor_clause(cursor_field: str, op: str, value, kind: str | None) -> str:
             return f"{cursor_field} {op} {LancedbLakeflowConnect._format_cursor_value(value, kind)}"
+
+        def _init_cap(self, kind: str | None):
+            """The ``_init_time`` bound for a ``timestamp`` or ``date`` cursor, else ``None``.
+
+            Numeric and string cursors have no wall-clock meaning; the pinned table
+            version is their bound.
+            """
+            if kind == "timestamp":
+                return self._init_time
+            if kind == "date":
+                return self._init_time.date()
+            return None
+
+        @staticmethod
+        def _at_or_past(since, cap) -> bool:
+            """Whether a stored cursor offset (ISO string or value) is ``>= cap``."""
+            try:
+                if isinstance(cap, datetime):
+                    value = (
+                        since
+                        if isinstance(since, datetime)
+                        else datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+                    )
+                    if value.tzinfo is None:
+                        value = value.replace(tzinfo=timezone.utc)
+                    return value >= cap
+                value = since if isinstance(since, date) else date.fromisoformat(str(since)[:10])
+                return value >= cap
+            except ValueError:
+                return False  # not a temporal offset: let the server-side filter decide
 
         @staticmethod
         def _format_cursor_value(value, kind: str | None = None) -> str:

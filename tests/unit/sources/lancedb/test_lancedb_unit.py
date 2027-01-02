@@ -679,3 +679,39 @@ def test_list_tables_unexpected_body_raises(connector, monkeypatch, body):
 def test_list_tables_accepted_shapes(connector, monkeypatch, body, expected):
     _route(connector, monkeypatch, lambda *a: _Resp(200, body))
     assert connector.list_tables() == expected
+
+
+# ----- _init_time cap for temporal cursors ------------------------------------
+
+
+def test_init_cap_by_cursor_kind(connector):
+    assert connector._init_cap("timestamp") == connector._init_time
+    assert connector._init_cap("date") == connector._init_time.date()
+    assert connector._init_cap(None) is None  # numeric / string cursors: version pin only
+
+
+@pytest.mark.parametrize(
+    "since, expected",
+    [
+        ("2000-01-01T00:00:00+00:00", False),
+        ("2999-01-01T00:00:00Z", True),
+        ("2999-01-01T00:00:00", True),  # naive offsets are read as UTC
+        ("not-a-time", False),
+    ],
+)
+def test_at_or_past_timestamp(connector, since, expected):
+    assert connector._at_or_past(since, connector._init_time) is expected
+
+
+def test_at_or_past_date(connector):
+    today = connector._init_time.date()
+    assert connector._at_or_past(today.isoformat(), today) is True
+    assert connector._at_or_past("2000-01-01", today) is False
+
+
+def test_next_cut_stops_at_init_time_without_a_request(connector, monkeypatch):
+    calls = _route(connector, monkeypatch, lambda *a: pytest.fail("no request expected"))
+    monkeypatch.setattr(connector, "_temporal_kind", lambda table, column: "timestamp")
+    future = "2999-01-01T00:00:00+00:00"
+    assert connector._next_cut("t", {}, "updated_at", future) is None
+    assert calls == []

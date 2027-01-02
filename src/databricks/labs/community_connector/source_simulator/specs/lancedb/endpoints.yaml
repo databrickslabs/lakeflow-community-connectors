@@ -42,8 +42,14 @@
 # The corpora carry ``_rowid`` explicitly; one ``documents`` row has the
 # second-fragment address ``4294967296`` (1 << 32), and two ``documents`` rows
 # share an ``updated_at`` value so the cdc cut has a tie to keep together.
-# ``synthesize_future_records`` is not set: the static corpus is what makes the
-# incremental modes converge in a test.
+# ``synthesize_future_records`` on the query endpoint appends three
+# ``growing_test`` rows stamped 1-3 hours after wall-clock now.  The connector
+# caps timestamp cursors at its ``_init_time``, so a cdc / append stream on
+# ``growing_test`` must end without reading them (see
+# ``test_growing_test_stream_skips_future_rows``).  ``corpus`` only names the
+# directive's target: the query handler picks each table's corpus from the URL.
+# Appended rows copy the template's ``_rowid``; the handler gives repeated
+# addresses the next free one, as Lance does for appended rows.
 
 endpoints:
   - path: /v1/table/
@@ -63,6 +69,10 @@ endpoints:
   - path: /v1/table/{table_name}/query/
     method: POST
     handler: databricks.labs.community_connector.source_simulator.specs.lancedb.handlers.query:serve_query
+    corpus: growing_test
+    synthesize_future_records:
+      cursor_field: updated_at
+      count: 3
 
   # ---- completeness check after every scan (same filter, same version) ----
   - path: /v1/table/{table_name}/count_rows/

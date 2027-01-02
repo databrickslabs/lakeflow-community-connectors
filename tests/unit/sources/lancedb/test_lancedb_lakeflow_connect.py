@@ -121,6 +121,45 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
             "volume_test",
         ]
 
+    _GROWING_CDC = {
+        "ingestion_type": "cdc",
+        "cursor_field": "updated_at",
+        "primary_keys": '["id"]',
+        "max_records_per_batch": "2",
+    }
+
+    def _stream_growing_test(self):
+        start, rows = {}, []
+        for _ in range(20):
+            end = self.connector.latest_offset(
+                "growing_test", self._GROWING_CDC, start_offset=start
+            )
+            if end == start:
+                return rows
+            for part in self.connector.get_partitions(
+                "growing_test", self._GROWING_CDC, start_offset=start, end_offset=end
+            ):
+                rows += list(self.connector.read_partition("growing_test", part, self._GROWING_CDC))
+            start = end
+        pytest.fail("the cdc stream on growing_test did not terminate")
+
+    def test_growing_test_stream_skips_future_rows(self):
+        """``synthesize_future_records`` stamps three growing_test rows after now.
+        The _init_time cap keeps them out of the cdc stream, which still ends;
+        a snapshot (no cursor) reads them."""
+        cap = self.connector._init_time.isoformat()
+        rows = self._stream_growing_test()
+        assert len(rows) == 6
+        assert all(r["updated_at"].isoformat() <= cap for r in rows)
+        snapshot, _ = self.connector.read_table("growing_test", None, {})
+        assert len(list(snapshot)) == 9
+
+    def test_growing_test_future_rows_leak_without_cap(self, monkeypatch):
+        """Negative control: with the cap removed, the future rows are read, so
+        the test above would catch a missing or broken cap."""
+        monkeypatch.setattr(self.connector, "_init_cap", lambda kind: None)
+        assert len(self._stream_growing_test()) == 9
+
     def test_list_of_struct_column_schema_and_read(self):
         """``nested_test.tags`` is ``list<struct<label, score>>`` on the live service."""
         schema = {f.name: f.dataType for f in self.connector.get_table_schema("nested_test", {})}
@@ -264,8 +303,13 @@ class TestLancedbConnector(LakeflowConnectTests, SupportsPartitionedStreamTests)
 
         first_pass, second_pass = payloads[0], payloads[1]
         assert first_pass["columns"] == {"column_names": ["updated_at"]}
-        # Timestamp columns get a typed literal (the service rejects a bare string).
-        assert first_pass["filter"] == ("updated_at > timestamp '2024-01-13T12:16:17+00:00'")
+        # Timestamp columns get a typed literal (the service rejects a bare string),
+        # and the cut is capped at the connector's _init_time.
+        cap = self.connector._init_time.isoformat()
+        assert first_pass["filter"] == (
+            "(updated_at > timestamp '2024-01-13T12:16:17+00:00') AND "
+            f"(updated_at <= timestamp '{cap}')"
+        )
         assert second_pass["filter"] == (
             "(updated_at > timestamp '2024-01-13T12:16:17+00:00') AND "
             "(updated_at <= timestamp '2024-01-18T14:06:20+00:00')"

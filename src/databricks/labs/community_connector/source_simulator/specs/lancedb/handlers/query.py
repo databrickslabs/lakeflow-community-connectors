@@ -65,6 +65,8 @@ def serve_query(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:  # n
     table = match.group("table") if match else ""
     records = corpus.get(table)
     describe = corpus.get(f"describe_{table}")
+    if isinstance(records, list):
+        _assign_unique_rowids(records)
     if not isinstance(records, list) or not isinstance(describe, dict):
         return _json_response(prep, 404, {"error": f"Table not found: {table}"})
 
@@ -103,6 +105,8 @@ def serve_count_rows(prep: PreparedRequest, spec: Any, corpus: Any) -> Response:
     table = match.group("table") if match else ""
     records = corpus.get(table)
     describe = corpus.get(f"describe_{table}")
+    if isinstance(records, list):
+        _assign_unique_rowids(records)
     if not isinstance(records, list) or not isinstance(describe, dict):
         return _json_response(prep, 404, {"error": f"Table not found: {table}"})
     ts_columns = {
@@ -218,6 +222,23 @@ def _to_instant(value: Any) -> datetime.datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
     return parsed
+
+
+def _assign_unique_rowids(records: List[dict]) -> None:
+    """Give a repeated ``_rowid`` the next free address, in place.
+
+    ``synthesize_future_records`` appends copies of a table's last row,
+    ``_rowid`` included.  Lance gives appended rows new addresses, and the
+    connector rejects a page whose ``_rowid`` does not strictly increase.
+    """
+    seen = set()
+    next_free = max((r.get("_rowid") or 0 for r in records), default=-1) + 1
+    for record in records:
+        rowid = record.get("_rowid")
+        if rowid is None or rowid in seen:
+            record["_rowid"] = rowid = next_free
+            next_free += 1
+        seen.add(rowid)
 
 
 # ----- Arrow encoding ----------------------------------------------------------
